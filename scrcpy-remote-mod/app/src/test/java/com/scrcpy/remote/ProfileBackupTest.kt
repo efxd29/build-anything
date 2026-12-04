@@ -129,11 +129,13 @@ class ProfileBackupTest {
                 "virtualDisplay", "displayId", "startApp",
                 "touchOffsetXDp", "touchOffsetYDp", "captureEdgeGestures",
                 "syncMode", "audioBufferMs", "syncOffsetMs", "autoReconnect",
-                "audioBitRateKbps", "clipboardAutosync", "camera", "serverVersion"),
+                "audioBitRateKbps", "clipboardAutosync", "camera", "serverVersion",
+                // Mod: global-only floating handle fields; per-device profiles do not carry them.
+                "handleOpacity", "handleSizeDp"),
             root["settings"]!!.jsonObject.keys,
         )
         assertEquals(
-            root["settings"]!!.jsonObject.keys - setOf("touchOffsetXDp", "touchOffsetYDp"),
+            root["settings"]!!.jsonObject.keys - setOf("touchOffsetXDp", "touchOffsetYDp", "handleOpacity", "handleSizeDp"),
             (root["devices"] as JsonArray).first().jsonObject["mirroringSettings"]!!.jsonObject.keys,
         )
     }

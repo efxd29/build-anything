@@ -9,6 +9,7 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.util.AttributeSet
+import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -173,6 +174,15 @@ class ScrcpyMirrorView @JvmOverloads constructor(
     private var videoHeight = 0
     var captureGeneration = 0L
         private set
+
+    /** OrientDiag (mod, temporary): last gate verdict logged, so repeats stay quiet. */
+    private var lastGateLog: String? = null
+
+    private fun orientDiagGate(message: String) {
+        if (message == lastGateLog) return
+        lastGateLog = message
+        Log.i("OrientDiag", message)
+    }
     var onGeometryChanged: ((VideoLayout) -> Unit)? = null
 
     /**
@@ -224,7 +234,17 @@ class ScrcpyMirrorView @JvmOverloads constructor(
     fun setVideoSize(width: Int, height: Int, generation: Long = 0) {
         // (0, 0) is the not-yet-ready state; partially specified or negative sizes are invalid.
         require((width == 0 && height == 0) || (width > 0 && height > 0)) { "Invalid video size" }
-        if (width == videoWidth && height == videoHeight && generation == captureGeneration) return
+        // OrientDiag (mod, temporary): whether an incoming size survives this gate, and with
+        // which capture generation it arrived compared to the one already held. Deduped on the
+        // message itself: the activity re-offers the current size on every recomposition, and
+        // only a change of verdict or value says anything new.
+        if (width == videoWidth && height == videoHeight && generation == captureGeneration) {
+            orientDiagGate("ScrcpyMirrorView.setVideoSize REJECTED (unchanged): ${width}x$height generation=$generation")
+            return
+        }
+        orientDiagGate(
+            "ScrcpyMirrorView.setVideoSize accepted: ${videoWidth}x$videoHeight gen=$captureGeneration -> ${width}x$height gen=$generation",
+        )
         // The session coordinator releases remote pointers on every capture generation.
         // Keep remaining physical fingers suppressed until a fresh DOWN, including 180-degree turns.
         lastSent.clear()
@@ -274,9 +294,22 @@ class ScrcpyMirrorView @JvmOverloads constructor(
         if (precisionPad) post { padChanged() }
     }
 
+    /** OrientDiag (mod, temporary): last fit logged, so repeated layout passes stay quiet. */
+    private var lastFitLog: String? = null
+
     /** Computes the content rectangle and measures the surface to match it exactly. */
     private fun measureSurface(width: Int, height: Int): VideoLayout {
         val geometry = VideoLayout.fitCentered(width, height, videoWidth, videoHeight, zoom, panX, panY)
+        // OrientDiag (mod, temporary): the fitCentered result — the final surface size — logged
+        // here rather than inside VideoLayout, which is a pure function covered by JVM unit
+        // tests where android.util.Log does not exist.
+        val fitMessage = "VideoLayout.fitCentered via measureSurface: view=${width}x$height " +
+            "video=${videoWidth}x$videoHeight surface=${geometry.contentWidth}x${geometry.contentHeight} " +
+            "at (${geometry.contentLeft},${geometry.contentTop}) valid=${geometry.isValid}"
+        if (fitMessage != lastFitLog) {
+            lastFitLog = fitMessage
+            Log.i("OrientDiag", fitMessage)
+        }
         layout = geometry
         surfaceView.measure(
             MeasureSpec.makeMeasureSpec(geometry.contentWidth.toInt(), MeasureSpec.EXACTLY),

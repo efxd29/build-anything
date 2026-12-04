@@ -1169,6 +1169,8 @@ private fun MirrorScreen(
             }
 
             FloatingControlsOverlay(
+                handleOpacity = settings.handleOpacity,
+                handleSizeDp = settings.handleSizeDp,
                 actions = rememberMirrorActions(
                     viewModel = viewModel,
                     settings = settings,
@@ -1928,6 +1930,12 @@ private fun MirrorSurface(
                 with(density) { settings.touchOffsetYDp.dp.toPx() },
             )
             view.captureEdgeGestures = settings.captureEdgeGestures
+            // OrientDiag (mod, temporary): the size the activity forwards to the view on every
+            // recomposition, with its capture generation. Deduped by the view's own gate log.
+            Log.i(
+                "OrientDiag",
+                "MirrorActivity update: setVideoSize(${state.videoWidth}x${state.videoHeight}, captureGeneration=${state.captureGeneration})",
+            )
             view.setVideoSize(state.videoWidth, state.videoHeight, state.captureGeneration)
             view.setZoom(zoom)
             view.precisionPadSpeed = padSpeed

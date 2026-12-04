@@ -343,10 +343,12 @@ fun FloatingControlsOverlay(
     onLocalTypingChanged: (Boolean) -> Unit = {},
     inputLockBanner: InputLockBannerPlacement? = null,
     onPanelModalChanged: (Boolean) -> Unit = {},
+    handleOpacity: Float = 1f,
+    handleSizeDp: Int = 48,
 ) {
     ScrcpyRemoteTheme(darkTheme = true) {
         FloatingControlsContent(actions, muted, modifier, videoLayout, onLocalTypingChanged, inputLockBanner,
-            onPanelModalChanged)
+            onPanelModalChanged, handleOpacity, handleSizeDp)
     }
 }
 
@@ -359,10 +361,16 @@ private fun FloatingControlsContent(
     onLocalTypingChanged: (Boolean) -> Unit,
     inputLockBanner: InputLockBannerPlacement?,
     onPanelModalChanged: (Boolean) -> Unit,
+    handleOpacity: Float = 1f,
+    handleSizeDp: Int = 48,
 ) {
     BoxWithConstraints(modifier, contentAlignment = AbsoluteAlignment.TopLeft) {
         val density = LocalDensity.current
-        val handleSizePx = with(density) { HANDLE_SIZE.toPx() }
+        // User-chosen handle appearance (global settings); clamped so a restored or imported
+        // value outside the offered range can never make the handle unusable.
+        val handleSize = handleSizeDp.coerceIn(32, 72).dp
+        val userHandleOpacity = handleOpacity.coerceIn(0.2f, 1f)
+        val handleSizePx = with(density) { handleSize.toPx() }
         val marginPx = with(density) { HANDLE_MARGIN.toPx() }
         val layoutDirection = LocalLayoutDirection.current
         val safeInsets = WindowInsets.safeDrawing.union(WindowInsets.systemGestures)
@@ -462,7 +470,8 @@ private fun FloatingControlsContent(
             // Fades to recede over the video, but not so far that it stops being legible. The
             // handle is the only way back to the controls, and it is drawn over arbitrary video,
             // so at a low alpha its contrast is whatever the frame underneath happens to be.
-            targetValue = if (idle) 0.7f else 1f,
+            // The user's chosen base opacity scales both ends of that fade.
+            targetValue = (if (idle) 0.7f else 1f) * userHandleOpacity,
             label = "handleAlpha",
         )
 
@@ -507,7 +516,7 @@ private fun FloatingControlsContent(
         Box(
             modifier = Modifier
                 .absoluteOffset { IntOffset(resolvedX().roundToInt(), resolvedY().roundToInt()) }
-                .size(HANDLE_SIZE)
+                .size(handleSize)
                 .alpha(handleAlpha)
                 .shadow(4.dp, CircleShape)
                 .clip(CircleShape)
@@ -1704,7 +1713,8 @@ internal fun commitTextDraft(value: TextFieldValue, onText: (String) -> Boolean)
     return if (onText(value.text)) TextFieldValue() else value
 }
 
-private val HANDLE_SIZE = 48.dp
+// The handle's size used to be this constant; it is now the user's global setting
+// (MirrorSettings.handleSizeDp, default 48 dp), threaded in through FloatingControlsOverlay.
 private val HANDLE_MARGIN = 8.dp
 private val PANEL_MAX_HEIGHT = 440.dp
 

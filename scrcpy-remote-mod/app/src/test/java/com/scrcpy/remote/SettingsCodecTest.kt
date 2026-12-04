@@ -151,7 +151,8 @@ class SettingsCodecTest {
         )
         assertEquals(MirrorSettings().maxSize, decoded.value.maxSize)
         assertEquals(VideoCodec.H264, decoded.value.videoCodec)
-        assertEquals(AudioCodec.OPUS, decoded.value.audioCodec)
+        // Mod: the fallback is the (new) FLAC default; upstream asserted OPUS here.
+        assertEquals(AudioCodec.FLAC, decoded.value.audioCodec)
         assertEquals(-7, decoded.value.touchOffsetXDp)
         assertEquals(19, decoded.value.touchOffsetYDp)
         assertFalse(decoded.value.audioEnabled)

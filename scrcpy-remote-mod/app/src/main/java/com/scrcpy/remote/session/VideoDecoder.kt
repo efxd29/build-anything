@@ -139,6 +139,9 @@ class VideoDecoder(
             // A recording cannot follow a change of capture size: one MP4 track keeps the
             // dimensions it was opened with, so the file ends here and says why.
             recorder?.onFormat(mimeType, videoWidth, videoHeight, null)
+            // OrientDiag (mod, temporary): raw frame size exactly as the server announced it,
+            // before any client-side handling. First link of the orientation chain.
+            Log.i("OrientDiag", "VideoDecoder session: rawSize=${videoWidth}x$videoHeight captureGeneration=$captureGeneration")
             onVideoSizeChanged(videoWidth, videoHeight, captureGeneration)
             onCaptureSession?.invoke(videoWidth, videoHeight, captureGeneration, packet.clientResized)
             return true

@@ -17,6 +17,12 @@ object SettingsValidation {
     val AUDIO_BIT_RATE_RANGE = 16..320
     val SYNC_OFFSET_RANGE = -200..200
 
+    /** Floating handle diameter the settings sliders offer, in dp. */
+    val HANDLE_SIZE_RANGE = 32..72
+
+    /** Floating handle base opacity the settings slider offers; below 0.2 it gets lost over video. */
+    val HANDLE_OPACITY_RANGE = 0.2f..1.0f
+
     /**
      * Android display ids are small non-negative integers. Bounded rather than unlimited so a
      * restored backup cannot name a display the device will never have.
@@ -42,6 +48,10 @@ object SettingsValidation {
             put("audioBufferMs", "Must be automatic (0) or between ${AUDIO_BUFFER_RANGE.first} and ${AUDIO_BUFFER_RANGE.last}")
         }
         check("syncOffsetMs", settings.syncOffsetMs, SYNC_OFFSET_RANGE)
+        check("handleSizeDp", settings.handleSizeDp, HANDLE_SIZE_RANGE)
+        if (settings.handleOpacity !in HANDLE_OPACITY_RANGE) {
+            put("handleOpacity", "Must be between ${HANDLE_OPACITY_RANGE.start} and ${HANDLE_OPACITY_RANGE.endInclusive}")
+        }
         check("audioBitRateKbps", settings.audioBitRateKbps, AUDIO_BIT_RATE_RANGE)
         settings.virtualDisplay?.let { spec ->
             VirtualDisplaySpec.error(spec)?.let { put("virtualDisplay", it) }

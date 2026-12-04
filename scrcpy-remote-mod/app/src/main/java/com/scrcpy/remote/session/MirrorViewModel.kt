@@ -855,6 +855,16 @@ class MirrorViewModel @JvmOverloads constructor(
             reader,
             onVideoSizeChanged = { width, height, capture ->
                 post(token) {
+                    // OrientDiag (mod, temporary): what the view model received from the decoder
+                    // and what it is about to publish, plus the diagnostics size-mismatch view.
+                    val previous = _state.value as? MirrorUiState.Connected
+                    Log.i(
+                        "OrientDiag",
+                        "MirrorViewModel onVideoSizeChanged: received=${width}x$height capture=$capture " +
+                            "previous=${previous?.let { "${it.videoWidth}x${it.videoHeight} gen=${it.captureGeneration}" } ?: "none"} " +
+                            "sizeMismatch=${_diagnostics.value.sizeMismatch(width, height)} " +
+                            "generationAccepted=${generations.accepts(token)}",
+                    )
                     // Releases use the latest dimensions; old-size releases may have been ignored.
                     releasePointers(width, height, includeHistory = true)
                     // Re-checked because that send can fail synchronously: the failure runs

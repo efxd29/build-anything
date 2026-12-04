@@ -19,7 +19,7 @@ data class DeviceMirroringSettings(
     val captureOrientation: CaptureOrientation = CaptureOrientation.FOLLOW_DEVICE,
     val videoEncoder: String? = null,
     val audioEnabled: Boolean = true,
-    val audioCodec: AudioCodec = AudioCodec.OPUS,
+    val audioCodec: AudioCodec = AudioCodec.FLAC,
     val audioEncoder: String? = null,
     val audioSource: AudioSource = AudioSource.OUTPUT,
     val audioDup: Boolean = false,

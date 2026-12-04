@@ -17,6 +17,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.intOrNull
@@ -335,6 +336,13 @@ object SettingsCodec {
             invalid(field, "Expected ${if (automaticZero) "0 (automatic) or " else ""}an integer between ${range.first} and ${range.last}")
             return fallback
         }
+        fun float(field: String, fallback: Float, range: ClosedFloatingPointRange<Float>): Float {
+            if (field !in source) return fallback
+            val value = (source[field] as? JsonPrimitive)?.takeUnless { it.isString }?.floatOrNull
+            if (value != null && value in range) return value
+            invalid(field, "Expected a number between ${range.start} and ${range.endInclusive}")
+            return fallback
+        }
         fun boolean(field: String, fallback: Boolean): Boolean {
             if (field !in source) return fallback
             val value = (source[field] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
@@ -491,6 +499,10 @@ object SettingsCodec {
             camera = cameraCapture(defaults.camera),
             serverVersion = codec("serverVersion", defaults.serverVersion, ScrcpyServerVersion.entries,
                 { it.name }, { it.version }),
+            handleOpacity = float("handleOpacity", defaults.handleOpacity,
+                SettingsValidation.HANDLE_OPACITY_RANGE),
+            handleSizeDp = integer("handleSizeDp", defaults.handleSizeDp,
+                SettingsValidation.HANDLE_SIZE_RANGE),
         )
         return DecodedSettings(settings, issues.toList(), version, source)
     }

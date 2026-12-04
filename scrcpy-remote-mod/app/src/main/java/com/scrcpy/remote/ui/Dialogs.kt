@@ -2,7 +2,10 @@ package com.scrcpy.remote.ui
 
 import com.scrcpy.remote.R
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -13,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -22,6 +26,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.DragIndicator
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Tune
@@ -52,6 +57,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -460,6 +468,54 @@ fun SettingsDialog(
                 value = draft.touchOffsetXDp,
                 enabled = !saving,
             ) { if (!saving) draft = draft.copy(touchOffsetXDp = it) }
+        }
+        // The floating handle is a property of this phone's overlay, not of any mirrored
+        // device, so it lives here in the global settings rather than in the shared
+        // per-device editor. The preview is the handle itself at the drafted size and
+        // opacity, so both sliders show their effect before anything is saved.
+        Spacer(Modifier.height(16.dp))
+        Text(stringResource(R.string.setting_handle_heading), style = MaterialTheme.typography.titleSmall)
+        Text(
+            stringResource(R.string.setting_handle_help),
+            style = MaterialTheme.typography.bodySmall,
+        )
+        val opacityLabel = stringResource(R.string.setting_handle_opacity, (draft.handleOpacity * 100).roundToInt())
+        Text(opacityLabel, style = MaterialTheme.typography.bodyMedium)
+        Slider(
+            value = draft.handleOpacity,
+            onValueChange = { if (!saving) draft = draft.copy(handleOpacity = it) },
+            enabled = !saving,
+            valueRange = 0.2f..1f,
+            modifier = Modifier.semantics { contentDescription = opacityLabel },
+        )
+        val handleSizeLabel = stringResource(R.string.setting_handle_size, draft.handleSizeDp)
+        Text(handleSizeLabel, style = MaterialTheme.typography.bodyMedium)
+        Slider(
+            value = draft.handleSizeDp.toFloat(),
+            onValueChange = { if (!saving) draft = draft.copy(handleSizeDp = it.roundToInt()) },
+            enabled = !saving,
+            valueRange = 32f..72f,
+            modifier = Modifier.semantics { contentDescription = handleSizeLabel },
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(draft.handleSizeDp.dp)
+                    .alpha(draft.handleOpacity)
+                    .shadow(4.dp, CircleShape)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape)
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
+                    .semantics { contentDescription = stringResource(R.string.setting_handle_preview) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.DragIndicator,
+                    contentDescription = null,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Text(stringResource(R.string.setting_handle_preview), style = MaterialTheme.typography.bodySmall)
         }
         // About the app rather than about mirroring, so after everything else, where settings
         // screens keep it.

@@ -20,7 +20,8 @@ data class ScrcpyOptions(
     val audioBitRate: Int = 128_000,
     val maxFps: Int = 60,
     val videoCodec: VideoCodec = VideoCodec.H264,
-    val audioCodec: AudioCodec = AudioCodec.OPUS,
+    /** Mod default: FLAC (lossless). Opus stays the server's own default, so FLAC is sent explicitly. */
+    val audioCodec: AudioCodec = AudioCodec.FLAC,
     val audioSource: AudioSource = AudioSource.OUTPUT,
     val audioDup: Boolean = false,
     val stayAwake: Boolean = false,

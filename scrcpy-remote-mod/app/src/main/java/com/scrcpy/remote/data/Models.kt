@@ -90,7 +90,12 @@ data class MirrorSettings(
      */
     val videoEncoder: String? = null,
     val audioEnabled: Boolean = true,
-    val audioCodec: AudioCodec = AudioCodec.OPUS,
+    /**
+     * Mod default: FLAC (lossless) instead of the upstream Opus default, so mirrored audio is
+     * not lossy-compressed unless the user picks Opus/AAC in settings. The server ignores
+     * [audioBitRateKbps] for FLAC and RAW.
+     */
+    val audioCodec: AudioCodec = AudioCodec.FLAC,
     /**
      * A specific audio encoder on the device, by name. Null lets the device choose.
      *
@@ -183,6 +188,13 @@ data class MirrorSettings(
      * sole current release (see [ScrcpyServerVersion]); it is not a user-selectable setting.
      */
     val serverVersion: ScrcpyServerVersion = ScrcpyServerVersion.DEFAULT,
+    /**
+     * Base opacity of the floating controls handle, before its idle fade is applied on top.
+     * Valid range 0.2–1.0 (see SettingsValidation.HANDLE_OPACITY_RANGE).
+     */
+    val handleOpacity: Float = 1f,
+    /** Diameter of the floating controls handle, in dp. Valid range 32–72. */
+    val handleSizeDp: Int = 48,
 ) {
     fun toOptions(): ScrcpyOptions = ScrcpyOptions(
         maxSize = maxSize,

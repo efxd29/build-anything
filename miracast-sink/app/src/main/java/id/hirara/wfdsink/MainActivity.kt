@@ -17,46 +17,72 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Looper
 import android.provider.Settings
+import android.text.InputType
 import android.util.Log
 import android.view.View
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import id.hirara.wfdsink.adb.HelperStatus
+import id.hirara.wfdsink.adb.SelfAdbWfdController
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * Prototype gerbang 1+2 riset Miracast sink — penerima Miracast/WFD umum, tanpa
- * asumsi merk/model perangkat tertentu (baik sisi sink maupun sisi sumber):
- *  - Gerbang 1 (discovery): iklankan perangkat ini sebagai WFD PRIMARY_SINK lewat API
- *    publik WifiP2pWfdInfo + discoverPeers. Lolos bila nama perangkat ini muncul di
- *    pemilih wireless display perangkat sumber (target tes pertama: Wireless DeX
- *    Samsung, tapi sumbernya boleh merk apa pun).
- *  - Gerbang 2 (negosiasi): ServerSocket RTSP di port 7236 yang HANYA mencatat bytes
- *    mentah yang masuk. Prototype ini sengaja TIDAK membalas protokol apa pun —
- *    balasan M1-M7 dirancang di fase berikutnya berdasarkan log yang terkumpul.
+ * Miracast Receiver (Proto) v2 — penerima Miracast/WFD umum, tanpa asumsi
+ * merk/model perangkat tertentu (baik sisi sink maupun sisi sumber):
+ *  - Gerbang 1 (discovery): iklankan perangkat ini sebagai WFD PRIMARY_SINK +
+ *    discoverPeers. Lolos bila nama perangkat ini muncul di pemilih wireless
+ *    display perangkat sumber (target tes pertama: Wireless DeX Samsung, tapi
+ *    sumbernya boleh merk apa pun).
+ *  - Gerbang 2 (negosiasi): ServerSocket RTSP di port 7236 yang HANYA mencatat
+ *    bytes mentah yang masuk. Prototype ini sengaja TIDAK membalas protokol
+ *    apa pun — balasan M1-M7 dirancang di fase berikutnya berdasarkan log.
  *
- * Semua kejadian penting ditulis ke logcat (tag WfdSink) dan ke log di layar.
+ * Perubahan v2 — siapa yang menyetel setWfdInfo:
+ * Di Android <= 13, setWfdInfo dari app biasa ditolak service (izin
+ * CONFIGURE_WIFI_DISPLAY hanya dipegang UID shell — lihat SHELL-WFD-RESEARCH.md).
+ * Karena itu v2 menjalankan helper kecil sebagai UID shell lewat koneksi ADB ke
+ * perangkat SENDIRI (Wireless Debugging standar Android 11+; stack ADB divendor
+ * dari scrcpy-remote-mod, lihat paket adb). Helper yang memegang setWfdInfo;
+ * app tetap memegang discovery, RTSP, dan UI. Iklan display dianggap AKTIF hanya
+ * setelah helper melaporkan WFD_SET_RESULT OK (atau, di Android 14+ tempat API
+ * itu publik, setelah setWfdInfo langsung dari app berhasil).
+ * Bila ADB-diri belum tersambung, Start tetap menjalankan discovery + RTSP
+ * seperti v1, tapi status menyatakan dengan jelas bahwa iklan display BELUM
+ * aktif dan alasannya.
+ *
+ * Semua kejadian penting ditulis ke logcat (tag WfdSink; baris helper dengan
+ * tag WfdHelper) dan ke log di layar.
  */
 @SuppressLint("MissingPermission") // izin dicek manual di missingPermissions() sebelum discovery
 class MainActivity : Activity() {
 
     companion object {
         private const val TAG = "WfdSink"
+        private const val HELPER_TAG = "WfdHelper"
         private const val RTSP_PORT = 7236
         private const val REQ_PERMS = 1001
         private const val MAX_LOG_LINES = 300
+        private const val HELPER_ASSET = "wfd-helper.dex"
     }
 
     private lateinit var manager: WifiP2pManager
     private lateinit var channel: WifiP2pManager.Channel
     private lateinit var statusView: TextView
+    private lateinit var adbStatusView: TextView
+    private lateinit var pairingCodeInput: EditText
+    private lateinit var pairingPortInput: EditText
+    private lateinit var connectPortInput: EditText
     private lateinit var logView: TextView
     private lateinit var scrollView: ScrollView
     private lateinit var startButton: Button
     private lateinit var stopButton: Button
+
+    private lateinit var adbController: SelfAdbWfdController
 
     private val logLines = ArrayDeque<String>()
     private val rtspListener = RtspListener(RTSP_PORT) { msg -> log(msg) }
@@ -64,6 +90,26 @@ class MainActivity : Activity() {
     @Volatile
     private var running = false
     private var ownDeviceName: String? = null
+
+    // Keadaan jalur ADB-diri + helper (diperbarui dari callback controller).
+    @Volatile
+    private var adbConnected = false
+
+    @Volatile
+    private var helperActive = false
+
+    /** Helper melaporkan WFD_SET_RESULT OK dengan enabled=true. */
+    @Volatile
+    private var helperWfdOk = false
+
+    /** setWfdInfo langsung dari app berhasil (hanya mungkin di Android 14+). */
+    @Volatile
+    private var appWfdOk = false
+
+    /** Alasan terakhir iklan belum aktif lewat helper (untuk status). */
+    @Volatile
+    private var helperBlockReason: String =
+        "helper shell belum jalan — sambungkan ADB-diri dulu (Pair + Connect), lalu Start"
 
     private val p2pReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -118,9 +164,16 @@ class MainActivity : Activity() {
         }
         registerP2pReceiver()
 
-        log("Miracast Receiver (Proto) siap. Android API ${Build.VERSION.SDK_INT}, perangkat: ${Build.MANUFACTURER} ${Build.MODEL}")
-        log("Tekan Start, lalu buka pemilih wireless display di perangkat sumber dan cari nama perangkat ini.")
+        adbController = SelfAdbWfdController(
+            context = this,
+            onStatus = { status -> handleHelperStatus(status) },
+            onHelperLog = { line -> helperLog(line) },
+        )
+
+        log("Miracast Receiver (Proto) v2 siap. Android API ${Build.VERSION.SDK_INT}, perangkat: ${Build.MANUFACTURER} ${Build.MODEL}")
+        log("Alur helper: nyalakan Debugging nirkabel di HP ini, Pair sekali dari panel ADB di atas, Connect, lalu Start.")
         refreshStatus()
+        refreshAdbStatus()
     }
 
     override fun onDestroy() {
@@ -129,6 +182,9 @@ class MainActivity : Activity() {
         } catch (_: Exception) {
         }
         rtspListener.stop()
+        if (::adbController.isInitialized) {
+            adbController.shutdown()
+        }
         super.onDestroy()
     }
 
@@ -161,6 +217,54 @@ class MainActivity : Activity() {
         }
         root.addView(statusView)
 
+        // --- Panel ADB-diri (Wireless Debugging ke perangkat sendiri) ---
+        adbStatusView = TextView(this).apply {
+            textSize = 14f
+            setPadding(0, 16, 0, 0)
+            text = "ADB-diri: belum tersambung"
+        }
+        root.addView(adbStatusView)
+
+        val pairRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 8, 0, 0)
+        }
+        pairingCodeInput = EditText(this).apply {
+            hint = "Kode pairing"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setSingleLine(true)
+        }
+        pairingPortInput = EditText(this).apply {
+            hint = "Port pairing"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setSingleLine(true)
+        }
+        val pairButton = Button(this).apply {
+            text = "Pair"
+            setOnClickListener { onPairClicked() }
+        }
+        pairRow.addView(pairingCodeInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        pairRow.addView(pairingPortInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        pairRow.addView(pairButton)
+        root.addView(pairRow)
+
+        val connectRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        connectPortInput = EditText(this).apply {
+            hint = "Port koneksi (kosong = cari via mDNS)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setSingleLine(true)
+        }
+        val connectButton = Button(this).apply {
+            text = "Connect"
+            setOnClickListener { onConnectClicked() }
+        }
+        connectRow.addView(connectPortInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        connectRow.addView(connectButton)
+        root.addView(connectRow)
+
+        // --- Tombol sesi sink ---
         val buttonRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 24, 0, 24)
@@ -195,13 +299,29 @@ class MainActivity : Activity() {
 
     private fun refreshStatus() {
         val name = ownDeviceName ?: "(nama belum diketahui)"
+        val advertised = helperWfdOk || appWfdOk
         setStatus(
-            if (running) {
-                "AKTIF sebagai WFD sink — nama P2P: $name — menunggu perangkat sumber…"
-            } else {
-                "Berhenti — nama P2P perangkat: $name"
+            when {
+                !running ->
+                    "Berhenti — nama P2P perangkat: $name"
+                advertised -> {
+                    val via = if (helperWfdOk) "helper shell (uid 2000)" else "app langsung (API 34+)"
+                    "AKTIF sebagai WFD sink — iklan display AKTIF via $via — nama P2P: $name — menunggu perangkat sumber…"
+                }
+                else ->
+                    "Discovery + RTSP berjalan, tapi iklan display BELUM aktif — $helperBlockReason — nama P2P: $name"
             }
         )
+    }
+
+    private fun refreshAdbStatus() {
+        runOnUiThread {
+            adbStatusView.text = when {
+                helperActive && adbConnected -> "ADB-diri: tersambung — helper shell AKTIF"
+                adbConnected -> "ADB-diri: tersambung (helper belum jalan)"
+                else -> "ADB-diri: belum tersambung — nyalakan Debugging nirkabel, lalu Pair (sekali) + Connect"
+            }
+        }
     }
 
     private fun setStatus(text: String) {
@@ -210,6 +330,16 @@ class MainActivity : Activity() {
 
     private fun log(msg: String) {
         Log.i(TAG, msg)
+        appendLogLine(msg)
+    }
+
+    /** Baris dari helper: logcat dengan tag terpisah, di UI diberi awalan "helper". */
+    private fun helperLog(line: String) {
+        Log.i(HELPER_TAG, line)
+        appendLogLine("helper ▸ $line")
+    }
+
+    private fun appendLogLine(msg: String) {
         val stamp = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
         synchronized(logLines) {
             logLines.addLast("[$stamp] $msg")
@@ -219,6 +349,94 @@ class MainActivity : Activity() {
             logView.text = synchronized(logLines) { logLines.joinToString("\n") }
             scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
         }
+    }
+
+    // ---------------------------------------------------------------- ADB-diri + helper
+
+    private fun onPairClicked() {
+        val code = pairingCodeInput.text.toString().trim()
+        val port = pairingPortInput.text.toString().trim().toIntOrNull()
+        if (code.length < 6 || port == null || port !in 1..65535) {
+            log("Pair: isi kode pairing (6 digit) dan port pairing dari layar Debugging nirkabel > 'Pair device with pairing code'")
+            return
+        }
+        log("Pairing ke ADB perangkat sendiri di port $port…")
+        adbController.pair(port, code)
+    }
+
+    private fun onConnectClicked() {
+        val port = connectPortInput.text.toString().trim().toIntOrNull()
+        if (connectPortInput.text.toString().isNotBlank() && (port == null || port !in 1..65535)) {
+            log("Connect: port koneksi tidak valid — isi angka 1..65535 atau kosongkan untuk pencarian mDNS")
+            return
+        }
+        log(
+            if (port != null) {
+                "Menyambung ke ADB perangkat sendiri di port $port…"
+            } else {
+                "Menyambung ke ADB perangkat sendiri — mencari port koneksi via mDNS…"
+            }
+        )
+        adbController.connect(port)
+    }
+
+    private fun handleHelperStatus(status: HelperStatus) {
+        when (status) {
+            HelperStatus.PairingRequired -> {
+                adbConnected = false
+                log("ADB-diri: perangkat belum memercayai app ini — lakukan Pair dulu (kode + port pairing dari Debugging nirkabel)")
+            }
+            HelperStatus.Paired -> {
+                log("Pairing BERHASIL — identitas app sekarang dipercaya adbd. Tekan Connect.")
+            }
+            HelperStatus.Connecting -> log("ADB-diri: menyambung…")
+            HelperStatus.Connected -> {
+                adbConnected = true
+                log("ADB-diri: TERSAMBUNG ke adbd perangkat ini (127.0.0.1)")
+            }
+            HelperStatus.Disconnected -> {
+                adbConnected = false
+                helperActive = false
+                helperWfdOk = false
+                log("ADB-diri: terputus")
+            }
+            is HelperStatus.Booted -> {
+                helperActive = true
+                log("Helper shell HIDUP (uid=${status.uid}) — menunggu hasil setWfdInfo darinya…")
+            }
+            is HelperStatus.WfdSetResult -> {
+                if (status.ok && status.advertised) {
+                    helperWfdOk = true
+                    log("Helper: setWfdInfo DITERIMA service — iklan WFD PRIMARY_SINK AKTIF")
+                } else if (status.ok) {
+                    helperWfdOk = false
+                    log("Helper: setWfdInfo OK tapi enabled=false (iklan dimatikan): ${status.detail}")
+                } else {
+                    helperWfdOk = false
+                    helperBlockReason = "helper jalan tapi setWfdInfo ditolak: ${status.detail}"
+                    log("Helper: setWfdInfo GAGAL — ${status.detail}")
+                }
+            }
+            HelperStatus.Gone -> {
+                if (helperActive) log("Helper shell berhenti (stream berakhir)")
+                helperActive = false
+                helperWfdOk = false
+                if (running) {
+                    helperBlockReason = "helper shell berhenti di tengah sesi — iklan display tidak lagi dipegang helper"
+                }
+            }
+            is HelperStatus.Error -> log("ADB/helper error: ${status.message}")
+        }
+        refreshAdbStatus()
+        refreshStatus()
+    }
+
+    /** Isi aset wfd-helper.dex yang dibundel CI ke APK; null bila build ini tidak memuatnya. */
+    private fun loadHelperDex(): ByteArray? = try {
+        assets.open(HELPER_ASSET).use { it.readBytes() }
+    } catch (t: Throwable) {
+        log("Aset $HELPER_ASSET tidak ada di APK ini (${t.javaClass.simpleName}) — jalur helper tidak tersedia di build ini")
+        null
     }
 
     // ---------------------------------------------------------------- izin
@@ -267,9 +485,32 @@ class MainActivity : Activity() {
         updateButtons()
         log("=== START: mengiklankan WFD sink ===")
         trySetDeviceName(resolveAdvertisedName())
-        applyWfdInfo(sessionAvailable = true)
         rtspListener.start()
         manager.discoverPeers(channel, actionListener("discoverPeers"))
+
+        if (adbController.isAdbConnected) {
+            // Jalur v2: helper ber-UID shell yang menyetel setWfdInfo. Iklan
+            // dianggap aktif hanya setelah helper melaporkan WFD_SET_RESULT OK
+            // (lihat handleHelperStatus) — bukan sejak tombol ditekan.
+            helperBlockReason = "menunggu hasil setWfdInfo dari helper shell…"
+            log("ADB-diri tersambung — mendorong + menjalankan helper shell untuk setWfdInfo…")
+            val dex = loadHelperDex()
+            if (dex != null) {
+                adbController.startHelper(dex, RTSP_PORT)
+            } else {
+                helperBlockReason = "APK ini tidak memuat wfd-helper.dex — build tanpa langkah helper"
+            }
+        } else {
+            // Jalur v1: discovery + RTSP tetap jalan, tapi di Android <= 13
+            // setWfdInfo langsung dari app akan ditolak service — status wajib
+            // menyatakan iklan BELUM aktif beserta alasannya.
+            helperBlockReason =
+                "helper shell tidak jalan karena ADB-diri belum tersambung — " +
+                    "di Android <= 13 setWfdInfo dari app biasa ditolak (CONFIGURE_WIFI_DISPLAY hanya untuk shell). " +
+                    "Sambungkan ADB-diri (Pair + Connect) lalu Stop dan Start lagi"
+            log("ADB-diri BELUM tersambung — helper tidak jalan; mencoba setWfdInfo langsung dari app (hanya lolos di Android 14+)")
+            applyWfdInfo(sessionAvailable = true)
+        }
         log("Discovery berjalan. Buka pemilih wireless display di perangkat sumber sekarang — cari nama perangkat ini di daftar display.")
         refreshStatus()
     }
@@ -281,11 +522,19 @@ class MainActivity : Activity() {
         log("=== STOP ===")
         manager.stopPeerDiscovery(channel, actionListener("stopPeerDiscovery"))
         rtspListener.stop()
-        applyWfdInfo(sessionAvailable = false)
+        if (helperActive || adbController.isHelperRunning) {
+            // Helper membersihkan iklan WFD-nya sendiri saat QUIT.
+            log("Menghentikan helper shell (QUIT) — helper membersihkan iklan WFD sebelum keluar")
+            adbController.stopHelper()
+            helperWfdOk = false
+        } else {
+            applyWfdInfo(sessionAvailable = false)
+        }
+        appWfdOk = false
         refreshStatus()
     }
 
-    // ---------------------------------------------------------------- WFD
+    // ---------------------------------------------------------------- WFD (jalur langsung dari app)
 
     private fun applyWfdInfo(sessionAvailable: Boolean) {
         val info = WifiP2pWfdInfo()
@@ -297,18 +546,24 @@ class MainActivity : Activity() {
         try {
             manager.setWfdInfo(channel, info, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
-                    log("setWfdInfo OK: PRIMARY_SINK, sessionAvailable=$sessionAvailable, controlPort=$RTSP_PORT")
+                    appWfdOk = sessionAvailable
+                    log("setWfdInfo langsung dari app OK: PRIMARY_SINK, sessionAvailable=$sessionAvailable, controlPort=$RTSP_PORT")
+                    refreshStatus()
                 }
 
                 override fun onFailure(reason: Int) {
-                    log("setWfdInfo GAGAL: reason=${reasonName(reason)}")
+                    appWfdOk = false
+                    log("setWfdInfo langsung dari app GAGAL: reason=${reasonName(reason)}")
+                    refreshStatus()
                 }
             })
         } catch (t: Throwable) {
+            appWfdOk = false
             log(
-                "setWfdInfo melempar ${t.javaClass.simpleName}: ${t.message} " +
-                    "(API ini publik mulai Android 14/API 34; di bawah itu framework bisa menolak app biasa)"
+                "setWfdInfo langsung dari app melempar ${t.javaClass.simpleName}: ${t.message} " +
+                    "(di Android <= 13 ini yang diharapkan untuk app biasa — pakai jalur helper shell)"
             )
+            refreshStatus()
         }
     }
 

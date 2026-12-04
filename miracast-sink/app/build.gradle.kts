@@ -13,8 +13,8 @@ android {
         applicationId = "id.hirara.wfdsink"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1-proto"
+        versionCode = 2
+        versionName = "0.2-proto"
     }
 
     buildTypes {
@@ -35,7 +35,20 @@ kotlin {
     }
 }
 
-// Prototype ini sengaja tanpa dependency sama sekali: semua API yang dipakai
-// (WifiP2pManager, WifiP2pWfdInfo, ServerSocket) adalah API framework Android.
 dependencies {
+    // Stack ADB untuk koneksi ke perangkat sendiri (Wireless Debugging):
+    // modul libadb-android yang divendor + pola AdbIdentity/AdbDeviceConnection/
+    // AdbSync/discovery mDNS di paket id.hirara.wfdsink.adb. Semua divendor dari
+    // project scrcpy-remote-mod; versi disamakan di gradle/libs.versions.toml.
+    implementation(project(":libadb"))
+    implementation(libs.bouncycastle.pkix)
+    implementation(libs.androidx.annotation)
+    implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.conscrypt.android)
 }
+
+// Aset wfd-helper.dex TIDAK disimpan di repo: ia dihasilkan dari source Java di
+// helper/ oleh helper/build-helper.sh (javac + d8) dan disalin ke
+// app/src/main/assets/ sebelum assembleDebug — di CI oleh langkah khusus di
+// workflow wfdsink, di lokal oleh build-helper.sh itu sendiri. Build tanpa
+// langkah itu tetap lolos; app akan melaporkan aset helper tidak tersedia.

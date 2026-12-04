@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "WfdSinkProto"
 include(":app")
+include(":libadb")

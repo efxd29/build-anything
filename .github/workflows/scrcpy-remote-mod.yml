@@ -1,0 +1,103 @@
+name: scrcpy-remote-mod
+
+on:
+  push:
+    paths:
+      - 'scrcpy-remote-mod/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Restore binary files from base64 sidecars
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=0
+          while IFS= read -r -d '' f; do
+            base64 -d "$f" > "${f%.b64}"
+            rm "$f"
+            count=$((count + 1))
+          done < <(find scrcpy-remote-mod -name '*.b64' -type f -print0)
+          echo "Restored $count binary files from .b64 sidecars"
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x gradlew
+        working-directory: scrcpy-remote-mod
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android 36 platform and build-tools
+        run: sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Unit tests and installable APKs
+        working-directory: scrcpy-remote-mod
+        run: >-
+          ./gradlew :app:testDebugUnitTest :libadb:testDebugUnitTest
+          :app:assembleDebug :app:assembleLocalRelease
+          -PabiSplits=false --no-daemon
+
+      - name: Verify APK package and version
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          debug="scrcpy-remote-mod/app/build/outputs/apk/debug/app-debug.apk"
+          local_release="scrcpy-remote-mod/app/build/outputs/apk/localRelease/app-localRelease.apk"
+          for apk in "$debug" "$local_release"; do
+            "$tools/apksigner" verify --verbose "$apk"
+            "$tools/aapt2" dump badging "$apk" | grep "^package: name='com.scrcpy.remote' versionCode='87' versionName='2729f'"
+          done
+          echo "APKs verified: com.scrcpy.remote versionName 2729f (versionCode 87)"
+
+      - name: Stage release APKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-apks
+          cp scrcpy-remote-mod/app/build/outputs/apk/localRelease/app-localRelease.apk release-apks/ScrcpyAndroid-2729f.apk
+          cp scrcpy-remote-mod/app/build/outputs/apk/debug/app-debug.apk release-apks/app-debug.apk
+
+      - name: Publish a GitHub release with the APKs
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: scrcpy-remote-mod-build-${{ github.run_number }}
+          name: Scrcpy Android mod (2729f) build ${{ github.run_number }}
+          body: |
+            Automated build of the Scrcpy Android mod (com.scrcpy.remote, versionName 2729f).
+            ScrcpyAndroid-2729f.apk is the localRelease build; app-debug.apk is the debug build.
+            Run ${{ github.run_number }}, commit ${{ github.sha }}.
+          files: |
+            release-apks/ScrcpyAndroid-2729f.apk
+            release-apks/app-debug.apk
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            scrcpy-remote-mod/app/build/reports/
+            scrcpy-remote-mod/third_party/libadb/build/reports/
+          if-no-files-found: warn

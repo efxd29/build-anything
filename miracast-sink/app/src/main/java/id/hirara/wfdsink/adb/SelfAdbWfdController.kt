@@ -59,6 +59,7 @@ class SelfAdbWfdController(
         Thread(r, "self-adb-wfd").apply { isDaemon = true }
     }
     private val helperRunning = AtomicBoolean(false)
+    private val diagnosticRunning = AtomicBoolean(false)
 
     @Volatile
     private var helperStream: AdbStream? = null
@@ -72,6 +73,8 @@ class SelfAdbWfdController(
         }
 
     val isHelperRunning: Boolean get() = helperRunning.get()
+
+    val isDiagnosticRunning: Boolean get() = diagnosticRunning.get()
 
     /**
      * SEKALI SAJA seumur identitas app. [pairingPort] dan [pairingCode] dibaca user
@@ -119,6 +122,73 @@ class SelfAdbWfdController(
                 onStatus(HelperStatus.Error("connect gagal: ${t.message}"))
             }
         }
+    }
+
+    /**
+     * Diagnostik izin (v3): jalankan SATU skrip shell gabungan ([DIAGNOSTIC_SCRIPT])
+     * lewat stream shell BARU di koneksi ADB-diri yang sama (stream helper daemon
+     * tidak diganggu), dan teruskan keluarannya baris per baris APA ADANYA ke
+     * [onLine]. Tujuannya memetakan siapa saja pemegang `CONFIGURE_WIFI_DISPLAY`
+     * di perangkat ini: XML privapp-permissions, grant `com.android.shell`, daftar
+     * paket pemegang dari `dumpsys package`, subcommand `cmd wifi`/`cmd wifip2p`,
+     * dan settings terkait cast.
+     *
+     * Tiap bagian dibungkus penanda `===BAGIAN n: ...===` / `===AKHIR n===` dan
+     * perintah beratnya dibatasi `timeout` per bagian di dalam skrip, jadi satu
+     * bagian yang menggantung tidak menghentikan bagian berikutnya. Watchdog
+     * keseluruhan ([DIAGNOSTIC_TIMEOUT_MS]) menutup stream bila skrip tetap
+     * belum selesai; keluaran sebagian yang sudah diterima tetap sah dan sudah
+     * diteruskan ke [onLine]. [onDone] dipanggil tepat sekali di akhir.
+     */
+    fun runPermissionDiagnostic(
+        onLine: (String) -> Unit,
+        onDone: (success: Boolean, detail: String) -> Unit,
+    ) {
+        if (!diagnosticRunning.compareAndSet(false, true)) {
+            onDone(false, "diagnostik sedang berjalan")
+            return
+        }
+        Thread({
+            var stream: AdbStream? = null
+            val timedOut = AtomicBoolean(false)
+            val watchdog = Thread({
+                try {
+                    TimeUnit.MILLISECONDS.sleep(DIAGNOSTIC_TIMEOUT_MS)
+                    timedOut.set(true)
+                    runCatching { stream?.close() }
+                } catch (_: InterruptedException) {
+                    // Selesai sebelum tenggat.
+                }
+            }, "wfd-diag-timeout").apply { isDaemon = true }
+            var lineCount = 0
+            try {
+                check(isAdbConnected) { "ADB-diri belum tersambung" }
+                val s = connection.openShell(DIAGNOSTIC_SCRIPT)
+                stream = s
+                watchdog.start()
+                BufferedReader(InputStreamReader(s.openInputStream())).useLines { lines ->
+                    lines.forEach { line ->
+                        lineCount++
+                        onLine(line)
+                    }
+                }
+                if (timedOut.get()) {
+                    onDone(false, "timeout ${DIAGNOSTIC_TIMEOUT_MS} ms — keluaran sebagian ($lineCount baris) sudah dicetak")
+                } else {
+                    onDone(true, "$lineCount baris diterima")
+                }
+            } catch (t: Throwable) {
+                if (timedOut.get()) {
+                    onDone(false, "timeout ${DIAGNOSTIC_TIMEOUT_MS} ms — keluaran sebagian ($lineCount baris) sudah dicetak")
+                } else {
+                    onDone(false, "diagnostik gagal: ${t.message}")
+                }
+            } finally {
+                watchdog.interrupt()
+                runCatching { stream?.close() }
+                diagnosticRunning.set(false)
+            }
+        }, "wfd-diag").apply { isDaemon = true }.start()
     }
 
     fun disconnect() {
@@ -295,6 +365,44 @@ class SelfAdbWfdController(
         private const val DEFAULT_RTSP_PORT = 7236
         private const val DISCOVERY_DEADLINE_MS = 3_000L
         private const val HELPER_QUIT_GRACE_MS = 1_500L
+
+        /** Tenggat keseluruhan skrip diagnostik; per bagian dibatasi `timeout` di dalam skrip. */
+        private const val DIAGNOSTIC_TIMEOUT_MS = 180_000L
+
+        /**
+         * Skrip diagnostik izin WFD — SATU string yang dijalankan utuh oleh satu
+         * stream `shell:`. Perintah-perintahnya dipisah newline (bukan `&&`), jadi
+         * kegagalan satu perintah tidak menghentikan sisanya. `$TO` adalah awalan
+         * `timeout` bila binernya ada di perangkat (toybox standar), kosong bila
+         * tidak — perintah berat (dumpsys) dibatasi 30/60 detik per bagian.
+         */
+        private val DIAGNOSTIC_SCRIPT: String = """
+            id
+            TO=""
+            command -v timeout >/dev/null 2>&1 && TO="timeout"
+            echo '===BAGIAN 1: XML privapp-permissions CONFIGURE_WIFI_DISPLAY==='
+            ${'$'}TO 30 grep -rn 'CONFIGURE_WIFI_DISPLAY' /system/etc/permissions/ /product/etc/permissions/ /vendor/etc/permissions/ /odm/etc/permissions/ 2>/dev/null
+            echo '===AKHIR 1==='
+            echo '===BAGIAN 2: Izin com.android.shell terkait WIFI_DISPLAY==='
+            ${'$'}TO 30 dumpsys package com.android.shell 2>&1 | grep -i 'wifi_display'
+            ${'$'}TO 30 dumpsys package com.android.shell 2>&1 | grep -i -C 4 'wifi_display'
+            echo '===AKHIR 2==='
+            echo '===BAGIAN 3: Semua paket + baris CONFIGURE_WIFI_DISPLAY (header paket lalu izinnya)==='
+            ${'$'}TO 60 dumpsys package 2>&1 | grep -E 'Package \[|CONFIGURE_WIFI_DISPLAY'
+            echo '===AKHIR 3==='
+            echo '===BAGIAN 4: Paket pemegang CONFIGURE_WIFI_DISPLAY granted=true==='
+            ${'$'}TO 60 dumpsys package 2>&1 | grep -E 'Package \[|android.permission.CONFIGURE_WIFI_DISPLAY: granted=true'
+            echo '===AKHIR 4==='
+            echo '===BAGIAN 5: Subcommand cmd wifi dan cmd wifip2p==='
+            ${'$'}TO 30 cmd wifi help 2>&1 | head -100
+            ${'$'}TO 30 cmd wifip2p help 2>&1 | head -50
+            echo '===AKHIR 5==='
+            echo '===BAGIAN 6: Settings global terkait cast + dumpsys wifip2p==='
+            settings list global 2>&1 | grep -iE 'wifi_display|wfd|cast|miracast'
+            ${'$'}TO 30 dumpsys wifip2p 2>&1 | head -60
+            echo '===AKHIR 6==='
+            echo '===DIAGNOSTIK SELESAI==='
+        """.trimIndent()
 
         /** previousPort hanya formalitas pemilih port discovery; yang dipakai hasil Updated/Unchanged-nya. */
         private const val PREVIOUS_PORT_PLACEHOLDER = 5555

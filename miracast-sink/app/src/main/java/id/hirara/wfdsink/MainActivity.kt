@@ -32,7 +32,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Miracast Receiver (Proto) v2 — penerima Miracast/WFD umum, tanpa asumsi
+ * Miracast Receiver (Proto) v3 — penerima Miracast/WFD umum, tanpa asumsi
  * merk/model perangkat tertentu (baik sisi sink maupun sisi sumber):
  *  - Gerbang 1 (discovery): iklankan perangkat ini sebagai WFD PRIMARY_SINK +
  *    discoverPeers. Lolos bila nama perangkat ini muncul di pemilih wireless
@@ -55,8 +55,19 @@ import java.util.Locale
  * seperti v1, tapi status menyatakan dengan jelas bahwa iklan display BELUM
  * aktif dan alasannya.
  *
+ * Perubahan v3 — Diagnostik Izin WFD:
+ * Satu tombol baru (aktif setelah ADB-diri tersambung) menjalankan SATU skrip
+ * shell gabungan lewat koneksi ADB-diri yang sama
+ * (SelfAdbWfdController.runPermissionDiagnostic) untuk memetakan siapa saja
+ * pemegang izin CONFIGURE_WIFI_DISPLAY di perangkat ini: XML
+ * privapp-permissions, grant com.android.shell, daftar paket pemegang dari
+ * dumpsys package, subcommand cmd wifi / cmd wifip2p, dan settings terkait
+ * cast. Semua keluarannya dicetak apa adanya ke log UI dan ke logcat tag
+ * WfdDiag, per bagian dibungkus penanda ===BAGIAN n=== / ===AKHIR n===.
+ * Sisanya identik v2.
+ *
  * Semua kejadian penting ditulis ke logcat (tag WfdSink; baris helper dengan
- * tag WfdHelper) dan ke log di layar.
+ * tag WfdHelper; keluaran diagnostik izin dengan tag WfdDiag) dan ke log di layar.
  */
 @SuppressLint("MissingPermission") // izin dicek manual di missingPermissions() sebelum discovery
 class MainActivity : Activity() {
@@ -64,9 +75,13 @@ class MainActivity : Activity() {
     companion object {
         private const val TAG = "WfdSink"
         private const val HELPER_TAG = "WfdHelper"
+        private const val DIAG_TAG = "WfdDiag"
         private const val RTSP_PORT = 7236
         private const val REQ_PERMS = 1001
-        private const val MAX_LOG_LINES = 300
+
+        // 5000 (bukan 300 seperti v2): keluaran Diagnostik Izin WFD bisa >1000
+        // baris (daftar semua paket dari dumpsys) dan tidak boleh terpotong dari UI.
+        private const val MAX_LOG_LINES = 5000
         private const val HELPER_ASSET = "wfd-helper.dex"
     }
 
@@ -81,6 +96,7 @@ class MainActivity : Activity() {
     private lateinit var scrollView: ScrollView
     private lateinit var startButton: Button
     private lateinit var stopButton: Button
+    private lateinit var diagButton: Button
 
     private lateinit var adbController: SelfAdbWfdController
 
@@ -105,6 +121,10 @@ class MainActivity : Activity() {
     /** setWfdInfo langsung dari app berhasil (hanya mungkin di Android 14+). */
     @Volatile
     private var appWfdOk = false
+
+    /** Diagnostik izin v3 sedang berjalan (tombolnya dinonaktifkan selama itu). */
+    @Volatile
+    private var diagRunning = false
 
     /** Alasan terakhir iklan belum aktif lewat helper (untuk status). */
     @Volatile
@@ -170,7 +190,7 @@ class MainActivity : Activity() {
             onHelperLog = { line -> helperLog(line) },
         )
 
-        log("Miracast Receiver (Proto) v2 siap. Android API ${Build.VERSION.SDK_INT}, perangkat: ${Build.MANUFACTURER} ${Build.MODEL}")
+        log("Miracast Receiver (Proto) v3 siap. Android API ${Build.VERSION.SDK_INT}, perangkat: ${Build.MANUFACTURER} ${Build.MODEL}")
         log("Alur helper: nyalakan Debugging nirkabel di HP ini, Pair sekali dari panel ADB di atas, Connect, lalu Start.")
         refreshStatus()
         refreshAdbStatus()
@@ -264,6 +284,14 @@ class MainActivity : Activity() {
         connectRow.addView(connectButton)
         root.addView(connectRow)
 
+        // --- Diagnostik izin WFD (v3): aktif setelah ADB-diri tersambung ---
+        diagButton = Button(this).apply {
+            text = "Diagnostik Izin WFD"
+            isEnabled = false
+            setOnClickListener { onDiagClicked() }
+        }
+        root.addView(diagButton)
+
         // --- Tombol sesi sink ---
         val buttonRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -320,6 +348,9 @@ class MainActivity : Activity() {
                 helperActive && adbConnected -> "ADB-diri: tersambung — helper shell AKTIF"
                 adbConnected -> "ADB-diri: tersambung (helper belum jalan)"
                 else -> "ADB-diri: belum tersambung — nyalakan Debugging nirkabel, lalu Pair (sekali) + Connect"
+            }
+            if (::diagButton.isInitialized) {
+                diagButton.isEnabled = adbConnected && !diagRunning
             }
         }
     }
@@ -429,6 +460,33 @@ class MainActivity : Activity() {
         }
         refreshAdbStatus()
         refreshStatus()
+    }
+
+    // ---------------------------------------------------------------- diagnostik izin (v3)
+
+    private fun onDiagClicked() {
+        if (diagRunning) return
+        if (!adbController.isAdbConnected) {
+            log("Diagnostik izin: ADB-diri belum tersambung — Pair + Connect dulu, baru tombol ini aktif")
+            return
+        }
+        diagRunning = true
+        refreshAdbStatus()
+        log("=== DIAGNOSTIK IZIN WFD: menjalankan skrip gabungan via ADB-diri — keluaran lengkap per bagian juga ada di logcat tag WfdDiag ===")
+        adbController.runPermissionDiagnostic(
+            onLine = { line -> diagLog(line) },
+            onDone = { success, detail ->
+                diagRunning = false
+                log("=== DIAGNOSTIK IZIN WFD selesai: ${if (success) "OK" else "BERMASALAH"} — $detail ===")
+                refreshAdbStatus()
+            },
+        )
+    }
+
+    /** Baris keluaran diagnostik: apa adanya ke log UI, dan ke logcat dengan tag WfdDiag. */
+    private fun diagLog(line: String) {
+        Log.i(DIAG_TAG, line)
+        appendLogLine(line)
     }
 
     /** Isi aset wfd-helper.dex yang dibundel CI ke APK; null bila build ini tidak memuatnya. */

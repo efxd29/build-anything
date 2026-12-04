@@ -16,7 +16,7 @@ dan, untuk v2, `SHELL-WFD-RESEARCH.md` di direktori ini.
 
 - Package: `id.hirara.wfdsink`
 - Nama tampil: **Miracast Receiver (Proto)**
-- Versi: **0.2-proto (versionCode 2)**
+- Versi: **0.3-proto (versionCode 3)**
 - minSdk 26, targetSdk 36, compileSdk 36
 - AGP 8.13.2 / Kotlin 2.4.20 / Gradle 8.14.5 — sama persis dengan project
   scrcpy-remote-mod, jadi CI tidak perlu penyesuaian.
@@ -68,6 +68,43 @@ Arsitektur v2:
    display BELUM aktif dan alasannya**. Saat Stop dengan helper aktif, app
    mengirim `QUIT` — helper membersihkan iklan WFD (enabled=false) sebelum keluar.
 
+## Yang berubah di v3 — Diagnostik Izin WFD
+
+Hasil tes v2 di perangkat nyata (Samsung API 33 dan OPPO/ColorOS API 33):
+helper boot benar sebagai uid=2000, tapi `setWfdInfo` **tetap** ditolak
+(`Wifi Display Permission denied for uid = 2000`) — jadi whitelist privapp
+AOSP untuk shell ternyata tidak berlaku apa adanya di firmware OEM. Sebelum
+memutuskan langkah berikutnya, v3 memetakan **siapa saja sebenarnya pemegang
+`CONFIGURE_WIFI_DISPLAY` di perangkat tempat app terpasang**, dari dalam
+perangkat itu sendiri.
+
+- Satu tombol baru **"Diagnostik Izin WFD"** di panel ADB-diri, aktif setelah
+  ADB-diri tersambung. Sekali tap, app menjalankan **satu skrip shell
+  gabungan** lewat stream shell baru di koneksi ADB-diri yang sama
+  (`SelfAdbWfdController.runPermissionDiagnostic` — stream helper daemon
+  tidak diganggu) dan mencetak **semua keluarannya apa adanya** ke log UI
+  (scroll, monospace) dan ke logcat tag **`WfdDiag`**.
+- Skripnya berjalan berurutan, tiap bagian dibungkus penanda
+  `===BAGIAN n: ...===` … `===AKHIR n===`, dan perintah berat dibatasi
+  `timeout` per bagian (30/60 detik, bila biner `timeout` tersedia) supaya
+  satu bagian yang menggantung tidak menghentikan sisanya; ada juga watchdog
+  keseluruhan 180 detik di sisi app:
+  1. `grep -rn 'CONFIGURE_WIFI_DISPLAY'` di `/system/etc/permissions/`,
+     `/product/etc/permissions/`, `/vendor/etc/permissions/`,
+     `/odm/etc/permissions/` — allowlist/deny XML privapp perangkat ini.
+  2. `dumpsys package com.android.shell | grep -i 'wifi_display'` (plus
+     varian konteks `-C 4`) — grant shell di perangkat ini.
+  3. `dumpsys package | grep -E 'Package \[|CONFIGURE_WIFI_DISPLAY'` —
+     header paket + baris izin berurutan, terbaca paket mana yang memegangnya.
+  4. Varian `granted=true` dari langkah 3.
+  5. `cmd wifi help` (100 baris) + `cmd wifip2p help` (50 baris) — cek
+     subcommand terkait WFD/sink.
+  6. `settings list global | grep -iE 'wifi_display|wfd|cast|miracast'` +
+     `dumpsys wifip2p` (60 baris).
+- Buffer log UI dinaikkan 300 → **5000 baris** (`MAX_LOG_LINES`) khusus supaya
+  keluaran diagnostik (daftar semua paket bisa >1000 baris) tidak terpotong.
+- Sisanya identik v2: pairing/connect/helper/discovery/RTSP tidak berubah.
+
 ## Cakupan prototype (gerbang 1 + 2 saja — TANPA decode video)
 
 1. **Gerbang 1 — Discovery.** Perangkat mengiklankan diri sebagai WFD
@@ -90,7 +127,9 @@ Satu Activity (`MainActivity`), UI dibangun dari kode (tanpa XML layout):
 - **Status text besar** di atas: status sink + keadaan iklan display + nama P2P.
 - **Panel ADB-diri:** status koneksi ADB; kolom **kode pairing** + **port
   pairing** + tombol **Pair**; kolom **port koneksi** (boleh kosong — dicari
-  via mDNS) + tombol **Connect**.
+  via mDNS) + tombol **Connect**; tombol **Diagnostik Izin WFD** (v3, aktif
+  setelah tersambung — menjalankan skrip pemetaan pemegang
+  `CONFIGURE_WIFI_DISPLAY`, lihat bagian v3 di atas).
 - **Tombol Start:** minta izin P2P yang dibutuhkan Android modern
   (`NEARBY_WIFI_DEVICES` di API 33+, `ACCESS_FINE_LOCATION` di API ≤32), lalu:
   1. Mencoba menyetel nama perangkat P2P ke **nama perangkat dari sistem** via
@@ -107,8 +146,9 @@ Satu Activity (`MainActivity`), UI dibangun dari kode (tanpa XML layout):
 - Setiap peer yang terlihat dicatat lengkap (nama, alamat MAC P2P, status, info
   WFD) dan pembentukan grup P2P dicatat (group owner + alamatnya).
 - Semua kejadian penting ganda: **logcat** (tag `WfdSink`; baris helper dengan
-  tag terpisah `WfdHelper`, di UI diawali "helper ▸") + log scroll di layar
-  (maks 300 baris terakhir).
+  tag terpisah `WfdHelper`, di UI diawali "helper ▸"; keluaran diagnostik izin
+  dengan tag `WfdDiag`) + log scroll di layar (maks 5000 baris terakhir —
+  dinaikkan di v3 supaya keluaran diagnostik tidak terpotong).
 
 ## Struktur file project
 
@@ -179,7 +219,7 @@ miracast-sink/
 File `wfdsink.yml` adalah workflow GitHub Actions, meniru pola
 `scrcpy-remote-mod.yml`: checkout → restore `*.b64` → JDK 17 → SDK android-36 →
 **build helper dex** → `:app:assembleDebug` → verifikasi badging
-`id.hirara.wfdsink` versionCode 2 / versionName 0.2-proto + keberadaan
+`id.hirara.wfdsink` versionCode 3 / versionName 0.3-proto + keberadaan
 `assets/wfd-helper.dex` → publish Release `wfdsink-build-<nomor>` berisi
 **MiracastReceiverProto.apk**. Trigger: push ke path `miracast-sink/**` +
 `workflow_dispatch`.
@@ -278,6 +318,21 @@ Yang **tidak** di-push (hasil build, dibangkitkan CI): `helper/wfd-helper.dex`,
 Dan satu file di luar subfolder itu: `wfdsink.yml` →
 `.github/workflows/wfdsink.yml` di root repo (jalur web GitHub, seperti sebelumnya).
 
+### File yang berubah di v3 (untuk push pembaruan dari v2, cukup file ini)
+
+Relatif terhadap subfolder `miracast-sink/`:
+
+1. `README-PROTO.md` — catatan v3 ini.
+2. `app/build.gradle.kts` — versionCode 3, versionName "0.3-proto".
+3. `app/src/main/java/id/hirara/wfdsink/MainActivity.kt` — tombol Diagnostik
+   Izin WFD + wiring-nya, tag logcat `WfdDiag`, buffer log UI 5000 baris.
+4. `app/src/main/java/id/hirara/wfdsink/adb/SelfAdbWfdController.kt` —
+   `runPermissionDiagnostic()` + skrip shell gabungannya.
+
+Di luar subfolder: `wfdsink.yml` (verifikasi badging versionCode 3 /
+0.3-proto; juga memuat perbaikan `chmod +x build-helper.sh` di langkah build
+helper) → `.github/workflows/wfdsink.yml` lewat jalur web GitHub.
+
 ## Prosedur tes v2 (gerbang 1–2)
 
 Skenario tes pertama memakai HP user saat ini (sink di Reno, sumber Wireless DeX di
@@ -311,6 +366,29 @@ pasangan perangkat Android/Miracast lain.
    kecuali OS mematikan Debugging nirkabel setelah reboot (nyalakan lagi
    toggle-nya di langkah 2).
 9. Ambil log lengkap bila perlu: `adb logcat -s WfdSink WfdHelper` dari HP sink.
+
+## Prosedur tes v3 (Diagnostik Izin WFD)
+
+1. Install MiracastReceiverProto.apk build v3 di HP yang mau dipetakan
+   izinnya — **langsung timpa** instalasi v2 (package dan signature sama,
+   tidak perlu uninstall; pairing ADB-diri dari v2 tetap tersimpan).
+2. Nyalakan **Debugging nirkabel** seperti biasa, buka app, lalu **Connect**
+   (pairing hanya bila belum pernah — bila sudah, langsung langkah ini).
+   Tombol **Diagnostik Izin WFD** menjadi aktif begitu status ADB-diri
+   "tersambung".
+3. Tap **Diagnostik Izin WFD** sekali. Skrip berjalan di latar; log UI
+   mengalir per bagian (`===BAGIAN 1===` sampai `===BAGIAN 6===`, ditutup
+   `===DIAGNOSTIK SELESAI===` dan baris ringkasan "selesai: OK — N baris
+   diterima"). Jangan tap lagi selama berjalan — tombolnya nonaktif.
+4. **Screenshot seluruh log per bagian** (scroll dari atas): yang paling
+   menentukan adalah BAGIAN 1 (baris XML mana yang menyebut
+   `CONFIGURE_WIFI_DISPLAY`, dan di file XML mana), BAGIAN 2 (apakah
+   `com.android.shell` memegangnya di perangkat ini), dan BAGIAN 3–4 (paket
+   apa saja yang tercatat sebagai pemegang + yang `granted=true`).
+5. Bila screenshot per bagian terlalu banyak, alternatifnya ambil logcat dari
+   HP lain/PC: `adb logcat -s WfdDiag` memuat keluaran yang sama persis.
+6. Selesai — diagnostik ini baca-saja; tidak ada state yang diubahnya.
+   Alur sink v2 (Start/Stop) tidak terpengaruh.
 
 ## Catatan batas prototype
 

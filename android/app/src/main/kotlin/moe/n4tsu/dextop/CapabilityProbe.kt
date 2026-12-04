@@ -1,6 +1,7 @@
 package moe.n4tsu.dextop
 
 import android.content.Context
+import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.provider.Settings
 import android.view.SurfaceControl
@@ -24,9 +25,18 @@ internal class CapabilityProbe(
             context.getSystemService(DisplayManager::class.java).displays.size
         },
         "windowManagerMirror" to probe("IWindowManager.mirrorDisplay") {
-            Class.forName("android.view.IWindowManager").getMethod(
-                "mirrorDisplay", Int::class.javaPrimitiveType, SurfaceControl::class.java
+            findWindowManagerMirrorOperation(
+                Class.forName("android.view.IWindowManager"), SurfaceControl::class.java
             )
+        },
+        // Diagnostic only. DisplayManager requires this of the caller for a
+        // mirroring VirtualDisplay; the shell package gained it in Android 14.
+        "shellCaptureVideoOutput" to probe("com.android.shell CAPTURE_VIDEO_OUTPUT") {
+            check(
+                context.packageManager.checkPermission(
+                    "android.permission.CAPTURE_VIDEO_OUTPUT", "com.android.shell"
+                ) == PackageManager.PERMISSION_GRANTED
+            ) { "not granted to the shell package" }
         },
         "surfaceControlMirror" to probe("SurfaceControl.mirrorDisplay") {
             SurfaceControl::class.java.getDeclaredMethod("mirrorDisplay", Int::class.javaPrimitiveType)

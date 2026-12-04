@@ -23,6 +23,15 @@ internal object DeviceProfiles {
         ) {
             DesktopEnvironmentRegistry.samsungDex()
         },
+        DesktopEnvironmentRule(
+            "samsung_c1s_android13",
+            DeviceMatch(
+                manufacturers = setOf("samsung"), models = setOf("SM-N980F"),
+                devices = setOf("c1s"), minSdk = 33, maxSdk = 33
+            )
+        ) {
+            DesktopEnvironmentRegistry.samsungDexNote20Android13()
+        },
         DesktopEnvironmentRule("samsung_dex", DeviceMatch(manufacturers = setOf("samsung"))) {
             DesktopEnvironmentRegistry.samsungDex()
         },

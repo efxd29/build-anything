@@ -59,6 +59,12 @@ internal data class DesktopEnvironment(
     /** Ordered, device-local strategies. Never change the global order for one model. */
     val displayCreationStrategies: List<String> = listOf("overlay_settings"),
     val mirrorStrategies: List<String> = listOf("virtual_display", "window_manager", "surface_control"),
+    /**
+     * Walk the rest of [mirrorStrategies] when the backend chosen in settings
+     * fails, instead of stopping the session. The chosen backend is still
+     * tried first, so a device where it works is unaffected.
+     */
+    val mirrorFallbackAfterConfiguredBackend: Boolean = false,
     val windowingStrategies: List<String> = listOf("wm", "activity_task_manager")
 )
 
@@ -130,6 +136,16 @@ internal object DesktopEnvironmentRegistry {
         DesktopStartupMode.OEM_MANAGED, DisplayChromeMode.HIDDEN,
         autoResizeWithHostDisplay = autoResizeWithHostDisplay
     )
+
+    /**
+     * Galaxy Note 20 (c1s) on Android 13. The shell identity Shizuku provides
+     * has no CAPTURE_VIDEO_OUTPUT before Android 14, so DisplayManager refuses
+     * the recording VirtualDisplay and the default backend cannot attach. The
+     * profile keeps the normal order and only lets the session continue to the
+     * framework layer mirrors after that refusal.
+     */
+    internal fun samsungDexNote20Android13() =
+        samsungDex().copy(mirrorFallbackAfterConfiguredBackend = true)
 
     internal fun aospFreeform(identity: DeviceIdentity): DesktopEnvironment {
         val platformNative = identity.sdk >= 36

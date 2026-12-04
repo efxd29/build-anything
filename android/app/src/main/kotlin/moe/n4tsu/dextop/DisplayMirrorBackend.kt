@@ -6,6 +6,7 @@ import android.hardware.display.DisplayManager
 import android.os.Binder
 import android.os.IBinder
 import android.provider.Settings
+import android.util.Log
 import android.view.Display
 import android.view.Surface
 import android.view.SurfaceControl
@@ -54,6 +55,7 @@ internal class DisplayMirrorBackend(
     private var attachment: MirrorAttachment? = null
     var activeStrategy: String? = null
         private set
+    private var lastWorkingStrategy: String? = null
     private val attachBackends: Map<String, MirrorAttachBackend> by lazy {
         listOf(
             WindowManagerMirrorBackend(privilegedAccess),
@@ -151,7 +153,15 @@ internal class DisplayMirrorBackend(
             "DisplayBackend",
             "mirror attach host=${hostWidth}x$hostHeight content=${contentWidth}x$contentHeight/$contentDensity"
         )
-        val strategies = strategyOverride?.let(::listOf) ?: environment.mirrorStrategies
+        val strategies = resolveMirrorStrategies(
+            strategyOverride, environment.mirrorStrategies,
+            environment.mirrorFallbackAfterConfiguredBackend, lastWorkingStrategy
+        )
+        OperationLog.i(
+            context, "DisplayBackend",
+            "mirror strategies=${strategies.joinToString(",")} configured=${strategyOverride ?: "auto"} " +
+                "environment=${environment.id}"
+        )
         // Resizing/rebinding an existing recording VirtualDisplay keeps its
         // display id stable. Releasing it on every fold or laptop-pane change
         // leaves stale AOSP desktop desks behind until Shell refuses launches.
@@ -166,26 +176,34 @@ internal class DisplayMirrorBackend(
             return listOf(StrategyAttempt("virtual_display", true, "updated in place"))
         }
         releaseLayer()
-        val attempts = mutableListOf<StrategyAttempt>()
-        for (id in strategies) {
-            val backend = attachBackends[id] ?: continue
-            if (!backend.isSupported()) {
-                attempts += StrategyAttempt(id, false, "API unavailable")
-                continue
+        val walk = walkMirrorStrategies(
+            strategies,
+            isSupported = { id -> attachBackends[id]?.isSupported() },
+            attach = { id -> attachBackends.getValue(id).attach(request) },
+            onFailure = { id, error ->
+                OperationLog.w(context, "DisplayBackend", "mirror strategy=$id failed", error)
+                OperationLog.w(
+                    context, "DisplayBackend",
+                    "mirror strategy=$id root cause ${mirrorFailureTrace(error)}"
+                )
+                Log.w("DextopDisplayBackend", "mirror strategy=$id failed", error)
             }
-            val result = runCatching { backend.attach(request) }
-            if (result.isSuccess) {
-                attachment = result.getOrThrow()
-                activeStrategy = id
-                attempts += StrategyAttempt(id, true, "attached")
-                OperationLog.i(context, "DisplayBackend", "mirror strategy=$id success=true")
-                return attempts
+        )
+        val attached = walk.attachment
+        if (attached != null) {
+            attachment = attached
+            activeStrategy = walk.strategy
+            lastWorkingStrategy = walk.strategy
+            OperationLog.i(context, "DisplayBackend", "mirror strategy=${walk.strategy} success=true")
+            if (walk.attempts.size > 1) {
+                OperationLog.i(
+                    context, "DisplayBackend",
+                    "mirror fallback used after ${walk.attempts.dropLast(1).joinToString { "${it.strategy}=${it.detail}" }}"
+                )
             }
-            val error = result.exceptionOrNull()!!
-            attempts += StrategyAttempt(id, false, error.message.orEmpty())
-            OperationLog.w(context, "DisplayBackend", "mirror strategy=$id failed", error)
+            return walk.attempts
         }
-        error("No compatible mirror backend: ${attempts.joinToString { "${it.strategy}=${it.detail}" }}")
+        error("No compatible mirror backend: ${walk.attempts.joinToString { "${it.strategy}=${it.detail}" }}")
     }
 
     fun attachSurface(
@@ -223,18 +241,22 @@ internal class DisplayMirrorBackend(
 
 private class WindowManagerMirrorBackend(private val privilegedAccess: PrivilegedAccess) : MirrorAttachBackend {
     override val id = "window_manager"
-    override fun isSupported() = runCatching {
-        Class.forName("android.view.IWindowManager").getMethod("mirrorDisplay", Int::class.javaPrimitiveType, SurfaceControl::class.java)
-    }.isSuccess
+    override fun isSupported() = runCatching { operation() }.isSuccess
     override fun attach(request: MirrorAttachRequest): MirrorAttachment {
         val layer = SurfaceControl::class.java.getConstructor().newInstance()
-        val service = privilegedAccess.service("window", "android.view.IWindowManager")
-        val mirrored = Class.forName("android.view.IWindowManager")
-            .getMethod("mirrorDisplay", Int::class.javaPrimitiveType, SurfaceControl::class.java)
-            .invoke(service, request.displayId, layer) as Boolean
-        check(mirrored) { "IWindowManager rejected mirror" }
-        return attachLayer(layer, request)
+        // A mirror the framework created must not outlive a failed attach.
+        return releasingOnFailure(layer, { it.release() }) {
+            val service = privilegedAccess.service("window", "android.view.IWindowManager")
+            val mirrored = operation().invoke(service, request.displayId, layer) as Boolean
+            check(mirrored) { "IWindowManager rejected mirror" }
+            check(layer.isValid) { "IWindowManager returned an invalid mirror layer" }
+            attachLayer(layer, request)
+        }
     }
+
+    private fun operation() = findWindowManagerMirrorOperation(
+        Class.forName("android.view.IWindowManager"), SurfaceControl::class.java
+    )
 }
 
 private class SurfaceControlMirrorBackend : MirrorAttachBackend {

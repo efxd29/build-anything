@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.absoluteOffset
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -80,7 +81,6 @@ import androidx.compose.material.icons.filled.DragIndicator
 import androidx.compose.material.icons.filled.DriveFolderUpload
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Monitor
-import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.KeyboardDoubleArrowDown
 import androidx.compose.material.icons.filled.KeyboardDoubleArrowUp
@@ -138,6 +138,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
@@ -145,6 +146,8 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
@@ -1008,6 +1011,19 @@ private fun FlowRowScope.PanelTile(
     onClick: () -> Unit,
 ) = PanelButton(icon, description, Modifier.fillMaxRowHeight(), label, active, enabled, state, onClick)
 
+/** A [PanelButton] in a section whose mark is a bitmap instead of a vector; see the DeX tile. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FlowRowScope.PanelTile(
+    iconPainter: Painter,
+    description: String,
+    label: String = description,
+    active: Boolean = false,
+    enabled: Boolean = true,
+    state: String? = null,
+    onClick: () -> Unit,
+) = PanelButton(iconPainter, description, Modifier.fillMaxRowHeight(), label, active, enabled, state, onClick)
+
 /** Something that needs the user, with the action that settles it, and at most one alternative. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -1408,20 +1424,22 @@ private fun SessionControls(actions: MirrorActions, onInteraction: () -> Unit) {
             label = stringResource(R.string.release_control_displays)) {
             onInteraction(); actions.onOpenDisplays()
         }
-        if (actions.samsungDexAvailable) {
-            // Beside Displays, which is where it belongs: it is a display the session
-            // switches to, not a new kind of control. The label is the feature's own
-            // name, exactly as Samsung calls it.
-            PanelTile(Icons.Default.DesktopWindows, stringResource(R.string.dex_samsung_description),
-                label = stringResource(R.string.dex_samsung_label),
-                active = actions.samsungDexActive) {
-                onInteraction(); actions.onStartSamsungDex()
-            }
-        }
         // Not the photo camera: Screenshot, a few tiles up, already uses that one.
         PanelTile(Icons.Default.Cameraswitch, stringResource(R.string.cameras_action),
             label = stringResource(R.string.cameras_title)) {
             onInteraction(); actions.onOpenCameras()
+        }
+        if (actions.samsungDexAvailable) {
+            // Last in Displays' and Camera's row, with the feature's own "DeX" lettering
+            // as its mark rather than a generic monitor icon: the wordmark bitmap is the
+            // bottom line of Samsung's DeX logo, in white on transparent.
+            PanelTile(
+                iconPainter = painterResource(R.drawable.ic_samsung_dex),
+                description = stringResource(R.string.dex_samsung_description),
+                label = stringResource(R.string.dex_samsung_label),
+                active = actions.samsungDexActive) {
+                onInteraction(); actions.onStartSamsungDex()
+            }
         }
     }
 }
@@ -1702,6 +1720,46 @@ internal fun PanelButton(
         Icon(icon, null, Modifier.size(22.dp), tint = contentColor.copy(alpha = if (enabled) 1f else 0.38f))
         // Two lines, so a longer name ("Quick settings", "Close panels") reads whole rather than
         // being cut to "Close pan…"; tiles in a section's row share the tallest one's height.
+        Text(label, Modifier.clearAndSetSemantics {}, color = contentColor.copy(alpha = if (enabled) 1f else 0.38f),
+            style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center)
+    }
+}
+
+/** Width over height of the DeX wordmark bitmap (ic_samsung_dex, 256x112). */
+private const val DEX_WORDMARK_ASPECT = 256f / 112f
+
+/**
+ * A [PanelButton] whose mark is a bitmap rather than a vector, with the same tile chrome.
+ * Only the Samsung DeX tile uses it: its mark is the feature's own "DeX" lettering, which
+ * has no vector equivalent. The bitmap is white on transparent, so it is drawn untinted at
+ * the height the vector marks use, its width following the wordmark's proportions.
+ */
+@Composable
+internal fun PanelButton(
+    iconPainter: Painter,
+    description: String,
+    modifier: Modifier = Modifier,
+    label: String = description,
+    active: Boolean = false,
+    enabled: Boolean = true,
+    state: String? = null,
+    onClick: () -> Unit,
+) {
+    val contentColor = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+    Column(
+        modifier.width(LocalPanelTileWidth.current).heightIn(min = 76.dp)
+            .clip(MaterialTheme.shapes.small)
+            .background(if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = description; if (state != null) stateDescription = state }
+            .padding(horizontal = 4.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Icon(iconPainter, null,
+            Modifier.height(22.dp).aspectRatio(DEX_WORDMARK_ASPECT).alpha(if (enabled) 1f else 0.38f),
+            tint = Color.Unspecified)
         Text(label, Modifier.clearAndSetSemantics {}, color = contentColor.copy(alpha = if (enabled) 1f else 0.38f),
             style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center)

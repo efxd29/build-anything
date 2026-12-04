@@ -497,6 +497,7 @@ fun SettingsDialog(
             valueRange = 32f..72f,
             modifier = Modifier.semantics { contentDescription = handleSizeLabel },
         )
+        val handlePreviewLabel = stringResource(R.string.setting_handle_preview)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
                 modifier = Modifier
@@ -506,7 +507,7 @@ fun SettingsDialog(
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape)
                     .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
-                    .semantics { contentDescription = stringResource(R.string.setting_handle_preview) },
+                    .semantics { contentDescription = handlePreviewLabel },
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(

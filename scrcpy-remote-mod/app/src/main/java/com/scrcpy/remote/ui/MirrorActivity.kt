@@ -3,11 +3,13 @@ package com.scrcpy.remote.ui
 import com.scrcpy.remote.R
 
 import android.Manifest
+import android.app.Activity
 import android.app.KeyguardManager
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
 import android.content.ActivityNotFoundException
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Rect
@@ -1005,6 +1007,35 @@ private fun MirrorScreen(
     LaunchedEffect(configured.backgroundAudio) {
         viewModel.onBackgroundAudioChanged(configured.backgroundAudio)
     }
+    // Follow the mirrored device with this window (mod): the capture already follows the
+    // device — FOLLOW_DEVICE is the default and sends no capture_orientation, so the server
+    // re-captures at the rotated size — and the decoder, the state above and the layout
+    // already deliver that size and letterbox it correctly. What nothing ever did was ask
+    // this window to turn with it: requestedOrientation was never set anywhere outside the
+    // tests, and the manifest leaves this activity's orientation unspecified, so a
+    // landscape picture stayed a small centred band in a portrait window. The sensor
+    // variants are deliberate: this phone's own rotation lock must not defeat the follow.
+    //
+    // A virtual display sized from this window (the adaptive desktop) is exempt: its
+    // picture follows the window, so the window has to stay free to be turned by hand. A
+    // Samsung DeX display has a fixed size of its own, so it follows like a physical one.
+    // Picture-in-picture is exempt too: the PiP window's shape is the system's business.
+    val hostActivity = context as? Activity
+    val followOrientation = connected != null && !pipMode &&
+        (activeSettings?.virtualDisplay == null || sessionOverrides.display is SessionDisplay.SamsungDex)
+    LaunchedEffect(followOrientation, landscape) {
+        val host = hostActivity ?: return@LaunchedEffect
+        val requested = when {
+            !followOrientation -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            landscape -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        }
+        if (host.requestedOrientation != requested) {
+            // OrientDiag (mod, temporary): the window half of the orientation chain.
+            Log.i("OrientDiag", "MirrorActivity: requestedOrientation -> $requested (landscape=$landscape)")
+            host.requestedOrientation = requested
+        }
+    }
     fun updateCalibration(value: TouchCalibration?) {
         if (savedDevice != null) {
             val orientation = landscape
@@ -1781,6 +1812,8 @@ private fun rememberMirrorActions(    viewModel: MirrorViewModel,
 ): MirrorActions {
     val sessionSettings by viewModel.activeSettings.collectAsState()
     val statsChipShown by viewModel.statsChip.collectAsState()
+    val sessionOverrides by viewModel.sessionOverrides.collectAsState()
+    val targetIsSamsung by viewModel.targetIsSamsung.collectAsState()
     return MirrorActions(
     onBack = {
         viewModel.send(ControlMessage.BackOrScreenOn(KeyEvent.ACTION_DOWN))
@@ -1861,6 +1894,9 @@ private fun rememberMirrorActions(    viewModel: MirrorViewModel,
     compactRequests = compactRequests,
     audioDupRefused = audioDupRefused,
     onHearSoundHere = viewModel::hearSoundHere,
+    samsungDexAvailable = targetIsSamsung,
+    samsungDexActive = sessionOverrides.display is SessionDisplay.SamsungDex,
+    onStartSamsungDex = viewModel::useSamsungDexForSession,
 )
 }
 

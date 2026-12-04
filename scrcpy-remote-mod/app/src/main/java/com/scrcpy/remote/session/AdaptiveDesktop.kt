@@ -46,6 +46,21 @@ internal sealed interface SessionDisplay {
         init { require(densityDpi in VirtualDisplaySpec.DPI_RANGE) }
         val spec: String get() = "${size.width}x${size.height}/$densityDpi"
     }
+
+    /**
+     * A virtual display created for Samsung DeX, at the size DeX desktops run at.
+     *
+     * Unlike [Desktop] it is never resized to follow this window and never flexible: the
+     * display is a desktop session the device runs itself, and reshaping it mid-session
+     * would tear that session down. Creating the display is all the client can do — to
+     * the device a virtual display is an external screen, which is what DeX starts on.
+     * Whether DeX takes the offer is the device's decision, made by its own DeX settings.
+     */
+    data object SamsungDex : SessionDisplay {
+        val size: DesktopSize = DesktopSize(1920, 1080)
+        val densityDpi: Int = 320
+        val spec: String get() = "${size.width}x${size.height}/$densityDpi"
+    }
 }
 
 internal fun canChooseSessionDisplay(id: Int, virtualDisplayActive: Boolean): Boolean =

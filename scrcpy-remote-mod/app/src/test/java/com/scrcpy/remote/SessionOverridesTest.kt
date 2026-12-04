@@ -165,6 +165,21 @@ class SessionOverridesTest {
         assertTrue(original.turnScreenOff)
     }
 
+    @Test fun aSamsungDexChoiceRunsTheFixedDexDisplayOnFreshDisplayTerms() {
+        val original = MirrorSettings(
+            camera = CameraCapture(id = "1"), displayId = 2,
+            captureOrientation = CaptureOrientation.LOCK_90,
+            turnScreenOff = true, powerOffOnClose = true,
+        )
+        val applied = SessionOverrides(display = SessionDisplay.SamsungDex).applyTo(original)
+        assertEquals("1920x1080/320", applied.virtualDisplay)
+        assertEquals(0, applied.displayId)
+        assertNull(applied.camera)
+        assertEquals(CaptureOrientation.FOLLOW_DEVICE, applied.captureOrientation)
+        assertFalse(applied.turnScreenOff)
+        assertFalse(applied.powerOffOnClose)
+    }
+
     @Test fun aCameraCanTemporarilyReplaceTheDesktopAndReturningRestoresIt() {
         val desktop = SessionOverrides(display = SessionDisplay.Desktop(DesktopSize(720, 1600), 280))
         val camera = desktop.copy(camera = SessionOverrides.Choice(CameraCapture(id = "1")))

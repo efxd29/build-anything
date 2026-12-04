@@ -408,6 +408,18 @@ class MirrorViewModel @JvmOverloads constructor(
     private val _desktopResizing = kotlinx.coroutines.flow.MutableStateFlow(false)
     val desktopResizing = _desktopResizing.asStateFlow()
 
+    private val _targetIsSamsung = kotlinx.coroutines.flow.MutableStateFlow(false)
+
+    /**
+     * Whether the device on the other end is a Samsung, read once per connection.
+     *
+     * Gates the panel's Samsung DeX entry: DeX is Samsung's alone, and on any other maker
+     * the same action would only start an ordinary virtual display under a false name.
+     * False until the device has answered, so the entry appears a moment after connecting
+     * rather than flashing up for devices it can never apply to.
+     */
+    val targetIsSamsung = _targetIsSamsung.asStateFlow()
+
     private val _finishedRecording = kotlinx.coroutines.flow.MutableStateFlow(restoreFinishedRecording())
     // Restored with the offer: an app it was shared with before the process went may still be
     // reading it, so Discard has to leave it for the cache expiry here too.
@@ -746,6 +758,9 @@ class MirrorViewModel @JvmOverloads constructor(
         _videoLatency.value = LatencyStats()
         _audioState.value = AudioState(muted = userMuted)
         _activeSettings.value = settings
+        // A new attempt means a possibly different device: the DeX gate starts shut again
+        // until this connection's own answer arrives (see probeTargetManufacturer).
+        _targetIsSamsung.value = false
         if (settings.autoReconnect && !monitoringNetwork) {
             connectivity.registerDefaultNetworkCallback(networkCallback)
             monitoringNetwork = true
@@ -798,6 +813,7 @@ class MirrorViewModel @JvmOverloads constructor(
                 session = acquired
                 tracker.advance(CheckupStage.MEDIA)
                 publishCheckup(tracker)
+                probeTargetManufacturer(acquired, token)
                 startStreams(acquired, settings, token)
             } catch (e: ExtendableDeadline.Expired) {
                 if (generations.accepts(token)) fail(SocketTimeoutException(getApplication<Application>().getString(R.string.session_timeout)))
@@ -2399,6 +2415,48 @@ class MirrorViewModel @JvmOverloads constructor(
         }
         overrides = overrides.copy(
             display = viewport.display(settings.maxSize),
+            camera = SessionOverrides.Choice(null),
+        )
+        restartForOverrides()
+    }
+
+    /**
+     * Asks the device who made it, once per connection, for the Samsung DeX gate.
+     *
+     * A failed read leaves the gate shut: the entry it guards is an extra, and a session
+     * that cannot answer a `getprop` has bigger problems than a missing panel tile.
+     */
+    private fun probeTargetManufacturer(active: ScrcpySession, token: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val samsung = try {
+                SamsungTarget.isSamsung(active.readManufacturer())
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not read the device manufacturer", e)
+                false
+            }
+            post(token) { _targetIsSamsung.value = samsung }
+        }
+    }
+
+    /**
+     * Starts Samsung DeX on a new virtual display, for this session only.
+     *
+     * DeX is the device's own desktop environment, so the client cannot start it
+     * directly — it can only offer the device a new display to run it on, which is what
+     * a virtual display is to the device: an external screen. Whether DeX takes the
+     * offer is the device's decision (its One UI version and its DeX settings); a device
+     * that declines still gets an ordinary virtual-display session, never a broken one.
+     * Choosing the device's own screen in the Displays list ends it, like any other
+     * display switch.
+     */
+    fun useSamsungDexForSession() {
+        if (!canChangeDisplay()) return
+        if (!_targetIsSamsung.value) {
+            _notice.value = getApplication<Application>().getString(R.string.dex_needs_samsung)
+            return
+        }
+        overrides = overrides.copy(
+            display = SessionDisplay.SamsungDex,
             camera = SessionOverrides.Choice(null),
         )
         restartForOverrides()

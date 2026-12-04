@@ -110,6 +110,17 @@ internal data class SessionOverrides(
                 turnScreenOff = false,
                 powerOffOnClose = false,
             )
+            // The same fresh-display terms as the desktop above; what differs is only how
+            // the size was chosen (fixed, by DeX) and that the session layer leaves the
+            // display alone afterwards instead of resizing it with this window.
+            is SessionDisplay.SamsungDex -> result.copy(
+                displayId = 0,
+                virtualDisplay = selected.spec,
+                camera = null,
+                captureOrientation = CaptureOrientation.FOLLOW_DEVICE,
+                turnScreenOff = false,
+                powerOffOnClose = false,
+            )
             null -> result
         }
         camera?.let { result = result.copy(camera = it.value) }

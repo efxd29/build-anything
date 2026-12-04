@@ -80,6 +80,7 @@ import androidx.compose.material.icons.filled.DragIndicator
 import androidx.compose.material.icons.filled.DriveFolderUpload
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Monitor
+import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.KeyboardDoubleArrowDown
 import androidx.compose.material.icons.filled.KeyboardDoubleArrowUp
@@ -293,6 +294,17 @@ data class MirrorActions(
     val onHearSoundHere: () -> Unit = {},
     /** Opens Picture & sound: this session's codecs and server, applied with one reconnect. */
     val onStreamChoices: () -> Unit = {},
+    /**
+     * Samsung DeX on a new display, Samsung targets only.
+     *
+     * [samsungDexAvailable] is the gate: false hides the tile entirely, so a device that
+     * can never run DeX is never offered it. [samsungDexActive] marks the tile while the
+     * running session is the DeX one. Appended last, like the other late fields above:
+     * this class is built positionally in places.
+     */
+    val samsungDexAvailable: Boolean = false,
+    val samsungDexActive: Boolean = false,
+    val onStartSamsungDex: () -> Unit = {},
 )
 
 /** Screen mirroring: back, home, recents, exit, more. Cameras only have exit and more. */
@@ -1395,6 +1407,16 @@ private fun SessionControls(actions: MirrorActions, onInteraction: () -> Unit) {
         PanelTile(Icons.Default.Monitor, stringResource(R.string.control_displays),
             label = stringResource(R.string.release_control_displays)) {
             onInteraction(); actions.onOpenDisplays()
+        }
+        if (actions.samsungDexAvailable) {
+            // Beside Displays, which is where it belongs: it is a display the session
+            // switches to, not a new kind of control. The label is the feature's own
+            // name, exactly as Samsung calls it.
+            PanelTile(Icons.Default.DesktopWindows, stringResource(R.string.dex_samsung_description),
+                label = stringResource(R.string.dex_samsung_label),
+                active = actions.samsungDexActive) {
+                onInteraction(); actions.onStartSamsungDex()
+            }
         }
         // Not the photo camera: Screenshot, a few tiles up, already uses that one.
         PanelTile(Icons.Default.Cameraswitch, stringResource(R.string.cameras_action),

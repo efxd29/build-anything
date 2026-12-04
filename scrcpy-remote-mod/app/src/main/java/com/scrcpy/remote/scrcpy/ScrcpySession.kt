@@ -248,6 +248,17 @@ class ScrcpySession private constructor(
     @Throws(IOException::class)
     fun describeDevice(): String = adb.runShellCommand(com.scrcpy.remote.session.DeviceSpecs.COMMAND)
 
+    /**
+     * The device's maker and brand, one per line, manufacturer first.
+     *
+     * Read for the one feature only a maker has — Samsung DeX — so the panel can offer it
+     * only where it can mean anything; see [com.scrcpy.remote.session.SamsungTarget]. Both
+     * properties because a device may fill in only one of them. A plain `getprop` over the
+     * shell this connection already has: no server redeploy, unlike the listings above.
+     */
+    @Throws(IOException::class)
+    fun readManufacturer(): String = adb.runShellCommand(MANUFACTURER_COMMAND, MANUFACTURER_QUERY_TIMEOUT_MS)
+
     /** One file of an app bundle on its way to the device: its size, and how to read it. */
     class UploadPart(val size: Long, val open: () -> InputStream)
 
@@ -267,6 +278,10 @@ class ScrcpySession private constructor(
         private const val SERVER_EXIT_GRACE_MS = 1_000L
         /** Reading the device's Android version, done only for the capture Android 13 refuses. */
         private const val SDK_QUERY_TIMEOUT_MS = 5_000L
+        /** Reading who made the device, which only gates a panel entry. */
+        private const val MANUFACTURER_QUERY_TIMEOUT_MS = 5_000L
+        private const val MANUFACTURER_COMMAND =
+            "getprop ro.product.manufacturer; getprop ro.product.brand"
         /** Marks the part of a failure message that came from the device, not from here. */
         const val SERVER_OUTPUT_HEADING = "Server output:"
         private const val CONTROL_FLUSH_TIMEOUT_MS = 300L

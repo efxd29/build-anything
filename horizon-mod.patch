@@ -1,0 +1,2621 @@
+diff -ruN a/crates/horizon-client/src/android/chooser.rs b/crates/horizon-client/src/android/chooser.rs
+--- a/crates/horizon-client/src/android/chooser.rs	2026-11-11 05:53:58.000000000 +0800
++++ b/crates/horizon-client/src/android/chooser.rs	2026-12-06 07:01:14.457332283 +0800
+@@ -309,6 +309,9 @@
+                         horizon_client::touch::ControlStyle::GoyControl => {
+                             "GoyControl Control Presets"
+                         }
++                        horizon_client::touch::ControlStyle::Zalith => {
++                            "Zalith Control Presets"
++                        }
+                     },
+                     match style {
+                         horizon_client::touch::ControlStyle::Mcpe => {
+@@ -317,6 +320,9 @@
+                         horizon_client::touch::ControlStyle::GoyControl => {
+                             "Independent GoyControl presets stored in controls/goycontrol/. Default is protected."
+                         }
++                        horizon_client::touch::ControlStyle::Zalith => {
++                            "Independent Zalith presets stored in controls/zalith/. Default is protected."
++                        }
+                     },
+                     choices,
+                 )
+diff -ruN a/crates/horizon-client/src/android/launcher_pages.rs b/crates/horizon-client/src/android/launcher_pages.rs
+--- a/crates/horizon-client/src/android/launcher_pages.rs	2026-11-11 05:53:58.000000000 +0800
++++ b/crates/horizon-client/src/android/launcher_pages.rs	2026-12-06 07:01:14.458654126 +0800
+@@ -5943,6 +5943,9 @@
+                     horizon_client::touch::ControlStyle::GoyControl => {
+                         "Customize GoyControl buttons, custom keys, toggle, swipe & pass-through"
+                     }
++                    horizon_client::touch::ControlStyle::Zalith => {
++                        "Customize Zalith layers, visibility rules, buttons & joystick"
++                    }
+                 };
+                 let preset_row_title = format!("{} Preset Selector", sys_name);
+                 let copy_title = format!("Copy {} Preset ('{}')", sys_name, touch_cfg.preset_name);
+diff -ruN a/crates/horizon-client/src/game/boat_passengers.rs b/crates/horizon-client/src/game/boat_passengers.rs
+--- a/crates/horizon-client/src/game/boat_passengers.rs	2026-11-11 05:53:58.000000000 +0800
++++ b/crates/horizon-client/src/game/boat_passengers.rs	2026-12-06 07:01:14.459616381 +0800
+@@ -92,12 +92,120 @@
+         let b = &self.boats[i];
+         self.boat_passengers(b.id) < b.max_passengers() && !b.under_water()
+     }
++    /// The entity id of the player acting now: on a server's client its own
++    /// player, on a server the LAN guest `lan_acting` speaks for, else the
++    /// host in the window. None in single player, which has no network ids
++    /// (and no second player to tell apart from the first).
++    pub(super) fn acting_player_id(&self) -> Option<i32> {
++        if let Some(r) = self.remote.as_ref() {
++            return Some(r.entity_id);
++        }
++        let lan = self.lan.as_ref()?;
++        match self.lan_acting {
++            Some(conn) => lan
++                .hub
++                .guests
++                .iter()
++                .find(|g| g.conn == conn)
++                .map(|g| g.entity_id),
++            None => Some(lan.host_entity),
++        }
++    }
++    /// The players aboard boat `id`, as entity ids: the host in the window
++    /// and the server's guests in it. (A client's other players are mobs to
++    /// it; its own place is in the boat's `passengers` list already.)
++    fn players_aboard(&self, id: u32) -> Vec<i32> {
++        let mut out = Vec::new();
++        let Some(lan) = self.lan.as_ref() else {
++            return out;
++        };
++        if self.riding == Some(id) {
++            out.push(lan.host_entity);
++        }
++        out.extend(
++            lan.hub
++                .guests
++                .iter()
++                .filter(|g| g.vehicle == Some(id))
++                .map(|g| g.entity_id),
++        );
++        out
++    }
++    /// `AbstractBoat.getControllingPassenger`: the first player that
++    /// boarded boat `id`, the only one whose client drives it. A boat whose
++    /// boarding was never recorded (a restored save, a command) with a lone
++    /// player aboard is that player's.
++    pub(super) fn boat_driver(&self, id: u32) -> Option<i32> {
++        let b = self.boats.iter().find(|b| b.id == id)?;
++        let aboard = self.players_aboard(id);
++        for &p in &b.passengers {
++            if aboard.contains(&p) {
++                return Some(p);
++            }
++        }
++        if aboard.len() == 1 {
++            return aboard.first().copied();
++        }
++        None
++    }
++    /// Keeps every boat's `passengers` to who is actually aboard, in
++    /// boarding order (a server only; a client's list is the packet's):
++    /// whoever left — dismounted, died, disconnected, was ejected — drops
++    /// out, and whoever is aboard unrecorded (a restored save, a command)
++    /// is appended after the ones already there.
++    pub(super) fn sync_boat_passengers(&mut self) {
++        if self.remote.is_some() || self.lan.is_none() {
++            return;
++        }
++        for i in 0..self.boats.len() {
++            let id = self.boats[i].id;
++            let mut aboard = self.players_aboard(id);
++            aboard.extend(self.boat_mobs(id).iter().map(|&j| self.mobs[j].id as i32));
++            let b = &mut self.boats[i];
++            let mut kept: Vec<i32> = b
++                .passengers
++                .iter()
++                .copied()
++                .filter(|p| aboard.contains(p))
++                .collect();
++            for p in aboard {
++                if !kept.contains(&p) {
++                    kept.push(p);
++                }
++            }
++            b.passengers = kept;
++        }
++    }
+     /// Where the player in boat `i` sits: in the middle alone, in front of a
+     /// mob.
+     pub(super) fn player_boat_seat(&self, i: usize) -> Vec3 {
++        match self.acting_player_id() {
++            Some(me) => self.boat_seat_for(i, me),
++            None => {
++                let b = &self.boats[i];
++                let count = self.boat_players(b.id).max(1) + self.boat_mobs(b.id).len();
++                b.seat(0, count, false, PLAYER_RIDING_OFFSET, false)
++            }
++        }
++    }
++    /// Where the player `who` (an entity id) sits in boat `i`: their own
++    /// place in the boarding order (`getPassengerAttachmentPoint` of a
++    /// passenger's index), so the second player aboard sits behind the
++    /// first instead of in the same front seat.
++    pub(super) fn boat_seat_for(&self, i: usize, who: i32) -> Vec3 {
+         let b = &self.boats[i];
+-        let count = self.boat_players(b.id).max(1) + self.boat_mobs(b.id).len();
+-        b.seat(0, count, false, PLAYER_RIDING_OFFSET, false)
++        // The recorded boarding order is the true count; the counted one
++        // misses the player acting as a guest (their own seat is not in it).
++        let count = (self.boat_players(b.id) + self.boat_mobs(b.id).len())
++            .max(b.passengers.len())
++            .max(1);
++        let index = b
++            .passengers
++            .iter()
++            .position(|&p| p == who)
++            .unwrap_or(0)
++            .min(count - 1);
++        b.seat(index, count, false, PLAYER_RIDING_OFFSET, false)
+     }
+     /// `getRootVehicle` of mob `j`: the mob or boat at the bottom of what it
+     /// rides, None when it rides nothing.
+@@ -252,6 +360,10 @@
+                         m.ai.nav.stop();
+                         let mob = m.id;
+                         count += 1;
++                        // addPassenger appends, behind whoever boarded first.
++                        if !self.boats[i].passengers.contains(&(mob as i32)) {
++                            self.boats[i].passengers.push(mob as i32);
++                        }
+                         // Mob.startRiding drops its lead.
+                         self.break_leash(mob, true, false);
+                     }
+@@ -358,7 +470,17 @@
+                     let animal = is_animal(m.species());
+                     // Another player's too, on a server's client.
+                     let offset = riders::vehicle_attachment(m);
+-                    let index = players + n;
++                    // Their place in the boarding order when it is recorded
++                    // (a client's packet list, a server's own record), else
++                    // after the players, as before.
++                    let index = if self.remote.is_some() || self.lan.is_some() {
++                        b.passengers
++                            .iter()
++                            .position(|&p| p == m.id as i32)
++                            .unwrap_or(players + n)
++                    } else {
++                        players + n
++                    };
+                     // calculatePassengerBodyYRot.
+                     let turn = match (animal && full, m.id.is_multiple_of(2)) {
+                         (false, _) => 0.0,
+diff -ruN a/crates/horizon-client/src/game/boats.rs b/crates/horizon-client/src/game/boats.rs
+--- a/crates/horizon-client/src/game/boats.rs	2026-11-11 05:53:58.000000000 +0800
++++ b/crates/horizon-client/src/game/boats.rs	2026-12-06 07:01:14.460355600 +0800
+@@ -72,6 +72,13 @@
+     pub damage: f32,
+     pub paddles: [f32; 2],
+     pub paddling: [bool; 2],
++    /// `Entity.passengers` in the order they boarded (entity ids, players
++    /// and mobs alike): the first player in it is the one whose client
++    /// drives the boat (`AbstractBoat.getControllingPassenger`). A server
++    /// records boarding where it happens and prunes whoever left
++    /// (`sync_boat_passengers`); a client takes the list from the
++    /// passengers packet.
++    pub passengers: Vec<i32>,
+     /// left, right, up, down
+     pub input: [bool; 4],
+     pub on_ground: bool,
+@@ -129,6 +136,7 @@
+             damage: 0.0,
+             paddles: [0.0; 2],
+             paddling: [false; 2],
++            passengers: Vec::new(),
+             input: [false; 4],
+             on_ground: false,
+             chest: false,
+@@ -711,6 +719,7 @@
+     }
+     /// Every boat but the ridden one (which ticks with its rider).
+     pub(super) fn tick_boats(&mut self) {
++        self.sync_boat_passengers();
+         // ServerLevel.tick: only entities in entity-ticking chunks tick.
+         let ticking = self.entity_ticking_area();
+         // A server player's boat is driven by its client (lan_vehicles.rs).
+@@ -763,7 +772,10 @@
+     /// client moves only the boat its player drives.
+     fn boat_can_simulate_movement(&self, id: u32) -> bool {
+         if self.remote.is_some() {
++            // Only the controlling passenger's client simulates its boat; a
++            // second passenger's boat is the server's, like a minecart's.
+             self.riding == Some(id)
++                && self.remote.as_ref().is_some_and(|r| r.first_passenger)
+         } else {
+             !self.guest_vehicles().contains(&id)
+         }
+@@ -1013,6 +1025,27 @@
+             self.dismount(i);
+             return Ok(());
+         }
++        // A host that boarded after a guest does not drive: the boat is its
++        // controlling passenger's, whose client moves it (their moves arrive
++        // as packets, `guest_move_vehicle`). The host's player only sits in
++        // their seat, as a second passenger on a server does.
++        if self.lan.is_some()
++            && self
++                .boat_driver(self.boats[i].id)
++                .is_some_and(|d| Some(d) != self.acting_player_id())
++        {
++            let seat = self.player_boat_seat(i);
++            if let Some(p) = self.player.as_mut() {
++                self.previous_position = p.position;
++                p.position = seat;
++                p.velocity = Vec3::ZERO;
++                p.fall_distance = 0.0;
++            }
++            if self.boat_lava_tick(i) {
++                self.riding = None;
++            }
++            return Ok(());
++        }
+         // The boat steers with the input `LocalPlayer.rideTick` latched on the
+         // previous tick; this tick's keys are latched after it ticked.
+         let mut b = self.tick_boat(self.boats[i].clone(), true);
+@@ -1221,12 +1254,18 @@
+         if sneaking
+             || self.boats[i].out_of_control >= 60.0
+             || self.riding.is_some()
+-            || self.ridden_by_guest(self.boats[i].id)
+             || !self.boat_has_room(i)
+         {
+             return false;
+         }
+         self.riding = Some(self.boats[i].id);
++        // Entity.addPassenger appends: whoever boards first is the
++        // controlling passenger, a second player the passenger behind.
++        if let Some(me) = self.acting_player_id()
++            && !self.boats[i].passengers.contains(&me)
++        {
++            self.boats[i].passengers.push(me);
++        }
+         self.yaw = self.boats[i].yaw;
+         // ServerPlayer.startRiding.
+         self.trigger_player("minecraft:started_riding");
+diff -ruN a/crates/horizon-client/src/game/lan_entities.rs b/crates/horizon-client/src/game/lan_entities.rs
+--- a/crates/horizon-client/src/game/lan_entities.rs	2026-11-11 05:53:58.000000000 +0800
++++ b/crates/horizon-client/src/game/lan_entities.rs	2026-12-06 07:01:14.461387749 +0800
+@@ -92,17 +92,34 @@
+         riding: &mut Riding,
+     ) {
+         riding.clear();
++        // Everyone riding, then ordered: a boat's passengers go in the
++        // order they boarded (`getPassengers`), not in connection order
++        // with the host last — a client reads its controlling passenger
++        // off the front of the list, so the wrong order seats the driver
++        // at the back and lets the passenger drive.
++        let mut pairs: Vec<(i32, i32)> = Vec::new();
+         // The server's players in their boats and minecarts.
+         for &(vehicle, guest) in guests {
+-            riding.add(vehicle as i32, guest);
++            pairs.push((vehicle as i32, guest));
+         }
+         for m in self.mobs.iter().filter(|m| !m.removed) {
+             if let Some(vehicle) = m.extra.mount {
+-                riding.add(vehicle as i32, m.id as i32);
++                pairs.push((vehicle as i32, m.id as i32));
+             }
+         }
+         if let (Some(host), Some(vehicle)) = (host_entity, self.riding) {
+-            riding.add(vehicle as i32, host);
++            pairs.push((vehicle as i32, host));
++        }
++        for b in &self.boats {
++            for &p in &b.passengers {
++                if let Some(at) = pairs.iter().position(|&pair| pair == (b.id as i32, p)) {
++                    pairs.remove(at);
++                    riding.add(b.id as i32, p);
++                }
++            }
++        }
++        for (vehicle, passenger) in pairs {
++            riding.add(vehicle, passenger);
+         }
+     }
+ 
+diff -ruN a/crates/horizon-client/src/game/lan_vehicles.rs b/crates/horizon-client/src/game/lan_vehicles.rs
+--- a/crates/horizon-client/src/game/lan_vehicles.rs	2026-11-11 05:53:58.000000000 +0800
++++ b/crates/horizon-client/src/game/lan_vehicles.rs	2026-12-06 07:01:14.467668645 +0800
+@@ -201,8 +201,13 @@
+         if before == Some(vehicle) {
+             return;
+         }
+-        // The host in the window rides it already.
+-        if self.riding == Some(vehicle) {
++        // A boat the boarding overfilled takes no one else
++        // (`canAddPassenger`): the host in the window counts towards its
++        // seats, which the guest's own interact could not see. A boat with
++        // a free seat keeps its second passenger.
++        if let Some(i) = self.boats.iter().position(|b| b.id == vehicle)
++            && self.boat_passengers(vehicle) > self.boats[i].max_passengers()
++        {
+             host.hub.guests[gi].vehicle = before;
+             return;
+         }
+@@ -210,7 +215,12 @@
+             .boats
+             .iter()
+             .position(|b| b.id == vehicle)
+-            .map(|i| (self.boats[i].position, self.player_boat_seat(i)))
++            .map(|i| {
++                (
++                    self.boats[i].position,
++                    self.boat_seat_for(i, host.hub.guests[gi].entity_id),
++                )
++            })
+             .or_else(|| {
+                 self.carts
+                     .iter()
+@@ -328,6 +338,15 @@
+             }
+             return;
+         };
++        // Only the boat's controlling passenger drives it
++        // (`getControllingPassenger`): a move from a second passenger is
++        // put back where the boat is, like a minecart that is elsewhere.
++        if let Some(i) = boat
++            && self.boat_driver(self.boats[i].id) != Some(host.hub.guests[gi].entity_id)
++        {
++            back(host, old, yaw);
++            return;
++        }
+         let good = good.map_or(old, |g| Vec3::new(g[0], g[1], g[2]));
+         let target = Vec3::new(
+             x.clamp(-3.0E7, 3.0E7),
+@@ -387,21 +406,24 @@
+         b.previous_yaw = b.yaw;
+         b.yaw = p.yaw;
+         b.on_ground = p.on_ground;
+-        let seat = self.player_boat_seat(i);
++        let seat = self.boat_seat_for(i, host.hub.guests[gi].entity_id);
+         let g = &mut host.hub.guests[gi];
+         g.previous_position = g.position;
+         g.position = [seat.x, seat.y, seat.z];
+     }
+ 
+-    /// `handlePaddleBoat`: the paddles of the boat the player drives.
++    /// `handlePaddleBoat`: the paddles of the boat the player drives —
++    /// its controlling passenger's only, as with its moves.
+     pub(super) fn guest_paddle_boat(&mut self, host: &LanHost, conn: u32, paddles: [bool; 2]) {
+-        let vehicle = host
+-            .hub
+-            .guests
+-            .iter()
+-            .find(|g| g.conn == conn)
+-            .and_then(|g| g.vehicle);
+-        if let Some(b) = self.boats.iter_mut().find(|b| Some(b.id) == vehicle) {
++        let guest = host.hub.guests.iter().find(|g| g.conn == conn);
++        let (vehicle, me) = (
++            guest.and_then(|g| g.vehicle),
++            guest.map(|g| g.entity_id),
++        );
++        let driver = vehicle.and_then(|v| self.boat_driver(v));
++        if let Some(b) = self.boats.iter_mut().find(|b| Some(b.id) == vehicle)
++            && driver == me
++        {
+             b.paddling = paddles;
+         }
+     }
+diff -ruN a/crates/horizon-client/src/game/remote_objects.rs b/crates/horizon-client/src/game/remote_objects.rs
+--- a/crates/horizon-client/src/game/remote_objects.rs	2026-11-11 05:53:58.000000000 +0800
++++ b/crates/horizon-client/src/game/remote_objects.rs	2026-12-06 07:01:14.468105270 +0800
+@@ -293,10 +293,12 @@
+     /// A move's rotation and ground state for an object.
+     pub(super) fn turn_remote_object(&mut self, id: i32, yaw: Option<f32>, on_ground: bool) {
+         let id = id as u32;
+-        // The boat the player drives turns here (isLocalInstanceAuthoritative).
++        // The boat the player drives turns here (isLocalInstanceAuthoritative);
++        // one they merely ride in turns where the server says, like the rest.
+         let driven = self.riding;
++        let drives = self.drives_boat();
+         if let Some(b) = self.boats.iter_mut().find(|b| b.id == id) {
+-            if Some(id) == driven {
++            if Some(id) == driven && drives {
+                 return;
+             }
+             if let Some(yaw) = yaw {
+@@ -337,7 +339,14 @@
+             }
+         }
+         // The boat the player drives moves here, not where the server says.
+-        let driven = self.riding;
++        // One they are only a passenger in follows the server: skipping its
++        // interpolation left it frozen where they boarded, and they landed
++        // back there when they got out.
++        let driven = if self.drives_boat() {
++            self.riding
++        } else {
++            None
++        };
+         for b in &mut self.boats {
+             if Some(b.id) == driven {
+                 continue;
+diff -ruN a/crates/horizon-client/src/game/remote_vehicles.rs b/crates/horizon-client/src/game/remote_vehicles.rs
+--- a/crates/horizon-client/src/game/remote_vehicles.rs	2026-11-11 05:53:58.000000000 +0800
++++ b/crates/horizon-client/src/game/remote_vehicles.rs	2026-12-06 07:01:14.468522416 +0800
+@@ -119,6 +119,12 @@
+             return;
+         };
+         let vehicle_id = vehicle as u32;
++        // A boat keeps the list as its boarding order: who sits where
++        // (`seat_boat_mobs`, `player_boat_seat`) and who drives (the first
++        // passenger) both read it from there.
++        if let Some(b) = self.boats.iter_mut().find(|b| b.id == vehicle_id) {
++            b.passengers = passengers.to_vec();
++        }
+         for m in &mut self.mobs {
+             // `Entity.isVehicle` (the saddle reins of a ridden horse): the
+             // server sends no rider on the mob itself, only this list.
+@@ -208,17 +214,23 @@
+             // The seat does not move; the rider sits on the cushion.
+             Some(c.seat())
+         } else if let Some(i) = self.boats.iter().position(|b| b.id == id) {
+-            // AbstractBoat.tick on the controlling client: steer and move.
+-            // It steers with the input `LocalPlayer.rideTick` latched on the
+-            // previous tick, so the paddle packet describes the motion the
+-            // server is sent; this tick's keys are latched after it ticked.
+-            let mut b = self.tick_boat(self.boats[i].clone(), true);
+-            b.input = [keys.left, keys.right, keys.forward, keys.backward];
+-            // positionRider: the seat turns with the boat; clampRotation.
+-            self.yaw += b.delta_rotation;
+-            let delta = (self.yaw - b.yaw + 180.0).rem_euclid(360.0) - 180.0;
+-            self.yaw += delta.clamp(-105.0, 105.0) - delta;
+-            self.boats[i] = b;
++            // AbstractBoat.tick on the controlling client only: steer and
++            // move. A second passenger's client leaves the boat to the
++            // server, like a minecart's rider: it interpolates where the
++            // server puts it and the passenger just sits in their seat.
++            if self.drives_boat() {
++                // It steers with the input `LocalPlayer.rideTick` latched on
++                // the previous tick, so the paddle packet describes the
++                // motion the server is sent; this tick's keys are latched
++                // after it ticked.
++                let mut b = self.tick_boat(self.boats[i].clone(), true);
++                b.input = [keys.left, keys.right, keys.forward, keys.backward];
++                // positionRider: the seat turns with the boat; clampRotation.
++                self.yaw += b.delta_rotation;
++                let delta = (self.yaw - b.yaw + 180.0).rem_euclid(360.0) - 180.0;
++                self.yaw += delta.clamp(-105.0, 105.0) - delta;
++                self.boats[i] = b;
++            }
+             // In front of a mob that shares the boat.
+             Some(self.player_boat_seat(i))
+         } else {
+@@ -259,6 +271,11 @@
+         else {
+             return Vec::new();
+         };
++        // Only the controlling passenger's client reports the boat; a
++        // second passenger sending its own moves fights the driver's.
++        if !self.drives_boat() {
++            return Vec::new();
++        }
+         vec![
+             S::MoveVehicle(play::MoveVehicleRequest {
+                 position: [b.position.x, b.position.y, b.position.z],
+@@ -287,6 +304,10 @@
+             m.velocity = Vec3::ZERO;
+             return;
+         }
++        // A server only sends this to the client that drives the boat.
++        if !self.drives_boat() {
++            return;
++        }
+         let Some(b) = self
+             .riding
+             .and_then(|id| self.boats.iter_mut().find(|b| b.id == id))
+@@ -320,7 +341,7 @@
+     /// the synched bubble time.
+     pub(super) fn tick_remote_boat_bubbles(&mut self) {
+         for i in 0..self.boats.len() {
+-            let driven = self.riding == Some(self.boats[i].id);
++            let driven = self.riding == Some(self.boats[i].id) && self.drives_boat();
+             if !driven {
+                 self.refresh_boat_status(i);
+             }
+@@ -340,6 +361,15 @@
+         }
+     }
+ 
++    /// Whether this client drives the boat the player rides
++    /// (`AbstractBoat.getControllingPassenger`): the boat's first
++    /// passenger, as the passengers packet last named them.
++    pub(super) fn drives_boat(&self) -> bool {
++        self.remote
++            .as_ref()
++            .is_some_and(|r| r.first_passenger)
++    }
++
+     /// Whether this client moves `m`, the mount the player rides: as its
+     /// first passenger (`AbstractHorse.getControllingPassenger`), on its
+     /// saddle (`isLocalInstanceAuthoritative`).
+diff -ruN a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+--- a/crates/horizon-client/src/game.rs	2026-11-11 05:53:58.000000000 +0800
++++ b/crates/horizon-client/src/game.rs	2026-12-06 07:01:14.471370602 +0800
+@@ -14842,16 +14842,17 @@
+         #[cfg(target_os = "android")]
+         self.pad.touch.viewport(size[0], size[1]);
+         let raw_menu_blur = self.menu_blur();
++        // The cached backdrop further down is only sound while the world
++        // behind the screen is frozen: a paused single-player game, or the
++        // touch layout editor. A screen over a live session (a server, a
++        // published world) never pauses it — the player, other players and
++        // the level keep moving — so a still backdrop there reads as a
++        // frozen game until the screen closes.
+         #[cfg(target_os = "android")]
+         let in_world_stationary_overlay = !self.shows_panorama()
+             && self.player.is_some()
+             && !self.pad.touch_ui.floating_menu
+-            && (self.singleplayer_paused()
+-                || self.screen.blurs_background(self.pause_menu)
+-                || self.pad.touch.editor.is_some())
+-            && (self.singleplayer_paused()
+-                || self.pad.touch.editor.is_some()
+-                || self.pad.touch.state().left == [0.0, 0.0]);
++            && (self.singleplayer_paused() || self.pad.touch.editor.is_some());
+         #[cfg(not(target_os = "android"))]
+         let in_world_stationary_overlay = false;
+         let menu_blur = if in_world_stationary_overlay {
+@@ -14859,7 +14860,10 @@
+         } else {
+             raw_menu_blur
+         };
+-        let menu_blur_cache = ((self.singleplayer_paused() || self.screen == Screen::Options)
++        // The Options screen only pauses in single player (`pauses_game`);
++        // on a server it opens over a live world, which the renderer must
++        // keep drawing (and blurring) frame by frame, as vanilla does.
++        let menu_blur_cache = (self.singleplayer_paused()
+             && !self.shows_panorama()
+             && menu_blur.is_some())
+             || in_world_stationary_overlay;
+@@ -15132,9 +15136,18 @@
+             self.pad.touch.in_inventory =
+                 matches!(self.screen, Screen::Inventory | Screen::Creative);
+             self.pad.touch.goy_rendered_by_ui = true;
++            // Zalith layers hide themselves while a physical mouse or
++            // gamepad is the active input host.
++            self.pad.touch.zalith_mouse_active = horizon_client::android_runtime::active_input()
++                == horizon_client::android_gamepad::InputMode::KeyboardMouse;
++            self.pad.touch.zalith_gamepad_active =
++                horizon_client::android_runtime::active_input()
++                    == horizon_client::android_gamepad::InputMode::Controller;
+             if (in_menu || !self.ui.hide_gui)
+                 && (self.player.is_some() || self.settings.keypad.enabled)
+                 && (!hud_in_menu
++                    || self.pad.touch.settings.control_style
++                        == horizon_client::touch::ControlStyle::Zalith
+                     || self.android_inventory_controls()
+                     || self.pad.touch.in_inventory
+                     || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
+diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/touch_ui.rs
+--- a/crates/horizon-client/src/touch_ui.rs	2026-11-11 05:53:58.000000000 +0800
++++ b/crates/horizon-client/src/touch_ui.rs	2026-12-06 07:01:14.473345284 +0800
+@@ -599,6 +599,7 @@
+                 !mcpe_visible || !captured || self.goy_in_game_mouse
+             }
+             crate::touch::ControlStyle::GoyControl => in_menu || self.goy_in_game_mouse,
++            crate::touch::ControlStyle::Zalith => in_menu || self.goy_in_game_mouse,
+         }
+     }
+ 
+@@ -2448,10 +2449,10 @@
+                 let act_y = body_y + 288.0;
+                 let half_w = (cw - 10.0) * 0.5;
+                 if inside([cx, act_y, half_w, 44.0]) {
+-                    let next_style = if settings.control_style == ControlStyle::Mcpe {
+-                        ControlStyle::GoyControl
+-                    } else {
+-                        ControlStyle::Mcpe
++                    let next_style = match settings.control_style {
++                        ControlStyle::Mcpe => ControlStyle::GoyControl,
++                        ControlStyle::GoyControl => ControlStyle::Zalith,
++                        ControlStyle::Zalith => ControlStyle::Mcpe,
+                     };
+                     return Some(InGameMenuAction::SetControlStyle(next_style));
+                 }
+@@ -2478,7 +2479,14 @@
+                     return Some(InGameMenuAction::SetControlStyle(ControlStyle::Mcpe));
+                 }
+                 if inside([cx + half_w + 10.0, mode_y, half_w, 46.0]) {
+-                    return Some(InGameMenuAction::SetControlStyle(ControlStyle::GoyControl));
++                    // The second card toggles between the two non-MCPE
++                    // systems; its label shows the active one.
++                    let next = if settings.control_style == ControlStyle::GoyControl {
++                        ControlStyle::Zalith
++                    } else {
++                        ControlStyle::GoyControl
++                    };
++                    return Some(InGameMenuAction::SetControlStyle(next));
+                 }
+ 
+                 // Customize Controls | Control Presets
+@@ -3204,9 +3212,16 @@
+                 let mode_y = body_y + 18.0;
+                 let half_w = (cw - 10.0) * 0.5;
+                 let is_mcpe = settings.control_style == ControlStyle::Mcpe;
++                // The second card represents the non-MCPE systems and shows
++                // whichever of GoyControl / Zalith is currently active.
++                let other = if settings.control_style == ControlStyle::Zalith {
++                    ("Zalith", "Layered controls & visibility", true)
++                } else {
++                    ("GoyControl", "Custom layout & keybinds", !is_mcpe)
++                };
+                 for (i, (title, sub, sel)) in [
+                     ("MCPE (Default)", "Vanilla touch controls", is_mcpe),
+-                    ("GoyControl", "Custom layout & keybinds", !is_mcpe),
++                    other,
+                 ]
+                 .into_iter()
+                 .enumerate()
+diff -ruN a/crates/horizon-client-render/src/touch/custom.rs b/crates/horizon-client-render/src/touch/custom.rs
+--- a/crates/horizon-client-render/src/touch/custom.rs	2026-11-11 05:53:58.000000000 +0800
++++ b/crates/horizon-client-render/src/touch/custom.rs	2026-12-06 07:01:14.474300006 +0800
+@@ -301,6 +301,9 @@
+     /// Handles touch input for `visible_in_menu` GoyControl buttons & auxiliary controls while any
+     /// menu (Main Title Menu, Inventory, Container, Pause, Options) is open.
+     pub fn menu_update(&mut self, id: u64, point: [f32; 2], started: bool, ended: bool) -> bool {
++        if self.settings.control_style == layout::ControlStyle::Zalith {
++            return self.zalith_update(id, point, started, ended);
++        }
+         let has_swipeable = !started
+             && !ended
+             && self
+diff -ruN a/crates/horizon-client-render/src/touch/editor.rs b/crates/horizon-client-render/src/touch/editor.rs
+--- a/crates/horizon-client-render/src/touch/editor.rs	2026-11-11 05:53:58.000000000 +0800
++++ b/crates/horizon-client-render/src/touch/editor.rs	2026-12-06 07:01:14.474626516 +0800
+@@ -229,6 +229,13 @@
+             e.drag = None;
+         }
+         self.clicked |= started;
++        if self.settings.control_style == layout::ControlStyle::Zalith {
++            // Zalith widgets are dragged/resized directly; the toolbar
++            // (save/cancel) below keeps working as for the other styles.
++            let _ = self.zalith_edit_touch(id, p, started, ended);
++            self.editor = Some(e);
++            return false;
++        }
+         if self.edit_custom(&mut e, id, p, started, ended) {
+             self.editor = Some(e);
+             return false;
+diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-client-render/src/touch/layout.rs
+--- a/crates/horizon-client-render/src/touch/layout.rs	2026-11-11 05:53:58.000000000 +0800
++++ b/crates/horizon-client-render/src/touch/layout.rs	2026-12-06 07:01:14.475490363 +0800
+@@ -94,30 +94,38 @@
+     Mcpe,
+     /// GoyControl style (customizable static buttons, custom joystick, up to 3 events, no icons).
+     GoyControl,
++    /// Zalith style: layered layout with per-layer and per-widget visibility
++    /// rules (`always` / `in_game` / `in_menu`) and switchable layers,
++    /// modelled on Zalith Launcher 2's LayerController.
++    Zalith,
+ }
+ impl ControlStyle {
+     pub fn label(self) -> &'static str {
+         match self {
+             Self::Mcpe => "MCPE (Default)",
+             Self::GoyControl => "GoyControl",
++            Self::Zalith => "Zalith",
+         }
+     }
+     pub fn subtitle(self) -> &'static str {
+         match self {
+             Self::Mcpe => "Vanilla touch controls",
+             Self::GoyControl => "Custom layout with more options",
++            Self::Zalith => "Layered controls with visibility rules",
+         }
+     }
+     pub fn section_title(self) -> &'static str {
+         match self {
+             Self::Mcpe => "MCPE Controls",
+             Self::GoyControl => "GoyControl Controls",
++            Self::Zalith => "Zalith Controls",
+         }
+     }
+     pub fn storage_subdir(self) -> &'static str {
+         match self {
+             Self::Mcpe => "controls/mcpe",
+             Self::GoyControl => "controls/goycontrol",
++            Self::Zalith => "controls/zalith",
+         }
+     }
+ }
+@@ -505,6 +513,11 @@
+     pub active_mcpe_preset: String,
+     #[serde(default = "default_profile_name")]
+     pub active_goy_preset: String,
++    #[serde(default = "default_profile_name")]
++    pub active_zalith_preset: String,
++    /// The layered layout used by the Zalith control style.
++    #[serde(default)]
++    pub zalith_layout: super::zalith::ControlLayout,
+     #[serde(default)]
+     pub control_style: ControlStyle,
+     #[serde(default)]
+@@ -531,6 +544,9 @@
+ fn default_goy_preset_desc() -> String {
+     "Custom layout with more options".into()
+ }
++fn default_zalith_preset_desc() -> String {
++    "Layered controls with visibility rules".into()
++}
+ fn default_floating_pos() -> [f32; 2] {
+     [0.02, 0.03]
+ }
+@@ -642,6 +658,8 @@
+             preset_description: default_mcpe_preset_desc(),
+             active_mcpe_preset: default_profile_name(),
+             active_goy_preset: default_profile_name(),
++            active_zalith_preset: default_profile_name(),
++            zalith_layout: super::zalith::ControlLayout::default_layout(),
+             control_style: ControlStyle::Mcpe,
+             joystick_style: JoystickStyle::default(),
+             floating_menu_pos: default_floating_pos(),
+@@ -678,11 +696,31 @@
+         s
+     }
+ 
++    /// Protected factory Default layout for the Zalith layered style.
++    pub fn default_zalith() -> Self {
++        let mut s = Self {
++            control_style: ControlStyle::Zalith,
++            preset_id: default_profile_name(),
++            active_profile: default_profile_name(),
++            preset_name: default_preset_display_name(),
++            preset_description: default_zalith_preset_desc(),
++            zalith_layout: super::zalith::ControlLayout::default_layout(),
++            ..Self::default()
++        };
++        // The layered layout replaces the built-in controls entirely.
++        for c in Control::ALL {
++            s.button_visibility[c as usize] = 2;
++        }
++        s.sanitize();
++        s
++    }
++
+     /// Returns the protected Default configuration for the specified control system.
+     pub fn default_for_style(style: ControlStyle) -> Self {
+         match style {
+             ControlStyle::Mcpe => Self::default_mcpe(),
+             ControlStyle::GoyControl => Self::default_goycontrol(),
++            ControlStyle::Zalith => Self::default_zalith(),
+         }
+     }
+ 
+@@ -701,6 +739,7 @@
+         let id = match style {
+             ControlStyle::Mcpe => self.active_mcpe_preset.as_str(),
+             ControlStyle::GoyControl => self.active_goy_preset.as_str(),
++            ControlStyle::Zalith => self.active_zalith_preset.as_str(),
+         };
+         if id.trim().is_empty() { "default" } else { id }
+     }
+@@ -902,6 +941,12 @@
+         } else {
+             self.active_goy_preset = Self::sanitize_profile_name(&self.active_goy_preset);
+         }
++        if self.active_zalith_preset.trim().is_empty() {
++            self.active_zalith_preset = default_profile_name();
++        } else {
++            self.active_zalith_preset = Self::sanitize_profile_name(&self.active_zalith_preset);
++        }
++        self.zalith_layout.sanitize();
+         if self.preset_id == "default" {
+             self.preset_name = "Default".into();
+             if self.preset_description.trim().is_empty()
+@@ -913,6 +958,7 @@
+                 self.preset_description = match self.control_style {
+                     ControlStyle::Mcpe => default_mcpe_preset_desc(),
+                     ControlStyle::GoyControl => default_goy_preset_desc(),
++                    ControlStyle::Zalith => default_zalith_preset_desc(),
+                 };
+             }
+         } else if self.preset_name.trim().is_empty()
+@@ -1038,6 +1084,7 @@
+         let default_desc = match style {
+             ControlStyle::Mcpe => default_mcpe_preset_desc(),
+             ControlStyle::GoyControl => default_goy_preset_desc(),
++            ControlStyle::Zalith => default_zalith_preset_desc(),
+         };
+         let mut out = vec![PresetMeta {
+             id: "default".into(),
+@@ -1174,6 +1221,7 @@
+         match style {
+             ControlStyle::Mcpe => duplicated.active_mcpe_preset = new_id.clone(),
+             ControlStyle::GoyControl => duplicated.active_goy_preset = new_id.clone(),
++            ControlStyle::Zalith => duplicated.active_zalith_preset = new_id.clone(),
+         }
+         duplicated.sanitize();
+         let target = Self::system_dir(game_home, style).join(format!("{new_id}.json"));
+@@ -1241,6 +1289,7 @@
+     pub fn select_preset(&mut self, game_home: &std::path::Path, style: ControlStyle, id: &str) {
+         let prev_mcpe = self.active_mcpe_preset.clone();
+         let prev_goy = self.active_goy_preset.clone();
++        let prev_zalith = self.active_zalith_preset.clone();
+         let prev_floating = self.floating_menu_pos;
+         let prev_invert_y = self.invert_y;
+         let prev_vm_enabled = self.virtual_mouse_enabled;
+@@ -1261,6 +1310,11 @@
+         } else {
+             prev_goy
+         };
++        loaded.active_zalith_preset = if style == ControlStyle::Zalith {
++            clean.clone()
++        } else {
++            prev_zalith
++        };
+         loaded.floating_menu_pos = prev_floating;
+         loaded.invert_y = prev_invert_y;
+         loaded.virtual_mouse_enabled = prev_vm_enabled;
+@@ -1279,11 +1333,13 @@
+     pub fn switch_control_system(&mut self, game_home: &std::path::Path, target: ControlStyle) {
+         Self::ensure_system_storage(game_home, ControlStyle::Mcpe);
+         Self::ensure_system_storage(game_home, ControlStyle::GoyControl);
++        Self::ensure_system_storage(game_home, ControlStyle::Zalith);
+         // Remember current system's active preset ID
+         let current_id = Self::sanitize_profile_name(&self.preset_id);
+         match self.control_style {
+             ControlStyle::Mcpe => self.active_mcpe_preset = current_id,
+             ControlStyle::GoyControl => self.active_goy_preset = current_id,
++            ControlStyle::Zalith => self.active_zalith_preset = current_id,
+         }
+         // Persist any unsaved state of a user-created preset in its own system folder before switching
+         if !self.is_default_preset() {
+@@ -1294,9 +1350,11 @@
+         let target_preset_id = match target {
+             ControlStyle::Mcpe => self.active_mcpe_preset.clone(),
+             ControlStyle::GoyControl => self.active_goy_preset.clone(),
++            ControlStyle::Zalith => self.active_zalith_preset.clone(),
+         };
+         let prev_mcpe = self.active_mcpe_preset.clone();
+         let prev_goy = self.active_goy_preset.clone();
++        let prev_zalith = self.active_zalith_preset.clone();
+         let prev_floating = self.floating_menu_pos;
+         let prev_invert_y = self.invert_y;
+         let prev_vm_enabled = self.virtual_mouse_enabled;
+@@ -1309,6 +1367,7 @@
+         loaded.control_style = target;
+         loaded.active_mcpe_preset = prev_mcpe;
+         loaded.active_goy_preset = prev_goy;
++        loaded.active_zalith_preset = prev_zalith;
+         loaded.floating_menu_pos = prev_floating;
+         loaded.invert_y = prev_invert_y;
+         loaded.virtual_mouse_enabled = prev_vm_enabled;
+@@ -1337,6 +1396,7 @@
+         match self.control_style {
+             ControlStyle::Mcpe => self.active_mcpe_preset = clean.clone(),
+             ControlStyle::GoyControl => self.active_goy_preset = clean.clone(),
++            ControlStyle::Zalith => self.active_zalith_preset = clean.clone(),
+         }
+         self.sanitize();
+         let target = Self::system_dir(game_home, self.control_style).join(format!("{clean}.json"));
+@@ -1380,6 +1440,7 @@
+         match style {
+             ControlStyle::Mcpe => self.active_mcpe_preset = new_id.clone(),
+             ControlStyle::GoyControl => self.active_goy_preset = new_id.clone(),
++            ControlStyle::Zalith => self.active_zalith_preset = new_id.clone(),
+         }
+         self.sanitize();
+         let target = Self::system_dir(game_home, style).join(format!("{new_id}.json"));
+@@ -1433,6 +1494,7 @@
+             match style {
+                 ControlStyle::Mcpe => self.active_mcpe_preset = existing.id.clone(),
+                 ControlStyle::GoyControl => self.active_goy_preset = existing.id.clone(),
++                ControlStyle::Zalith => self.active_zalith_preset = existing.id.clone(),
+             }
+             self.sanitize();
+             let target = Self::system_dir(game_home, style).join(format!("{}.json", existing.id));
+@@ -1473,6 +1535,7 @@
+             match style {
+                 ControlStyle::Mcpe => duplicated.active_mcpe_preset = existing.id.clone(),
+                 ControlStyle::GoyControl => duplicated.active_goy_preset = existing.id.clone(),
++                ControlStyle::Zalith => duplicated.active_zalith_preset = existing.id.clone(),
+             }
+             duplicated.sanitize();
+             let target = Self::system_dir(game_home, style).join(format!("{}.json", existing.id));
+@@ -1496,6 +1559,9 @@
+             {
+                 return ControlStyle::GoyControl;
+             }
++            if raw_style.eq_ignore_ascii_case("zalith") {
++                return ControlStyle::Zalith;
++            }
+             if raw_style.eq_ignore_ascii_case("mcpe") {
+                 return ControlStyle::Mcpe;
+             }
+@@ -1521,9 +1587,24 @@
+     ) -> std::result::Result<PresetMeta, String> {
+         let value: serde_json::Value = serde_json::from_slice(bytes)
+             .map_err(|e| format!("Invalid control JSON file: {e}"))?;
+-        let mut parsed: Self = serde_json::from_value(value.clone())
+-            .map_err(|e| format!("Unrecognized control preset format: {e}"))?;
+-        let style = Self::detect_control_style(&value, &parsed);
++        // A Zalith-format layout (top-level `layers`, e.g. produced by the
++        // Zalith -> Horizon converter) is wrapped into a Zalith-style preset.
++        let zalith_layout = value
++            .get("layers")
++            .and_then(|_| {
++                serde_json::from_value::<super::zalith::ControlLayout>(value.clone()).ok()
++            })
++            .filter(|l| !l.layers.is_empty());
++        let (mut parsed, style) = if let Some(layout) = zalith_layout {
++            let mut wrapped = Self::default_zalith();
++            wrapped.zalith_layout = layout;
++            (wrapped, ControlStyle::Zalith)
++        } else {
++            let parsed: Self = serde_json::from_value(value.clone())
++                .map_err(|e| format!("Unrecognized control preset format: {e}"))?;
++            let style = Self::detect_control_style(&value, &parsed);
++            (parsed, style)
++        };
+         Self::ensure_system_storage(game_home, style);
+ 
+         let stem = file_name
+@@ -1580,6 +1661,11 @@
+         } else {
+             prev.active_goy_preset
+         };
++        parsed.active_zalith_preset = if style == ControlStyle::Zalith {
++            target_id.clone()
++        } else {
++            prev.active_zalith_preset
++        };
+         parsed.sanitize();
+ 
+         let dest = Self::system_dir(game_home, style).join(format!("{target_id}.json"));
+@@ -1630,6 +1716,7 @@
+         match style {
+             ControlStyle::Mcpe => copy.active_mcpe_preset = clean.clone(),
+             ControlStyle::GoyControl => copy.active_goy_preset = clean.clone(),
++            ControlStyle::Zalith => copy.active_zalith_preset = clean.clone(),
+         }
+         let target = dir.join(format!("{clean}.json"));
+         copy.save_to(&target)?;
+@@ -1969,6 +2056,15 @@
+                     self.button_visibility[c as usize] = if c == Control::Move { 1 } else { 2 };
+                 }
+             }
++            ControlStyle::Zalith => {
++                // The layered layout replaces the built-in controls entirely.
++                if self.zalith_layout.layers.is_empty() {
++                    self.zalith_layout = super::zalith::ControlLayout::default_layout();
++                }
++                for c in Control::ALL {
++                    self.button_visibility[c as usize] = 2;
++                }
++            }
+         }
+         self.sanitize();
+     }
+@@ -2001,6 +2097,7 @@
+             match style {
+                 ControlStyle::Mcpe => self.active_mcpe_preset = "default".into(),
+                 ControlStyle::GoyControl => self.active_goy_preset = "default".into(),
++                ControlStyle::Zalith => self.active_zalith_preset = "default".into(),
+             }
+             return;
+         }
+@@ -2014,6 +2111,7 @@
+         match self.control_style {
+             ControlStyle::Mcpe => self.active_mcpe_preset = self.preset_id.clone(),
+             ControlStyle::GoyControl => self.active_goy_preset = self.preset_id.clone(),
++            ControlStyle::Zalith => self.active_zalith_preset = self.preset_id.clone(),
+         }
+         if !self.is_default_preset() {
+             let _ = self.save_profile(game_home, &self.preset_id);
+@@ -2037,6 +2135,7 @@
+         match loaded.control_style {
+             ControlStyle::Mcpe => loaded.active_mcpe_preset = loaded.preset_id.clone(),
+             ControlStyle::GoyControl => loaded.active_goy_preset = loaded.preset_id.clone(),
++            ControlStyle::Zalith => loaded.active_zalith_preset = loaded.preset_id.clone(),
+         }
+         let _ = loaded.save_to(&game_home.join("horizon-touch.json"));
+         loaded
+diff -ruN a/crates/horizon-client-render/src/touch/zalith.rs b/crates/horizon-client-render/src/touch/zalith.rs
+--- a/crates/horizon-client-render/src/touch/zalith.rs	1970-01-01 08:00:00.000000000 +0800
++++ b/crates/horizon-client-render/src/touch/zalith.rs	2026-12-06 07:09:38.420390161 +0800
+@@ -0,0 +1,1131 @@
++//! Zalith-style layered virtual controls: a layout is a stack of layers, and
++//! every layer and widget carries its own visibility rule
++//! (`always` / `in_game` / `in_menu`), exactly like Zalith Launcher 2's
++//! LayerController. Layers can be shown, hidden and switched at runtime by
++//! button events, and layers can hide themselves while a physical mouse or
++//! gamepad is in use.
++//!
++//! Events reuse the Horizon token format (`key.keyboard.*`, `key.mouse.*`,
++//! `action:key.*`) so presses flow through the same `custom_events` queue as
++//! GoyControl custom buttons and need no game-side dispatch changes.
++//! Additional event forms:
++//! - `layer:switch:<uuid>` toggles a layer (switch targets start hidden),
++//! - `layer:show:<uuid>` / `layer:hide:<uuid>`,
++//! - `launcher:switch_ime` opens the chat screen (where the OSK lives),
++//! - `text:<message>` is preserved in the data (chat-send is game-side).
++use super::*;
++use serde::{Deserialize, Serialize};
++use std::collections::{BTreeMap, BTreeSet};
++
++/// When a layer or widget is on screen. Mirrors Zalith's `VisibilityType`.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum Visibility {
++    #[default]
++    Always,
++    InGame,
++    InMenu,
++}
++
++impl Visibility {
++    pub fn shows(self, in_menu: bool) -> bool {
++        match self {
++            Self::Always => true,
++            Self::InGame => !in_menu,
++            Self::InMenu => in_menu,
++        }
++    }
++}
++
++fn default_opacity() -> f32 {
++    1.0
++}
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++pub struct LayerButton {
++    #[serde(default)]
++    pub uuid: String,
++    /// Label shown on the button; empty derives one from the first key event.
++    #[serde(default)]
++    pub text: String,
++    /// Events fired together on press, in Horizon token format (see module docs).
++    #[serde(default)]
++    pub events: Vec<String>,
++    /// Per-widget visibility override; `None` inherits the layer's rule.
++    #[serde(default)]
++    pub visibility: Option<Visibility>,
++    #[serde(default)]
++    pub toggleable: bool,
++    #[serde(default)]
++    pub swipeable: bool,
++    /// Pass-through: pressing also lets the touch turn the camera.
++    #[serde(default)]
++    pub penetrable: bool,
++    /// Screen-fraction rect `[x, y, w, h]`, top-left origin.
++    pub rect: [f32; 4],
++    #[serde(default = "default_opacity")]
++    pub opacity: f32,
++}
++
++impl LayerButton {
++    pub fn label(&self) -> String {
++        let text = self.text.trim();
++        if !text.is_empty() {
++            return text.to_owned();
++        }
++        for event in &self.events {
++            if CustomButton::valid_token(event) {
++                return custom::friendly_token_name(event);
++            }
++        }
++        "Button".into()
++    }
++    /// The plain key/mouse tokens this button emits (layer/launcher/text
++    /// events are actions, not keys).
++    pub fn key_tokens(&self) -> Vec<String> {
++        self.events
++            .iter()
++            .filter(|e| CustomButton::valid_token(e))
++            .cloned()
++            .collect()
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++pub struct LayerJoystick {
++    #[serde(default)]
++    pub uuid: String,
++    #[serde(default)]
++    pub visibility: Option<Visibility>,
++    /// Screen-fraction rect `[x, y, w, h]` of the joystick base.
++    pub rect: [f32; 4],
++    #[serde(default = "default_dead_zone")]
++    pub dead_zone: f32,
++    #[serde(default = "default_true")]
++    pub can_lock: bool,
++    /// Direction name (`North`, `NorthEast`, ...) -> key tokens held while the
++    /// knob points that way. Mirrors Zalith's `directionEvents`.
++    #[serde(default)]
++    pub direction_events: BTreeMap<String, Vec<String>>,
++    /// Tokens held while the knob is pushed past the lock threshold
++    /// (Zalith's `lockEvents`, sprint by default).
++    #[serde(default)]
++    pub lock_events: Vec<String>,
++}
++
++fn default_dead_zone() -> f32 {
++    0.5
++}
++fn default_true() -> bool {
++    true
++}
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++pub struct LayerText {
++    #[serde(default)]
++    pub uuid: String,
++    #[serde(default)]
++    pub text: String,
++    #[serde(default)]
++    pub visibility: Option<Visibility>,
++    pub rect: [f32; 4],
++    #[serde(default = "default_opacity")]
++    pub opacity: f32,
++}
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++pub struct Layer {
++    #[serde(default)]
++    pub name: String,
++    #[serde(default)]
++    pub uuid: String,
++    #[serde(default)]
++    pub hide: bool,
++    #[serde(default = "default_true")]
++    pub hide_when_mouse: bool,
++    #[serde(default = "default_true")]
++    pub hide_when_gamepad: bool,
++    #[serde(default)]
++    pub visibility: Visibility,
++    #[serde(default)]
++    pub buttons: Vec<LayerButton>,
++    #[serde(default)]
++    pub joysticks: Vec<LayerJoystick>,
++    #[serde(default)]
++    pub texts: Vec<LayerText>,
++}
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++pub struct ControlLayout {
++    #[serde(default)]
++    pub name: String,
++    #[serde(default)]
++    pub layers: Vec<Layer>,
++}
++
++impl Default for ControlLayout {
++    fn default() -> Self {
++        Self::default_layout()
++    }
++}
++
++fn btn(
++    uuid: &str,
++    text: &str,
++    events: &[&str],
++    rect: [f32; 4],
++) -> LayerButton {
++    LayerButton {
++        uuid: uuid.into(),
++        text: text.into(),
++        events: events.iter().map(|e| e.to_string()).collect(),
++        visibility: None,
++        toggleable: false,
++        swipeable: false,
++        penetrable: false,
++        rect,
++        opacity: 1.0,
++    }
++}
++
++impl ControlLayout {
++    /// Zalith Launcher 2's factory default layout, converted to Horizon
++    /// tokens and screen-fraction rects. Positions follow Zalith's default;
++    /// players rearrange them in the editor.
++    pub fn default_layout() -> Self {
++        let key = |name: &str| format!("key.keyboard.{name}");
++        let mut direction_events: BTreeMap<String, Vec<String>> = BTreeMap::new();
++        for (dir, keys) in [
++            ("North", vec!["w"]),
++            ("NorthEast", vec!["w", "d"]),
++            ("NorthWest", vec!["w", "a"]),
++            ("South", vec!["s"]),
++            ("SouthEast", vec!["s", "d"]),
++            ("SouthWest", vec!["s", "a"]),
++            ("West", vec!["a"]),
++            ("East", vec!["d"]),
++        ] {
++            direction_events.insert(
++                dir.into(),
++                keys.into_iter().map(|k| key(k)).collect(),
++            );
++        }
++        Self {
++            name: "default".into(),
++            layers: vec![
++                Layer {
++                    name: "gui".into(),
++                    uuid: "zalith-gui".into(),
++                    hide: false,
++                    hide_when_mouse: true,
++                    hide_when_gamepad: true,
++                    visibility: Visibility::Always,
++                    buttons: vec![btn(
++                        "zalith-gui-switch",
++                        "\u{2630}",
++                        &["layer:switch:zalith-tab"],
++                        [0.897, 0.0, 0.103, 0.11],
++                    )],
++                    joysticks: vec![],
++                    texts: vec![],
++                },
++                Layer {
++                    name: "tab".into(),
++                    uuid: "zalith-tab".into(),
++                    hide: false,
++                    hide_when_mouse: true,
++                    hide_when_gamepad: true,
++                    visibility: Visibility::Always,
++                    buttons: vec![
++                        btn("zalith-tab-esc", "Esc", &[&key("escape")], [0.0, 0.0, 0.103, 0.11]),
++                        btn("zalith-tab-inv", "E", &[&key("e")], [0.733, 0.88, 0.054, 0.12]),
++                        btn("zalith-tab-f3", "F3", &[&key("f3")], [0.1154, 0.0, 0.103, 0.11]),
++                        btn("zalith-tab-f5", "F5", &[&key("f5")], [0.2308, 0.0, 0.103, 0.11]),
++                        btn("zalith-tab-list", "Tab", &[&key("tab")], [0.0, 0.1239, 0.103, 0.11]),
++                        btn("zalith-tab-chat", "T", &[&key("t")], [0.1154, 0.1239, 0.103, 0.11]),
++                        btn("zalith-tab-kb", "KB", &["launcher:switch_ime"], [0.2308, 0.1239, 0.103, 0.11]),
++                    ],
++                    joysticks: vec![],
++                    texts: vec![],
++                },
++                Layer {
++                    name: "control".into(),
++                    uuid: "zalith-control".into(),
++                    hide: false,
++                    hide_when_mouse: true,
++                    hide_when_gamepad: true,
++                    visibility: Visibility::InGame,
++                    buttons: vec![
++                        btn("zalith-control-ctrl", "Ctrl", &[&key("left.control")], [0.0846, 0.3105, 0.11794, 0.11]),
++                        btn("zalith-control-alt", "Alt", &[&key("left.alt")], [0.219, 0.3105, 0.11794, 0.11]),
++                    ],
++                    joysticks: vec![],
++                    texts: vec![],
++                },
++                Layer {
++                    name: "layer2".into(),
++                    uuid: "zalith-extra".into(),
++                    hide: false,
++                    hide_when_mouse: true,
++                    hide_when_gamepad: true,
++                    visibility: Visibility::Always,
++                    buttons: vec![
++                        btn("zalith-extra-lmb", "LMB", &["key.mouse.left"], [0.7614, 0.548, 0.09675, 0.138]),
++                        btn("zalith-extra-rmb", "RMB", &["key.mouse.right"], [0.869, 0.548, 0.09675, 0.138]),
++                        btn("zalith-extra-shift", "Shift", &[&key("left.shift")], [0.7614, 0.708, 0.09675, 0.138]),
++                        btn("zalith-extra-jump", "Space", &[&key("space")], [0.869, 0.708, 0.09675, 0.138]),
++                    ],
++                    joysticks: vec![],
++                    texts: vec![],
++                },
++                Layer {
++                    name: "move".into(),
++                    uuid: "zalith-move".into(),
++                    hide: false,
++                    hide_when_mouse: true,
++                    hide_when_gamepad: true,
++                    visibility: Visibility::InGame,
++                    buttons: vec![],
++                    joysticks: vec![LayerJoystick {
++                        uuid: "zalith-move-stick".into(),
++                        visibility: None,
++                        rect: [0.04, 0.62, 0.34, 0.34],
++                        dead_zone: 0.5,
++                        can_lock: true,
++                        direction_events,
++                        lock_events: vec![key("left.control")],
++                    }],
++                    texts: vec![],
++                },
++            ],
++        }
++    }
++
++    pub fn sanitize(&mut self) {
++        for layer in &mut self.layers {
++            if layer.uuid.is_empty() {
++                layer.uuid = layer.name.clone();
++            }
++            for b in &mut layer.buttons {
++                sanitize_rect(&mut b.rect);
++                b.opacity = b.opacity.clamp(0.0, 1.0);
++            }
++            for j in &mut layer.joysticks {
++                sanitize_rect(&mut j.rect);
++                j.dead_zone = j.dead_zone.clamp(0.0, 0.95);
++            }
++            for t in &mut layer.texts {
++                sanitize_rect(&mut t.rect);
++                t.opacity = t.opacity.clamp(0.0, 1.0);
++            }
++        }
++    }
++}
++
++fn sanitize_rect(rect: &mut [f32; 4]) {
++    rect[2] = rect[2].clamp(0.02, 1.0);
++    rect[3] = rect[3].clamp(0.02, 1.0);
++    rect[0] = rect[0].clamp(0.0, 1.0 - rect[2]);
++    rect[1] = rect[1].clamp(0.0, 1.0 - rect[3]);
++    for v in rect.iter_mut() {
++        if !v.is_finite() {
++            *v = 0.0;
++        }
++    }
++}
++
++fn rect_contains(rect: [f32; 4], point: [f32; 2]) -> bool {
++    point[0] >= rect[0]
++        && point[0] <= rect[0] + rect[2]
++        && point[1] >= rect[1]
++        && point[1] <= rect[1] + rect[3]
++}
++
++/// Runtime state of one captured Zalith joystick.
++#[derive(Clone, Debug)]
++pub struct ZalithJoyState {
++    pub finger: u64,
++    pub layer: usize,
++    pub index: usize,
++    /// Knob offset from the base centre, in screen fractions.
++    pub knob: [f32; 2],
++    /// Direction tokens currently held by the knob.
++    pub active: Vec<String>,
++    pub locked: bool,
++    /// Lock tokens currently held (sprint while locked).
++    pub lock_active: Vec<String>,
++}
++
++/// What a touch hit in the Zalith layout.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ZalithHit {
++    Button(usize, usize),
++    Joystick(usize, usize),
++}
++
++/// Editor drag state for Zalith widgets.
++#[derive(Clone, Copy, Debug)]
++pub struct ZalithDrag {
++    pub hit: ZalithHit,
++    pub resize: bool,
++    pub grab_offset: [f32; 2],
++}
++
++fn direction_name(v: [f32; 2]) -> Option<&'static str> {
++    // Screen space: y grows downward; North is up.
++    let angle = (-v[1]).atan2(v[0]).to_degrees();
++    let sector = ((angle + 22.5) / 45.0).floor() as i32;
++    Some(match sector.rem_euclid(8) {
++        0 => "East",
++        1 => "NorthEast",
++        2 => "North",
++        3 => "NorthWest",
++        4 => "West",
++        5 => "SouthWest",
++        6 => "South",
++        _ => "SouthEast",
++    })
++}
++
++impl TouchControls {
++    /// Layers that are the target of a `layer:switch:` event start hidden and
++    /// are toggled by that event, like Zalith's switchable layers.
++    pub(super) fn zalith_ensure_init(&mut self) {
++        if self.zalith_init_done {
++            return;
++        }
++        self.zalith_init_done = true;
++        let mut targets: BTreeSet<String> = BTreeSet::new();
++        for layer in &self.settings.zalith_layout.layers {
++            for b in &layer.buttons {
++                for e in &b.events {
++                    if let Some(uuid) = e.strip_prefix("layer:switch:") {
++                        targets.insert(uuid.to_owned());
++                    }
++                }
++            }
++        }
++        self.zalith_hidden = targets;
++    }
++
++    fn zalith_is_switch_target(&self, uuid: &str) -> bool {
++        self.settings.zalith_layout.layers.iter().any(|layer| {
++            layer.buttons.iter().any(|b| {
++                b.events
++                    .iter()
++                    .any(|e| e.strip_prefix("layer:switch:") == Some(uuid))
++            })
++        })
++    }
++
++    pub fn zalith_layer_visible(&self, layer: &Layer) -> bool {
++        if self.editor.is_some() {
++            return true;
++        }
++        // Before the first touch seeds the runtime set, switch targets are
++        // hidden by definition; afterwards the runtime set is authoritative.
++        let runtime_hidden = if self.zalith_init_done {
++            self.zalith_hidden.contains(&layer.uuid)
++        } else {
++            self.zalith_is_switch_target(&layer.uuid)
++        };
++        if layer.hide || runtime_hidden {
++            return false;
++        }
++        if !layer.visibility.shows(self.in_menu) {
++            return false;
++        }
++        if layer.hide_when_mouse && self.zalith_mouse_active {
++            return false;
++        }
++        if layer.hide_when_gamepad && self.zalith_gamepad_active {
++            return false;
++        }
++        true
++    }
++
++    fn zalith_widget_visible(&self, layer: &Layer, vis: Option<Visibility>) -> bool {
++        if !self.zalith_layer_visible(layer) {
++            return false;
++        }
++        match vis {
++            None => true,
++            Some(v) => self.editor.is_some() || v.shows(self.in_menu),
++        }
++    }
++
++    pub fn zalith_hit(&self, point: [f32; 2]) -> Option<ZalithHit> {
++        let layout = &self.settings.zalith_layout;
++        for (li, layer) in layout.layers.iter().enumerate().rev() {
++            if !self.zalith_layer_visible(layer) {
++                continue;
++            }
++            for (bi, b) in layer.buttons.iter().enumerate().rev() {
++                if self.zalith_widget_visible(layer, b.visibility)
++                    && rect_contains(b.rect, point)
++                {
++                    return Some(ZalithHit::Button(li, bi));
++                }
++            }
++            for (ji, j) in layer.joysticks.iter().enumerate().rev() {
++                if self.zalith_widget_visible(layer, j.visibility)
++                    && rect_contains(j.rect, point)
++                {
++                    return Some(ZalithHit::Joystick(li, ji));
++                }
++            }
++        }
++        None
++    }
++
++    fn zalith_token_held(&self, tok: &str) -> bool {
++        self.custom_fingers.values().any(|v| v.iter().any(|t| t == tok))
++            || self.zalith_fingers.values().any(|v| v.iter().any(|t| t == tok))
++            || self.zalith_latched.iter().any(|uuid| {
++                self.settings
++                    .zalith_layout
++                    .layers
++                    .iter()
++                    .flat_map(|l| l.buttons.iter())
++                    .find(|b| &b.uuid == uuid)
++                    .is_some_and(|b| b.key_tokens().iter().any(|t| t == tok))
++            })
++            || self.zalith_joy.as_ref().is_some_and(|joy| {
++                joy.active.iter().any(|t| t == tok) || joy.lock_active.iter().any(|t| t == tok)
++            })
++            // Old (f1a105d2) tree: latched custom buttons are stored by token
++            // string, not by index into `custom_buttons`.
++            || self.latched_custom.contains(tok)
++    }
++
++    fn zalith_push_token(&mut self, tok: &str, down: bool) {
++        if down {
++            if !self.zalith_token_held(tok) {
++                self.custom_events.push((tok.to_owned(), true));
++            }
++        } else if !self.zalith_token_held(tok) {
++            self.custom_events.push((tok.to_owned(), false));
++        }
++    }
++
++    /// Fires a button's action events (layer switches, launcher actions).
++    /// Key tokens are handled separately by the hold/toggle logic.
++    fn zalith_fire_actions(&mut self, button: &LayerButton) {
++        for event in &button.events {
++            if let Some(uuid) = event.strip_prefix("layer:switch:") {
++                if !self.zalith_hidden.remove(uuid) {
++                    self.zalith_hidden.insert(uuid.to_owned());
++                }
++            } else if let Some(uuid) = event.strip_prefix("layer:show:") {
++                self.zalith_hidden.remove(uuid);
++            } else if let Some(uuid) = event.strip_prefix("layer:hide:") {
++                self.zalith_hidden.insert(uuid.to_owned());
++            } else if event == "launcher:switch_ime" {
++                // Horizon has no free-floating IME in gameplay; the chat
++                // screen is where the on-screen keyboard lives.
++                self.chat_requested = true;
++            }
++        }
++    }
++
++    fn zalith_activate_button(
++        &mut self,
++        id: u64,
++        li: usize,
++        bi: usize,
++        point: [f32; 2],
++        is_swipe: bool,
++    ) -> bool {
++        let Some(button) = self
++            .settings
++            .zalith_layout
++            .layers
++            .get(li)
++            .and_then(|l| l.buttons.get(bi))
++            .cloned()
++        else {
++            return false;
++        };
++        self.clicked = true;
++        self.zalith_swipe_btn.insert(id, (li, bi));
++        let tokens = button.key_tokens();
++
++        if button.toggleable {
++            let uuid = button.uuid.clone();
++            if self.zalith_latched.remove(&uuid) {
++                for tok in tokens.iter().rev() {
++                    self.zalith_push_token(tok, false);
++                }
++            } else {
++                self.zalith_fire_actions(&button);
++                for tok in &tokens {
++                    self.zalith_push_token(tok, true);
++                }
++                self.zalith_latched.insert(uuid);
++            }
++            if !button.penetrable || self.in_menu {
++                if !is_swipe || !self.fingers.contains_key(&id) {
++                    self.fingers.insert(id, (Role::Ignore, point));
++                }
++                return true;
++            }
++            self.passthrough_fingers.insert(id);
++            self.fingers.insert(
++                id,
++                (
++                    Role::Look {
++                        start: point,
++                        since: Instant::now(),
++                        dragged: false,
++                        held_use: false,
++                        committed: false,
++                    },
++                    point,
++                ),
++            );
++            return true;
++        }
++
++        self.zalith_fire_actions(&button);
++        for tok in &tokens {
++            self.zalith_push_token(tok, true);
++        }
++        self.zalith_fingers.insert(id, tokens);
++
++        if button.penetrable && !self.in_menu {
++            self.passthrough_fingers.insert(id);
++            if !self
++                .fingers
++                .get(&id)
++                .is_some_and(|(r, _)| matches!(r, Role::Look { .. }))
++            {
++                self.fingers.insert(
++                    id,
++                    (
++                        Role::Look {
++                            start: point,
++                            since: Instant::now(),
++                            dragged: false,
++                            held_use: false,
++                            committed: false,
++                        },
++                        point,
++                    ),
++                );
++            }
++        } else if !self.fingers.contains_key(&id) {
++            self.fingers.insert(id, (Role::Ignore, point));
++        }
++        true
++    }
++
++    fn zalith_release_finger(&mut self, id: u64) {
++        self.passthrough_fingers.remove(&id);
++        self.zalith_swipe_btn.remove(&id);
++        if let Some(tokens) = self.zalith_fingers.remove(&id) {
++            for tok in tokens.into_iter().rev() {
++                if !self.zalith_token_held(&tok) {
++                    self.custom_events.push((tok, false));
++                }
++            }
++        }
++    }
++
++    fn zalith_release_joy(&mut self) {
++        let Some(joy) = self.zalith_joy.take() else {
++            return;
++        };
++        for tok in joy.active.into_iter().chain(joy.lock_active).rev() {
++            if !self.zalith_token_held(&tok) {
++                self.custom_events.push((tok, false));
++            }
++        }
++    }
++
++    fn zalith_update_joy(&mut self, point: [f32; 2]) {
++        let Some(mut joy) = self.zalith_joy.take() else {
++            return;
++        };
++        let Some(stick) = self
++            .settings
++            .zalith_layout
++            .layers
++            .get(joy.layer)
++            .and_then(|l| l.joysticks.get(joy.index))
++            .cloned()
++        else {
++            return;
++        };
++        let center = [
++            stick.rect[0] + stick.rect[2] / 2.0,
++            stick.rect[1] + stick.rect[3] / 2.0,
++        ];
++        let radius = (stick.rect[2].min(stick.rect[3]) / 2.0).max(0.01);
++        let v = [point[0] - center[0], point[1] - center[1]];
++        let mag = (v[0] * v[0] + v[1] * v[1]).sqrt();
++        let clamped = if mag > radius {
++            [v[0] * radius / mag, v[1] * radius / mag]
++        } else {
++            v
++        };
++        joy.knob = clamped;
++
++        if stick.can_lock && mag > radius * 0.95 {
++            joy.locked = true;
++        }
++        if mag < radius * stick.dead_zone {
++            joy.locked = false;
++        }
++
++        let want: Vec<String> = if mag < radius * stick.dead_zone {
++            Vec::new()
++        } else {
++            direction_name(v)
++                .and_then(|d| stick.direction_events.get(d))
++                .cloned()
++                .unwrap_or_default()
++        };
++        for tok in joy.active.clone() {
++            if !want.contains(&tok) {
++                joy.active.retain(|t| t != &tok);
++                if !self.zalith_token_held(&tok) {
++                    self.custom_events.push((tok, false));
++                }
++            }
++        }
++        for tok in &want {
++            if !joy.active.contains(tok) {
++                if !self.zalith_token_held(tok) {
++                    self.custom_events.push((tok.clone(), true));
++                }
++                joy.active.push(tok.clone());
++            }
++        }
++        let want_lock: Vec<String> = if joy.locked {
++            stick.lock_events.clone()
++        } else {
++            Vec::new()
++        };
++        for tok in joy.lock_active.clone() {
++            if !want_lock.contains(&tok) {
++                joy.lock_active.retain(|t| t != &tok);
++                if !self.zalith_token_held(&tok) {
++                    self.custom_events.push((tok, false));
++                }
++            }
++        }
++        for tok in &want_lock {
++            if !joy.lock_active.contains(tok) {
++                if !self.zalith_token_held(tok) {
++                    self.custom_events.push((tok.clone(), true));
++                }
++                joy.lock_active.push(tok.clone());
++            }
++        }
++        self.zalith_joy = Some(joy);
++    }
++
++    /// Touch entry point for the Zalith control style. Returns true when the
++    /// touch was consumed by a layout widget.
++    pub fn zalith_update(
++        &mut self,
++        id: u64,
++        point: [f32; 2],
++        started: bool,
++        ended: bool,
++    ) -> bool {
++        self.zalith_ensure_init();
++        if ended {
++            self.zalith_last_pos.remove(&id);
++            let mut handled = false;
++            if self.zalith_joy.as_ref().is_some_and(|j| j.finger == id) {
++                self.zalith_release_joy();
++                handled = true;
++            }
++            if self.zalith_fingers.contains_key(&id) || self.zalith_swipe_btn.contains_key(&id) {
++                self.zalith_release_finger(id);
++                handled = true;
++            }
++            if handled {
++                let _ = self.fingers.remove(&id);
++            }
++            return handled;
++        }
++        if started {
++            self.zalith_last_pos.insert(id, point);
++            return match self.zalith_hit(point) {
++                Some(ZalithHit::Button(li, bi)) => {
++                    self.zalith_activate_button(id, li, bi, point, false)
++                }
++                Some(ZalithHit::Joystick(li, ji)) => {
++                    if self.zalith_joy.is_some() {
++                        return false;
++                    }
++                    self.clicked = true;
++                    self.zalith_joy = Some(ZalithJoyState {
++                        finger: id,
++                        layer: li,
++                        index: ji,
++                        knob: [0.0, 0.0],
++                        active: Vec::new(),
++                        locked: false,
++                        lock_active: Vec::new(),
++                    });
++                    self.fingers.insert(id, (Role::Ignore, point));
++                    self.zalith_update_joy(point);
++                    true
++                }
++                None => false,
++            };
++        }
++        // Moving finger.
++        if self.zalith_joy.as_ref().is_some_and(|j| j.finger == id) {
++            self.zalith_update_joy(point);
++            return true;
++        }
++        if self.passthrough_fingers.contains(&id) {
++            return false; // camera look proceeds in the default path
++        }
++        let owned = self.zalith_fingers.contains_key(&id)
++            || self.zalith_swipe_btn.contains_key(&id);
++        if !owned
++            && self
++                .fingers
++                .get(&id)
++                .is_some_and(|(r, _)| !matches!(r, Role::Look { .. }))
++        {
++            return false;
++        }
++        // Swipe across swipeable buttons, sampled along the path like
++        // GoyControl so fast swipes trigger every button they cross.
++        let prev = self.zalith_last_pos.insert(id, point).unwrap_or(point);
++        let dist = (point[0] - prev[0]).hypot(point[1] - prev[1]);
++        let steps = ((dist / 0.015).ceil() as usize).clamp(1, 12);
++        let mut swiped_any = false;
++        for step in 1..=steps {
++            let frac = step as f32 / steps as f32;
++            let sample = [
++                prev[0] + (point[0] - prev[0]) * frac,
++                prev[1] + (point[1] - prev[1]) * frac,
++            ];
++            let hit = self.zalith_hit(sample);
++            let prev_btn = self.zalith_swipe_btn.get(&id).copied();
++            if let Some((pli, pbi)) = prev_btn
++                && hit != Some(ZalithHit::Button(pli, pbi))
++                && self
++                    .settings
++                    .zalith_layout
++                    .layers
++                    .get(pli)
++                    .and_then(|l| l.buttons.get(pbi))
++                    .is_some_and(|b| b.swipeable)
++            {
++                self.zalith_release_finger(id);
++                swiped_any = true;
++            }
++            if let Some(ZalithHit::Button(li, bi)) = hit
++                && self
++                    .settings
++                    .zalith_layout
++                    .layers
++                    .get(li)
++                    .and_then(|l| l.buttons.get(bi))
++                    .is_some_and(|b| b.swipeable)
++                && self.zalith_swipe_btn.get(&id) != Some(&(li, bi))
++            {
++                if self.zalith_fingers.contains_key(&id) {
++                    self.zalith_release_finger(id);
++                }
++                let _ = self.zalith_activate_button(id, li, bi, sample, true);
++                swiped_any = true;
++            }
++        }
++        self.zalith_fingers.contains_key(&id)
++            || self.zalith_swipe_btn.contains_key(&id)
++            || swiped_any
++    }
++
++    pub(super) fn clear_zalith(&mut self) {
++        let mut all: BTreeSet<String> = std::mem::take(&mut self.zalith_fingers)
++            .into_values()
++            .flatten()
++            .collect();
++        for uuid in std::mem::take(&mut self.zalith_latched) {
++            if let Some(b) = self
++                .settings
++                .zalith_layout
++                .layers
++                .iter()
++                .flat_map(|l| l.buttons.iter())
++                .find(|b| b.uuid == uuid)
++            {
++                all.extend(b.key_tokens());
++            }
++        }
++        if let Some(joy) = self.zalith_joy.take() {
++            all.extend(joy.active);
++            all.extend(joy.lock_active);
++        }
++        self.zalith_swipe_btn.clear();
++        self.zalith_last_pos.clear();
++        self.custom_events
++            .extend(all.into_iter().map(|k| (k, false)));
++    }
++
++    pub fn zalith_button_held(&self, uuid: &str) -> bool {
++        // `zalith_swipe_btn` tracks the exact button each finger activated, so
++        // two buttons sharing one key never light up together.
++        self.zalith_swipe_btn.values().any(|&(li, bi)| {
++            self.settings
++                .zalith_layout
++                .layers
++                .get(li)
++                .and_then(|l| l.buttons.get(bi))
++                .is_some_and(|b| b.uuid == uuid)
++        })
++    }
++
++    pub(super) fn draw_zalith(&self, b: &mut HudBatch, a: &HudAtlas) {
++        let hud_scale = if self.editor.is_some() {
++            1.0
++        } else {
++            self.hud_opacity_scale.clamp(0.0, 1.0)
++        };
++        if hud_scale <= 0.001 && self.editor.is_none() {
++            return;
++        }
++        let (w, h) = (b.width, b.height);
++        for (li, layer) in self.settings.zalith_layout.layers.iter().enumerate() {
++            if !self.zalith_layer_visible(layer) {
++                continue;
++            }
++            for text in &layer.texts {
++                if !self.zalith_widget_visible(layer, text.visibility) {
++                    continue;
++                }
++                let opacity = (text.opacity * hud_scale).clamp(0.0, 1.0);
++                if opacity <= 0.001 {
++                    continue;
++                }
++                b.text(
++                    a,
++                    &text.text,
++                    text.rect[0] * w,
++                    text.rect[1] * h,
++                    rgba(255, 255, 255, (opacity * 255.0).round() as u8),
++                    true,
++                );
++            }
++            for (ji, stick) in layer.joysticks.iter().enumerate() {
++                if !self.zalith_widget_visible(layer, stick.visibility) {
++                    continue;
++                }
++                let rect = [
++                    stick.rect[0] * w,
++                    stick.rect[1] * h,
++                    stick.rect[2] * w,
++                    stick.rect[3] * h,
++                ];
++                let vec = self
++                    .zalith_joy
++                    .as_ref()
++                    .filter(|joy| joy.layer == li && joy.index == ji)
++                    .map(|joy| {
++                        let r = (stick.rect[2].min(stick.rect[3]) / 2.0).max(0.01);
++                        [
++                            (joy.knob[0] / r).clamp(-1.0, 1.0),
++                            -(joy.knob[1] / r).clamp(-1.0, 1.0),
++                        ]
++                    })
++                    .unwrap_or([0.0, 0.0]);
++                draw_goy_joystick(b, a, rect, &self.settings.joystick_style, vec);
++            }
++            for button in &layer.buttons {
++                if !self.zalith_widget_visible(layer, button.visibility) {
++                    continue;
++                }
++                let opacity = (button.opacity * hud_scale).clamp(0.0, 1.0);
++                if opacity <= 0.001 && self.editor.is_none() {
++                    continue;
++                }
++                let rect = [
++                    button.rect[0] * w,
++                    button.rect[1] * h,
++                    button.rect[2] * w,
++                    button.rect[3] * h,
++                ];
++                let pressed = self.zalith_latched.contains(&button.uuid)
++                    || self.zalith_button_held(&button.uuid);
++                text_button(
++                    b,
++                    a,
++                    rect,
++                    &button.label(),
++                    pressed,
++                    rgba(255, 255, 255, (opacity.max(0.25) * 255.0).round() as u8),
++                    true,
++                );
++            }
++        }
++    }
++
++    /// Editor touch handling for Zalith widgets: drag moves a widget, dragging
++    /// from its bottom-right corner resizes it.
++    pub fn zalith_edit_touch(
++        &mut self,
++        id: u64,
++        point: [f32; 2],
++        started: bool,
++        ended: bool,
++    ) -> bool {
++        if ended {
++            self.zalith_drag = None;
++            return true;
++        }
++        if started {
++            self.zalith_drag = None;
++            // Hit test with every layer/widget visible (editor mode).
++            let layout = &self.settings.zalith_layout;
++            for (li, layer) in layout.layers.iter().enumerate().rev() {
++                for (bi, btn) in layer.buttons.iter().enumerate().rev() {
++                    if rect_contains(btn.rect, point) {
++                        let corner = point[0] > btn.rect[0] + btn.rect[2] * 0.7
++                            && point[1] > btn.rect[1] + btn.rect[3] * 0.7;
++                        self.zalith_drag = Some(ZalithDrag {
++                            hit: ZalithHit::Button(li, bi),
++                            resize: corner,
++                            grab_offset: [point[0] - btn.rect[0], point[1] - btn.rect[1]],
++                        });
++                        return true;
++                    }
++                }
++                for (ji, stick) in layer.joysticks.iter().enumerate().rev() {
++                    if rect_contains(stick.rect, point) {
++                        let corner = point[0] > stick.rect[0] + stick.rect[2] * 0.7
++                            && point[1] > stick.rect[1] + stick.rect[3] * 0.7;
++                        self.zalith_drag = Some(ZalithDrag {
++                            hit: ZalithHit::Joystick(li, ji),
++                            resize: corner,
++                            grab_offset: [point[0] - stick.rect[0], point[1] - stick.rect[1]],
++                        });
++                        return true;
++                    }
++                }
++            }
++            return true;
++        }
++        if let Some(drag) = self.zalith_drag {
++            let rect = match drag.hit {
++                ZalithHit::Button(li, bi) => self
++                    .settings
++                    .zalith_layout
++                    .layers
++                    .get_mut(li)
++                    .and_then(|l| l.buttons.get_mut(bi))
++                    .map(|b| &mut b.rect),
++                ZalithHit::Joystick(li, ji) => self
++                    .settings
++                    .zalith_layout
++                    .layers
++                    .get_mut(li)
++                    .and_then(|l| l.joysticks.get_mut(ji))
++                    .map(|j| &mut j.rect),
++            };
++            if let Some(rect) = rect {
++                if drag.resize {
++                    rect[2] = (point[0] - rect[0]).clamp(0.03, 1.0);
++                    rect[3] = (point[1] - rect[1]).clamp(0.03, 1.0);
++                } else {
++                    rect[0] = (point[0] - drag.grab_offset[0]).clamp(0.0, 1.0 - rect[2]);
++                    rect[1] = (point[1] - drag.grab_offset[1]).clamp(0.0, 1.0 - rect[3]);
++                }
++            }
++        }
++        true
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn controls() -> TouchControls {
++        let mut t = TouchControls::default();
++        t.viewport(1920, 1080);
++        t.settings.control_style = layout::ControlStyle::Zalith;
++        t.settings.zalith_layout = ControlLayout::default_layout();
++        t
++    }
++
++    #[test]
++    fn default_layout_matches_zalith_structure() {
++        let layout = ControlLayout::default_layout();
++        let names: Vec<&str> = layout.layers.iter().map(|l| l.name.as_str()).collect();
++        assert_eq!(names, ["gui", "tab", "control", "layer2", "move"]);
++        let buttons: usize = layout.layers.iter().map(|l| l.buttons.len()).sum();
++        assert_eq!(buttons, 14);
++        let sticks: usize = layout.layers.iter().map(|l| l.joysticks.len()).sum();
++        assert_eq!(sticks, 1);
++    }
++
++    #[test]
++    fn switch_layer_button_toggles_tab_layer() {
++        let mut t = controls();
++        // The tab layer is a switch target: hidden until switched on.
++        let tab = &t.settings.zalith_layout.layers[1];
++        assert!(!t.zalith_layer_visible(tab));
++        // Press the gui switch button (top-right corner).
++        assert!(t.zalith_update(1, [0.95, 0.05], true, false));
++        assert!(t.zalith_update(1, [0.95, 0.05], false, true));
++        let tab = &t.settings.zalith_layout.layers[1];
++        assert!(t.zalith_layer_visible(tab));
++        // The F3 button is now reachable and emits its key.
++        assert!(t.zalith_update(2, [0.16, 0.05], true, false));
++        assert_eq!(t.key_events(), [("key.keyboard.f3".into(), true)]);
++        t.zalith_update(2, [0.16, 0.05], false, true);
++        assert_eq!(t.key_events(), [("key.keyboard.f3".into(), false)]);
++    }
++
++    #[test]
++    fn joystick_emits_wasd_and_sprint_lock() {
++        let mut t = controls();
++        // Joystick centre of the default move layer.
++        assert!(t.zalith_update(1, [0.21, 0.79], true, false));
++        // Push straight up: W held.
++        t.zalith_update(1, [0.21, 0.68], false, false);
++        assert_eq!(t.key_events(), [("key.keyboard.w".into(), true)]);
++        // Push to the rim: direction locks and sprint (Ctrl) engages.
++        t.zalith_update(1, [0.21, 0.60], false, false);
++        let events = t.key_events();
++        assert!(
++            events.contains(&("key.keyboard.left.control".into(), true)),
++            "expected sprint lock, got {events:?}"
++        );
++        // Release: everything goes up.
++        assert!(t.zalith_update(1, [0.21, 0.60], false, true));
++        let events = t.key_events();
++        assert!(events.contains(&("key.keyboard.w".into(), false)));
++        assert!(events.contains(&("key.keyboard.left.control".into(), false)));
++    }
++
++    #[test]
++    fn in_game_widgets_hide_in_menu_and_vice_versa() {
++        let mut t = controls();
++        let control = &t.settings.zalith_layout.layers[2];
++        assert!(t.zalith_layer_visible(control));
++        t.in_menu = true;
++        let control = &t.settings.zalith_layout.layers[2];
++        assert!(!t.zalith_layer_visible(control));
++        // The gui layer is Always: still visible in a menu.
++        let gui = &t.settings.zalith_layout.layers[0];
++        assert!(t.zalith_layer_visible(gui));
++    }
++
++    #[test]
++    fn layout_json_round_trip() {
++        let layout = ControlLayout::default_layout();
++        let json = serde_json::to_string(&layout).expect("serialize");
++        let parsed: ControlLayout = serde_json::from_str(&json).expect("parse");
++        assert_eq!(parsed, layout);
++    }
++}
+diff -ruN a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-render/src/touch.rs
+--- a/crates/horizon-client-render/src/touch.rs	2026-11-11 05:53:58.000000000 +0800
++++ b/crates/horizon-client-render/src/touch.rs	2026-12-06 07:01:14.476763613 +0800
+@@ -32,6 +32,7 @@
+ pub mod editor;
+ pub use custom::CustomButton;
+ pub use editor::{Editor, EditorDragKind, PickerStep};
++pub mod zalith;
+ pub mod layout;
+ pub use layout::{
+     Control, ControlStyle, JoystickMoveArea, JoystickStyle, Mode, Placement, PresetMeta, Settings,
+@@ -205,6 +206,20 @@
+     custom_fingers: BTreeMap<u64, Vec<String>>,
+     custom_last_pos: BTreeMap<u64, [f32; 2]>,
+     custom_swipe_btn: BTreeMap<u64, usize>,
++    /// Set by the game while a physical mouse is the active pointer, so
++    /// Zalith layers with `hide_when_mouse` can hide themselves.
++    pub zalith_mouse_active: bool,
++    /// Set by the game while a gamepad is connected/active, for Zalith
++    /// layers with `hide_when_gamepad`.
++    pub zalith_gamepad_active: bool,
++    zalith_hidden: BTreeSet<String>,
++    zalith_init_done: bool,
++    zalith_fingers: BTreeMap<u64, Vec<String>>,
++    zalith_swipe_btn: BTreeMap<u64, (usize, usize)>,
++    zalith_last_pos: BTreeMap<u64, [f32; 2]>,
++    zalith_latched: BTreeSet<String>,
++    zalith_joy: Option<zalith::ZalithJoyState>,
++    zalith_drag: Option<zalith::ZalithDrag>,
+     builtin_swipe_ctrl: BTreeMap<u64, Control>,
+     latched_custom: BTreeSet<String>,
+     latched_controls: u16,
+@@ -254,6 +269,16 @@
+             custom_fingers: BTreeMap::new(),
+             custom_last_pos: BTreeMap::new(),
+             custom_swipe_btn: BTreeMap::new(),
++            zalith_mouse_active: false,
++            zalith_gamepad_active: false,
++            zalith_hidden: BTreeSet::new(),
++            zalith_init_done: false,
++            zalith_fingers: BTreeMap::new(),
++            zalith_swipe_btn: BTreeMap::new(),
++            zalith_last_pos: BTreeMap::new(),
++            zalith_latched: BTreeSet::new(),
++            zalith_joy: None,
++            zalith_drag: None,
+             builtin_swipe_ctrl: BTreeMap::new(),
+             latched_custom: BTreeSet::new(),
+             latched_controls: 0,
+@@ -583,6 +608,11 @@
+         if self.editor.is_some() {
+             self.draw_editor_toolbar(b, a);
+         }
++        if self.settings.control_style == ControlStyle::Zalith {
++            // The layered layout replaces the built-in controls entirely.
++            self.draw_zalith(b, a);
++            return;
++        }
+         let state = self.state();
+         for control in Control::ALL {
+             if !self.visible_for_state(control, self.in_menu) {
+@@ -877,6 +907,11 @@
+     }
+     /// Coordinates are fractions of the drawable surface. Returns a look delta.
+     pub fn update(&mut self, id: u64, point: [f32; 2], started: bool, ended: bool) -> [f32; 2] {
++        if self.settings.control_style == ControlStyle::Zalith
++            && self.zalith_update(id, point, started, ended)
++        {
++            return [0.0; 2];
++        }
+         if self.custom_update(id, point, started, ended) {
+             return [0.0; 2];
+         }
+@@ -1179,6 +1214,7 @@
+     pub fn clear(&mut self) {
+         self.inventory_shift = false;
+         self.clear_custom();
++        self.clear_zalith();
+         self.fingers.clear();
+         self.passthrough_fingers.clear();
+         self.builtin_swipe_ctrl.clear();
+diff -ruN a/third_party/winit/Cargo.toml.orig b/third_party/winit/Cargo.toml.orig
+--- a/third_party/winit/Cargo.toml.orig	2026-11-11 05:53:58.000000000 +0800
++++ b/third_party/winit/Cargo.toml.orig	1970-01-01 08:00:00.000000000 +0800
+@@ -1,378 +0,0 @@
+-[package]
+-name = "winit"
+-version = "0.30.13"
+-authors = [
+-    "The winit contributors",
+-    "Pierre Krieger <pierre.krieger1708@gmail.com>",
+-]
+-description = "Cross-platform window creation library."
+-keywords = ["windowing"]
+-readme = "README.md"
+-documentation = "https://docs.rs/winit"
+-categories = ["gui"]
+-rust-version.workspace = true
+-repository.workspace = true
+-license.workspace = true
+-edition.workspace = true
+-include = [
+-    "/build.rs",
+-    "/docs",
+-    "/examples",
+-    "/FEATURES.md",
+-    "/LICENSE",
+-    "/src",
+-    "!/src/platform_impl/web/script",
+-    "/src/platform_impl/web/script/**/*.min.js",
+-    "/tests",
+-]
+-
+-[package.metadata.docs.rs]
+-features = [
+-    "rwh_04",
+-    "rwh_05",
+-    "rwh_06",
+-    "serde",
+-    "mint",
+-    # Enabled to get docs to compile
+-    "android-native-activity",
+-]
+-# These are all tested in CI
+-targets = [
+-    # Windows
+-    "i686-pc-windows-msvc",
+-    "x86_64-pc-windows-msvc",
+-    # macOS
+-    "x86_64-apple-darwin",
+-    # Unix (X11 & Wayland)
+-    "i686-unknown-linux-gnu",
+-    "x86_64-unknown-linux-gnu",
+-    # iOS
+-    "x86_64-apple-ios",
+-    # Android
+-    "aarch64-linux-android",
+-    # Web
+-    "wasm32-unknown-unknown",
+-]
+-rustdoc-args = ["--cfg", "docsrs"]
+-
+-# Features are documented in either `lib.rs` or under `winit::platform`.
+-[features]
+-default = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"]
+-x11 = ["x11-dl", "bytemuck", "percent-encoding", "xkbcommon-dl/x11", "x11rb"]
+-wayland = [
+-    "wayland-client",
+-    "wayland-backend",
+-    "wayland-protocols",
+-    "wayland-protocols-plasma",
+-    "sctk",
+-    "ahash",
+-    "memmap2",
+-]
+-wayland-dlopen = ["wayland-backend/dlopen"]
+-wayland-csd-adwaita = ["sctk-adwaita", "sctk-adwaita/ab_glyph"]
+-wayland-csd-adwaita-crossfont = ["sctk-adwaita", "sctk-adwaita/crossfont"]
+-wayland-csd-adwaita-notitle = ["sctk-adwaita"]
+-android-native-activity = ["android-activity/native-activity"]
+-android-game-activity = ["android-activity/game-activity"]
+-serde = ["dep:serde", "cursor-icon/serde", "smol_str/serde", "dpi/serde"]
+-mint = ["dpi/mint"]
+-rwh_04 = ["dep:rwh_04", "ndk/rwh_04"]
+-rwh_05 = ["dep:rwh_05", "ndk/rwh_05"]
+-rwh_06 = ["dep:rwh_06", "ndk/rwh_06"]
+-
+-[build-dependencies]
+-cfg_aliases = "0.2.1"
+-
+-[dependencies]
+-bitflags = "2"
+-cursor-icon = "1.1.0"
+-dpi = { version = "0.1.1", path = "dpi" }
+-rwh_04 = { package = "raw-window-handle", version = "0.4", optional = true }
+-rwh_05 = { package = "raw-window-handle", version = "0.5.2", features = [
+-    "std",
+-], optional = true }
+-rwh_06 = { package = "raw-window-handle", version = "0.6", features = [
+-    "std",
+-], optional = true }
+-serde = { workspace = true, optional = true }
+-smol_str = "0.2.0"
+-tracing = { version = "0.1.40", default-features = false }
+-
+-[dev-dependencies]
+-image = { version = "0.25.0", default-features = false, features = ["png"] }
+-tracing = { version = "0.1.40", default-features = false, features = ["log"] }
+-tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
+-winit = { path = ".", features = ["rwh_05"] }
+-
+-[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dev-dependencies]
+-softbuffer = { version = "0.4.0", default-features = false, features = [
+-    "x11",
+-    "x11-dlopen",
+-    "wayland",
+-    "wayland-dlopen",
+-] }
+-
+-[target.'cfg(target_os = "android")'.dependencies]
+-android-activity = "0.6.0"
+-ndk = { version = "0.9.0", default-features = false }
+-
+-[target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
+-block2 = "0.5.1"
+-core-foundation = "0.9.3"
+-objc2 = { version = "0.5.2", features = ["relax-sign-encoding"] }
+-
+-[target.'cfg(target_os = "macos")'.dependencies]
+-core-graphics = "0.23.1"
+-
+-[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
+-version = "0.2.2"
+-features = [
+-    "block2",
+-    "dispatch",
+-    "NSArray",
+-    "NSAttributedString",
+-    "NSData",
+-    "NSDictionary",
+-    "NSDistributedNotificationCenter",
+-    "NSEnumerator",
+-    "NSKeyValueObserving",
+-    "NSNotification",
+-    "NSObjCRuntime",
+-    "NSPathUtilities",
+-    "NSProcessInfo",
+-    "NSRunLoop",
+-    "NSString",
+-    "NSThread",
+-    "NSValue",
+-]
+-
+-[target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
+-version = "0.2.2"
+-features = [
+-    "NSAppearance",
+-    "NSApplication",
+-    "NSBitmapImageRep",
+-    "NSButton",
+-    "NSColor",
+-    "NSControl",
+-    "NSCursor",
+-    "NSDragging",
+-    "NSEvent",
+-    "NSGraphics",
+-    "NSGraphicsContext",
+-    "NSImage",
+-    "NSImageRep",
+-    "NSMenu",
+-    "NSMenuItem",
+-    "NSOpenGLView",
+-    "NSPasteboard",
+-    "NSResponder",
+-    "NSRunningApplication",
+-    "NSScreen",
+-    "NSTextInputClient",
+-    "NSTextInputContext",
+-    "NSView",
+-    "NSWindow",
+-    "NSWindowScripting",
+-    "NSWindowTabGroup",
+-]
+-
+-[target.'cfg(target_os = "ios")'.dependencies.objc2-foundation]
+-version = "0.2.2"
+-features = [
+-    "block2",
+-    "dispatch",
+-    "NSArray",
+-    "NSEnumerator",
+-    "NSGeometry",
+-    "NSObjCRuntime",
+-    "NSOperation",
+-    "NSString",
+-    "NSProcessInfo",
+-    "NSThread",
+-    "NSSet",
+-]
+-
+-[target.'cfg(target_os = "ios")'.dependencies.objc2-ui-kit]
+-version = "0.2.2"
+-features = [
+-    "UIApplication",
+-    "UIDevice",
+-    "UIEvent",
+-    "UIGeometry",
+-    "UIGestureRecognizer",
+-    "UITextInput",
+-    "UITextInputTraits",
+-    "UIOrientation",
+-    "UIPanGestureRecognizer",
+-    "UIPinchGestureRecognizer",
+-    "UIResponder",
+-    "UIRotationGestureRecognizer",
+-    "UIScreen",
+-    "UIScreenMode",
+-    "UITapGestureRecognizer",
+-    "UITouch",
+-    "UITraitCollection",
+-    "UIView",
+-    "UIViewController",
+-    "UIWindow",
+-]
+-
+-[target.'cfg(target_os = "windows")'.dependencies]
+-unicode-segmentation = "1.7.1"
+-
+-[target.'cfg(target_os = "windows")'.dependencies.windows-sys]
+-version = "0.52.0"
+-features = [
+-    "Win32_Devices_HumanInterfaceDevice",
+-    "Win32_Foundation",
+-    "Win32_Globalization",
+-    "Win32_Graphics_Dwm",
+-    "Win32_Graphics_Gdi",
+-    "Win32_Media",
+-    "Win32_System_Com_StructuredStorage",
+-    "Win32_System_Com",
+-    "Win32_System_LibraryLoader",
+-    "Win32_System_Ole",
+-    "Win32_Security",
+-    "Win32_System_SystemInformation",
+-    "Win32_System_SystemServices",
+-    "Win32_System_Threading",
+-    "Win32_System_WindowsProgramming",
+-    "Win32_UI_Accessibility",
+-    "Win32_UI_Controls",
+-    "Win32_UI_HiDpi",
+-    "Win32_UI_Input_Ime",
+-    "Win32_UI_Input_KeyboardAndMouse",
+-    "Win32_UI_Input_Pointer",
+-    "Win32_UI_Input_Touch",
+-    "Win32_UI_Shell",
+-    "Win32_UI_TextServices",
+-    "Win32_UI_WindowsAndMessaging",
+-]
+-
+-[target.'cfg(all(unix, not(any(target_os = "redox", target_family = "wasm", target_os = "android", target_os = "ios", target_os = "macos"))))'.dependencies]
+-ahash = { version = "0.8.7", features = ["no-rng"], optional = true }
+-bytemuck = { version = "1.13.1", default-features = false, optional = true }
+-calloop = "0.13.0"
+-libc = "0.2.64"
+-memmap2 = { version = "0.9.0", optional = true }
+-percent-encoding = { version = "2.0", optional = true }
+-rustix = { version = "0.38.4", default-features = false, features = [
+-    "std",
+-    "system",
+-    "thread",
+-    "process",
+-] }
+-sctk = { package = "smithay-client-toolkit", version = "0.19.2", default-features = false, features = [
+-    "calloop",
+-], optional = true }
+-sctk-adwaita = { version = "0.10.1", default-features = false, optional = true }
+-wayland-backend = { version = "0.3.10", default-features = false, features = [
+-    "client_system",
+-], optional = true }
+-wayland-client = { version = "0.31.10", optional = true }
+-wayland-protocols = { version = "0.32.8", features = [
+-    "staging",
+-], optional = true }
+-wayland-protocols-plasma = { version = "0.3.8", features = [
+-    "client",
+-], optional = true }
+-x11-dl = { version = "2.19.1", optional = true }
+-x11rb = { version = "0.13.0", default-features = false, features = [
+-    "allow-unsafe-code",
+-    "dl-libxcb",
+-    "randr",
+-    "resource_manager",
+-    "xinput",
+-    "xkb",
+-], optional = true }
+-xkbcommon-dl = "0.4.2"
+-
+-[target.'cfg(target_os = "redox")'.dependencies]
+-orbclient = { version = "0.3.47", default-features = false }
+-redox_syscall = "0.4.1"
+-
+-[target.'cfg(target_family = "wasm")'.dependencies]
+-js-sys = "0.3.70"
+-pin-project = "1"
+-wasm-bindgen = "0.2.93"
+-wasm-bindgen-futures = "0.4.43"
+-web-time = "1"
+-web_sys = { package = "web-sys", version = "0.3.70", features = [
+-    "AbortController",
+-    "AbortSignal",
+-    "Blob",
+-    "BlobPropertyBag",
+-    "console",
+-    "CssStyleDeclaration",
+-    "Document",
+-    "DomException",
+-    "DomRect",
+-    "DomRectReadOnly",
+-    "Element",
+-    "Event",
+-    "EventTarget",
+-    "FocusEvent",
+-    "HtmlCanvasElement",
+-    "HtmlElement",
+-    "HtmlImageElement",
+-    "ImageBitmap",
+-    "ImageBitmapOptions",
+-    "ImageBitmapRenderingContext",
+-    "ImageData",
+-    "IntersectionObserver",
+-    "IntersectionObserverEntry",
+-    "KeyboardEvent",
+-    "MediaQueryList",
+-    "MessageChannel",
+-    "MessagePort",
+-    "Navigator",
+-    "Node",
+-    "OrientationLockType",
+-    "OrientationType",
+-    "PageTransitionEvent",
+-    "Permissions",
+-    "PermissionState",
+-    "PermissionStatus",
+-    "PointerEvent",
+-    "PremultiplyAlpha",
+-    "ResizeObserver",
+-    "ResizeObserverBoxOptions",
+-    "ResizeObserverEntry",
+-    "ResizeObserverOptions",
+-    "ResizeObserverSize",
+-    "Screen",
+-    "ScreenOrientation",
+-    "Url",
+-    "VisibilityState",
+-    "WheelEvent",
+-    "Window",
+-    "Worker",
+-] }
+-
+-[target.'cfg(all(target_family = "wasm", target_feature = "atomics"))'.dependencies]
+-atomic-waker = "1"
+-concurrent-queue = { version = "2", default-features = false }
+-
+-[target.'cfg(target_family = "wasm")'.dev-dependencies]
+-console_error_panic_hook = "0.1"
+-tracing-web = "0.1"
+-
+-[[example]]
+-doc-scrape-examples = true
+-name = "window"
+-
+-[workspace]
+-resolver = "2"
+-members = ["dpi"]
+-
+-[workspace.package]
+-rust-version = "1.70.0"
+-repository = "https://github.com/rust-windowing/winit"
+-license = "Apache-2.0"
+-edition = "2021"
+-
+-[workspace.dependencies]
+-serde = { version = "1", features = ["serde_derive"] }
+-mint = "0.5.6"

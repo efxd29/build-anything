@@ -1,0 +1,630 @@
+From 29d1fd902264bd9c1174d4dbda55fe04abe4935a Mon Sep 17 00:00:00 2001
+From: "Hirara (Muse)" <noreply@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 03:34:13 +0800
+Subject: [PATCH] fix(display): let the Galaxy Note 20 on Android 13 fall back
+ to a layer mirror
+
+On Android 13 the shell identity has no CAPTURE_VIDEO_OUTPUT, so
+DisplayManager refuses the recording VirtualDisplay and the default
+virtual_display backend cannot attach. The session then stopped with an
+empty reason because only the reflection wrapper was reported.
+
+- report the unwrapped framework error and its stack for every failed backend
+- add a narrow SM-N980F/c1s/SDK 33 profile that continues to the remaining
+  backends after the configured one fails; every other device is unchanged
+- release the WindowManager mirror layer when attaching it fails
+- add a diagnostic probe for the shell CAPTURE_VIDEO_OUTPUT grant
+- add unit tests for selection, fallback, unwrapping and layer release
+---
+ .../moe/n4tsu/dextop/CapabilityProbe.kt       |  14 +-
+ .../moe/n4tsu/dextop/DesktopEnvironment.kt    |  16 ++
+ .../kotlin/moe/n4tsu/dextop/DeviceProfiles.kt |   9 +
+ .../moe/n4tsu/dextop/DisplayMirrorBackend.kt  |  76 +++--
+ .../moe/n4tsu/dextop/MirrorStrategyPlan.kt    | 119 ++++++++
+ .../n4tsu/dextop/MirrorStrategyPlanTest.kt    | 259 ++++++++++++++++++
+ 6 files changed, 464 insertions(+), 29 deletions(-)
+ create mode 100644 android/app/src/main/kotlin/moe/n4tsu/dextop/MirrorStrategyPlan.kt
+ create mode 100644 android/app/src/test/kotlin/moe/n4tsu/dextop/MirrorStrategyPlanTest.kt
+
+diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/CapabilityProbe.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/CapabilityProbe.kt
+index 791586e..02227d7 100644
+--- a/android/app/src/main/kotlin/moe/n4tsu/dextop/CapabilityProbe.kt
++++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/CapabilityProbe.kt
+@@ -1,6 +1,7 @@
+ package moe.n4tsu.dextop
+ 
+ import android.content.Context
++import android.content.pm.PackageManager
+ import android.hardware.display.DisplayManager
+ import android.provider.Settings
+ import android.view.SurfaceControl
+@@ -24,10 +25,19 @@ internal class CapabilityProbe(
+             context.getSystemService(DisplayManager::class.java).displays.size
+         },
+         "windowManagerMirror" to probe("IWindowManager.mirrorDisplay") {
+-            Class.forName("android.view.IWindowManager").getMethod(
+-                "mirrorDisplay", Int::class.javaPrimitiveType, SurfaceControl::class.java
++            findWindowManagerMirrorOperation(
++                Class.forName("android.view.IWindowManager"), SurfaceControl::class.java
+             )
+         },
++        // Diagnostic only. DisplayManager requires this of the caller for a
++        // mirroring VirtualDisplay; the shell package gained it in Android 14.
++        "shellCaptureVideoOutput" to probe("com.android.shell CAPTURE_VIDEO_OUTPUT") {
++            check(
++                context.packageManager.checkPermission(
++                    "android.permission.CAPTURE_VIDEO_OUTPUT", "com.android.shell"
++                ) == PackageManager.PERMISSION_GRANTED
++            ) { "not granted to the shell package" }
++        },
+         "surfaceControlMirror" to probe("SurfaceControl.mirrorDisplay") {
+             SurfaceControl::class.java.getDeclaredMethod("mirrorDisplay", Int::class.javaPrimitiveType)
+         },
+diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/DesktopEnvironment.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/DesktopEnvironment.kt
+index 0bc83c3..b3bf2fd 100644
+--- a/android/app/src/main/kotlin/moe/n4tsu/dextop/DesktopEnvironment.kt
++++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/DesktopEnvironment.kt
+@@ -59,6 +59,12 @@ internal data class DesktopEnvironment(
+     /** Ordered, device-local strategies. Never change the global order for one model. */
+     val displayCreationStrategies: List<String> = listOf("overlay_settings"),
+     val mirrorStrategies: List<String> = listOf("virtual_display", "window_manager", "surface_control"),
++    /**
++     * Walk the rest of [mirrorStrategies] when the backend chosen in settings
++     * fails, instead of stopping the session. The chosen backend is still
++     * tried first, so a device where it works is unaffected.
++     */
++    val mirrorFallbackAfterConfiguredBackend: Boolean = false,
+     val windowingStrategies: List<String> = listOf("wm", "activity_task_manager")
+ )
+ 
+@@ -131,6 +137,16 @@ internal object DesktopEnvironmentRegistry {
+         autoResizeWithHostDisplay = autoResizeWithHostDisplay
+     )
+ 
++    /**
++     * Galaxy Note 20 (c1s) on Android 13. The shell identity Shizuku provides
++     * has no CAPTURE_VIDEO_OUTPUT before Android 14, so DisplayManager refuses
++     * the recording VirtualDisplay and the default backend cannot attach. The
++     * profile keeps the normal order and only lets the session continue to the
++     * framework layer mirrors after that refusal.
++     */
++    internal fun samsungDexNote20Android13() =
++        samsungDex().copy(mirrorFallbackAfterConfiguredBackend = true)
++
+     internal fun aospFreeform(identity: DeviceIdentity): DesktopEnvironment {
+         val platformNative = identity.sdk >= 36
+         val settings: Map<String, String?> = if (platformNative) {
+diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/DeviceProfiles.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/DeviceProfiles.kt
+index 80aea47..a453393 100644
+--- a/android/app/src/main/kotlin/moe/n4tsu/dextop/DeviceProfiles.kt
++++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/DeviceProfiles.kt
+@@ -23,6 +23,15 @@ internal object DeviceProfiles {
+         ) {
+             DesktopEnvironmentRegistry.samsungDex()
+         },
++        DesktopEnvironmentRule(
++            "samsung_c1s_android13",
++            DeviceMatch(
++                manufacturers = setOf("samsung"), models = setOf("SM-N980F"),
++                devices = setOf("c1s"), minSdk = 33, maxSdk = 33
++            )
++        ) {
++            DesktopEnvironmentRegistry.samsungDexNote20Android13()
++        },
+         DesktopEnvironmentRule("samsung_dex", DeviceMatch(manufacturers = setOf("samsung"))) {
+             DesktopEnvironmentRegistry.samsungDex()
+         },
+diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/DisplayMirrorBackend.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/DisplayMirrorBackend.kt
+index 91fcc1d..e29307f 100644
+--- a/android/app/src/main/kotlin/moe/n4tsu/dextop/DisplayMirrorBackend.kt
++++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/DisplayMirrorBackend.kt
+@@ -6,6 +6,7 @@ import android.hardware.display.DisplayManager
+ import android.os.Binder
+ import android.os.IBinder
+ import android.provider.Settings
++import android.util.Log
+ import android.view.Display
+ import android.view.Surface
+ import android.view.SurfaceControl
+@@ -54,6 +55,7 @@ internal class DisplayMirrorBackend(
+     private var attachment: MirrorAttachment? = null
+     var activeStrategy: String? = null
+         private set
++    private var lastWorkingStrategy: String? = null
+     private val attachBackends: Map<String, MirrorAttachBackend> by lazy {
+         listOf(
+             WindowManagerMirrorBackend(privilegedAccess),
+@@ -151,7 +153,15 @@ internal class DisplayMirrorBackend(
+             "DisplayBackend",
+             "mirror attach host=${hostWidth}x$hostHeight content=${contentWidth}x$contentHeight/$contentDensity"
+         )
+-        val strategies = strategyOverride?.let(::listOf) ?: environment.mirrorStrategies
++        val strategies = resolveMirrorStrategies(
++            strategyOverride, environment.mirrorStrategies,
++            environment.mirrorFallbackAfterConfiguredBackend, lastWorkingStrategy
++        )
++        OperationLog.i(
++            context, "DisplayBackend",
++            "mirror strategies=${strategies.joinToString(",")} configured=${strategyOverride ?: "auto"} " +
++                "environment=${environment.id}"
++        )
+         // Resizing/rebinding an existing recording VirtualDisplay keeps its
+         // display id stable. Releasing it on every fold or laptop-pane change
+         // leaves stale AOSP desktop desks behind until Shell refuses launches.
+@@ -166,26 +176,34 @@ internal class DisplayMirrorBackend(
+             return listOf(StrategyAttempt("virtual_display", true, "updated in place"))
+         }
+         releaseLayer()
+-        val attempts = mutableListOf<StrategyAttempt>()
+-        for (id in strategies) {
+-            val backend = attachBackends[id] ?: continue
+-            if (!backend.isSupported()) {
+-                attempts += StrategyAttempt(id, false, "API unavailable")
+-                continue
++        val walk = walkMirrorStrategies(
++            strategies,
++            isSupported = { id -> attachBackends[id]?.isSupported() },
++            attach = { id -> attachBackends.getValue(id).attach(request) },
++            onFailure = { id, error ->
++                OperationLog.w(context, "DisplayBackend", "mirror strategy=$id failed", error)
++                OperationLog.w(
++                    context, "DisplayBackend",
++                    "mirror strategy=$id root cause ${mirrorFailureTrace(error)}"
++                )
++                Log.w("DextopDisplayBackend", "mirror strategy=$id failed", error)
+             }
+-            val result = runCatching { backend.attach(request) }
+-            if (result.isSuccess) {
+-                attachment = result.getOrThrow()
+-                activeStrategy = id
+-                attempts += StrategyAttempt(id, true, "attached")
+-                OperationLog.i(context, "DisplayBackend", "mirror strategy=$id success=true")
+-                return attempts
++        )
++        val attached = walk.attachment
++        if (attached != null) {
++            attachment = attached
++            activeStrategy = walk.strategy
++            lastWorkingStrategy = walk.strategy
++            OperationLog.i(context, "DisplayBackend", "mirror strategy=${walk.strategy} success=true")
++            if (walk.attempts.size > 1) {
++                OperationLog.i(
++                    context, "DisplayBackend",
++                    "mirror fallback used after ${walk.attempts.dropLast(1).joinToString { "${it.strategy}=${it.detail}" }}"
++                )
+             }
+-            val error = result.exceptionOrNull()!!
+-            attempts += StrategyAttempt(id, false, error.message.orEmpty())
+-            OperationLog.w(context, "DisplayBackend", "mirror strategy=$id failed", error)
++            return walk.attempts
+         }
+-        error("No compatible mirror backend: ${attempts.joinToString { "${it.strategy}=${it.detail}" }}")
++        error("No compatible mirror backend: ${walk.attempts.joinToString { "${it.strategy}=${it.detail}" }}")
+     }
+ 
+     fun attachSurface(
+@@ -223,18 +241,22 @@ internal class DisplayMirrorBackend(
+ 
+ private class WindowManagerMirrorBackend(private val privilegedAccess: PrivilegedAccess) : MirrorAttachBackend {
+     override val id = "window_manager"
+-    override fun isSupported() = runCatching {
+-        Class.forName("android.view.IWindowManager").getMethod("mirrorDisplay", Int::class.javaPrimitiveType, SurfaceControl::class.java)
+-    }.isSuccess
++    override fun isSupported() = runCatching { operation() }.isSuccess
+     override fun attach(request: MirrorAttachRequest): MirrorAttachment {
+         val layer = SurfaceControl::class.java.getConstructor().newInstance()
+-        val service = privilegedAccess.service("window", "android.view.IWindowManager")
+-        val mirrored = Class.forName("android.view.IWindowManager")
+-            .getMethod("mirrorDisplay", Int::class.javaPrimitiveType, SurfaceControl::class.java)
+-            .invoke(service, request.displayId, layer) as Boolean
+-        check(mirrored) { "IWindowManager rejected mirror" }
+-        return attachLayer(layer, request)
++        // A mirror the framework created must not outlive a failed attach.
++        return releasingOnFailure(layer, { it.release() }) {
++            val service = privilegedAccess.service("window", "android.view.IWindowManager")
++            val mirrored = operation().invoke(service, request.displayId, layer) as Boolean
++            check(mirrored) { "IWindowManager rejected mirror" }
++            check(layer.isValid) { "IWindowManager returned an invalid mirror layer" }
++            attachLayer(layer, request)
++        }
+     }
++
++    private fun operation() = findWindowManagerMirrorOperation(
++        Class.forName("android.view.IWindowManager"), SurfaceControl::class.java
++    )
+ }
+ 
+ private class SurfaceControlMirrorBackend : MirrorAttachBackend {
+diff --git a/android/app/src/main/kotlin/moe/n4tsu/dextop/MirrorStrategyPlan.kt b/android/app/src/main/kotlin/moe/n4tsu/dextop/MirrorStrategyPlan.kt
+new file mode 100644
+index 0000000..d37b990
+--- /dev/null
++++ b/android/app/src/main/kotlin/moe/n4tsu/dextop/MirrorStrategyPlan.kt
+@@ -0,0 +1,119 @@
++package moe.n4tsu.dextop
++
++import java.lang.reflect.InvocationTargetException
++import java.lang.reflect.Method
++import java.lang.reflect.UndeclaredThrowableException
++
++/**
++ * Pure helpers for choosing and walking mirror backends. They hold no Android
++ * state so the selection, fallback and failure reporting can be unit tested.
++ */
++
++/** Reflection wraps the framework's real answer; report that instead of the wrapper. */
++internal fun Throwable.unwrapReflection(): Throwable {
++    var current = this
++    repeat(8) {
++        val next = when (current) {
++            is InvocationTargetException -> (current as InvocationTargetException).targetException
++            is UndeclaredThrowableException -> (current as UndeclaredThrowableException).undeclaredThrowable
++            else -> null
++        } ?: return current
++        current = next
++    }
++    return current
++}
++
++/** One line a user can paste into an issue: root class, message, and the wrapper if any. */
++internal fun describeMirrorFailure(error: Throwable): String {
++    val root = error.unwrapReflection()
++    val message = root.message?.takeIf { it.isNotBlank() } ?: "no message"
++    val wrapper = if (root === error) "" else " (via ${error.javaClass.simpleName})"
++    return "${root.javaClass.simpleName}: $message$wrapper"
++}
++
++/** Root-cause stack for the operation log; bounded so one failure cannot fill it. */
++internal fun mirrorFailureTrace(error: Throwable, maxFrames: Int = 12): String {
++    val root = error.unwrapReflection()
++    val frames = root.stackTrace.take(maxFrames).joinToString(" <- ") {
++        "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}"
++    }
++    val cause = root.cause?.takeIf { it !== root }?.let {
++        " causedBy=${it.javaClass.simpleName}: ${it.message}"
++    }.orEmpty()
++    return "${root.javaClass.name}: ${root.message} at $frames$cause"
++}
++
++/**
++ * The backend order for one attach. A configured backend is still tried first
++ * and alone, exactly as before, unless the device profile opts in to walking
++ * the rest of its own order after that backend fails.
++ */
++internal fun resolveMirrorStrategies(
++    configured: String?,
++    environmentOrder: List<String>,
++    fallbackAfterConfigured: Boolean,
++    /** Backend that last attached in this session; only honoured by opted-in profiles. */
++    lastWorking: String? = null
++): List<String> = when {
++    configured == null -> environmentOrder
++    !fallbackAfterConfigured -> listOf(configured)
++    else -> {
++        val order = listOf(configured) + environmentOrder.filter { it != configured }
++        // Do not re-ask the framework for a backend it already refused on
++        // every surface change; start from the one that attached.
++        if (lastWorking != null && lastWorking in order) listOf(lastWorking) + order.filter { it != lastWorking }
++        else order
++    }
++}
++
++internal data class MirrorStrategyWalk<T>(val attachment: T?, val strategy: String?, val attempts: List<StrategyAttempt>)
++
++/**
++ * Tries each strategy in order and stops at the first that attaches. Every
++ * failure is reported to [onFailure] with the original throwable; none is dropped.
++ */
++internal fun <T> walkMirrorStrategies(
++    strategies: List<String>,
++    isSupported: (String) -> Boolean?,
++    attach: (String) -> T,
++    onFailure: (String, Throwable) -> Unit
++): MirrorStrategyWalk<T> {
++    val attempts = mutableListOf<StrategyAttempt>()
++    for (id in strategies) {
++        val supported = isSupported(id) ?: continue
++        if (!supported) {
++            attempts += StrategyAttempt(id, false, "API unavailable")
++            continue
++        }
++        val result = runCatching { attach(id) }
++        if (result.isSuccess) {
++            attempts += StrategyAttempt(id, true, "attached")
++            return MirrorStrategyWalk(result.getOrThrow(), id, attempts)
++        }
++        val error = result.exceptionOrNull()!!
++        attempts += StrategyAttempt(id, false, describeMirrorFailure(error))
++        onFailure(id, error)
++    }
++    return MirrorStrategyWalk(null, null, attempts)
++}
++
++/**
++ * Runs [use] on a freshly acquired resource and releases it if [use] throws,
++ * so a half-attached mirror layer is never left behind.
++ */
++internal inline fun <R, T> releasingOnFailure(resource: R, release: (R) -> Unit, use: (R) -> T): T =
++    try {
++        use(resource)
++    } catch (error: Throwable) {
++        runCatching { release(resource) }.onFailure(error::addSuppressed)
++        throw error
++    }
++
++/** Signature check shared by the backend and its capability probe. */
++internal fun findWindowManagerMirrorOperation(windowManager: Class<*>, layerType: Class<*>): Method {
++    val operation = windowManager.getMethod("mirrorDisplay", Int::class.javaPrimitiveType, layerType)
++    check(operation.returnType == Boolean::class.javaPrimitiveType) {
++        "mirrorDisplay returns ${operation.returnType.name}, expected boolean"
++    }
++    return operation
++}
+diff --git a/android/app/src/test/kotlin/moe/n4tsu/dextop/MirrorStrategyPlanTest.kt b/android/app/src/test/kotlin/moe/n4tsu/dextop/MirrorStrategyPlanTest.kt
+new file mode 100644
+index 0000000..380517a
+--- /dev/null
++++ b/android/app/src/test/kotlin/moe/n4tsu/dextop/MirrorStrategyPlanTest.kt
+@@ -0,0 +1,259 @@
++package moe.n4tsu.dextop
++
++import java.lang.reflect.InvocationTargetException
++import java.lang.reflect.UndeclaredThrowableException
++import kotlin.test.Test
++import kotlin.test.assertEquals
++import kotlin.test.assertFailsWith
++import kotlin.test.assertFalse
++import kotlin.test.assertNull
++import kotlin.test.assertSame
++import kotlin.test.assertTrue
++
++class MirrorStrategyPlanTest {
++    private val defaultOrder = listOf("virtual_display", "window_manager", "surface_control")
++    private val note20 = DeviceIdentity(
++        "samsung", "samsung", "SM-N980F", "c1s", "c1sxx",
++        "samsung/c1sxx/c1s:13/TP1A.220624.014/N980FXXSIHYH3:user/release-keys", 33
++    )
++
++    // Device detection
++
++    @Test fun note20OnAndroid13GetsItsOwnSamsungDexProfile() {
++        val environment = DesktopEnvironmentRegistry.resolve(note20)
++        assertEquals("samsung_dex", environment.id)
++        assertTrue(environment.platformManaged)
++        assertEquals(DesktopStartupMode.OEM_MANAGED, environment.startupMode)
++        assertTrue(environment.mirrorFallbackAfterConfiguredBackend)
++        assertEquals(defaultOrder, environment.mirrorStrategies)
++    }
++
++    @Test fun note20ProfileDiffersFromSamsungDexOnlyByTheFallbackSwitch() {
++        assertEquals(
++            DesktopEnvironmentRegistry.samsungDex(),
++            DesktopEnvironmentRegistry.resolve(note20).copy(mirrorFallbackAfterConfiguredBackend = false)
++        )
++    }
++
++    @Test fun note20RuleDoesNotLeakToOtherSamsungDevicesOrAndroidVersions() {
++        listOf(
++            note20.copy(sdk = 34),
++            note20.copy(sdk = 31),
++            note20.copy(model = "SM-N986B", device = "c2s"),
++            note20.copy(model = "SM-N981B", device = "c1q"),
++            note20.copy(device = "c1q"),
++            note20.copy(model = "SM-S918B", device = "dm3q"),
++        ).forEach { other ->
++            val environment = DesktopEnvironmentRegistry.resolve(other)
++            assertEquals("samsung_dex", environment.id)
++            assertFalse(environment.mirrorFallbackAfterConfiguredBackend, other.toString())
++        }
++    }
++
++    @Test fun note20MatchIsCaseInsensitiveLikeEveryOtherRule() {
++        val shouting = note20.copy(manufacturer = "SAMSUNG", model = "sm-n980f", device = "C1S")
++        assertTrue(DesktopEnvironmentRegistry.resolve(shouting).mirrorFallbackAfterConfiguredBackend)
++    }
++
++    // Non-Samsung regression
++
++    @Test fun otherVendorsKeepTheirProfilesAndNeverFallBack() {
++        val pixel = DeviceIdentity("Google", "google", "Pixel 9", "tokay", "tokay", "google/tokay/build", 33)
++        val xiaomi = pixel.copy(manufacturer = "Xiaomi", brand = "xiaomi", model = "2201123G", device = "cupid")
++        val unknown = pixel.copy(manufacturer = "Acme", brand = "acme", model = "SM-N980F", device = "c1s")
++        assertEquals("pixel_android", DesktopEnvironmentRegistry.resolve(pixel).id)
++        assertEquals("hyperos_miui", DesktopEnvironmentRegistry.resolve(xiaomi).id)
++        assertEquals("android_freeform", DesktopEnvironmentRegistry.resolve(unknown).id)
++        listOf(pixel, xiaomi, unknown).forEach {
++            val environment = DesktopEnvironmentRegistry.resolve(it)
++            assertFalse(environment.mirrorFallbackAfterConfiguredBackend)
++            assertEquals(defaultOrder, environment.mirrorStrategies)
++        }
++        assertFalse(DesktopEnvironmentRegistry.legacyPixelAosp(pixel).mirrorFallbackAfterConfiguredBackend)
++    }
++
++    // Backend selection
++
++    @Test fun configuredBackendStaysAloneUnlessTheProfileOptsIn() {
++        assertEquals(listOf("virtual_display"), resolveMirrorStrategies("virtual_display", defaultOrder, false))
++        assertEquals(listOf("surface_control"), resolveMirrorStrategies("surface_control", defaultOrder, false))
++        assertEquals(listOf("virtual_display"), resolveMirrorStrategies("virtual_display", defaultOrder, false, "window_manager"))
++    }
++
++    @Test fun automaticUsesTheEnvironmentOrderUnchanged() {
++        assertEquals(defaultOrder, resolveMirrorStrategies(null, defaultOrder, false))
++        assertEquals(defaultOrder, resolveMirrorStrategies(null, defaultOrder, true))
++        val legacy = listOf("window_manager", "surface_control", "virtual_display")
++        assertEquals(legacy, resolveMirrorStrategies(null, legacy, false))
++    }
++
++    @Test fun optedInProfileTriesTheConfiguredBackendFirstThenTheRest() {
++        assertEquals(defaultOrder, resolveMirrorStrategies("virtual_display", defaultOrder, true))
++        assertEquals(
++            listOf("surface_control", "virtual_display", "window_manager"),
++            resolveMirrorStrategies("surface_control", defaultOrder, true)
++        )
++    }
++
++    @Test fun optedInProfileStartsFromTheBackendThatLastAttached() {
++        assertEquals(
++            listOf("window_manager", "virtual_display", "surface_control"),
++            resolveMirrorStrategies("virtual_display", defaultOrder, true, "window_manager")
++        )
++        assertEquals(defaultOrder, resolveMirrorStrategies("virtual_display", defaultOrder, true, "not_a_backend"))
++    }
++
++    // Exception unwrapping
++
++    @Test fun reflectionWrappersAreUnwrappedToTheFrameworkError() {
++        val root = SecurityException("Requires CAPTURE_VIDEO_OUTPUT")
++        val wrapped = UndeclaredThrowableException(InvocationTargetException(root))
++        assertSame(root, wrapped.unwrapReflection())
++        assertSame(root, root.unwrapReflection())
++        assertEquals(
++            "SecurityException: Requires CAPTURE_VIDEO_OUTPUT (via InvocationTargetException)",
++            describeMirrorFailure(InvocationTargetException(root))
++        )
++    }
++
++    @Test fun wrapperWithoutTargetAndBlankMessagesStillDescribeThemselves() {
++        val empty = InvocationTargetException(null)
++        assertSame(empty, empty.unwrapReflection())
++        assertEquals("InvocationTargetException: no message", describeMirrorFailure(empty))
++        assertEquals("IllegalStateException: no message", describeMirrorFailure(IllegalStateException()))
++    }
++
++    @Test fun realReflectiveCallReportsTheThrownErrorAndItsFrames() {
++        val method = Refuser::class.java.getMethod("refuse")
++        val failure = assertFailsWith<InvocationTargetException> { method.invoke(Refuser()) }
++        assertEquals("SecurityException: denied by test (via InvocationTargetException)", describeMirrorFailure(failure))
++        val trace = mirrorFailureTrace(failure)
++        assertTrue(trace.startsWith("java.lang.SecurityException: denied by test at "), trace)
++        assertTrue("Refuser.refuse" in trace, trace)
++    }
++
++    // Fallback selection
++
++    @Test fun walkFallsBackPastARefusedBackendAndKeepsItsReason() {
++        val failures = mutableListOf<Pair<String, Throwable>>()
++        val walk = walkMirrorStrategies(
++            defaultOrder,
++            isSupported = { true },
++            attach = { id ->
++                if (id == "virtual_display") throw InvocationTargetException(SecurityException("Requires CAPTURE_VIDEO_OUTPUT"))
++                "layer:$id"
++            },
++            onFailure = { id, error -> failures += id to error }
++        )
++        assertEquals("layer:window_manager", walk.attachment)
++        assertEquals("window_manager", walk.strategy)
++        assertEquals(
++            listOf(
++                StrategyAttempt("virtual_display", false, "SecurityException: Requires CAPTURE_VIDEO_OUTPUT (via InvocationTargetException)"),
++                StrategyAttempt("window_manager", true, "attached")
++            ),
++            walk.attempts
++        )
++        assertEquals(listOf("virtual_display"), failures.map { it.first })
++        assertTrue(failures.single().second is InvocationTargetException)
++    }
++
++    @Test fun walkStopsAtTheFirstWorkingBackend() {
++        val tried = mutableListOf<String>()
++        val walk = walkMirrorStrategies(defaultOrder, { true }, { tried += it; it }, { _, _ -> })
++        assertEquals(listOf("virtual_display"), tried)
++        assertEquals("virtual_display", walk.strategy)
++    }
++
++    @Test fun walkSkipsUnavailableAndUnknownBackendsWithoutCallingThem() {
++        val tried = mutableListOf<String>()
++        val walk = walkMirrorStrategies(
++            listOf("virtual_display", "made_up", "surface_control", "window_manager"),
++            isSupported = { id -> when (id) { "made_up" -> null; "surface_control" -> false; else -> true } },
++            attach = { id -> tried += id; if (id == "virtual_display") error("refused") else id },
++            onFailure = { _, _ -> }
++        )
++        assertEquals(listOf("virtual_display", "window_manager"), tried)
++        assertEquals(
++            listOf("virtual_display" to "IllegalStateException: refused", "surface_control" to "API unavailable", "window_manager" to "attached"),
++            walk.attempts.map { it.strategy to it.detail }
++        )
++    }
++
++    @Test fun walkReportsEveryFailureWhenNothingAttaches() {
++        val failures = mutableListOf<String>()
++        val walk = walkMirrorStrategies<String>(
++            defaultOrder, { it != "surface_control" }, { error("no $it") }, { id, _ -> failures += id }
++        )
++        assertNull(walk.attachment)
++        assertNull(walk.strategy)
++        assertEquals(listOf("virtual_display", "window_manager"), failures)
++        assertEquals(3, walk.attempts.size)
++        assertTrue(walk.attempts.none { it.succeeded })
++    }
++
++    // Surface lifecycle
++
++    @Test fun mirrorLayerIsReleasedWhenAttachingItFails() {
++        val layer = FakeLayer()
++        val failure = assertFailsWith<IllegalStateException> {
++            releasingOnFailure(layer, { it.release() }) { error("IWindowManager rejected mirror") }
++        }
++        assertEquals("IWindowManager rejected mirror", failure.message)
++        assertEquals(1, layer.releases)
++    }
++
++    @Test fun mirrorLayerIsKeptWhenAttachingSucceeds() {
++        val layer = FakeLayer()
++        assertSame(layer, releasingOnFailure(layer, { it.release() }) { it })
++        assertEquals(0, layer.releases)
++    }
++
++    @Test fun releaseFailureDoesNotHideTheAttachFailure() {
++        val failure = assertFailsWith<IllegalStateException> {
++            releasingOnFailure(Unit, { throw UnsupportedOperationException("release") }) { error("attach") }
++        }
++        assertEquals("attach", failure.message)
++        assertTrue(failure.suppressed.single() is UnsupportedOperationException)
++    }
++
++    // Session restart: a second walk after a total failure starts clean.
++
++    @Test fun restartAfterFailureWalksTheSameOrderAgain() {
++        var refuse = true
++        fun start() = walkMirrorStrategies(
++            resolveMirrorStrategies("virtual_display", defaultOrder, true),
++            { true }, { id -> if (refuse) error("refused $id") else id }, { _, _ -> }
++        )
++        assertNull(start().attachment)
++        refuse = false
++        val second = start()
++        assertEquals("virtual_display", second.strategy)
++        assertEquals(1, second.attempts.size)
++    }
++
++    // Reflection method discovery
++
++    @Test fun findsTheAndroid13MirrorOperationShape() {
++        val operation = findWindowManagerMirrorOperation(Android13WindowManager::class.java, FakeLayer::class.java)
++        assertEquals(listOf(Int::class.javaPrimitiveType, FakeLayer::class.java), operation.parameterTypes.toList())
++    }
++
++    @Test fun rejectsMissingOrDifferentlyShapedMirrorOperations() {
++        assertFailsWith<NoSuchMethodException> {
++            findWindowManagerMirrorOperation(NoMirrorWindowManager::class.java, FakeLayer::class.java)
++        }
++        assertFailsWith<NoSuchMethodException> {
++            findWindowManagerMirrorOperation(Android13WindowManager::class.java, String::class.java)
++        }
++        assertFailsWith<IllegalStateException> {
++            findWindowManagerMirrorOperation(LayerReturningWindowManager::class.java, FakeLayer::class.java)
++        }
++    }
++
++    class Refuser { fun refuse(): Unit = throw SecurityException("denied by test") }
++    class FakeLayer { var releases = 0; fun release() { releases++ } }
++    interface Android13WindowManager { fun mirrorDisplay(displayId: Int, outSurfaceControl: FakeLayer): Boolean }
++    interface NoMirrorWindowManager { fun somethingElse(displayId: Int): Boolean }
++    interface LayerReturningWindowManager { fun mirrorDisplay(displayId: Int, layer: FakeLayer): FakeLayer }
++}
+-- 
+2.43.0
+

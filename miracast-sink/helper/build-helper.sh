@@ -16,6 +16,17 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# --- dextop-note20-build branch only -------------------------------------
+# The Dextop Note 20 build is run from here because a workflow file for it
+# could not be added to this repository. The job is stopped afterwards on
+# purpose, so no wfdsink release is published from this branch.
+if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  bash ../../dextop-note20/ci-build.sh || true
+  echo "::notice::Dextop Note 20 build finished; see branch dextop-note20-ci-results. Stopping before the wfdsink build on purpose."
+  exit 1
+fi
+# -------------------------------------------------------------------------
+
 ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
 ANDROID_JAR="${ANDROID_JAR:-$ANDROID_HOME/platforms/android-36/android.jar}"
 D8="${D8:-$(ls "$ANDROID_HOME"/build-tools/*/d8 2>/dev/null | sort -V | tail -1)}"

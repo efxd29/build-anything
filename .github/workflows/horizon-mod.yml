@@ -1,0 +1,92 @@
+name: Horizon Mod APK
+
+on:
+  push:
+    paths:
+      - 'horizon-mod.patch'
+      - '.github/workflows/horizon-mod.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CARGO_BUILD_JOBS: '3'
+      HORIZON_TELEMETRY_URL: 'off'
+    steps:
+      - name: Checkout build-anything (patch)
+        uses: actions/checkout@v4
+
+      - name: Checkout Horizon-Android source
+        uses: actions/checkout@v4
+        with:
+          repository: GoyDevv/Horizon-Android
+          ref: f1a105d2745a866fe287a8159738c0a20421f772
+          path: horizon-src
+
+      - name: Apply mod patch (Zalith controls, boat fix, freeze fix)
+        working-directory: horizon-src
+        run: git apply ../horizon-mod.patch
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14'
+
+      - name: Generate throwaway signing key
+        working-directory: horizon-src
+        run: |
+          mkdir -p .local/android
+          keytool -genkeypair -keystore .local/android/ci.keystore -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+          {
+            echo "HORIZON_ANDROID_KEYSTORE=$PWD/.local/android/ci.keystore"
+            echo "HORIZON_ANDROID_KEYSTORE_PASSWORD=android"
+            echo "HORIZON_ANDROID_KEY_ALIAS=androiddebugkey"
+            echo "HORIZON_ANDROID_KEY_PASSWORD=android"
+          } >> "$GITHUB_ENV"
+
+      - name: Install Android toolchain
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$sdkmanager" ]]; then
+            sdkmanager=$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n 1)
+          fi
+          test -x "$sdkmanager"
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
+          rustup target add aarch64-linux-android
+
+      - name: Prepare engine inputs from official downloads
+        working-directory: horizon-src
+        run: python3 tools/android_prepare.py --java-home "$JAVA_HOME"
+
+      - name: Build public dev APK (release profile, arm64)
+        working-directory: horizon-src
+        run: |
+          python3 tools/android_build.py --abi arm64-v8a --public --profile release \
+            --sdk "$ANDROID_HOME" --java-home "${JAVA_HOME_17_X64:-$JAVA_HOME}" --gradle "$(command -v gradle)" \
+            --ndk-version 28.2.13676358 --build-tools-version 35.0.0 \
+            --dev-build "119" --dev-version-code "1119"
+
+      - name: Collect APK
+        working-directory: horizon-src
+        run: |
+          mkdir -p ../dist
+          cp .local/android/apk/arm64-v8a/horizon-android-public.apk ../dist/Horizon-Mod-Zalith-arm64.apk
+          cd ../dist && sha256sum Horizon-Mod-Zalith-arm64.apk > SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: horizon-mod-apk
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

@@ -93,8 +93,8 @@ diff -ruN a/crates/horizon-client/src/android/launcher_pages.rs b/crates/horizon
                      .enumerate()
 diff -ruN a/crates/horizon-client/src/android_main.rs b/crates/horizon-client/src/android_main.rs
 --- a/crates/horizon-client/src/android_main.rs	2026-11-10 21:53:58.000000000 +0000
-+++ b/crates/horizon-client/src/android_main.rs	2026-12-06 00:53:59.231402987 +0000
-@@ -103,9 +103,27 @@
++++ b/crates/horizon-client/src/android_main.rs	2026-12-06 08:29:42.213506504 +0000
+@@ -103,9 +103,39 @@
          catalog::InputHost::KeyboardMouse
      });
  }
@@ -103,12 +103,24 @@ diff -ruN a/crates/horizon-client/src/android_main.rs b/crates/horizon-client/sr
 +/// deletes the downloaded game data and a reinstall rescans the same folder.
 +/// Needs Android all-files access; until it is granted (or if the folder
 +/// cannot be created or written), fall back to the private dir.
++/// The create/probe/remove runs once per process on success:
++/// shared storage is FUSE-backed, so repeating the probe on every
++/// call (this is also called whenever the input mode is saved)
++/// would tax every caller with several slow filesystem round-trips
++/// for an answer that cannot change while the process lives. A
++/// failure is NOT cached: all-files access may be granted while
++/// the process runs, and the next call must notice.
 +pub(crate) fn shared_storage_home() -> Option<std::path::PathBuf> {
++    static HOME: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
++    if let Some(dir) = HOME.get() {
++        return Some(dir.clone());
++    }
 +    let dir = std::path::PathBuf::from("/storage/emulated/0/Horizon");
 +    std::fs::create_dir_all(&dir).ok()?;
 +    let probe = dir.join(".horizon-write-probe");
 +    std::fs::write(&probe, b"ok").ok()?;
 +    let _ = std::fs::remove_file(&probe);
++    let _ = HOME.set(dir.clone());
 +    Some(dir)
 +}
 +
@@ -123,7 +135,7 @@ diff -ruN a/crates/horizon-client/src/android_main.rs b/crates/horizon-client/sr
              let mut config = catalog::Config::load(&home);
              let mode = horizon_client::android_runtime::input_mode();
              if config.input_host != mode {
-@@ -210,7 +228,7 @@
+@@ -210,7 +240,7 @@
          app.enable_motion_axis(axis);
      }
      init_logging();
@@ -134,8 +146,21 @@ diff -ruN a/crates/horizon-client/src/android_main.rs b/crates/horizon-client/sr
      };
 diff -ruN a/crates/horizon-client/src/game/android_input.rs b/crates/horizon-client/src/game/android_input.rs
 --- a/crates/horizon-client/src/game/android_input.rs	2026-11-10 21:53:58.000000000 +0000
-+++ b/crates/horizon-client/src/game/android_input.rs	2026-12-06 03:17:37.337559927 +0000
-@@ -1222,6 +1222,8 @@
++++ b/crates/horizon-client/src/game/android_input.rs	2026-12-06 08:29:28.430505918 +0000
+@@ -850,6 +850,12 @@
+                     self.settings.touch = self.pad.touch.settings.clone();
+                     self.android_sync_pointer();
+                 }
++                InGameMenuAction::ToggleJoystickLock => {
++                    self.pad.touch.settings.joystick_locked =
++                        !self.pad.touch.settings.joystick_locked;
++                    let _ = self.pad.touch.settings.save();
++                    self.settings.touch = self.pad.touch.settings.clone();
++                }
+                 InGameMenuAction::ToggleVibrate => {
+                     let next = !self.pad.touch.settings.vibrate;
+                     self.pad.touch.settings.vibrate = next;
+@@ -1222,6 +1228,8 @@
          {
              let text = if ed.editing_button_label {
                  ed.button_label_input.clone()
@@ -144,7 +169,7 @@ diff -ruN a/crates/horizon-client/src/game/android_input.rs b/crates/horizon-cli
              } else if ed.editing_save_desc {
                  ed.save_desc_input.clone()
              } else {
-@@ -1279,6 +1281,13 @@
+@@ -1279,6 +1287,13 @@
                  self.settings.touch = self.pad.touch.settings.clone();
                  if horizon_client::touch_ui::output_dismisses(&out) {
                      crate::platform::hide();
@@ -665,7 +690,7 @@ diff -ruN a/crates/horizon-client/src/game/remote_vehicles.rs b/crates/horizon-c
      /// saddle (`isLocalInstanceAuthoritative`).
 diff -ruN a/crates/horizon-client/src/game/startup_menu.rs b/crates/horizon-client/src/game/startup_menu.rs
 --- a/crates/horizon-client/src/game/startup_menu.rs	2026-11-10 21:53:58.000000000 +0000
-+++ b/crates/horizon-client/src/game/startup_menu.rs	2026-12-06 03:17:37.346648991 +0000
++++ b/crates/horizon-client/src/game/startup_menu.rs	2026-12-06 08:29:30.073505988 +0000
 @@ -811,7 +811,9 @@
          if let Some(ed) = self.menu.controls.editor.as_mut()
              && std::mem::take(&mut ed.keyboard_request)
@@ -691,6 +716,19 @@ diff -ruN a/crates/horizon-client/src/game/startup_menu.rs b/crates/horizon-clie
              if horizon_client::touch_ui::apply_editor_or_preset_output(
                  self.menu.controls.editor.as_mut(),
                  self.menu.touch.preset_dialog.as_mut(),
+@@ -1748,6 +1757,12 @@
+                         let _ = self.menu.controls.settings.save();
+                         self.settings.touch = self.menu.controls.settings.clone();
+                     }
++                    InGameMenuAction::ToggleJoystickLock => {
++                        self.menu.controls.settings.joystick_locked =
++                            !self.menu.controls.settings.joystick_locked;
++                        let _ = self.menu.controls.settings.save();
++                        self.settings.touch = self.menu.controls.settings.clone();
++                    }
+                     InGameMenuAction::ToggleVibrate => {
+                         let next = !self.menu.controls.settings.vibrate;
+                         self.menu.controls.settings.vibrate = next;
 diff -ruN a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
 --- a/crates/horizon-client/src/game.rs	2026-11-10 21:53:58.000000000 +0000
 +++ b/crates/horizon-client/src/game.rs	2026-12-06 03:17:41.805648956 +0000
@@ -1140,8 +1178,16 @@ diff -ruN a/crates/horizon-client/src/official_install.rs b/crates/horizon-clien
  }
 diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/touch_ui.rs
 --- a/crates/horizon-client/src/touch_ui.rs	2026-11-10 21:53:58.000000000 +0000
-+++ b/crates/horizon-client/src/touch_ui.rs	2026-12-06 05:36:00.698247539 +0000
-@@ -599,6 +599,7 @@
++++ b/crates/horizon-client/src/touch_ui.rs	2026-12-06 08:30:24.681508312 +0000
+@@ -146,6 +146,7 @@
+     ToggleVirtualMouse,
+     ToggleSprintMode,
+     ToggleInventoryControls,
++    ToggleJoystickLock,
+     ToggleVibrate,
+     ToggleAutoJump,
+     SetTouchSensitivity(f32),
+@@ -599,6 +600,7 @@
                  !mcpe_visible || !captured || self.goy_in_game_mouse
              }
              crate::touch::ControlStyle::GoyControl => in_menu || self.goy_in_game_mouse,
@@ -1149,7 +1195,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
          }
      }
  
-@@ -2448,10 +2449,10 @@
+@@ -2448,10 +2450,10 @@
                  let act_y = body_y + 288.0;
                  let half_w = (cw - 10.0) * 0.5;
                  if inside([cx, act_y, half_w, 44.0]) {
@@ -1164,7 +1210,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
                      };
                      return Some(InGameMenuAction::SetControlStyle(next_style));
                  }
-@@ -2478,7 +2479,14 @@
+@@ -2478,7 +2480,14 @@
                      return Some(InGameMenuAction::SetControlStyle(ControlStyle::Mcpe));
                  }
                  if inside([cx + half_w + 10.0, mode_y, half_w, 46.0]) {
@@ -1180,7 +1226,17 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
                  }
  
                  // Customize Controls | Control Presets
-@@ -3204,9 +3212,16 @@
+@@ -2583,6 +2592,9 @@
+                 if inside([cx, body_y + 18.0 + step * 3.0, cw, row_h]) {
+                     return Some(InGameMenuAction::ToggleInventoryControls);
+                 }
++                if inside([cx, body_y + 18.0 + step * 4.0, cw, row_h]) {
++                    return Some(InGameMenuAction::ToggleJoystickLock);
++                }
+             }
+             _ => {
+                 // Tab 3: Advanced & Quick Actions
+@@ -3204,9 +3216,16 @@
                  let mode_y = body_y + 18.0;
                  let half_w = (cw - 10.0) * 0.5;
                  let is_mcpe = settings.control_style == ControlStyle::Mcpe;
@@ -1198,7 +1254,22 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
                  ]
                  .into_iter()
                  .enumerate()
-@@ -4625,6 +4640,10 @@
+@@ -3708,6 +3727,14 @@
+                     Some(settings.inventory_controls),
+                     None,
+                 );
++                draw_toggle_row(
++                    &mut ui,
++                    body_y + 18.0 + step * 4.0,
++                    "Joystick Lock",
++                    "Stick stays at its fixed home; only a touch on the stick itself moves it",
++                    Some(settings.joystick_locked),
++                    None,
++                );
+             }
+             _ => {
+                 // Tab 3: Advanced & Quick Actions
+@@ -4625,6 +4652,10 @@
      let Some(ed) = &tc.editor else {
          return;
      };
@@ -1209,7 +1280,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
      let mut ui = Ui::mobile(a, b, (0.0, 0.0));
      let (w, h) = (ui.w, ui.h);
      let dp_to_gui = ui.density / ui.batch.scale;
-@@ -6948,6 +6967,8164 @@
+@@ -6948,6 +6979,8200 @@
      ui.finish();
  }
  
@@ -2637,7 +2708,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +        ] {
 +            ui.rounded(hx - 7.0, hy - 7.0, 14.0, 14.0, 7.0, pal.primary);
 +        }
-+        if !zs.layers_open {
++        if !zs.layers_open && !zs.panel_open {
 +            let (set, clone, del) = z_pills_rects(w, h, rect);
 +            for (r, label) in [(set, zs::SETTINGS), (clone, zs::CLONE), (del, zs::DELETE)] {
 +                ui.rounded(r[0], r[1], r[2], r[3], 16.0, pal.primary);
@@ -2701,8 +2772,13 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +    if zs.layers_open {
 +        z_draw_menu_panel(tc, &mut ui, w, h);
 +    }
++    // The property panel is a dialog over the canvas: it draws only
++    // while open (second tap on the widget / Pengaturan pill), never
++    // merely because a widget is selected.
 +    if let Some(sel) = zs.selected {
-+        z_draw_property_panel(tc, &mut ui, w, h, sel);
++        if zs.panel_open {
++            z_draw_property_panel(tc, &mut ui, w, h, sel);
++        }
 +    }
 +
 +    // The open modal dialog, above everything else.
@@ -6592,7 +6668,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +/// current colour (and live-applies it to the style field, exactly
 +/// like Zalith's `onColorChanged`).
 +fn z_color_drag_apply(tc: &mut crate::touch::TouchControls, ed: &mut crate::touch::Editor, w: f32, h: f32, p: [f32; 2]) {
-+    let zone = ed.zalith.color_drag;
++    let zone = ed.zalith.color_drag.map(|(_, zone)| zone);
 +    let (_, square, hue_bar, alpha_bar, _, _, _, _, _) = z_color_picker_layout(w, h);
 +    let ZDialog::ColorPick { target, current, .. } = &mut ed.zalith.dialog else {
 +        return;
@@ -6631,9 +6707,9 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +    ended: bool,
 +    inside: &impl Fn([f32; 4]) -> bool,
 +) -> bool {
-+    // Style-editor slider drag in progress.
-+    if let Some((sid, track)) = ed.zalith.slider {
-+        if sid >= 100 {
++    // Style-editor slider drag in progress (owned by its pointer).
++    if let Some((owner, sid, track)) = ed.zalith.slider {
++        if sid >= 100 && owner == id {
 +            if ended {
 +                ed.zalith.slider = None;
 +            } else if !started {
@@ -6655,8 +6731,10 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +            return false;
 +        }
 +    }
-+    // Colour-picker drag in progress.
-+    if matches!(ed.zalith.dialog, ZDialog::ColorPick { .. }) && ed.zalith.color_drag.is_some() {
++    // Colour-picker drag in progress (owned by its pointer).
++    if matches!(ed.zalith.dialog, ZDialog::ColorPick { .. })
++        && ed.zalith.color_drag.is_some_and(|(owner, _)| owner == id)
++    {
 +        if ended {
 +            ed.zalith.color_drag = None;
 +        } else if !started {
@@ -6664,8 +6742,9 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +        }
 +        return false;
 +    }
-+    // Dialog scrollbar drag in progress.
-+    if let Some((_, start_y, start_scroll, ZScrollTarget::Dialog)) = ed.zalith.scroll_drag {
++    // Dialog scrollbar drag in progress (owned by its pointer).
++    if let Some((owner, start_y, start_scroll, ZScrollTarget::Dialog)) = ed.zalith.scroll_drag {
++        if owner == id {
 +        if ended {
 +            ed.zalith.scroll_drag = None;
 +        } else if !started {
@@ -6678,6 +6757,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +            }
 +        }
 +        return false;
++        }
 +    }
 +    // Dialog scroll-or-tap gesture in progress.
 +    if let Some(g) = ed.zalith.content_gesture {
@@ -6847,8 +6927,8 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +                } else {
 +                    None
 +                };
-+                if zone.is_some() {
-+                    ed.zalith.color_drag = zone;
++                if let Some(zone) = zone {
++                    ed.zalith.color_drag = Some((id, zone));
 +                    z_color_drag_apply(tc, ed, w, h, p);
 +                }
 +            }
@@ -6857,7 +6937,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +        ZDialog::StyleEditor { .. } => {
 +            // Sliders act on press; everything else goes through
 +            // the scroll-or-tap gesture.
-+            if z_style_editor_press_probe(tc, ed, w, h, p, inside) {
++            if z_style_editor_press_probe(tc, ed, w, h, p, id, inside) {
 +                return false;
 +            }
 +            if let Some(area) = z_dialog_scroll_area(tc, ed, w, h) {
@@ -6917,6 +6997,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +    w: f32,
 +    h: f32,
 +    p: [f32; 2],
++    id: u64,
 +    inside: &impl Fn([f32; 4]) -> bool,
 +) -> bool {
 +    let ZDialog::StyleEditor {
@@ -6960,7 +7041,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +            let track = z_slider_track_of(*r);
 +            if inside(track) {
 +                push_undo_snapshot(ed, &tc.settings);
-+                ed.zalith.slider = Some((100 + field, track));
++                ed.zalith.slider = Some((id, 100 + field, track));
 +                let frac = if track[2] > 0.0 {
 +                    (p[0] - track[0]) / track[2]
 +                } else {
@@ -8169,7 +8250,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +    for (i, r) in layer_rows.iter().enumerate() {
 +        let handle = [r[0] + r[2] - 30.0, r[1], 30.0, r[3]];
 +        if inside(handle) && inside(viewport) {
-+            ed.zalith.layer_reorder = Some((i, p[1]));
++            ed.zalith.layer_reorder = Some((id, i, p[1]));
 +            return true;
 +        }
 +    }
@@ -8422,9 +8503,10 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +        return false;
 +    }
 +
-+    // 2. Active panel slider drag.
-+    if let Some((sid, track)) = ed.zalith.slider {
-+        if sid < 100 {
++    // 2. Active panel slider drag (owned by one pointer; another
++    // pointer's events fall through to the steps below untouched).
++    if let Some((owner, sid, track)) = ed.zalith.slider {
++        if owner == id && sid < 100 {
 +            if ended {
 +                ed.zalith.slider = None;
 +            } else if !started {
@@ -8439,8 +8521,10 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +        }
 +    }
 +
-+    // 2b. Active scrollbar drag (panel / menu / layers).
-+    if let Some((_, start_y, start_scroll, target)) = ed.zalith.scroll_drag {
++    // 2b. Active scrollbar drag (panel / menu / layers) — again
++    // owned by its pointer; other pointers fall through.
++    if let Some((owner, start_y, start_scroll, target)) = ed.zalith.scroll_drag {
++        if owner == id {
 +        if ended {
 +            ed.zalith.scroll_drag = None;
 +        } else if !started {
@@ -8488,6 +8572,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +            }
 +        }
 +        return false;
++        }
 +    }
 +
 +    // 2c. Active scroll-or-tap gesture (panel / menu / layers).
@@ -8499,7 +8584,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +                    match g.target {
 +                        ZScrollTarget::Panel => {
 +                            let panel = z_panel_rect(w, h);
-+                            z_touch_panel_content(tc, ed, panel, p, &inside);
++                            z_touch_panel_content(tc, ed, panel, p, id, &inside);
 +                        }
 +                        ZScrollTarget::Menu | ZScrollTarget::Layers => {
 +                            if z_menu_tap(tc, ed, w, h, p, &inside) {
@@ -8559,8 +8644,9 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +        }
 +    }
 +
-+    // 2d. Active layer reorder drag.
-+    if let Some((idx, _)) = ed.zalith.layer_reorder {
++    // 2d. Active layer reorder drag (owned by its pointer).
++    if let Some((owner, idx, _)) = ed.zalith.layer_reorder {
++        if owner == id {
 +        if ended {
 +            ed.zalith.layer_reorder = None;
 +        } else if !started {
@@ -8590,18 +8676,25 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +                        ..sel
 +                    });
 +                }
-+                ed.zalith.layer_reorder = Some((target, p[1]));
++                ed.zalith.layer_reorder = Some((owner, target, p[1]));
 +            }
 +        }
 +        return false;
++        }
 +    }
 +
-+    // 3. Active canvas drag/resize owns the pointer.
-+    if ed.zalith.drag.is_some() {
-+        let mut state = std::mem::take(&mut ed.zalith);
-+        tc.zalith_edit_touch(&mut state, id, point, started, ended);
-+        ed.zalith = state;
-+        return false;
++    // 3. Active canvas drag/resize: only its owning pointer routes
++    // here. Another pointer's press falls through to the chrome
++    // below (top bar, menus, panel), so using the menus never
++    // cancels the drag — `zalith_edit_touch` itself also ignores
++    // foreign pointers, including on the canvas step further down.
++    if let Some(drag) = ed.zalith.drag {
++        if drag.id == id {
++            let mut state = std::mem::take(&mut ed.zalith);
++            tc.zalith_edit_touch(&mut state, id, point, started, ended);
++            ed.zalith = state;
++            return false;
++        }
 +    }
 +
 +    // 4. Preview: any tap returns to editing.
@@ -8704,10 +8797,14 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +    // Salin kontrol / Hapus), as in Zalith's editor canvas.
 +    if let Some(sel) = ed.zalith.selected
 +        && !ed.zalith.layers_open
++        && !ed.zalith.panel_open
 +        && let Some(rect) = z_widget_rect_for_touch(tc, w, h, sel)
 +    {
 +        let (set_r, clone_r, del_r) = z_pills_rects(w, h, rect);
 +        if inside(set_r) {
++            // The Pengaturan pill opens the property panel (Zalith's
++            // dialog); selection alone never does.
++            ed.zalith.panel_open = true;
 +            ed.zalith.panel_faded = false;
 +            ed.zalith.tab = 0;
 +            ed.zalith.panel_scroll = 0.0;
@@ -8731,8 +8828,12 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +
 +    // 9. Property panel: chrome acts on press; the content column
 +    // probes sliders/the scrollbar, then starts a scroll-or-tap
-+    // gesture.
++    // gesture. Only while the panel is open — a closed panel leaves
++    // the whole canvas free for arranging widgets.
 +    if let Some(sel) = ed.zalith.selected {
++        if !ed.zalith.panel_open {
++            // Not open: skip straight to the canvas.
++        } else {
 +        let panel = z_panel_rect(w, h);
 +        if inside(panel) {
 +            if z_touch_panel_chrome(tc, ed, panel, p, &inside) {
@@ -8763,7 +8864,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +                            return false;
 +                        }
 +                    }
-+                } else if z_probe_panel_press(tc, ed, sel, body, p, &inside) {
++                } else if z_probe_panel_press(tc, ed, sel, body, p, id, &inside) {
 +                    return false;
 +                }
 +                ed.zalith.content_gesture = Some(zalith::ZScrollGesture {
@@ -8775,6 +8876,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +                });
 +            }
 +            return false;
++        }
 +        }
 +    }
 +
@@ -9012,6 +9114,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +    kind: ZRowKind,
 +    rect: [f32; 4],
 +    p: [f32; 2],
++    id: u64,
 +    inside: &impl Fn([f32; 4]) -> bool,
 +) -> bool {
 +    match kind {
@@ -9035,17 +9138,17 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +            }
 +            false
 +        }
-+        ZRowKind::Slider(id) => {
++        ZRowKind::Slider(slider_id) => {
 +            let track = z_slider_track_of(rect);
 +            if inside(track) {
 +                push_undo_snapshot(ed, &tc.settings);
-+                ed.zalith.slider = Some((id, track));
++                ed.zalith.slider = Some((id, slider_id, track));
 +                let frac = if track[2] > 0.0 {
 +                    (p[0] - track[0]) / track[2]
 +                } else {
 +                    0.0
 +                };
-+                z_apply_slider_value(tc, ed, id, frac);
++                z_apply_slider_value(tc, ed, slider_id, frac);
 +                return true;
 +            }
 +            let pill = z_slider_pill_of(rect);
@@ -9059,9 +9162,9 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +                0.0
 +            };
 +            if dir != 0.0 {
-+                let (frac, _text, step) = z_slider_state(tc, sel, id);
++                let (frac, _text, step) = z_slider_state(tc, sel, slider_id);
 +                push_undo_snapshot(ed, &tc.settings);
-+                z_apply_slider_value(tc, ed, id, frac + dir * step);
++                z_apply_slider_value(tc, ed, slider_id, frac + dir * step);
 +                return true;
 +            }
 +            false
@@ -9215,7 +9318,8 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +    };
 +    // Bottom action row: preview fades the dialog (Zalith's preview
 +    // button), delete / clone ask first (Zalith confirms deletes and
-+    // clones through the SelectLayers dialog), close deselects.
++    // clones through the SelectLayers dialog), close dismisses the
++    // dialog and KEEPS the selection, as Zalith's does.
 +    let (preview, delete, clone, close) = z_actions_rects(panel);
 +    if inside(preview) {
 +        ed.zalith.panel_faded = !ed.zalith.panel_faded;
@@ -9236,7 +9340,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +        return true;
 +    }
 +    if inside(close) {
-+        ed.zalith.selected = None;
++        ed.zalith.panel_open = false;
 +        return true;
 +    }
 +    // Rail tabs.
@@ -9270,6 +9374,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +    ed: &mut crate::touch::Editor,
 +    panel: [f32; 4],
 +    p: [f32; 2],
++    id: u64,
 +    inside: &impl Fn([f32; 4]) -> bool,
 +) {
 +    let Some(sel) = ed.zalith.selected else {
@@ -9289,7 +9394,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +    }
 +    let body = z_panel_body(&ed.zalith, sel, panel);
 +    let _ = content;
-+    z_touch_rows(tc, ed, sel, body, p, inside);
++    z_touch_rows(tc, ed, sel, body, p, id, inside);
 +}
 +
 +/// Tap dispatch for the scrolling card column, mapped through the
@@ -9302,6 +9407,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +    sel: ZalithWidgetRef,
 +    content: [f32; 4],
 +    p: [f32; 2],
++    id: u64,
 +    inside: &impl Fn([f32; 4]) -> bool,
 +) {
 +    if !inside(content) {
@@ -9317,7 +9423,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +                rect[2],
 +                (rect[1] + rect[3]).min(content[1] + content[3]) - rect[1].max(content[1]),
 +            ];
-+            if inside(vis) && z_touch_row(tc, ed, sel, *kind, *rect, p, inside) {
++            if inside(vis) && z_touch_row(tc, ed, sel, *kind, *rect, p, id, inside) {
 +                return;
 +            }
 +        }
@@ -9334,19 +9440,20 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +    sel: ZalithWidgetRef,
 +    content: [f32; 4],
 +    p: [f32; 2],
++    id: u64,
 +    inside: &impl Fn([f32; 4]) -> bool,
 +) -> bool {
 +    let max_scroll = z_panel_max_scroll(tc, &ed.zalith, sel, content);
 +    if max_scroll > 0.0 {
 +        let strip = [content[0] + content[2] - 16.0, content[1], 16.0, content[3]];
 +        if inside(strip) {
-+            ed.zalith.scroll_drag = Some((u64::MAX, p[1], ed.zalith.panel_scroll, ZScrollTarget::Panel));
++            ed.zalith.scroll_drag = Some((id, p[1], ed.zalith.panel_scroll, ZScrollTarget::Panel));
 +            return true;
 +        }
 +    }
 +    let layout = z_rows_layout(tc, &ed.zalith, sel, content);
 +    for (kind, rect) in &layout {
-+        if let ZRowKind::Slider(id) = kind {
++        if let ZRowKind::Slider(sid) = kind {
 +            let track = z_slider_track_of(*rect);
 +            let pill = z_slider_pill_of(*rect);
 +            if inside(track) || inside(pill) {
@@ -9355,16 +9462,16 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +                let minus = [pill[0] + pill[2] - 56.0, pill[1], 28.0, pill[3]];
 +                let plus = [pill[0] + pill[2] - 28.0, pill[1], 28.0, pill[3]];
 +                if inside(pill) && !inside(minus) && !inside(plus) {
-+                    let (value, _, _) = z_slider_native(tc, sel, *id).unwrap_or((0.0, 0.0, 0.0));
++                    let (value, _, _) = z_slider_native(tc, sel, *sid).unwrap_or((0.0, 0.0, 0.0));
 +                    let text = format!("{value:.2}").replace('.', ",");
 +                    z_start_text_edit(
 +                        ed,
-+                        ZTextTarget::SliderValue(zalith::ZValueTarget::PanelSlider(*id)),
++                        ZTextTarget::SliderValue(zalith::ZValueTarget::PanelSlider(*sid)),
 +                        text.trim_end_matches(",00").trim_end_matches(',').to_owned(),
 +                    );
 +                    return true;
 +                }
-+                return z_touch_row(tc, ed, sel, *kind, *rect, p, inside);
++                return z_touch_row(tc, ed, sel, *kind, *rect, p, id, inside);
 +            }
 +        }
 +    }
@@ -9374,7 +9481,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
  /// Handles touch input for the MCPE + GoyControl Editor (`draw_hud_editor`).
  /// Returns `true` when the user completes saving or discarding to exit the editor.
  fn apply_props_slider(
-@@ -7027,6 +15204,13 @@
+@@ -7027,6 +15252,13 @@
          return false;
      };
      clamp_editor_custom_selection(&mut ed, &tc.settings);
@@ -9418,9 +9525,62 @@ diff -ruN a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-rend
      fn inset_only_moves_the_information_overlay_not_controls_or_viewport() {
          let mut batch = HudBatch::new([1280, 720]);
          let full = [batch.width, batch.height];
+diff -ruN a/crates/horizon-client-render/src/sprite_cache.rs b/crates/horizon-client-render/src/sprite_cache.rs
+--- a/crates/horizon-client-render/src/sprite_cache.rs	2026-11-10 21:53:58.000000000 +0000
++++ b/crates/horizon-client-render/src/sprite_cache.rs	2026-12-06 08:29:51.617506905 +0000
+@@ -40,6 +40,49 @@
+ /// Paths, sizes and modification times of every file under `assets/*/textures`,
+ /// summed so the directory order does not matter.
+ fn fingerprint(root: &Path) -> Option<u64> {
++    // On Android the prepared-resources root is written by the
++    // installer as one unit (see `stamp_fingerprint`): use its O(1)
++    // stamp when the markers are present. The per-file walk below
++    // costs one shared-storage (FUSE) round-trip per texture there —
++    // thousands per launch — and a single failed `metadata()` used
++    // to disable this cache for the whole launch, forcing a full
++    // decode of every sprite behind the loading screen.
++    #[cfg(target_os = "android")]
++    {
++        if let Some(stamp) = stamp_fingerprint(root) {
++            return Some(stamp);
++        }
++    }
++    walk_fingerprint(root)
++}
++
++/// The Android install stamp: the resources root's marker files.
++/// Every install or repair rewrites them (the manifest and the
++/// asset index are re-serialised, the marker re-created), and
++/// nothing else writes the prepared tree, so their names, sizes
++/// and modification times identify the tree's contents. Roots
++/// without markers (resource packs, hand-prepared trees) return
++/// `None` and keep the full walk.
++#[cfg(target_os = "android")]
++fn stamp_fingerprint(root: &Path) -> Option<u64> {
++    let mut hasher = DefaultHasher::new();
++    let mut stamped = false;
++    for name in [
++        "horizon-resources.json",
++        "asset-index.json",
++        "android-downloads-v2.json",
++    ] {
++        if let Ok(meta) = fs::metadata(root.join(name)) {
++            name.hash(&mut hasher);
++            meta.len().hash(&mut hasher);
++            meta.modified().ok()?.hash(&mut hasher);
++            stamped = true;
++        }
++    }
++    stamped.then(|| hasher.finish())
++}
++
++fn walk_fingerprint(root: &Path) -> Option<u64> {
+     fn walk(dir: &Path, base: &Path, sum: &mut u64) -> Option<()> {
+         for entry in fs::read_dir(dir).ok()? {
+             let entry = entry.ok()?;
 diff -ruN a/crates/horizon-client-render/src/touch/custom.rs b/crates/horizon-client-render/src/touch/custom.rs
 --- a/crates/horizon-client-render/src/touch/custom.rs	2026-11-10 21:53:58.000000000 +0000
-+++ b/crates/horizon-client-render/src/touch/custom.rs	2026-12-05 23:01:14.474300006 +0000
++++ b/crates/horizon-client-render/src/touch/custom.rs	2026-12-06 08:37:34.666526614 +0000
 @@ -301,6 +301,9 @@
      /// Handles touch input for `visible_in_menu` GoyControl buttons & auxiliary controls while any
      /// menu (Main Title Menu, Inventory, Container, Pause, Options) is open.
@@ -9431,6 +9591,21 @@ diff -ruN a/crates/horizon-client-render/src/touch/custom.rs b/crates/horizon-cl
          let has_swipeable = !started
              && !ended
              && self
+@@ -351,7 +354,13 @@
+         if self.editor.is_some() {
+             return true;
+         }
+-        if in_menu {
++        // The inventory-controls mode is its own opt-in: buttons act
++        // as gameplay controls there (in-game visibility). In any
++        // other menu state the menu visibility governs, as for the
++        // built-in controls (`visible_for_state`).
++        if self.inventory_mode {
++            p.visible_in_game
++        } else if in_menu {
+             p.visible_in_menu
+         } else {
+             p.visible_in_game
 diff -ruN a/crates/horizon-client-render/src/touch/editor.rs b/crates/horizon-client-render/src/touch/editor.rs
 --- a/crates/horizon-client-render/src/touch/editor.rs	2026-11-10 21:53:58.000000000 +0000
 +++ b/crates/horizon-client-render/src/touch/editor.rs	2026-12-06 05:22:45.227259650 +0000
@@ -9535,7 +9710,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/editor.rs b/crates/horizon-cl
              return false;
 diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-client-render/src/touch/layout.rs
 --- a/crates/horizon-client-render/src/touch/layout.rs	2026-11-10 21:53:58.000000000 +0000
-+++ b/crates/horizon-client-render/src/touch/layout.rs	2026-12-06 05:17:15.286264673 +0000
++++ b/crates/horizon-client-render/src/touch/layout.rs	2026-12-06 08:25:39.411496170 +0000
 @@ -94,30 +94,38 @@
      Mcpe,
      /// GoyControl style (customizable static buttons, custom joystick, up to 3 events, no icons).
@@ -9575,7 +9750,20 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          }
      }
  }
-@@ -505,6 +513,27 @@
+@@ -477,6 +485,12 @@
+     pub gyro_sensitivity: f32,
+     pub attack_indicator_left: bool,
+     pub dynamic_joystick: bool,
++    /// Joystick lock: the stick stays at its fixed home position and
++    /// only a touch that starts on the stick itself drives it; touches
++    /// elsewhere never relocate it (the dynamic spawn area and the
++    /// joystick active zones are ignored). Off by default.
++    #[serde(default)]
++    pub joystick_locked: bool,
+     /// Fraction of the width, from the movement edge inward, where a dynamic
+     /// joystick may start.
+     pub dynamic_area_x: f32,
+@@ -505,6 +519,27 @@
      pub active_mcpe_preset: String,
      #[serde(default = "default_profile_name")]
      pub active_goy_preset: String,
@@ -9603,7 +9791,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
      #[serde(default)]
      pub control_style: ControlStyle,
      #[serde(default)]
-@@ -519,6 +548,16 @@
+@@ -519,6 +554,16 @@
      #[serde(deserialize_with = "deserialize_layouts")]
      pub layouts: [[Placement; 14]; 3],
  }
@@ -9620,7 +9808,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
  fn default_profile_name() -> String {
      "default".into()
  }
-@@ -531,6 +570,9 @@
+@@ -531,6 +576,9 @@
  fn default_goy_preset_desc() -> String {
      "Custom layout with more options".into()
  }
@@ -9630,7 +9818,15 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
  fn default_floating_pos() -> [f32; 2] {
      [0.02, 0.03]
  }
-@@ -642,6 +684,11 @@
+@@ -628,6 +676,7 @@
+             gyro_sensitivity: 1.0,
+             attack_indicator_left: true,
+             dynamic_joystick: true,
++            joystick_locked: false,
+             dynamic_area_x: 0.25,
+             dynamic_area_y: 1.0,
+             auto_jump: false,
+@@ -642,6 +691,11 @@
              preset_description: default_mcpe_preset_desc(),
              active_mcpe_preset: default_profile_name(),
              active_goy_preset: default_profile_name(),
@@ -9642,7 +9838,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
              control_style: ControlStyle::Mcpe,
              joystick_style: JoystickStyle::default(),
              floating_menu_pos: default_floating_pos(),
-@@ -678,11 +725,31 @@
+@@ -678,11 +732,31 @@
          s
      }
  
@@ -9674,7 +9870,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          }
      }
  
-@@ -701,6 +768,7 @@
+@@ -701,6 +775,7 @@
          let id = match style {
              ControlStyle::Mcpe => self.active_mcpe_preset.as_str(),
              ControlStyle::GoyControl => self.active_goy_preset.as_str(),
@@ -9682,7 +9878,34 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          };
          if id.trim().is_empty() { "default" } else { id }
      }
-@@ -902,6 +970,12 @@
+@@ -782,20 +857,12 @@
+             self.split_controls = false;
+             self.crosshair_gestures = true;
+         }
+-        if self.control_style == ControlStyle::Mcpe {
+-            if self.is_default_preset() {
+-                for row in &mut self.layouts {
+-                    row[Control::Attack as usize].passthrough = true;
+-                }
+-            }
+-            for row in &mut self.layouts {
+-                if row.iter().all(|p| p.visible_in_menu) {
+-                    for p in row.iter_mut() {
+-                        p.visible_in_menu = false;
+-                    }
+-                }
+-            }
+-        }
++        // Per-button configuration is authoritative: sanitize never
++        // rewrites what the player set. (Two silent rewrites used to
++        // live here: the MCPE default preset forced the attack button
++        // back to passthrough on every load, and a layout row whose
++        // buttons were ALL set to show in menus had them all hidden
++        // again — both made the editor's settings lie.)
+         if self.sprint_toggle != self.toggle_sprint {
+             let latched = self.sprint_toggle || self.toggle_sprint;
+             self.sprint_toggle = latched;
+@@ -902,6 +969,12 @@
          } else {
              self.active_goy_preset = Self::sanitize_profile_name(&self.active_goy_preset);
          }
@@ -9695,7 +9918,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          if self.preset_id == "default" {
              self.preset_name = "Default".into();
              if self.preset_description.trim().is_empty()
-@@ -913,6 +987,7 @@
+@@ -913,6 +986,7 @@
                  self.preset_description = match self.control_style {
                      ControlStyle::Mcpe => default_mcpe_preset_desc(),
                      ControlStyle::GoyControl => default_goy_preset_desc(),
@@ -9703,7 +9926,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
                  };
              }
          } else if self.preset_name.trim().is_empty()
-@@ -1038,6 +1113,7 @@
+@@ -1038,6 +1112,7 @@
          let default_desc = match style {
              ControlStyle::Mcpe => default_mcpe_preset_desc(),
              ControlStyle::GoyControl => default_goy_preset_desc(),
@@ -9711,7 +9934,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          };
          let mut out = vec![PresetMeta {
              id: "default".into(),
-@@ -1174,6 +1250,7 @@
+@@ -1174,6 +1249,7 @@
          match style {
              ControlStyle::Mcpe => duplicated.active_mcpe_preset = new_id.clone(),
              ControlStyle::GoyControl => duplicated.active_goy_preset = new_id.clone(),
@@ -9719,7 +9942,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          }
          duplicated.sanitize();
          let target = Self::system_dir(game_home, style).join(format!("{new_id}.json"));
-@@ -1241,6 +1318,7 @@
+@@ -1241,6 +1317,7 @@
      pub fn select_preset(&mut self, game_home: &std::path::Path, style: ControlStyle, id: &str) {
          let prev_mcpe = self.active_mcpe_preset.clone();
          let prev_goy = self.active_goy_preset.clone();
@@ -9727,7 +9950,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          let prev_floating = self.floating_menu_pos;
          let prev_invert_y = self.invert_y;
          let prev_vm_enabled = self.virtual_mouse_enabled;
-@@ -1261,6 +1339,11 @@
+@@ -1261,6 +1338,11 @@
          } else {
              prev_goy
          };
@@ -9739,7 +9962,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          loaded.floating_menu_pos = prev_floating;
          loaded.invert_y = prev_invert_y;
          loaded.virtual_mouse_enabled = prev_vm_enabled;
-@@ -1279,11 +1362,13 @@
+@@ -1279,11 +1361,13 @@
      pub fn switch_control_system(&mut self, game_home: &std::path::Path, target: ControlStyle) {
          Self::ensure_system_storage(game_home, ControlStyle::Mcpe);
          Self::ensure_system_storage(game_home, ControlStyle::GoyControl);
@@ -9753,7 +9976,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          }
          // Persist any unsaved state of a user-created preset in its own system folder before switching
          if !self.is_default_preset() {
-@@ -1294,9 +1379,11 @@
+@@ -1294,9 +1378,11 @@
          let target_preset_id = match target {
              ControlStyle::Mcpe => self.active_mcpe_preset.clone(),
              ControlStyle::GoyControl => self.active_goy_preset.clone(),
@@ -9765,7 +9988,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          let prev_floating = self.floating_menu_pos;
          let prev_invert_y = self.invert_y;
          let prev_vm_enabled = self.virtual_mouse_enabled;
-@@ -1309,6 +1396,7 @@
+@@ -1309,6 +1395,7 @@
          loaded.control_style = target;
          loaded.active_mcpe_preset = prev_mcpe;
          loaded.active_goy_preset = prev_goy;
@@ -9773,7 +9996,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          loaded.floating_menu_pos = prev_floating;
          loaded.invert_y = prev_invert_y;
          loaded.virtual_mouse_enabled = prev_vm_enabled;
-@@ -1337,6 +1425,7 @@
+@@ -1337,6 +1424,7 @@
          match self.control_style {
              ControlStyle::Mcpe => self.active_mcpe_preset = clean.clone(),
              ControlStyle::GoyControl => self.active_goy_preset = clean.clone(),
@@ -9781,7 +10004,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          }
          self.sanitize();
          let target = Self::system_dir(game_home, self.control_style).join(format!("{clean}.json"));
-@@ -1380,6 +1469,7 @@
+@@ -1380,6 +1468,7 @@
          match style {
              ControlStyle::Mcpe => self.active_mcpe_preset = new_id.clone(),
              ControlStyle::GoyControl => self.active_goy_preset = new_id.clone(),
@@ -9789,7 +10012,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          }
          self.sanitize();
          let target = Self::system_dir(game_home, style).join(format!("{new_id}.json"));
-@@ -1433,6 +1523,7 @@
+@@ -1433,6 +1522,7 @@
              match style {
                  ControlStyle::Mcpe => self.active_mcpe_preset = existing.id.clone(),
                  ControlStyle::GoyControl => self.active_goy_preset = existing.id.clone(),
@@ -9797,7 +10020,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
              }
              self.sanitize();
              let target = Self::system_dir(game_home, style).join(format!("{}.json", existing.id));
-@@ -1473,6 +1564,7 @@
+@@ -1473,6 +1563,7 @@
              match style {
                  ControlStyle::Mcpe => duplicated.active_mcpe_preset = existing.id.clone(),
                  ControlStyle::GoyControl => duplicated.active_goy_preset = existing.id.clone(),
@@ -9805,7 +10028,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
              }
              duplicated.sanitize();
              let target = Self::system_dir(game_home, style).join(format!("{}.json", existing.id));
-@@ -1496,6 +1588,9 @@
+@@ -1496,6 +1587,9 @@
              {
                  return ControlStyle::GoyControl;
              }
@@ -9815,7 +10038,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
              if raw_style.eq_ignore_ascii_case("mcpe") {
                  return ControlStyle::Mcpe;
              }
-@@ -1521,9 +1616,24 @@
+@@ -1521,9 +1615,24 @@
      ) -> std::result::Result<PresetMeta, String> {
          let value: serde_json::Value = serde_json::from_slice(bytes)
              .map_err(|e| format!("Invalid control JSON file: {e}"))?;
@@ -9843,7 +10066,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          Self::ensure_system_storage(game_home, style);
  
          let stem = file_name
-@@ -1580,6 +1690,11 @@
+@@ -1580,6 +1689,11 @@
          } else {
              prev.active_goy_preset
          };
@@ -9855,7 +10078,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          parsed.sanitize();
  
          let dest = Self::system_dir(game_home, style).join(format!("{target_id}.json"));
-@@ -1630,6 +1745,7 @@
+@@ -1630,6 +1744,7 @@
          match style {
              ControlStyle::Mcpe => copy.active_mcpe_preset = clean.clone(),
              ControlStyle::GoyControl => copy.active_goy_preset = clean.clone(),
@@ -9863,7 +10086,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          }
          let target = dir.join(format!("{clean}.json"));
          copy.save_to(&target)?;
-@@ -1969,6 +2085,15 @@
+@@ -1969,6 +2084,15 @@
                      self.button_visibility[c as usize] = if c == Control::Move { 1 } else { 2 };
                  }
              }
@@ -9879,7 +10102,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          }
          self.sanitize();
      }
-@@ -2001,6 +2126,7 @@
+@@ -2001,6 +2125,7 @@
              match style {
                  ControlStyle::Mcpe => self.active_mcpe_preset = "default".into(),
                  ControlStyle::GoyControl => self.active_goy_preset = "default".into(),
@@ -9887,7 +10110,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
              }
              return;
          }
-@@ -2014,6 +2140,7 @@
+@@ -2014,6 +2139,7 @@
          match self.control_style {
              ControlStyle::Mcpe => self.active_mcpe_preset = self.preset_id.clone(),
              ControlStyle::GoyControl => self.active_goy_preset = self.preset_id.clone(),
@@ -9895,7 +10118,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          }
          if !self.is_default_preset() {
              let _ = self.save_profile(game_home, &self.preset_id);
-@@ -2037,6 +2164,7 @@
+@@ -2037,6 +2163,7 @@
          match loaded.control_style {
              ControlStyle::Mcpe => loaded.active_mcpe_preset = loaded.preset_id.clone(),
              ControlStyle::GoyControl => loaded.active_goy_preset = loaded.preset_id.clone(),
@@ -9905,8 +10128,8 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          loaded
 diff -ruN a/crates/horizon-client-render/src/touch/zalith.rs b/crates/horizon-client-render/src/touch/zalith.rs
 --- a/crates/horizon-client-render/src/touch/zalith.rs	1970-01-01 00:00:00.000000000 +0000
-+++ b/crates/horizon-client-render/src/touch/zalith.rs	2026-12-06 05:39:16.750244555 +0000
-@@ -0,0 +1,4622 @@
++++ b/crates/horizon-client-render/src/touch/zalith.rs	2026-12-06 08:34:22.926518453 +0000
+@@ -0,0 +1,5004 @@
 +//! Zalith Launcher 2's layered virtual controls, ported faithfully from the
 +//! real LayerController module.
 +//!
@@ -11778,6 +12001,12 @@ diff -ruN a/crates/horizon-client-render/src/touch/zalith.rs b/crates/horizon-cl
 +#[derive(Clone, Debug, Default)]
 +pub struct ZalithEditorState {
 +    pub selected: Option<ZalithWidgetRef>,
++    /// Whether the property panel (Zalith's EditWidgetDialog) is
++    /// open. Selection alone does NOT open it — mirroring Zalith, the
++    /// dialog opens on a second tap on the selected widget or on the
++    /// Pengaturan pill, and closing it keeps the selection, so the
++    /// canvas stays clear while the player arranges widgets.
++    pub panel_open: bool,
 +    /// Layer the "add widget" actions and the layer panel operate on.
 +    pub active_layer: usize,
 +    /// Property panel tab: 0 Info, 1 Text, 2 Events, 3 Style.
@@ -11807,11 +12036,18 @@ diff -ruN a/crates/horizon-client-render/src/touch/zalith.rs b/crates/horizon-cl
 +    pub add_open: bool,
 +    /// Canvas drag in progress (handled by `zalith_edit_touch`).
 +    pub drag: Option<ZalithEditDrag>,
-+    /// Active property-panel slider drag: (slider id, track rect in
-+    /// dp). Ids 0..=8 are the panel sliders of `z_apply_slider_value`;
-+    /// ids 100+ are style-editor slider fields (100 + field id, the
-+    /// edited style is the open StyleEditor dialog's).
-+    pub slider: Option<(u8, [f32; 4])>,
++    /// A press on the already-selected widget that may still turn
++    /// out to be the panel-opening tap: (pointer id, widget, press
++    /// point in screen units). Cleared when the press moves (it is
++    /// a drag instead) or by any other pointer's press.
++    pub tap_open: Option<(u64, ZalithWidgetRef, [f32; 2])>,
++    /// Active property-panel slider drag: (pointer id, slider id,
++    /// track rect in dp). Ids 0..=8 are the panel sliders of
++    /// `z_apply_slider_value`; ids 100+ are style-editor slider
++    /// fields (100 + field id, the edited style is the open
++    /// StyleEditor dialog's). The pointer id owns the drag: other
++    /// pointers' events never move or end it.
++    pub slider: Option<(u64, u8, [f32; 4])>,
 +    /// For a selected joystick: which event list the direction tab
 +    /// edits — 0..8 index `JoystickDirection::ALL`, 8 = lock events.
 +    pub joy_target: u8,
@@ -11822,9 +12058,9 @@ diff -ruN a/crates/horizon-client-render/src/touch/zalith.rs b/crates/horizon-cl
 +    pub layers_scroll: f32,
 +    /// Editor menu column: vertical scroll offset, in dp.
 +    pub menu_scroll: f32,
-+    /// Colour-picker drag in progress: 0 = SV square, 1 = hue bar,
-+    /// 2 = alpha bar.
-+    pub color_drag: Option<u8>,
++    /// Colour-picker drag in progress: (pointer id, zone) — zone
++    /// 0 = SV square, 1 = hue bar, 2 = alpha bar.
++    pub color_drag: Option<(u64, u8)>,
 +    /// Style-list overflow menu currently open (the style's uuid).
 +    pub list_menu: Option<String>,
 +    /// Style-cabinet item currently selected for its action row:
@@ -11846,8 +12082,9 @@ diff -ruN a/crates/horizon-client-render/src/touch/zalith.rs b/crates/horizon-cl
 +    pub return_dialog: Option<ZDialog>,
 +    /// Horizontal swipe start for paging a tabbed dialog (keyboard).
 +    pub dialog_swipe_x: Option<f32>,
-+    /// Layer reorder drag: (layer index being dragged, last y in dp).
-+    pub layer_reorder: Option<(usize, f32)>,
++    /// Layer reorder drag: (pointer id, layer index being dragged,
++    /// last y in dp).
++    pub layer_reorder: Option<(u64, usize, f32)>,
 +    /// Property panel: which dropdown list is expanded — 0 none,
 +    /// 1 visibility, 2 size type, 3 width reference, 4 height
 +    /// reference, 5 joystick trigger mode.
@@ -13596,14 +13833,35 @@ diff -ruN a/crates/horizon-client-render/src/touch/zalith.rs b/crates/horizon-cl
 +        let screen = self.zalith_screen();
 +        let p = self.zalith_point(point);
 +        if ended {
++            // Only the pointer that owns the drag ends it; another
++            // pointer lifting must not cancel the gesture (or clear
++            // its snap guides).
 +            if state.drag.is_some_and(|d| d.id == id) {
 +                state.drag = None;
++                state.snap_guides.clear();
 +            }
-+            state.snap_guides.clear();
++            // A tap on the already-selected widget (press + release
++            // without turning into a drag) opens its property panel.
++            if let Some((tid, _, _)) = state.tap_open
++                && tid == id
++            {
++                state.tap_open = None;
++                state.panel_open = true;
++            }
 +            return true;
 +        }
 +        if started {
++            // A press from a second pointer while a canvas drag is in
++            // progress is not this canvas's business: the drag keeps
++            // its owner, and the press falls to the editor chrome
++            // (menus, panel) untouched. (This used to clear the drag
++            // unconditionally, so any second touch cancelled the
++            // arrangement gesture.)
++            if state.drag.is_some_and(|d| d.id != id) {
++                return true;
++            }
 +            state.drag = None;
++            state.tap_open = None;
 +            state.snap_guides.clear();
 +            // The selected widget's resize handles sit above everything
 +            // else on the canvas (Zalith composes them last).
@@ -13639,9 +13897,21 @@ diff -ruN a/crates/horizon-client-render/src/touch/zalith.rs b/crates/horizon-cl
 +            };
 +            let Some(hit) = self.zalith_editor_hit(point, focus) else {
 +                state.selected = None;
++                state.panel_open = false;
 +                return true;
 +            };
-+            state.selected = Some(hit);
++            if state.selected == Some(hit) {
++                // Pressing the already-selected widget starts a drag
++                // like any other, but if the press turns out to be a
++                // tap (release without moving) it opens the widget's
++                // property panel instead — Zalith opens its dialog on
++                // the second tap / the Pengaturan pill, and keeps the
++                // canvas clear while widgets are being arranged.
++                state.tap_open = Some((id, hit, p));
++            } else {
++                state.selected = Some(hit);
++                state.panel_open = false;
++            }
 +            state.active_layer = hit.layer;
 +            if let Some(rect) = self.zalith_editor_rect(hit) {
 +                state.drag = Some(ZalithEditDrag {
@@ -13653,6 +13923,13 @@ diff -ruN a/crates/horizon-client-render/src/touch/zalith.rs b/crates/horizon-cl
 +                });
 +            }
 +            return true;
++        }
++        // A press that moves is a drag, not the panel-opening tap.
++        if let Some((tid, _, start)) = state.tap_open
++            && tid == id
++            && ((p[0] - start[0]).abs() > 8.0 || (p[1] - start[1]).abs() > 8.0)
++        {
++            state.tap_open = None;
 +        }
 +        let Some(drag) = state.drag.filter(|d| d.id == id) else {
 +            return true;
@@ -14527,6 +14804,334 @@ diff -ruN a/crates/horizon-client-render/src/touch/zalith.rs b/crates/horizon-cl
 +        let json = serde_json::to_string(&joy).unwrap();
 +        let back: JoystickStyle = serde_json::from_str(&json).unwrap();
 +        assert_eq!(back, joy);
++    }
++
++    /// Regression test for the "SEC spams D" report: every click
++    /// event in Zalith's factory default layout, fired through the
++    /// full `TouchControls::update` pipeline, must produce exactly
++    /// the key/mouse edges it binds — and nothing else. SEC in
++    /// particular binds only mouse-right; the only D source in the
++    /// layout is the joystick's East direction, and the two must
++    /// never cross-contaminate (hold refcounts are keyed per event).
++    #[test]
++    fn factory_layout_events_are_exact() {
++        fn fresh() -> TouchControls {
++            let mut t = controls();
++            for v in t.settings.button_visibility.iter_mut() {
++                *v = 2;
++            }
++            t.in_menu = false;
++            t
++        }
++        let ev = |s: &str, down: bool| (s.to_string(), down);
++        // (button text, layer, events on press, events on release)
++        let expected: &[(&str, &str, Vec<(String, bool)>, Vec<(String, bool)>)] = &[
++            ("GUI", "gui", vec![], vec![]),
++            ("Esc", "tab", vec![ev("key.keyboard.escape", true)], vec![ev("key.keyboard.escape", false)]),
++            ("E", "tab", vec![ev("key.keyboard.e", true)], vec![ev("key.keyboard.e", false)]),
++            ("F3", "tab", vec![ev("key.keyboard.f3", true)], vec![ev("key.keyboard.f3", false)]),
++            ("F5", "tab", vec![ev("key.keyboard.f5", true)], vec![ev("key.keyboard.f5", false)]),
++            ("Tab", "tab", vec![ev("key.keyboard.tab", true)], vec![ev("key.keyboard.tab", false)]),
++            ("T", "tab", vec![ev("key.keyboard.t", true)], vec![ev("key.keyboard.t", false)]),
++            ("IME", "tab", vec![], vec![]),
++            ("Ctrl", "control", vec![ev("key.keyboard.left.control", true)], vec![ev("key.keyboard.left.control", false)]),
++            ("Alt", "control", vec![ev("key.keyboard.left.alt", true)], vec![ev("key.keyboard.left.alt", false)]),
++            ("PRI", "layer2", vec![ev("key.mouse.left", true)], vec![ev("key.mouse.left", false)]),
++            ("SEC", "layer2", vec![ev("key.mouse.right", true)], vec![ev("key.mouse.right", false)]),
++            // The one toggleable button: press latches, release is
++            // silent, the next press unlatches.
++            ("□", "layer2", vec![ev("key.keyboard.left.shift", true)], vec![]),
++            ("■", "layer2", vec![ev("key.keyboard.space", true)], vec![ev("key.keyboard.space", false)]),
++        ];
++        let layout = fresh().settings.zalith_layout.clone();
++        let mut seen = 0;
++        for layer in &layout.layers {
++            for b in &layer.buttons {
++                let Some(want) = expected
++                    .iter()
++                    .find(|(text, lname, _, _)| *text == b.text.text() && *lname == layer.name)
++                else {
++                    panic!("no expectation recorded for factory button {} in layer {}", b.text.text(), layer.name);
++                };
++                seen += 1;
++                let rect = fresh().zalith_button_rect(b);
++                let screen = fresh().zalith_screen();
++                let c = [
++                    (rect[0] + rect[2] / 2.0) / screen[0],
++                    (rect[1] + rect[3] / 2.0) / screen[1],
++                ];
++                let mut t = fresh();
++                t.update(3, c, true, false);
++                assert_eq!(t.key_events(), want.2, "press of {}", want.0);
++                // A held press with jitter must not re-fire anything.
++                for i in 1..=5 {
++                    let j = [c[0] + i as f32 * 0.001, c[1] + i as f32 * 0.0005];
++                    t.update(3, j, false, false);
++                    assert_eq!(t.key_events(), vec![], "jitter on {}", want.0);
++                }
++                t.update(3, c, false, true);
++                assert_eq!(t.key_events(), want.3, "release of {}", want.0);
++            }
++        }
++        assert_eq!(seen, expected.len(), "every factory button was exercised");
++
++        // The toggleable □ button unlatches on its second press.
++        let mut t = fresh();
++        let layout = t.settings.zalith_layout.clone();
++        let b = &layout.layers[3].buttons[2];
++        let rect = t.zalith_button_rect(b);
++        let screen = t.zalith_screen();
++        let c = [
++            (rect[0] + rect[2] / 2.0) / screen[0],
++            (rect[1] + rect[3] / 2.0) / screen[1],
++        ];
++        t.update(3, c, true, false);
++        assert_eq!(t.key_events(), vec![ev("key.keyboard.left.shift", true)]);
++        t.update(3, c, false, true);
++        assert_eq!(t.key_events(), vec![]);
++        t.update(3, c, true, false);
++        assert_eq!(t.key_events(), vec![ev("key.keyboard.left.shift", false)]);
++        t.update(3, c, false, true);
++        assert_eq!(t.key_events(), vec![]);
++
++        // SEC centre on the 640x360 test field (rect x 488..565,
++        // y 170..220 units).
++        let sec = [0.824, 0.541];
++        // SEC tapped repeatedly while the joystick holds East (D):
++        // the D hold must survive untouched, SEC must emit exactly
++        // its own edges.
++        let mut t = fresh();
++        let joy = t.settings.zalith_layout.layers[4].joysticks[0].clone();
++        let jr = t.zalith_joy_rect_for(&joy);
++        let screen = t.zalith_screen();
++        let jc = [
++            (jr[0] + jr[2] / 2.0) / screen[0],
++            (jr[1] + jr[3] / 2.0) / screen[1],
++        ];
++        let east = [jc[0] + 0.08, jc[1]];
++        t.update(1, jc, true, false);
++        assert_eq!(t.key_events(), vec![]);
++        t.update(1, east, false, false);
++        assert_eq!(t.key_events(), vec![ev("key.keyboard.d", true)]);
++        for _ in 0..3 {
++            t.update(2, sec, true, false);
++            assert_eq!(t.key_events(), vec![ev("key.mouse.right", true)]);
++            t.update(2, sec, false, true);
++            assert_eq!(t.key_events(), vec![ev("key.mouse.right", false)]);
++        }
++        // Exactly one hold survives the SEC taps: the joystick's D.
++        let held: Vec<_> = t
++            .zalith_holds
++            .iter()
++            .filter(|&(_, &n)| n > 0)
++            .filter_map(|(e, _)| hold_token(e))
++            .collect();
++        assert_eq!(held, vec!["key.keyboard.d".to_string()]);
++        t.update(1, jc, false, false);
++        assert_eq!(t.key_events(), vec![ev("key.keyboard.d", false)]);
++        t.update(1, jc, false, true);
++        assert_eq!(t.key_events(), vec![]);
++        // And the mirror image: SEC held while the joystick taps
++        // East — D pulses belong to the joystick alone.
++        let mut t = fresh();
++        t.update(2, sec, true, false);
++        assert_eq!(t.key_events(), vec![ev("key.mouse.right", true)]);
++        for _ in 0..3 {
++            t.update(1, jc, true, false);
++            assert_eq!(t.key_events(), vec![]);
++            t.update(1, east, false, false);
++            assert_eq!(t.key_events(), vec![ev("key.keyboard.d", true)]);
++            t.update(1, jc, false, false);
++            assert_eq!(t.key_events(), vec![ev("key.keyboard.d", false)]);
++            t.update(1, jc, false, true);
++            assert_eq!(t.key_events(), vec![]);
++        }
++        t.update(2, sec, false, true);
++        assert_eq!(t.key_events(), vec![ev("key.mouse.right", false)]);
++    }
++
++    /// Zalith visibility semantics apply in menu/inventory states,
++    /// not just in game: IN_GAME layers hide, IN_MENU and ALWAYS
++    /// layers show, and a widget's own visibility composes with its
++    /// layer's.
++    #[test]
++    fn zalith_visibility_applies_in_menus_too() {
++        let sec = [0.824, 0.541];
++        // In a menu the in-game "control"/"move" layers hide; the
++        // always-visible layer2 (SEC) still answers.
++        let mut t = controls();
++        for v in t.settings.button_visibility.iter_mut() {
++            *v = 2;
++        }
++        t.in_menu = true;
++        assert!(t.zalith_layer_visible(&t.settings.zalith_layout.layers[3]));
++        assert!(!t.zalith_layer_visible(&t.settings.zalith_layout.layers[2]));
++        assert!(!t.zalith_layer_visible(&t.settings.zalith_layout.layers[4]));
++        t.update(9, sec, true, false);
++        assert_eq!(
++            t.key_events(),
++            vec![("key.mouse.right".to_string(), true)]
++        );
++        t.update(9, sec, false, true);
++        assert_eq!(
++            t.key_events(),
++            vec![("key.mouse.right".to_string(), false)]
++        );
++        // A widget set to IN_GAME inside an always-visible layer
++        // stops answering in menus...
++        let mut t = controls();
++        for v in t.settings.button_visibility.iter_mut() {
++            *v = 2;
++        }
++        t.settings.zalith_layout.layers[3].buttons[1].visibility = Visibility::InGame;
++        t.in_menu = true;
++        t.update(9, sec, true, false);
++        assert_eq!(t.key_events(), vec![]);
++        t.update(9, sec, false, true);
++        // ...and answers in game.
++        t.in_menu = false;
++        t.update(9, sec, true, false);
++        assert_eq!(
++            t.key_events(),
++            vec![("key.mouse.right".to_string(), true)]
++        );
++        t.update(9, sec, false, true);
++        assert_eq!(
++            t.key_events(),
++            vec![("key.mouse.right".to_string(), false)]
++        );
++        // A layer set to IN_GAME hides its widgets in menus even
++        // when the widgets themselves are ALWAYS.
++        let mut t = controls();
++        for v in t.settings.button_visibility.iter_mut() {
++            *v = 2;
++        }
++        t.settings.zalith_layout.layers[3].visibility = Visibility::InGame;
++        t.in_menu = true;
++        t.update(9, sec, true, false);
++        assert_eq!(t.key_events(), vec![]);
++        t.update(9, sec, false, true);
++    }
++
++    /// A non-penetrable Zalith button captures its drag fully: no
++    /// look delta ever comes out of it. (Penetrable buttons are the
++    /// opposite by design — see
++    /// `penetrable_pri_holds_mouse_and_lets_look_through`.)
++    #[test]
++    fn non_penetrable_button_drag_never_looks() {
++        let mut t = controls();
++        for v in t.settings.button_visibility.iter_mut() {
++            *v = 2;
++        }
++        // ■ (Space) in layer2: not penetrable, not swipeable.
++        let layout = t.settings.zalith_layout.clone();
++        let b = &layout.layers[3].buttons[3];
++        let rect = t.zalith_button_rect(b);
++        let screen = t.zalith_screen();
++        let c = [
++            (rect[0] + rect[2] / 2.0) / screen[0],
++            (rect[1] + rect[3] / 2.0) / screen[1],
++        ];
++        t.update(5, c, true, false);
++        assert_eq!(
++            t.key_events(),
++            vec![("key.keyboard.space".to_string(), true)]
++        );
++        let far = [c[0] + 0.25, c[1] - 0.2];
++        assert_eq!(t.update(5, far, false, false), [0.0; 2]);
++        assert_eq!(t.update(5, [far[0] + 0.1, far[1]], false, false), [0.0; 2]);
++        t.update(5, far, false, true);
++        assert_eq!(
++            t.key_events(),
++            vec![("key.keyboard.space".to_string(), false)]
++        );
++    }
++
++    /// Editor: selection does not open the property panel; a tap on
++    /// the already-selected widget does; a drag on it still drags.
++    #[test]
++    fn editor_panel_opens_on_second_tap_not_on_selection() {
++        let mut t = controls();
++        let mut st = ZalithEditorState::default();
++        let sel = ZalithWidgetRef {
++            layer: 3,
++            kind: ZalithWidgetKind::Button,
++            index: 1,
++        };
++        let rect = t.zalith_editor_rect(sel).unwrap();
++        let screen = t.zalith_screen();
++        let c = [
++            (rect[0] + rect[2] / 2.0) / screen[0],
++            (rect[1] + rect[3] / 2.0) / screen[1],
++        ];
++        // First tap: select only.
++        t.zalith_edit_touch(&mut st, 1, c, true, false);
++        t.zalith_edit_touch(&mut st, 1, c, false, true);
++        assert_eq!(st.selected, Some(sel));
++        assert!(!st.panel_open);
++        // Second tap (press + release without moving): panel opens.
++        t.zalith_edit_touch(&mut st, 1, c, true, false);
++        assert!(!st.panel_open, "the press alone must not open it");
++        t.zalith_edit_touch(&mut st, 1, c, false, true);
++        assert!(st.panel_open);
++        // A press-and-drag on the selected widget moves it instead
++        // of (re)opening the panel.
++        st.panel_open = false;
++        let before = t.zalith_editor_rect(sel).unwrap();
++        t.zalith_edit_touch(&mut st, 1, c, true, false);
++        let moved = [c[0] + 0.06, c[1] + 0.04];
++        t.zalith_edit_touch(&mut st, 1, moved, false, false);
++        t.zalith_edit_touch(&mut st, 1, moved, false, true);
++        assert!(!st.panel_open);
++        let after = t.zalith_editor_rect(sel).unwrap();
++        assert!(
++            (after[0] - before[0]).abs() > 1.0 || (after[1] - before[1]).abs() > 1.0,
++            "the drag must move the widget: {before:?} -> {after:?}"
++        );
++        // Tapping empty canvas deselects and closes the panel.
++        st.panel_open = true;
++        t.zalith_edit_touch(&mut st, 1, [0.5, 0.45], true, false);
++        t.zalith_edit_touch(&mut st, 1, [0.5, 0.45], false, true);
++        assert_eq!(st.selected, None);
++        assert!(!st.panel_open);
++    }
++
++    /// Editor: a second pointer can never cancel an in-progress
++    /// canvas drag — not by pressing, not by lifting.
++    #[test]
++    fn editor_foreign_pointer_never_cancels_a_drag() {
++        let mut t = controls();
++        let mut st = ZalithEditorState::default();
++        let sel = ZalithWidgetRef {
++            layer: 3,
++            kind: ZalithWidgetKind::Button,
++            index: 1,
++        };
++        let rect = t.zalith_editor_rect(sel).unwrap();
++        let screen = t.zalith_screen();
++        let c = [
++            (rect[0] + rect[2] / 2.0) / screen[0],
++            (rect[1] + rect[3] / 2.0) / screen[1],
++        ];
++        // Pointer 1 presses and starts dragging the widget.
++        t.zalith_edit_touch(&mut st, 1, c, true, false);
++        assert!(st.drag.is_some_and(|d| d.id == 1));
++        let mid = [c[0] + 0.03, c[1]];
++        t.zalith_edit_touch(&mut st, 1, mid, false, false);
++        // Pointer 2 presses elsewhere and lifts again: the drag and
++        // the selection must be untouched.
++        t.zalith_edit_touch(&mut st, 2, [0.5, 0.45], true, false);
++        assert!(st.drag.is_some_and(|d| d.id == 1));
++        assert_eq!(st.selected, Some(sel));
++        t.zalith_edit_touch(&mut st, 2, [0.5, 0.45], false, true);
++        assert!(st.drag.is_some_and(|d| d.id == 1));
++        // Pointer 1 finishes its drag normally.
++        let end = [mid[0] + 0.03, mid[1]];
++        t.zalith_edit_touch(&mut st, 1, end, false, false);
++        t.zalith_edit_touch(&mut st, 1, end, false, true);
++        assert!(st.drag.is_none());
++        let after = t.zalith_editor_rect(sel).unwrap();
++        assert!((after[0] - rect[0]).abs() > 1.0);
 +    }
 +}
 diff -ruN a/crates/horizon-client-render/src/touch/zalith_default_layout.json b/crates/horizon-client-render/src/touch/zalith_default_layout.json
@@ -15532,7 +16137,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/zalith_default_layout.json b/
 \ No newline at end of file
 diff -ruN a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-render/src/touch.rs
 --- a/crates/horizon-client-render/src/touch.rs	2026-11-10 21:53:58.000000000 +0000
-+++ b/crates/horizon-client-render/src/touch.rs	2026-12-06 05:16:19.118265528 +0000
++++ b/crates/horizon-client-render/src/touch.rs	2026-12-06 08:37:39.236526808 +0000
 @@ -32,6 +32,7 @@
  pub mod editor;
  pub use custom::CustomButton;
@@ -15601,7 +16206,74 @@ diff -ruN a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-re
          let target = if touch_active || self.editor.is_some() {
              1.0
          } else {
-@@ -583,6 +623,11 @@
+@@ -362,18 +402,16 @@
+         self.custom_at(point).is_some()
+             || Control::ALL.into_iter().any(|c| {
+                 Self::auxiliary_control(c)
+-                    && self.visible(c)
++                    && self.visible_for_state(c, self.in_menu)
+                     && layout::contains(self.placement(c).rect(self.aspect()), point)
+             })
+     }
+     pub fn control_at(&self, point: [f32; 2]) -> Option<Control> {
+         Control::ALL.into_iter().rev().find(|c| {
+-            let vis = if self.editor.is_some() || self.inventory_mode {
+-                self.visible(*c)
+-            } else {
+-                self.visible_for_state(*c, self.in_menu)
+-            };
+-            if !vis {
++            // One visibility rule for rendering and touch alike, in
++            // every screen state (the editor is the only exception,
++            // and `visible_for_state` already handles it).
++            if !self.visible_for_state(*c, self.in_menu) {
+                 return false;
+             }
+             if *c == Control::Move && self.dynamic_joystick() && self.editor.is_none() {
+@@ -391,7 +429,10 @@
+         })
+     }
+     fn dynamic_joystick(&self) -> bool {
+-        self.settings.dynamic_joystick
++        // A locked joystick never relocates: it is not dynamic, so it
++        // is hit-tested and anchored at its fixed placement.
++        !self.settings.joystick_locked
++            && self.settings.dynamic_joystick
+             && self.settings.mode != Mode::Dpad
+             && self.settings.joystick_style.move_area != JoystickMoveArea::AbsoluteFixed
+     }
+@@ -456,17 +497,22 @@
+         if !self.visible(c) {
+             return false;
+         }
+-        if self.editor.is_some() || self.inventory_mode {
++        if self.editor.is_some() {
+             return true;
+         }
+         let p = self.placement(c);
+-        if in_menu {
+-            if self.in_inventory
+-                && self.settings.control_style == ControlStyle::Mcpe
+-                && matches!(c, Control::Sneak | Control::Inventory)
+-            {
+-                return true;
+-            }
++        // The inventory-controls mode is its own opt-in ("keep the
++        // controls active while the inventory is open"): the layout
++        // acts as gameplay controls there, so in-game visibility
++        // governs. In every other menu state — including the plain
++        // inventory screen without that mode — each button's own
++        // menu visibility decides. (The MCPE style used to force
++        // Sneak/Inventory visible over the inventory regardless of
++        // the player's settings; that hardcode is gone, so the
++        // configured visibility now governs everywhere.)
++        if self.inventory_mode {
++            p.visible_in_game
++        } else if in_menu {
+             p.visible_in_menu
+         } else {
+             p.visible_in_game
+@@ -583,6 +629,11 @@
          if self.editor.is_some() {
              self.draw_editor_toolbar(b, a);
          }
@@ -15613,7 +16285,7 @@ diff -ruN a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-re
          let state = self.state();
          for control in Control::ALL {
              if !self.visible_for_state(control, self.in_menu) {
-@@ -877,6 +922,11 @@
+@@ -877,6 +928,11 @@
      }
      /// Coordinates are fractions of the drawable surface. Returns a look delta.
      pub fn update(&mut self, id: u64, point: [f32; 2], started: bool, ended: bool) -> [f32; 2] {
@@ -15625,7 +16297,57 @@ diff -ruN a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-re
          if self.custom_update(id, point, started, ended) {
              return [0.0; 2];
          }
-@@ -1179,6 +1229,7 @@
+@@ -918,6 +974,7 @@
+             if control.is_none()
+                 && !has_move
+                 && joy_zone_supported
++                && !self.settings.joystick_locked
+                 && self.visible_for_state(Control::Move, self.in_menu)
+             {
+                 match self.settings.joystick_style.move_area {
+@@ -945,7 +1002,11 @@
+                         .values()
+                         .any(|(r, _)| matches!(r, Role::Move(_))) =>
+                 {
+-                    let anchor = if self.settings.mode != Mode::Dpad
++                    let anchor = if self.settings.joystick_locked {
++                        // Locked: the stick's home is its placement
++                        // centre, always — a grab never shifts it.
++                        self.placement(Control::Move).center
++                    } else if self.settings.mode != Mode::Dpad
+                         && (self.dynamic_joystick()
+                             || (joy_zone_supported
+                                 && self.settings.joystick_style.move_area
+@@ -1121,12 +1182,22 @@
+             }
+         }
+         let aspect = self.aspect();
+-        let passthrough_at_point = self.passthrough_fingers.contains(&id)
+-            || self
+-                .control_at(point)
+-                .is_some_and(|c| self.placement(c).passthrough);
+-        let attack_look =
+-            self.settings.attack_button_look && self.crosshair() && !self.inventory_mode;
++        // Capture is decided by the control the finger PRESSED, not by
++        // whatever happens to lie under the finger now: a finger that
++        // went down on a non-passthrough button is in
++        // `passthrough_fingers` only when that button's own passthrough
++        // setting allowed it. (This used to also consult the control
++        // under the CURRENT point, so dragging off a captured button
++        // onto a passthrough one — or into the dynamic joystick area —
++        // leaked the drag into camera movement.)
++        let passthrough_at_point = self.passthrough_fingers.contains(&id);
++        // Dragging on the attack button may turn the camera only when
++        // the player enabled it AND the attack button itself is
++        // passthrough; with passthrough off the capture is total.
++        let attack_look = self.settings.attack_button_look
++            && self.placement(Control::Attack).passthrough
++            && self.crosshair()
++            && !self.inventory_mode;
+         let is_custom_passthrough = self.custom_fingers.contains_key(&id);
+         if let Some((role, previous)) = self.fingers.get_mut(&id) {
+             let delta = if let Role::Look {
+@@ -1179,6 +1250,7 @@
      pub fn clear(&mut self) {
          self.inventory_shift = false;
          self.clear_custom();
@@ -15633,6 +16355,147 @@ diff -ruN a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-re
          self.fingers.clear();
          self.passthrough_fingers.clear();
          self.builtin_swipe_ctrl.clear();
+@@ -2312,6 +2384,140 @@
+     }
+ 
+     #[test]
++    fn configured_visibility_governs_game_inventory_and_menus() {
++        let mut t = TouchControls::default();
++        let sneak = t.placement(Control::Sneak).center;
++        // Factory settings: shown in game, hidden in menus.
++        assert!(t.visible_for_state(Control::Sneak, false));
++        assert!(!t.visible_for_state(Control::Sneak, true));
++        // The inventory is a menu: the MCPE style used to force
++        // Sneak visible there whatever the settings said.
++        t.in_inventory = true;
++        t.in_menu = true;
++        assert!(!t.visible_for_state(Control::Sneak, true));
++        assert_ne!(t.control_at(sneak), Some(Control::Sneak));
++        // Opting the button into menus makes it appear and answer.
++        let row = t.settings.mode.index();
++        t.settings.layouts[row][Control::Sneak as usize].visible_in_menu = true;
++        assert!(t.visible_for_state(Control::Sneak, true));
++        assert_eq!(t.control_at(sneak), Some(Control::Sneak));
++        // The separate inventory-controls mode is an opt-in that
++        // keeps the layout active as gameplay controls: in-game
++        // visibility governs there — and hiding the button in game
++        // hides it there too.
++        t.settings.layouts[row][Control::Sneak as usize].visible_in_menu = false;
++        t.inventory_mode = true;
++        assert!(t.visible_for_state(Control::Sneak, true));
++        assert_eq!(t.control_at(sneak), Some(Control::Sneak));
++        t.settings.layouts[row][Control::Sneak as usize].visible_in_game = false;
++        assert!(!t.visible_for_state(Control::Sneak, true));
++        assert_ne!(t.control_at(sneak), Some(Control::Sneak));
++        t.settings.layouts[row][Control::Sneak as usize].visible_in_game = true;
++        t.inventory_mode = false;
++        // Hiding a button in game removes it from rendering AND touch.
++        t.in_inventory = false;
++        t.in_menu = false;
++        t.inventory_mode = false;
++        let jump = t.placement(Control::Jump).center;
++        assert_eq!(t.control_at(jump), Some(Control::Jump));
++        t.settings.layouts[row][Control::Jump as usize].visible_in_game = false;
++        assert!(!t.visible_for_state(Control::Jump, false));
++        assert_ne!(t.control_at(jump), Some(Control::Jump));
++    }
++
++    #[test]
++    fn sanitize_never_rewrites_configured_visibility_or_passthrough() {
++        let mut s = Settings::default();
++        assert!(s.is_default_preset());
++        // A player who shows EVERY button in menus keeps them all.
++        for row in &mut s.layouts {
++            for p in row.iter_mut() {
++                p.visible_in_menu = true;
++            }
++        }
++        // A player who turns the attack button's passthrough off
++        // keeps it off, even in the protected default preset.
++        for row in &mut s.layouts {
++            row[Control::Attack as usize].passthrough = false;
++        }
++        s.sanitize();
++        for row in &s.layouts {
++            assert!(row.iter().all(|p| p.visible_in_menu));
++            assert!(!row[Control::Attack as usize].passthrough);
++        }
++    }
++
++    #[test]
++    fn non_passthrough_buttons_capture_the_drag_fully() {
++        // Attack with passthrough OFF: no camera movement from a
++        // drag that starts on it, even with attack-button look
++        // enabled and even when the drag ends over a passthrough
++        // control — the pressed control governs the whole drag.
++        let mut t = TouchControls::default();
++        let row = t.settings.mode.index();
++        t.settings.layouts[row][Control::Attack as usize].passthrough = false;
++        t.settings.layouts[row][Control::Use as usize].passthrough = true;
++        assert!(t.settings.attack_button_look);
++        let attack = t.placement(Control::Attack).center;
++        let use_c = t.placement(Control::Use).center;
++        t.update(1, attack, true, false);
++        assert_eq!(t.poll_state().triggers[1], 1.0);
++        assert_eq!(t.update(1, use_c, false, false), [0.0; 2]);
++        assert_eq!(t.poll_state().triggers[1], 1.0);
++        t.update(1, use_c, false, true);
++        // A plain button behaves the same: Jump is not passthrough
++        // by default, so its drags never turn the camera...
++        let jump = t.placement(Control::Jump).center;
++        t.update(2, jump, true, false);
++        assert_eq!(t.update(2, [jump[0] - 0.2, jump[1]], false, false), [0.0; 2]);
++        t.update(2, jump, false, true);
++        // ...until its own passthrough is switched on.
++        t.settings.layouts[row][Control::Jump as usize].passthrough = true;
++        t.update(3, jump, true, false);
++        assert_ne!(t.update(3, [jump[0] - 0.2, jump[1]], false, false), [0.0; 2]);
++        t.update(3, jump, false, true);
++    }
++
++    #[test]
++    fn locked_joystick_stays_home_and_only_answers_its_own_touches() {
++        let mut t = TouchControls::default();
++        t.settings.dynamic_joystick = true;
++        t.settings.joystick_locked = true;
++        let home = t.placement(Control::Move).center;
++        // A touch inside the dynamic spawn strip but off the stick
++        // is a camera gesture now, not a joystick grab.
++        let strip = [home[0] - 0.05, home[1] - 0.30];
++        assert_ne!(t.control_at(strip), Some(Control::Move));
++        t.update(1, strip, true, false);
++        assert!(matches!(t.fingers[&1].0, Role::Look { .. }));
++        assert_eq!(t.state().left, [0.0; 2]);
++        t.update(1, strip, false, true);
++        // The "..." settings button still receives its taps.
++        let settings = t.placement(Control::Settings).center;
++        t.update(2, settings, true, false);
++        assert!(t.settings_requested);
++        t.update(2, settings, false, true);
++        // A touch on the stick itself drives it, anchored at its
++        // fixed home (not where the finger landed): pressing right
++        // of centre and sliding down still reports the rightward
++        // component a centre-anchored stick gives.
++        let grab = [home[0] + 0.03, home[1]];
++        t.update(3, grab, true, false);
++        assert!(
++            matches!(t.fingers[&3].0, Role::Move(anchor) if anchor == home),
++            "locked stick must anchor at its placement centre"
++        );
++        t.update(3, [grab[0], grab[1] + 0.05], false, false);
++        assert!(t.state().left[0] > 0.0);
++        t.update(3, [grab[0], grab[1] + 0.05], false, true);
++        // Unlocked again, the dynamic strip grabs as before.
++        t.settings.joystick_locked = false;
++        t.update(4, strip, true, false);
++        assert!(matches!(t.fingers[&4].0, Role::Move(_)));
++        t.update(4, strip, false, true);
++    }
++
++    #[test]
+     fn camera_calibration_uses_physical_distance_on_both_axes() {
+         let mut settings = Settings::default();
+         for (w, h) in [(2400, 1080), (1080, 2400)] {
 diff -ruN a/packaging/android/AndroidManifest.xml b/packaging/android/AndroidManifest.xml
 --- a/packaging/android/AndroidManifest.xml	2026-11-10 21:53:58.000000000 +0000
 +++ b/packaging/android/AndroidManifest.xml	2026-12-06 00:53:59.218402987 +0000

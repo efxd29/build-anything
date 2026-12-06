@@ -876,8 +876,8 @@ diff -ruN a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.r
                      self.pad.touch.clear();
 diff -ruN a/crates/horizon-client/src/official_install.rs b/crates/horizon-client/src/official_install.rs
 --- a/crates/horizon-client/src/official_install.rs	2026-11-10 21:53:58.000000000 +0000
-+++ b/crates/horizon-client/src/official_install.rs	2026-12-06 10:19:56.951088181 +0000
-@@ -45,6 +45,146 @@
++++ b/crates/horizon-client/src/official_install.rs	2026-12-06 11:47:43.313252985 +0000
+@@ -45,6 +45,170 @@
          && (!cfg!(feature = "audio") || root.join("audio-complete.json").is_file())
  }
  
@@ -979,6 +979,7 @@ diff -ruN a/crates/horizon-client/src/official_install.rs b/crates/horizon-clien
 +            return;
 +        };
 +        let tmp = parent.join(format!(".mirror-tmp-{}", std::process::id()));
++        remove_stale_mirror_tmps(parent, &tmp);
 +        let _ = fs::remove_dir_all(&tmp);
 +        let copied = copy_tree(&shared, &tmp)
 +            .and_then(|()| fs::write(tmp.join(MIRROR_STAMP_FILE), stamp.to_string()));
@@ -998,6 +999,29 @@ diff -ruN a/crates/horizon-client/src/official_install.rs b/crates/horizon-clien
 +impl Drop for MirrorBuildGuard {
 +    fn drop(&mut self) {
 +        MIRROR_BUILDING.store(false, std::sync::atomic::Ordering::SeqCst);
++    }
++}
++
++/// Removes mirror rebuild temp dirs left behind by earlier
++/// processes. A build killed mid-copy orphans its temp dir, and the
++/// pid in its name never matches a later process, so without this
++/// each orphan would waste a full tree's worth of cache space
++/// forever. `keep` — this build's own temp dir — is left alone, as
++/// is anything that is not a mirror temp dir.
++fn remove_stale_mirror_tmps(parent: &Path, keep: &Path) {
++    let Ok(entries) = fs::read_dir(parent) else {
++        return;
++    };
++    for entry in entries.flatten() {
++        let path = entry.path();
++        let stale = path != keep
++            && entry
++                .file_name()
++                .to_str()
++                .is_some_and(|name| name.starts_with(".mirror-tmp-"));
++        if stale {
++            let _ = fs::remove_dir_all(&path);
++        }
 +    }
 +}
 +
@@ -1024,7 +1048,7 @@ diff -ruN a/crates/horizon-client/src/official_install.rs b/crates/horizon-clien
  /// Discard redundant installer inputs only after the prepared installation is complete.
  /// An interrupted download/preparation keeps its cache for the next attempt.
  pub fn cleanup_download_cache(home: &Path) -> Result<()> {
-@@ -225,29 +365,28 @@
+@@ -225,29 +389,28 @@
              }
          }
          let partial = self.path.with_extension("partial");
@@ -1072,7 +1096,7 @@ diff -ruN a/crates/horizon-client/src/official_install.rs b/crates/horizon-clien
              if attempt == 2 {
                  return result.map_err(|error| {
                      format!(
-@@ -262,11 +401,94 @@
+@@ -262,11 +425,94 @@
          unreachable!()
      }
  
@@ -1167,7 +1191,7 @@ diff -ruN a/crates/horizon-client/src/official_install.rs b/crates/horizon-clien
  fn relative(name: &str) -> Result<&Path> {
      let path = Path::new(name);
      if path
-@@ -445,10 +667,46 @@
+@@ -445,10 +691,46 @@
      }
      fs::create_dir(&stage)?;
      let result = (|| -> Result<()> {
@@ -1218,7 +1242,7 @@ diff -ruN a/crates/horizon-client/src/official_install.rs b/crates/horizon-clien
              let name = entry.name()?;
              if !(name.starts_with("assets/") || name.starts_with("data/")) || entry.is_dir() {
                  continue;
-@@ -459,12 +717,15 @@
+@@ -459,12 +741,15 @@
              }
              let path = stage.join(name);
              fs::create_dir_all(path.parent().ok_or("Missing resource parent")?)?;
@@ -1239,7 +1263,7 @@ diff -ruN a/crates/horizon-client/src/official_install.rs b/crates/horizon-clien
          for (name, from) in assets {
              let path = stage.join("assets").join(relative(name)?);
              fs::create_dir_all(path.parent().ok_or("Missing asset parent")?)?;
-@@ -473,10 +734,16 @@
+@@ -473,10 +758,16 @@
                  .ok_or("Missing asset download metadata")?;
              // Hold the verified source open throughout the copy, even if its
              // disposable cache directory is reclaimed in the meantime.
@@ -1257,7 +1281,7 @@ diff -ruN a/crates/horizon-client/src/official_install.rs b/crates/horizon-clien
          report(InstallStage::WorldData, 0, 0);
          crate::android_resources::rebuild(&stage)?;
          report(InstallStage::Controls, 0, 0);
-@@ -772,4 +1039,170 @@
+@@ -772,4 +1063,254 @@
              assert!(relative(name).is_err());
          }
      }
@@ -1426,6 +1450,90 @@ diff -ruN a/crates/horizon-client/src/official_install.rs b/crates/horizon-clien
 +            resources_root(&home)
 +        );
 +        assert!(!cache.join("resources-mirror").exists());
++    }
++
++    #[test]
++    fn ready_is_decided_by_the_canonical_tree_markers_only() {
++        // Readiness is the installer's own marker set on the tree
++        // under `home` — nothing else (in particular no mirror
++        // state) feeds it. Each marker the predicate checks is
++        // load-bearing.
++        let home = cache_home();
++        let root = resources_root(home.path());
++        assert!(!ready(home.path()), "no stage, not ready");
++        mark_cache_install_ready(home.path());
++        assert!(ready(home.path()), "complete stage is ready");
++        for marker in ["horizon-resources.json", "android-downloads-v2.json"] {
++            let path = root.join(marker);
++            let saved = fs::read(&path).unwrap();
++            fs::remove_file(&path).unwrap();
++            assert!(!ready(home.path()), "missing {marker} is not ready");
++            fs::write(&path, saved).unwrap();
++            assert!(ready(home.path()), "restored {marker} is ready again");
++        }
++        if cfg!(feature = "audio") {
++            let path = root.join("audio-complete.json");
++            fs::remove_file(&path).unwrap();
++            assert!(!ready(home.path()), "missing audio marker is not ready");
++        }
++    }
++
++    #[test]
++    fn mirrored_root_ignores_a_partial_tmp_and_an_unstamped_mirror() {
++        // A build killed mid-copy leaves its temp dir behind, and
++        // an interrupted swap can leave a mirror-shaped directory
++        // that was never stamped. Neither may become the resources
++        // root: the launch falls back to the canonical shared tree.
++        let dir = scratch_dir("partial");
++        let home = dir.path().join("home");
++        fs::create_dir_all(&home).unwrap();
++        mark_cache_install_ready(&home);
++        let cache = dir.path().join("cache");
++        let mirror_parent = cache.join("resources-mirror");
++        fs::create_dir_all(&mirror_parent).unwrap();
++        let tmp = mirror_parent.join(".mirror-tmp-424242");
++        fs::create_dir_all(tmp.join("assets")).unwrap();
++        fs::write(tmp.join("assets/partial"), b"half a tree").unwrap();
++        let mirror = mirror_parent.join(horizon_core::VANILLA_VERSION);
++        fs::create_dir_all(&mirror).unwrap();
++        fs::write(mirror.join("horizon-resources.json"), b"{}").unwrap();
++        assert_eq!(
++            mirrored_resources_root(&home, &cache),
++            resources_root(&home),
++            "partial copies never become the resources root"
++        );
++    }
++
++    #[test]
++    fn mirrored_root_uses_a_complete_stamped_mirror() {
++        let dir = scratch_dir("stamped");
++        let home = dir.path().join("home");
++        fs::create_dir_all(&home).unwrap();
++        mark_cache_install_ready(&home);
++        let shared = resources_root(&home);
++        let stamp = install_stamp(&shared).expect("ready tree has a stamp");
++        let cache = dir.path().join("cache");
++        let mirror = cache
++            .join("resources-mirror")
++            .join(horizon_core::VANILLA_VERSION);
++        fs::create_dir_all(&mirror).unwrap();
++        fs::write(mirror.join(MIRROR_STAMP_FILE), stamp.to_string()).unwrap();
++        fs::write(mirror.join("horizon-resources.json"), b"{}").unwrap();
++        assert_eq!(mirrored_resources_root(&home, &cache), mirror);
++    }
++
++    #[test]
++    fn stale_mirror_tmps_are_removed_but_not_the_current_one() {
++        let dir = scratch_dir("tmps");
++        let parent = dir.path().join("resources-mirror");
++        fs::create_dir_all(parent.join(".mirror-tmp-111")).unwrap();
++        fs::create_dir_all(parent.join(".mirror-tmp-222")).unwrap();
++        fs::create_dir_all(parent.join("26.3")).unwrap();
++        let keep = parent.join(".mirror-tmp-222");
++        remove_stale_mirror_tmps(&parent, &keep);
++        assert!(!parent.join(".mirror-tmp-111").exists());
++        assert!(keep.exists());
++        assert!(parent.join("26.3").exists());
 +    }
  }
 diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/touch_ui.rs
@@ -17194,17 +17302,26 @@ diff -ruN a/packaging/android/AndroidManifest.xml b/packaging/android/AndroidMan
      <uses-feature android:glEsVersion="0x00030000" android:required="true" />
 diff -ruN a/packaging/android/java/dev/horizon/android/HorizonActivity.java b/packaging/android/java/dev/horizon/android/HorizonActivity.java
 --- a/packaging/android/java/dev/horizon/android/HorizonActivity.java	2026-11-10 21:53:58.000000000 +0000
-+++ b/packaging/android/java/dev/horizon/android/HorizonActivity.java	2026-12-06 00:53:59.215402987 +0000
-@@ -27,6 +27,22 @@
++++ b/packaging/android/java/dev/horizon/android/HorizonActivity.java	2026-12-06 11:48:34.053254573 +0000
+@@ -6,6 +6,7 @@
+     private static final String RELEASE_SIGNER =
+             "b83e95a3ff2ff82509300f132506d61b1ca3572a61e80b8588f8be815f7b9b05";
+     private boolean loaded;
++    private boolean sharedStorageRequested;
+     private java.io.File nativeLibrary;
+ 
+     private static volatile boolean sCancelFolderCopy = false;
+@@ -27,6 +28,25 @@
          loadGame();
          super.onCreate(savedInstanceState);
          applyHighRefreshRate(this, 0);
-+        requestSharedStorageAccess();
++        sharedStorageRequested = requestSharedStorageAccess();
 +    }
 +
 +    /** This build keeps its data in /storage/emulated/0/Horizon, which needs
-+     *  Android's all-files access; send the user to grant it once. */
-+    private void requestSharedStorageAccess() {
++     *  Android's all-files access; send the user to grant it once.
++     *  Returns true when the grant screen was shown. */
++    private boolean requestSharedStorageAccess() {
 +        try {
 +            if (android.os.Build.VERSION.SDK_INT >= 30
 +                    && !android.os.Environment.isExternalStorageManager()) {
@@ -17212,12 +17329,39 @@ diff -ruN a/packaging/android/java/dev/horizon/android/HorizonActivity.java b/pa
 +                        android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
 +                        android.net.Uri.parse("package:" + getPackageName()));
 +                startActivity(intent);
++                return true;
 +            }
 +        } catch (Throwable ignored) {
 +        }
++        return false;
      }
  
      private void loadGame() {
+@@ -156,6 +176,24 @@
+     @Override protected void onResume() {
+         super.onResume();
+         applyHighRefreshRate(this, 0);
++        // The native side resolves its data folder once, at process
++        // start. On a fresh install that resolution races the grant
++        // requested in onCreate: the native thread starts before the
++        // user can allow all-files access, the write probe into the
++        // shared folder fails, and the process stays pinned to the
++        // empty private folder for its whole lifetime — the launcher
++        // then never sees the game data that is sitting in the
++        // shared folder and offers to download it again. When the
++        // grant lands, restart the activity once so the new process
++        // resolves the shared folder. The recreated instance sees
++        // the access already granted and never asks again, so this
++        // cannot loop; without a grant nothing happens here.
++        if (sharedStorageRequested
++                && android.os.Build.VERSION.SDK_INT >= 30
++                && android.os.Environment.isExternalStorageManager()) {
++            sharedStorageRequested = false;
++            recreate();
++        }
+     }
+ 
+     @Override public void onWindowFocusChanged(boolean hasFocus) {
 diff -ruN a/packaging/android/java/dev/horizon/android/HorizonDocumentsProvider.java b/packaging/android/java/dev/horizon/android/HorizonDocumentsProvider.java
 --- a/packaging/android/java/dev/horizon/android/HorizonDocumentsProvider.java	2026-11-10 21:53:58.000000000 +0000
 +++ b/packaging/android/java/dev/horizon/android/HorizonDocumentsProvider.java	2026-12-06 00:53:59.232402987 +0000

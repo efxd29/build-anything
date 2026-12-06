@@ -10399,15 +10399,56 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..0198d70
+index 0000000..fe71ea7
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,661 @@
+@@ -0,0 +1,765 @@
 +diff --git a/ZalithLauncher/build.gradle.kts b/ZalithLauncher/build.gradle.kts
-+index b4dbdb4..659ccda 100644
++index b4dbdb4..b4e8509 100644
 +--- a/ZalithLauncher/build.gradle.kts
 ++++ b/ZalithLauncher/build.gradle.kts
-+@@ -234,7 +234,8 @@ android {
++@@ -34,6 +34,25 @@ val defaultCurseForgeApiKey = project.findProperty("curseforge_api_key") as? Str
++ 
++ val projectArch: String = System.getProperty("arch", "all")
++ 
+++// Engine-only package (unofficial modified version): pieces used only to run the Java game
+++val engineOnlyRemovedAssets = listOf(
+++    "runtimes",
+++    "app_runtime",
+++    "components/auth_libs",
+++    "components/caciocavallo",
+++    "components/caciocavallo17",
+++    "components/launcher"
+++)
+++val engineOnlyRemovedLibraries = listOf(
+++    "libEGL_angle.so", "libGLESv2_angle.so",
+++    "libOSMesa_2121.so", "libOSMesa_2300d.so", "libOSMesa_8.so",
+++    "libVkLayer_khronos_timeline_semaphore.so", "libgl4es_114.so", "libjnidispatch.so",
+++    "libshaderconv.so", "libunpack200.so", "libvirgl_test_server.so", "libvulkan_freedreno.so",
+++    "libmobileglues.so", "libng_gl4es.so", "libSimpleFPEWrapper.so",
+++    "libEGL_mesa.so", "libcutils.so", "libglapi.so", "libglxshim.so", "libzink_dri.so",
+++    "libopenal.so", "libspirv-cross-c-shared.so"
+++)
+++
++ fun getKeyFromLocal(envKey: String, fileName: String? = null, default: String? = null): String {
++     val key = System.getenv(envKey)
++     return key ?: fileName?.let {
++@@ -111,12 +130,12 @@ fun writeComponentAssetManifests(assetsDir: File) {
++         "runtimes/jna"
++     )
++     val lwjglRoot = File(assetsDir, "app_runtime/lwjgl")
++-    require(lwjglRoot.isDirectory) { "Missing LWJGL assets: $lwjglRoot" }
++     lwjglRoot.listFiles()
++         ?.filter { it.isDirectory }
++         ?.sortedBy { it.name }
++         ?.forEach { componentPaths += "app_runtime/lwjgl/${it.name}" }
++-    componentPaths.forEach {
+++    // Engine-only package: components that are not bundled get no manifest
+++    componentPaths.filter { File(assetsDir, it).isDirectory }.forEach {
++         writeAssetManifest(assetsDir, it)
++     }
++ }
++@@ -234,7 +253,8 @@ android {
 + 
 +     defaultConfig {
 +         applicationId = zalithPackageName
@@ -10417,7 +10458,30 @@ index 0000000..0198d70
 +         minSdk = 26
 +         targetSdk = 34
 +         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-+@@ -401,7 +402,8 @@ kotlin {
++@@ -291,6 +311,8 @@ android {
++         jniLibs {
++             useLegacyPackaging = true
++             pickFirsts += listOf("**/libbytehook.so")
+++            // Engine-only package: renderer, audio and JVM helper libraries of the Java game path
+++            excludes += engineOnlyRemovedLibraries.map { "**/$it" }
++         }
++     }
++ 
++@@ -376,6 +398,13 @@ androidComponents {
++                                 }
++                             }
++                         }
+++                        // Engine-only package: the Java game runtime and its support files are not bundled
+++                        engineOnlyRemovedAssets.forEach { path ->
+++                            val removed = File(assetsDir, path)
+++                            if (removed.exists()) {
+++                                logger.lifecycle("[EngineOnly] remove asset: $path : ${removed.deleteRecursively()}")
+++                            }
+++                        }
++                         writeComponentAssetManifests(assetsDir)
++                     }
++                 }
++@@ -401,7 +430,8 @@ kotlin {
 + 
 + buildKeys {
 +     string("OAUTH_CLIENT_ID", getKeyFromLocal("OAUTH_CLIENT_ID", ".oauth_client_id.txt", defaultOAuthClientID), true)
@@ -10884,6 +10948,46 @@ index 0000000..0198d70
 +                 val newVersions = mutableListOf<Version>()
 +                 File(getVersionsHome(gameHome)).listFiles()?.forEach { versionFile ->
 +                     runCatching {
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/SplashActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/SplashActivity.kt
++index 5ae7d63..88fb480 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/SplashActivity.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/SplashActivity.kt
++@@ -34,6 +34,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
++ import com.movtery.zalithlauncher.BuildKeys
++ import com.movtery.zalithlauncher.R
++ import com.movtery.zalithlauncher.components.Components
+++import com.movtery.zalithlauncher.components.ASSET_MANIFEST_FILE
++ import com.movtery.zalithlauncher.components.InstallableItem
++ import com.movtery.zalithlauncher.components.UnpackComponentsTask
++ import com.movtery.zalithlauncher.components.jre.Jre
++@@ -207,6 +208,8 @@ class SplashActivity : BaseAppCompatActivity() {
++ 
++     private fun initUnpackItems() {
++         Components.entries.forEach { component ->
+++            // Engine-only package: a component that is not bundled has nothing to unpack
+++            if (!hasBundledAsset("${component.assetsDir}/$ASSET_MANIFEST_FILE")) return@forEach
++             val task = UnpackComponentsTask(this@SplashActivity, component)
++             unpackItems.add(
++                 InstallableItem(
++@@ -228,7 +231,7 @@ class SplashActivity : BaseAppCompatActivity() {
++                 )
++             }
++         }
++-        unpackItems.add(
+++        if (hasBundledAsset("runtimes/jna/$ASSET_MANIFEST_FILE")) unpackItems.add(
++             InstallableItem(
++                 "JNA",
++                 getString(R.string.unpack_screen_jna),
++@@ -238,6 +241,9 @@ class SplashActivity : BaseAppCompatActivity() {
++         unpackItems.sort()
++     }
++ 
+++    private fun hasBundledAsset(path: String): Boolean =
+++        runCatching { assets.open(path).close() }.isSuccess
+++
++     private suspend fun checkAllTask() {
++         //检查应用 assets 目录
++         listAssetsPath("runtimes").forEach { filePath ->
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
 +index f97b65f..b995ce6 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
@@ -11416,10 +11520,10 @@ index ed2d68c..3c2ddff 100644
          import sys
 diff --git a/tools/zalith_host_build.py b/tools/zalith_host_build.py
 new file mode 100644
-index 0000000..491c3d7
+index 0000000..721da4c
 --- /dev/null
 +++ b/tools/zalith_host_build.py
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,258 @@
 +#!/usr/bin/env python3
 +"""Package the engine inside an embedding launcher (host mode).
 +
@@ -11449,6 +11553,19 @@ index 0000000..491c3d7
 +HOST_NDK = '25.2.9519653'
 +CARGO_NDK = '4.1.2'
 +RUST_TARGETS = ['aarch64-linux-android', 'armv7-linux-androideabi', 'i686-linux-android', 'x86_64-linux-android']
++# The host launcher's own libraries; the launcher does not start without them.
++HOST_REQUIRED_LIBRARIES = ['libpojavexec.so', 'libdriver_helper.so', 'libexithook.so', 'libbytehook.so',
++                           'libpojavexec_awt.so', 'libvulkan_check.so']
++# Pieces of the host launcher that only its Java game path uses; the engine-only package leaves them out.
++JAVA_GAME_ASSET_PREFIXES = ('assets/runtimes/', 'assets/app_runtime/', 'assets/components/auth_libs/',
++                            'assets/components/caciocavallo/', 'assets/components/caciocavallo17/',
++                            'assets/components/launcher/')
++JAVA_GAME_LIBRARIES = {
++    'libEGL_angle.so', 'libGLESv2_angle.so', 'libOSMesa_2121.so', 'libOSMesa_2300d.so', 'libOSMesa_8.so',
++    'libVkLayer_khronos_timeline_semaphore.so', 'libgl4es_114.so', 'libjnidispatch.so', 'libshaderconv.so',
++    'libunpack200.so', 'libvirgl_test_server.so', 'libvulkan_freedreno.so', 'libmobileglues.so',
++    'libng_gl4es.so', 'libSimpleFPEWrapper.so', 'libEGL_mesa.so', 'libcutils.so', 'libglapi.so',
++    'libglxshim.so', 'libzink_dri.so', 'libopenal.so', 'libspirv-cross-c-shared.so'}
 +GRADLE_ARCH = {'arm64-v8a': 'arm64', 'armeabi-v7a': 'arm', 'x86': 'x86', 'x86_64': 'x86_64'}
 +INTERESTING = re.compile(
 +    r'^(e: |error|warning: unused|FAILURE|\* What went wrong|Caused by|> Task .* FAILED|.*\berror: |.*\bError: |'
@@ -11626,12 +11743,30 @@ index 0000000..491c3d7
 +        raise SystemExit('Host launcher build produced no APK')
 +    apk = preferred[0]
 +    with zipfile.ZipFile(apk) as archive:
-+        names = set(archive.namelist())
++        entries = archive.infolist()
++    names = {entry.filename for entry in entries}
 +    required = [f'lib/{abi}/libhorizon_android.so', 'assets/engine-data.zip']
++    required += [f'lib/{abi}/{name}' for name in HOST_REQUIRED_LIBRARIES]
 +    missing = [name for name in required if name not in names]
 +    if missing:
 +        annotate('error', 'Host launcher APK content', 'Missing from the APK: ' + ', '.join(missing))
 +        raise SystemExit('Host launcher APK is missing ' + ', '.join(missing))
++    leftovers = sorted(name for name in names if name.startswith(JAVA_GAME_ASSET_PREFIXES)
++                       or name.rsplit('/', 1)[-1] in JAVA_GAME_LIBRARIES)
++    if leftovers:
++        annotate('warning', 'Host launcher APK content',
++                 f'{len(leftovers)} Java game runtime pieces are still packaged: ' + ', '.join(leftovers[:40]))
++    groups: dict[str, int] = {}
++    for entry in entries:
++        parts = entry.filename.split('/')
++        key = '/'.join(parts[:2]) if parts[0] == 'assets' and len(parts) > 2 else parts[0]
++        if parts[0] == 'lib' or entry.filename.endswith('.dex'):
++            key = 'lib' if parts[0] == 'lib' else 'dex'
++        groups[key] = groups.get(key, 0) + entry.compress_size
++    largest = sorted(groups.items(), key=lambda item: -item[1])[:8]
++    libraries = sorted((entry.compress_size, entry.filename.rsplit('/', 1)[-1])
++                       for entry in entries if entry.filename.startswith('lib/'))
++    libraries.reverse()
 +    output.parent.mkdir(parents=True, exist_ok=True)
 +    shutil.copyfile(apk, output)
 +    size = output.stat().st_size
@@ -11639,4 +11774,11 @@ index 0000000..491c3d7
 +               f'engine library {library.stat().st_size} bytes; engine data {engine_data.stat().st_size} bytes; '
 +               f'host launcher {HOST_COMMIT[:12]}')
 +    annotate('notice', 'Host launcher APK built', message)
-+    summary('### Host launcher APK built\n\n' + message)
++    removed = ('Not packaged (Java game runtime): assets ' + ', '.join(prefix.removeprefix('assets/').rstrip('/')
++                                                                  for prefix in JAVA_GAME_ASSET_PREFIXES)
++               + '; native libraries ' + ', '.join(sorted(JAVA_GAME_LIBRARIES)))
++    annotate('notice', 'Host launcher APK: Java game runtime removed', removed)
++    layout = ('Packed size by part: ' + ', '.join(f'{name} {size / 1048576:.1f} MiB' for name, size in largest)
++              + '. Native libraries kept: ' + ', '.join(f'{name} {size / 1048576:.1f}' for size, name in libraries))
++    annotate('notice', 'Host launcher APK layout', layout)
++    summary('### Host launcher APK built\n\n' + message + '\n\n' + removed + '\n\n' + layout)

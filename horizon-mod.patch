@@ -49,6 +49,40 @@ index 49c8a4d..c504edb 100644
      #[test]
      fn inset_only_moves_the_information_overlay_not_controls_or_viewport() {
          let mut batch = HudBatch::new([1280, 720]);
+diff --git a/crates/horizon-client-render/src/lod.rs b/crates/horizon-client-render/src/lod.rs
+index 8237af3..fb125aa 100644
+--- a/crates/horizon-client-render/src/lod.rs
++++ b/crates/horizon-client-render/src/lod.rs
+@@ -915,6 +915,14 @@ impl Lod {
+         workers: bool,
+     ) -> Self {
+         let cores = thread::available_parallelism().map_or(1, |n| n.get());
++        // A phone's eight cores are two to four fast ones and slow ones: sized as a
++        // four-thread machine, far terrain takes 1 sampling and 2 meshing threads
++        // (not 4 and 3) and holds back while the near terrain loads (`small`).
++        let cores = if cfg!(target_os = "android") {
++            cores.min(4)
++        } else {
++            cores
++        };
+         let shared = Arc::new(Shared {
+             jobs: Mutex::new(VecDeque::new()),
+             mesh_jobs: Mutex::new(std::collections::BinaryHeap::new()),
+diff --git a/crates/horizon-client-render/src/options_ui.rs b/crates/horizon-client-render/src/options_ui.rs
+index 1b409ff..84473a8 100644
+--- a/crates/horizon-client-render/src/options_ui.rs
++++ b/crates/horizon-client-render/src/options_ui.rs
+@@ -144,8 +144,8 @@ impl Opt {
+                 | Opt::SharePresence
+                 | Opt::DirectionalAudio
+                 | Opt::MusicToast
+-                // Saved, but nothing in rendering reads them yet.
+-                | Opt::ChunkFade
++                // Saved, but nothing in rendering reads them yet. (Chunk fade is read:
++                // the section draw groups take their visibility from it.)
+                 | Opt::ImprovedTransparency
+                 | Opt::ChunkBuilder
+                 // Saved, but the mouse doesn't read it yet.
 diff --git a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-render/src/touch.rs
 index 9a49d22..d3ccde5 100644
 --- a/crates/horizon-client-render/src/touch.rs
@@ -5180,10 +5214,10 @@ index 60f580c..d05ca61 100644
                  )
 diff --git a/crates/horizon-client/src/android/host.rs b/crates/horizon-client/src/android/host.rs
 new file mode 100644
-index 0000000..c344870
+index 0000000..4b1714c
 --- /dev/null
 +++ b/crates/horizon-client/src/android/host.rs
-@@ -0,0 +1,856 @@
+@@ -0,0 +1,944 @@
 +//! Host mode: the engine runs inside another launcher's Activity.
 +//!
 +//! The embedding launcher (a Kotlin/Java app) owns the Activity, the surface, every
@@ -5395,14 +5429,17 @@ index 0000000..c344870
 +
 +    fn start_install(&mut self) {
 +        self.install_started = true;
-+        log("Horizon engine: Minecraft 26.3 resources are not installed yet. Downloading them from Mojang (about 500 MiB, first launch only).");
 +        let home = self.home.clone();
 +        let (sender, receiver) = mpsc::channel();
 +        self.install = Some(receiver);
 +        std::thread::spawn(move || {
 +            let shown: Mutex<(String, u64)> = Mutex::new((String::new(), u64::MAX));
-+            let result =
-+                horizon_client::official_install::install_with_progress(&home, |update| {
++            // Reuses the shared resources folder when it is complete and fetches only
++            // what is missing or damaged; a full download happens only without it.
++            let result = horizon_client::official_install::ensure_with_progress(
++                &home,
++                |text| log(&format!("Horizon engine: {text}")),
++                |update| {
 +                    let label = update.stage.label();
 +                    let percent = if update.total > 0 {
 +                        update.done.saturating_mul(100) / update.total
@@ -5420,7 +5457,8 @@ index 0000000..c344870
 +                            log(&format!("Horizon engine: {label}"));
 +                        }
 +                    }
-+                });
++                },
++            );
 +            let _ = sender.send(result.map_err(|error| error.to_string()));
 +        });
 +    }
@@ -5434,7 +5472,7 @@ index 0000000..c344870
 +            match receiver.try_recv() {
 +                Ok(Ok(())) => {
 +                    self.install = None;
-+                    log("Horizon engine: resources installed.");
++                    log("Horizon engine: resources ready.");
 +                }
 +                Ok(Err(error)) => {
 +                    self.install = None;
@@ -5447,7 +5485,7 @@ index 0000000..c344870
 +                }
 +            }
 +        }
-+        if !horizon_client::official_install::ready(&self.home) {
++        if !horizon_client::official_install::verified(&self.home) {
 +            if self.install_started {
 +                return self.fail(events, "resources are still incomplete after installation");
 +            }
@@ -5459,10 +5497,7 @@ index 0000000..c344870
 +        if !self.surface {
 +            return;
 +        }
-+        let resources = self
-+            .home
-+            .join(".local/horizon-client")
-+            .join(horizon_core::VANILLA_VERSION);
++        let resources = horizon_client::official_install::resources_dir(&self.home);
 +        if let Err(error) = horizon_client::android_resources::repair_structure_transforms(
 +            &self.home.join("engine-data.zip"),
 +            &resources,
@@ -5560,6 +5595,79 @@ index 0000000..c344870
 +    }
 +}
 +
++/// The display's refresh rate, asked from the host activity (any Activity has these).
++fn display_refresh_hz() -> Option<u32> {
++    let rate = crate::platform::with_context(|env, activity| {
++        let manager = env
++            .call_method(
++                activity,
++                "getWindowManager",
++                "()Landroid/view/WindowManager;",
++                &[],
++            )?
++            .l()?;
++        let display = env
++            .call_method(
++                manager,
++                "getDefaultDisplay",
++                "()Landroid/view/Display;",
++                &[],
++            )?
++            .l()?;
++        env.call_method(display, "getRefreshRate", "()F", &[])?.f()
++    })?;
++    (rate.is_finite() && rate >= 20.0).then(|| rate.round() as u32)
++}
++
++/// Frame pacing for a host surface, written once into the game directory the engine
++/// really uses (the stock launcher writes its own presets into its own profile folder,
++/// which host mode never reads).
++///
++/// The host shows the game through a `TextureView`: its buffer queue never blocks the
++/// producer, so neither Fifo nor Immediate is tied to the display. A frame rate above
++/// the display's is then dropped unevenly by the host's compositor: the counter reads
++/// high while the picture stutters. Capping at the display rate keeps one engine frame
++/// per composed frame. Applied once, so later choices in Video Settings are kept.
++fn apply_host_frame_defaults(game_dir: &std::path::Path) {
++    let marker = game_dir.join("horizon-host-defaults-v2.txt");
++    if marker.exists() {
++        return;
++    }
++    if std::fs::create_dir_all(game_dir).is_err() {
++        return;
++    }
++    let hz = display_refresh_hz().unwrap_or(60).clamp(30, 240);
++    let path = game_dir.join("options.txt");
++    let mut options = horizon_client::settings::Settings::load(&path);
++    options.vsync = true;
++    options.max_fps = hz;
++    options.horizon.present_mode = horizon_client::graphics::PresentMode::Fifo;
++    // The host's controls are the only input; never drop to 30/10 fps as "AFK".
++    options.inactivity_fps_limit = "minimized".into();
++    // 2 MiB per frame: below 4 MiB the renderer's adaptive upload budget stays active
++    // and backs off on slow frames (0 and >= 4096 switch that off).
++    options.horizon.upload_budget_kib = 2048;
++    // The engine's plain defaults (12 chunks, Fancy) are desktop values; without
++    // multi-draw and GPU occlusion culling on Android every visible section is a draw
++    // call on the render thread. These are the engine's own Performance/Balanced preset
++    // values; all stay adjustable in Video Settings.
++    options.render_distance = options.render_distance.min(8);
++    options.simulation_distance = options.simulation_distance.min(6);
++    options.clouds = "fast".into();
++    options.biome_blend = options.biome_blend.min(1);
++    options.particles = options.particles.max(1);
++    options.entity_distance = options.entity_distance.min(0.75);
++    options.weather_radius = options.weather_radius.min(5);
++    options.save(&path);
++    let _ = std::fs::write(
++        &marker,
++        format!("host defaults v2: vsync on, max fps {hz}, fifo, render distance 8\n"),
++    );
++    log(&format!(
++        "Horizon engine: frame cap set to the display rate ({hz} fps). Change it in Video Settings if wanted."
++    ));
++}
++
 +/// `android_main` in host mode, after the shared process setup.
 +pub(crate) fn run(home: PathBuf) {
 +    let Some(config) = CONFIG.get().cloned() else {
@@ -5573,6 +5681,13 @@ index 0000000..c344870
 +    crate::configure_input_mode(crate::catalog::InputHost::KeyboardMouse);
 +    crate::device_runtime::configure(settings.device);
 +    settings.apply_experimental_to_game(&home);
++    apply_host_frame_defaults(&config.game_dir);
++    // Frames slower than 50 ms are written with their timed spans to the game folder's
++    // logs/latest.log ("slow frame ..."), so a laggy session names its own cause. Set
++    // here, before the game reads it and before the engine's worker threads start.
++    if std::env::var_os("HORIZON_SPIKES").is_none() {
++        unsafe { std::env::set_var("HORIZON_SPIKES", "50") };
++    }
 +    horizon_client::android_runtime::configure_worker_limit(settings.worker_limit);
 +    horizon_client::android_runtime::configure_cache_budget(settings.cache_budget_mib);
 +    let mut app = HostApp {
@@ -5723,8 +5838,9 @@ index 0000000..c344870
 +    Ok(())
 +}
 +
-+/// `HorizonBridge.nativeStart(Activity, Surface, String home, String gameDir, String player,
-+/// String internalDir, int sdk)`; main thread only. Returns an error text, or null.
++/// `HorizonBridge.nativeStart(Activity, Surface, String home, String gameDir, String dataDir,
++/// String player, String internalDir, int sdk)`; main thread only. Returns an error text,
++/// or null. `dataDir` is the self-contained folder of the prepared Minecraft resources.
 +#[unsafe(no_mangle)]
 +pub extern "system" fn Java_com_movtery_zalithlauncher_bridge_HorizonBridge_nativeStart<'local>(
 +    mut env: JNIEnv<'local>,
@@ -5733,6 +5849,7 @@ index 0000000..c344870
 +    surface: JObject<'local>,
 +    home: JString<'local>,
 +    game_dir: JString<'local>,
++    data_dir: JString<'local>,
 +    player: JString<'local>,
 +    internal: JString<'local>,
 +    sdk: jint,
@@ -5743,9 +5860,14 @@ index 0000000..c344870
 +        player: string(&mut env, &player),
 +    };
 +    let internal = string(&mut env, &internal);
-+    let outcome = if !config.home.is_absolute() || !config.game_dir.is_absolute() {
++    let data_dir = PathBuf::from(string(&mut env, &data_dir));
++    let outcome = if !config.home.is_absolute()
++        || !config.game_dir.is_absolute()
++        || !data_dir.is_absolute()
++    {
 +        Err("the engine needs absolute data and game directories".to_owned())
 +    } else {
++        horizon_client::official_install::configure_resources_dir(data_dir);
 +        start(&mut env, &class, &host_activity, &surface, config, internal, sdk)
 +    };
 +    match outcome {
@@ -6088,7 +6210,7 @@ index 7bd336a..4cf6f36 100644
                      .into_iter()
                      .enumerate()
 diff --git a/crates/horizon-client/src/android/platform.rs b/crates/horizon-client/src/android/platform.rs
-index bc5570f..1291e86 100644
+index bc5570f..ed9b288 100644
 --- a/crates/horizon-client/src/android/platform.rs
 +++ b/crates/horizon-client/src/android/platform.rs
 @@ -267,6 +267,9 @@ pub fn clipboard_get() -> Option<String> {
@@ -6122,8 +6244,19 @@ index bc5570f..1291e86 100644
      crate::native_ime::capture_mouse(capture)
  }
  
+@@ -755,6 +765,10 @@ pub fn display_rotation() -> i32 {
+ 
+ /// Requests the highest supported hardware Display.Mode (90Hz / 120Hz / 144Hz / 165Hz) on the Activity window.
+ pub fn apply_high_refresh_rate(preferred_hz: u16) {
++    if horizon_client::android_runtime::host_mode() {
++        // The host activity owns its window and has no such helper.
++        return;
++    }
+     let _ = with_context(|env, activity| {
+         let cls = env.get_object_class(activity)?;
+         env.call_static_method(
 diff --git a/crates/horizon-client/src/android_main.rs b/crates/horizon-client/src/android_main.rs
-index 0aacf3f..c2a4890 100644
+index 0aacf3f..e4674f8 100644
 --- a/crates/horizon-client/src/android_main.rs
 +++ b/crates/horizon-client/src/android_main.rs
 @@ -7,6 +7,8 @@ pub use horizon_client::mod_list;
@@ -6206,7 +6339,24 @@ index 0aacf3f..c2a4890 100644
              diagnostics::finish();
              platform::finish();
              APP.with(|slot| *slot.borrow_mut() = None);
-@@ -273,6 +312,11 @@ fn android_main(app: AndroidApp) {
+@@ -239,7 +278,15 @@ fn android_main(app: AndroidApp) {
+         return;
+     };
+     horizon_client::android_runtime::configure_cache_dir(cache.clone());
+-    horizon_client::official_install::configure_download_cache_dir(cache);
++    if hosted {
++        // Host mode: unfinished downloads stay next to the engine's files on shared
++        // storage, so an interrupted first download resumes even after a reinstall.
++        // The app cache only remembers that the shared resources were hash-checked.
++        horizon_client::official_install::configure_download_cache_dir(home.clone());
++        horizon_client::official_install::configure_verification_dir(cache);
++    } else {
++        horizon_client::official_install::configure_download_cache_dir(cache);
++    }
+     horizon_client::android_runtime::install_clipboard(
+         horizon_client::android_runtime::ClipboardHooks {
+             get: platform::clipboard_get,
+@@ -273,6 +320,11 @@ fn android_main(app: AndroidApp) {
              log::error!("Cannot unpack engine data: {error}");
          }
      }
@@ -6219,7 +6369,7 @@ index 0aacf3f..c2a4890 100644
      let result = android_event_loop()
          .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..4a600fd 100644
+index d45b62a..efd2647 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -14842,16 +14842,17 @@ impl Game<'_> {
@@ -6332,6 +6482,16 @@ index d45b62a..4a600fd 100644
                  if self.pad.touch.chat_requested {
                      self.audio.play_button_click();
                      self.pad.touch.clear();
+@@ -21171,6 +21225,9 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+     let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
+     let root = options.resources.clone();
+     horizon_threads::put_helpers_behind();
++    // The render thread ahead of the workers, as the desktop start does (`run`):
++    // the server and chunk decoder threads already ask for it on Android.
++    horizon_threads::favour_current();
+     Behaviours::set_cache_dir(std::env::current_dir()?.join(".horizon-cache"));
+     Ok(Box::new(loading_app(
+         options,
 diff --git a/crates/horizon-client/src/game/android_input.rs b/crates/horizon-client/src/game/android_input.rs
 index d96d1a5..ad6ba6c 100644
 --- a/crates/horizon-client/src/game/android_input.rs
@@ -6735,6 +6895,61 @@ index 0271c07..d31de6c 100644
              b.paddling = paddles;
          }
      }
+diff --git a/crates/horizon-client/src/game/remote.rs b/crates/horizon-client/src/game/remote.rs
+index ade68e8..9705682 100644
+--- a/crates/horizon-client/src/game/remote.rs
++++ b/crates/horizon-client/src/game/remote.rs
+@@ -648,6 +648,10 @@ const CHUNK_PACKETS_PER_FRAME: Duration = Duration::from_millis(1);
+ /// decoding. Android boosts its chunk budget while retaining a frame bound;
+ /// the queue continues progressing in order instead of causing a long burst.
+ const BACKLOG_LIMIT: Duration = Duration::from_millis(50);
++/// Android only: a backlog this old is already felt as lag (everything the
++/// server sent since waits in order behind the terrain: moves, hits, block
++/// acknowledgements), so its frames give chunk packets more time, still bounded.
++const BACKLOG_STALLED: Duration = Duration::from_millis(250);
+ /// The open menu name of a server's horse inventory, then its chest's
+ /// columns (the packet names no `MenuType`).
+ const MOUNT_MENU: &str = "horizon:mount";
+@@ -1719,12 +1723,17 @@ impl Game<'_> {
+         let overdue = r
+             .backlog_since
+             .is_some_and(|since| since.elapsed() >= BACKLOG_LIMIT);
++        let stalled = r
++            .backlog_since
++            .is_some_and(|since| since.elapsed() >= BACKLOG_STALLED);
+         // A mobile frame must not drain an arbitrarily large overdue burst:
+         // a decoder that needed >50 ms otherwise turns its whole queue into
+         // one long main-thread stall. Boost progress without changing order.
+         let bounded = cfg!(target_os = "android") || !overdue;
+         let chunk_budget = if cfg!(target_os = "android") {
+-            if overdue {
++            if stalled {
++                Duration::from_millis(4)
++            } else if overdue {
+                 Duration::from_millis(2)
+             } else {
+                 Duration::from_micros(1200)
+@@ -3034,8 +3043,19 @@ impl Game<'_> {
+             }
+             C::ChunkBatchFinished(_) => {
+                 // ChunkBatchSizeCalculator's ceiling; meshing runs on workers.
++                // A phone on a real server asks for less: `poll_remote` gives
++                // chunk packets about a millisecond a frame there and handles
++                // everything else in order behind them, so a server sending
++                // 64 columns a tick holds teleports, block acknowledgements,
++                // entity moves and pongs back behind the terrain.
++                let chunks_per_tick: f32 =
++                    if cfg!(target_os = "android") && self.integrated.is_none() {
++                        16.0
++                    } else {
++                        64.0
++                    };
+                 self.send(S::ChunkBatchReceived(play::ChunkBatchReceived {
+-                    chunks_per_tick: 64.0,
++                    chunks_per_tick,
+                 }));
+             }
+             C::BlockUpdate(p) => self.server_block(p.pos, p.state),
 diff --git a/crates/horizon-client/src/game/remote_objects.rs b/crates/horizon-client/src/game/remote_objects.rs
 index b017434..7c0ad02 100644
 --- a/crates/horizon-client/src/game/remote_objects.rs
@@ -6899,6 +7114,572 @@ index 79d4a50..8814d28 100644
              if horizon_client::touch_ui::apply_editor_or_preset_output(
                  self.menu.controls.editor.as_mut(),
                  self.menu.touch.preset_dialog.as_mut(),
+diff --git a/crates/horizon-client/src/official_install.rs b/crates/horizon-client/src/official_install.rs
+index 69ff64c..2ac8233 100644
+--- a/crates/horizon-client/src/official_install.rs
++++ b/crates/horizon-client/src/official_install.rs
+@@ -20,6 +20,51 @@ const CATALOG: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v
+ const LOCK: &str = include_str!("../../../research-lock.json");
+ static INSTALLATION: Mutex<()> = Mutex::new(());
+ static DOWNLOAD_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
++static RESOURCES_DIR: OnceLock<PathBuf> = OnceLock::new();
++static VERIFICATION_DIR: OnceLock<PathBuf> = OnceLock::new();
++/// The home whose prepared resources passed [`ensure_with_progress`] in this process.
++static VERIFIED: Mutex<Option<PathBuf>> = Mutex::new(None);
++/// Every prepared file with its size, written last by the installer.
++const DATA_MANIFEST: &str = "data-manifest.json";
++/// Files that may change after installation and are therefore not listed.
++const UNLISTED: [&str; 3] = [
++    DATA_MANIFEST,
++    "worldgen/blocks/structure-blocks.json",
++    ".nomedia",
++];
++const CONTROL_TEXTURES: &str = "minecraft/textures/gui/bedrock/";
++
++/// Host mode: keep the prepared resources in one self-contained folder (shared
++/// storage) instead of `home/.local/horizon-client/<version>`. Nothing in that
++/// folder is specific to a device or an installation.
++pub fn configure_resources_dir(directory: PathBuf) {
++    let _ = RESOURCES_DIR.set(directory);
++}
++
++/// App-private directory that remembers which resources folder was hash-checked.
++pub fn configure_verification_dir(directory: PathBuf) {
++    let _ = VERIFICATION_DIR.set(directory);
++}
++
++/// Where the prepared resources of this engine's Minecraft version live.
++pub fn resources_dir(home: &Path) -> PathBuf {
++    RESOURCES_DIR.get().cloned().unwrap_or_else(|| {
++        home.join(".local/horizon-client")
++            .join(horizon_core::VANILLA_VERSION)
++    })
++}
++
++fn sibling(path: &Path, suffix: &str) -> PathBuf {
++    let mut name = path.as_os_str().to_owned();
++    name.push(suffix);
++    PathBuf::from(name)
++}
++
++fn marked(root: &Path) -> bool {
++    root.join("horizon-resources.json").is_file()
++        && root.join("android-downloads-v2.json").is_file()
++        && (!cfg!(feature = "audio") || root.join("audio-complete.json").is_file())
++}
+ 
+ /// Android supplies Context.getCacheDir(), keeping temporary downloads out of files/.
+ pub fn configure_download_cache_dir(directory: PathBuf) {
+@@ -37,12 +82,7 @@ fn download_cache(home: &Path) -> PathBuf {
+ /// Earlier Android packages installed textures only. An audio-capable APK must
+ /// upgrade those resources before entering the game, not silently stay mute.
+ pub fn ready(home: &Path) -> bool {
+-    let root = home
+-        .join(".local/horizon-client")
+-        .join(horizon_core::VANILLA_VERSION);
+-    crate::resource_install::ready(home)
+-        && root.join("android-downloads-v2.json").is_file()
+-        && (!cfg!(feature = "audio") || root.join("audio-complete.json").is_file())
++    marked(&resources_dir(home))
+ }
+ 
+ /// Discard redundant installer inputs only after the prepared installation is complete.
+@@ -437,9 +477,17 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
+     if let Some(error) = error.into_inner().unwrap() {
+         return Err(error.into());
+     }
+-    let versions = home.join(".local/horizon-client");
++    let destination = resources_dir(home);
++    let versions = destination
++        .parent()
++        .ok_or("Missing resources parent")?
++        .to_path_buf();
+     fs::create_dir_all(&versions)?;
+-    let stage = versions.join("official.partial");
++    let stage = if RESOURCES_DIR.get().is_some() {
++        sibling(&destination, ".partial")
++    } else {
++        versions.join("official.partial")
++    };
+     if stage.exists() {
+         fs::remove_dir_all(&stage)?;
+     }
+@@ -495,8 +543,8 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
+         if cfg!(feature = "audio") {
+             fs::write(stage.join("audio-complete.json"), b"{}")?;
+         }
+-        let destination = versions.join(version);
+-        let backup = versions.join(format!("{version}.previous"));
++        write_data_manifest(&stage, &home.join("engine-data.zip"))?;
++        let backup = sibling(&destination, ".previous");
+         if backup.exists() && !destination.exists() {
+             fs::rename(&backup, &destination)?;
+         }
+@@ -534,6 +582,448 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
+     result
+ }
+ 
++fn sized(path: &Path, size: u64) -> bool {
++    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
++}
++
++fn read_json(path: &Path) -> Option<Value> {
++    serde_json::from_slice(&fs::read(path).ok()?).ok()
++}
++
++/// Size and SHA-1 of this build's engine tables archive (unpacked from the APK
++/// on every launch). Prepared tables of another build are rebuilt, not reused.
++fn engine_stamp(engine: &Path) -> Value {
++    let Ok(file) = fs::File::open(engine) else {
++        return Value::Null;
++    };
++    let Ok(size) = file.metadata().map(|m| m.len()) else {
++        return Value::Null;
++    };
++    match hash(&file) {
++        Ok(sha1) => serde_json::json!({"size": size, "sha1": sha1}),
++        Err(_) => Value::Null,
++    }
++}
++
++/// Lists every prepared file with its size. Paths are relative, so the folder
++/// stays valid when it is moved or copied to another device.
++fn write_data_manifest(root: &Path, engine: &Path) -> Result<()> {
++    let mut files = serde_json::Map::new();
++    let mut pending = vec![root.to_path_buf()];
++    while let Some(directory) = pending.pop() {
++        for item in fs::read_dir(&directory)? {
++            let item = item?;
++            let path = item.path();
++            let kind = item.file_type()?;
++            if kind.is_dir() {
++                pending.push(path);
++                continue;
++            }
++            if !kind.is_file() {
++                continue;
++            }
++            let name = path
++                .strip_prefix(root)?
++                .to_string_lossy()
++                .replace('\\', "/");
++            if UNLISTED.contains(&name.as_str()) || name.ends_with(".partial") {
++                continue;
++            }
++            files.insert(name, Value::from(item.metadata()?.len()));
++        }
++    }
++    let manifest = serde_json::json!({
++        "schema": 1,
++        "minecraft": horizon_core::VANILLA_VERSION,
++        "engine_data": engine_stamp(engine),
++        "files": files,
++    });
++    let part = root.join("data-manifest.partial");
++    fs::write(&part, serde_json::to_vec(&manifest)?)?;
++    fs::rename(part, root.join(DATA_MANIFEST))?;
++    Ok(())
++}
++
++#[derive(Default)]
++struct Damage {
++    /// Asset index objects to fetch again: name, SHA-1 and size.
++    objects: Vec<(String, String, u64)>,
++    /// Files unpacked from the official client archive.
++    client: bool,
++    /// Engine tables: missing, damaged, or prepared by another engine build.
++    engine: bool,
++    /// Touch control textures.
++    controls: bool,
++}
++impl Damage {
++    fn none(&self) -> bool {
++        self.objects.is_empty() && !self.client && !self.engine && !self.controls
++    }
++    fn describe(&self) -> String {
++        let mut parts = Vec::new();
++        if !self.objects.is_empty() {
++            parts.push(format!("{} asset file(s)", self.objects.len()));
++        }
++        if self.client {
++            parts.push("files from the game client archive".to_owned());
++        }
++        if self.engine {
++            parts.push("engine tables (rebuilt from this APK, no download)".to_owned());
++        }
++        if self.controls {
++            parts.push("touch control textures".to_owned());
++        }
++        parts.join(", ")
++    }
++}
++
++enum Inspection {
++    Complete,
++    Damaged(Damage),
++    Absent(&'static str),
++}
++
++/// Compares the prepared folder with the installer's own lists: the Mojang asset
++/// index (name, size, SHA-1) and the data manifest (every file and its size).
++/// `deep` also hashes each asset index object.
++fn inspect(root: &Path, engine: &Path, deep: bool) -> Inspection {
++    let Some(index) = read_json(&root.join("asset-index.json")) else {
++        return Inspection::Absent("no usable asset index");
++    };
++    let Some(objects) = index["objects"].as_object() else {
++        return Inspection::Absent("no usable asset index");
++    };
++    let mut damage = Damage::default();
++    for (name, object) in objects {
++        if !cfg!(feature = "audio")
++            && (name.starts_with("minecraft/sounds/") || name == "minecraft/sounds.json")
++        {
++            continue;
++        }
++        let (Some(checksum), Some(size)) = (object["hash"].as_str(), object["size"].as_u64())
++        else {
++            return Inspection::Absent("the asset index is damaged");
++        };
++        if relative(name).is_err()
++            || checksum.len() != 40
++            || !checksum.bytes().all(|c| c.is_ascii_hexdigit())
++        {
++            return Inspection::Absent("the asset index is damaged");
++        }
++        let path = root.join("assets").join(name);
++        let intact = sized(&path, size)
++            && (!deep
++                || fs::File::open(&path)
++                    .ok()
++                    .and_then(|file| hash(file).ok())
++                    .is_some_and(|found| found == checksum));
++        if !intact {
++            damage.objects.push((name.clone(), checksum.to_owned(), size));
++        }
++    }
++    let manifest = read_json(&root.join(DATA_MANIFEST))
++        .filter(|m| m["schema"] == 1 && m["minecraft"] == horizon_core::VANILLA_VERSION);
++    let files = manifest.as_ref().and_then(|m| m["files"].as_object());
++    if let (Some(manifest), Some(files)) = (&manifest, files) {
++        for (path, size) in files {
++            if size
++                .as_u64()
++                .is_some_and(|size| relative(path).is_ok() && sized(&root.join(path), size))
++            {
++                continue;
++            }
++            if let Some(name) = path.strip_prefix("assets/") {
++                if objects.contains_key(name) {
++                    // Already judged against the asset index above.
++                } else if name.starts_with(CONTROL_TEXTURES) {
++                    damage.controls = true;
++                } else {
++                    damage.client = true;
++                }
++            } else if path.starts_with("data/") {
++                damage.client = true;
++            } else {
++                damage.engine = true;
++            }
++        }
++        let stamp = engine_stamp(engine);
++        if stamp.is_null() || manifest["engine_data"] != stamp {
++            damage.engine = true;
++        }
++    } else {
++        // Prepared before manifests existed, or the manifest was not copied.
++        damage.client = true;
++        damage.engine = true;
++        damage.controls = true;
++    }
++    if !marked(root) {
++        damage.engine = true;
++    }
++    if damage.none() {
++        Inspection::Complete
++    } else {
++        Inspection::Damaged(damage)
++    }
++}
++
++fn verification_marker() -> Option<PathBuf> {
++    VERIFICATION_DIR.get().map(|directory| {
++        directory.join(format!(
++            "minecraft-{}-data.verified",
++            horizon_core::VANILLA_VERSION
++        ))
++    })
++}
++
++fn manifest_digest(root: &Path) -> Option<String> {
++    fs::read(root.join(DATA_MANIFEST))
++        .ok()
++        .map(|bytes| format!("{:x}", Sha1::digest(&bytes)))
++}
++
++/// A folder this installation has not hash-checked yet (new install, reinstall,
++/// or a folder copied from another device) gets one full SHA-1 pass.
++fn needs_deep_check(root: &Path) -> bool {
++    let Some(marker) = verification_marker() else {
++        return false;
++    };
++    let Some(digest) = manifest_digest(root) else {
++        return true;
++    };
++    !fs::read_to_string(marker).is_ok_and(|text| text.trim() == digest)
++}
++
++/// [`ensure_with_progress`] accepted this home's resources in this process.
++pub fn verified(home: &Path) -> bool {
++    VERIFIED.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(home)
++}
++
++/// Pinned and checksum-verified version metadata, as `install_with_progress` reads it.
++fn version_manifest() -> Result<Value> {
++    let version = horizon_core::VANILLA_VERSION;
++    let pins: Value = serde_json::from_str(LOCK)?;
++    let pins = &pins["minecraft"];
++    let catalog = json(CATALOG)?;
++    let entry = catalog["versions"]
++        .as_array()
++        .and_then(|vs| vs.iter().find(|v| v["id"] == version))
++        .ok_or("Pinned Minecraft version is not listed by Mojang")?;
++    let checksum = entry["sha1"]
++        .as_str()
++        .ok_or("Missing version metadata hash")?;
++    let manifest_url = entry["url"]
++        .as_str()
++        .ok_or("Missing version metadata URL")?;
++    official_url(manifest_url)?;
++    let bytes = metadata_bytes(manifest_url)?;
++    validate_manifest(&bytes, checksum, version, pins)
++}
++
++/// Fetches and restores only what [`inspect`] found missing or damaged, in place.
++/// An interrupted repair is simply found again by the next inspection.
++fn repair(
++    home: &Path,
++    root: &Path,
++    damage: &Damage,
++    progress: &(impl Fn(InstallProgress) + Sync),
++) -> Result<()> {
++    let _guard = INSTALLATION.lock().unwrap_or_else(|e| e.into_inner());
++    let report = |stage, done, total| progress(InstallProgress { stage, done, total });
++    let cache = download_cache(home);
++    fs::create_dir_all(&cache)?;
++    let mut files = Vec::new();
++    if damage.client {
++        report(InstallStage::Metadata, 0, 0);
++        let manifest = version_manifest()?;
++        files.push(Download::from(
++            &manifest["downloads"]["client"],
++            cache.join("client.jar"),
++        )?);
++    }
++    let mut seen = HashSet::new();
++    for (_, checksum, size) in &damage.objects {
++        if seen.insert(checksum.as_str()) {
++            files.push(Download::from(
++                &serde_json::json!({
++                    "url": format!(
++                        "https://resources.download.minecraft.net/{}/{checksum}",
++                        &checksum[..2]
++                    ),
++                    "sha1": checksum,
++                    "size": size
++                }),
++                cache.join("objects").join(checksum),
++            )?);
++        }
++    }
++    if !files.is_empty() {
++        let total: u64 = files.iter().map(|f| f.size).sum();
++        log::info!(
++            "Minecraft {}: fetching {} missing files from Mojang ({} MiB)",
++            horizon_core::VANILLA_VERSION,
++            files.len(),
++            total / 1048576
++        );
++        report(InstallStage::Download, 0, total);
++        let next = AtomicUsize::new(0);
++        let done = AtomicU64::new(0);
++        let error = Mutex::new(None);
++        std::thread::scope(|scope| {
++            for _ in 0..8 {
++                scope.spawn(|| {
++                    loop {
++                        if error.lock().unwrap().is_some() {
++                            break;
++                        }
++                        let i = next.fetch_add(1, Ordering::Relaxed);
++                        let Some(file) = files.get(i) else { break };
++                        if let Err(e) = file.get() {
++                            *error.lock().unwrap() = Some(e.to_string());
++                            break;
++                        }
++                        report(
++                            InstallStage::Download,
++                            done.fetch_add(file.size, Ordering::Relaxed) + file.size,
++                            total,
++                        );
++                    }
++                });
++            }
++        });
++        if let Some(error) = error.into_inner().unwrap() {
++            return Err(error.into());
++        }
++    }
++    if damage.client {
++        report(InstallStage::Extract, 0, 0);
++        let index = read_json(&root.join("asset-index.json")).ok_or("Missing asset index")?;
++        let mut zip = zip::ZipArchive::new(files[0].open()?)?;
++        for i in 0..zip.len() {
++            let mut entry = zip.by_index(i)?;
++            let name = entry.name()?;
++            if !(name.starts_with("assets/") || name.starts_with("data/")) || entry.is_dir() {
++                continue;
++            }
++            // The installer lets asset index objects replace client archive entries.
++            if name
++                .strip_prefix("assets/")
++                .is_some_and(|asset| index["objects"].get(asset).is_some())
++            {
++                continue;
++            }
++            let name = entry.enclosed_name().ok_or("Unsafe client resource path")?;
++            if entry.is_symlink() {
++                return Err("Symlink in client resources".into());
++            }
++            let path = root.join(name);
++            fs::create_dir_all(path.parent().ok_or("Missing resource parent")?)?;
++            std::io::copy(&mut entry, &mut fs::File::create(path)?)?;
++        }
++    }
++    for (name, checksum, _) in &damage.objects {
++        let path = root.join("assets").join(relative(name)?);
++        fs::create_dir_all(path.parent().ok_or("Missing asset parent")?)?;
++        let mut input = fs::File::open(cache.join("objects").join(checksum)).map_err(|error| {
++            format!("Could not reopen downloaded Minecraft asset {name}: {error}")
++        })?;
++        std::io::copy(&mut input, &mut fs::File::create(&path)?)
++            .map_err(|error| format!("Could not restore Minecraft asset {name}: {error}"))?;
++    }
++    if damage.engine || damage.client {
++        report(InstallStage::WorldData, 0, 0);
++        // Tables of the build that prepared this folder must not linger.
++        if let Some(manifest) = read_json(&root.join(DATA_MANIFEST))
++            && let Some(listed) = manifest["files"].as_object()
++        {
++            for path in listed.keys() {
++                if path.starts_with("assets/")
++                    || path.starts_with("data/")
++                    || path.as_str() == "asset-index.json"
++                    || relative(path).is_err()
++                {
++                    continue;
++                }
++                let _ = fs::remove_file(root.join(path));
++            }
++        }
++        crate::resource_install::extract(&home.join("engine-data.zip"), root)?;
++        crate::android_resources::rebuild(root)?;
++    }
++    if damage.controls {
++        report(InstallStage::Controls, 0, 0);
++        crate::android_resources::controls_with_progress(root, |done, total| {
++            report(InstallStage::Controls, done, total)
++        })?;
++    }
++    report(InstallStage::Finalize, 0, 0);
++    if !root.join("horizon-resources.json").is_file() {
++        return Err("APK has no engine data for this version".into());
++    }
++    fs::write(root.join("android-downloads-v2.json"), b"{\"schema\":2}")?;
++    if cfg!(feature = "audio") {
++        fs::write(root.join("audio-complete.json"), b"{}")?;
++    }
++    write_data_manifest(root, &home.join("engine-data.zip"))?;
++    if let Err(error) = cleanup_completed_downloads_inner(home) {
++        log::warn!("Could not clean completed Minecraft downloads: {error}");
++    }
++    Ok(())
++}
++
++/// Host mode entry: reuse the prepared resources when they are complete, fetch
++/// only missing or damaged files when they are not, and install from scratch
++/// when there is nothing usable. `note` receives lines for the host's log.
++pub fn ensure_with_progress(
++    home: &Path,
++    note: impl Fn(&str) + Sync,
++    progress: impl Fn(InstallProgress) + Sync,
++) -> Result<()> {
++    let version = horizon_core::VANILLA_VERSION;
++    let root = resources_dir(home);
++    let engine = home.join("engine-data.zip");
++    let deep = needs_deep_check(&root);
++    if root.is_dir() {
++        note(&if deep {
++            format!(
++                "checking Minecraft {version} resources in {} (full hash check, once per installation)",
++                root.display()
++            )
++        } else {
++            format!("checking Minecraft {version} resources in {}", root.display())
++        });
++    }
++    let changed = match inspect(&root, &engine, deep) {
++        Inspection::Complete => false,
++        Inspection::Absent(reason) => {
++            note(&format!(
++                "Minecraft {version} resources are not installed yet ({reason}). Downloading them from Mojang (about 500 MiB)."
++            ));
++            install_with_progress(home, &progress)?;
++            true
++        }
++        Inspection::Damaged(damage) => {
++            note(&format!(
++                "Minecraft {version} resources need repair: {}. Only these are fetched or rebuilt.",
++                damage.describe()
++            ));
++            repair(home, &root, &damage, &progress)?;
++            true
++        }
++    };
++    if changed && !matches!(inspect(&root, &engine, false), Inspection::Complete) {
++        return Err("Minecraft resources are still incomplete after installation".into());
++    }
++    if let (Some(marker), Some(digest)) = (verification_marker(), manifest_digest(&root)) {
++        if let Some(parent) = marker.parent() {
++            let _ = fs::create_dir_all(parent);
++        }
++        let _ = fs::write(marker, digest);
++    }
++    *VERIFIED.lock().unwrap_or_else(|e| e.into_inner()) = Some(home.to_path_buf());
++    note(&format!("Minecraft {version} resources are complete."));
++    Ok(())
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/horizon-client/src/title.rs b/crates/horizon-client/src/title.rs
+index 3e65c63..9425b32 100644
+--- a/crates/horizon-client/src/title.rs
++++ b/crates/horizon-client/src/title.rs
+@@ -2329,10 +2329,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+                     }
+                 }
+                 #[cfg(target_os = "android")]
+-                let version = format!(
+-                    "Horizon {} (Rust) · Android v1.0.1",
+-                    horizon_core::VANILLA_VERSION
+-                );
++                let version = format!("{} Rust", horizon_core::VANILLA_VERSION);
+                 #[cfg(not(target_os = "android"))]
+                 let version = format!("Horizon {} (Rust)", horizon_core::VANILLA_VERSION);
+                 batch.text(atlas, &version, 2.0, h - 10.0, u32::MAX, true);
 diff --git a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/touch_ui.rs
 index d46a9f1..c62e9eb 100644
 --- a/crates/horizon-client/src/touch_ui.rs
@@ -10324,6 +11105,68 @@ index d46a9f1..c62e9eb 100644
  
      let closed = (|| -> bool {
          // 1. Handle ongoing drag / resize / floating-pod move / horizontal keyboard scroll
+diff --git a/crates/horizon-threads/src/lib.rs b/crates/horizon-threads/src/lib.rs
+index 7288222..6c1b790 100644
+--- a/crates/horizon-threads/src/lib.rs
++++ b/crates/horizon-threads/src/lib.rs
+@@ -215,7 +215,17 @@ fn favour() -> bool {
+ 
+ #[cfg(target_os = "android")]
+ fn favour() -> bool {
+-    unsafe { libc::setpriority(libc::PRIO_PROCESS as _, 0, -4) == 0 }
++    // SAFETY: reads and sets the calling thread's own nice value (who 0 is the
++    // calling thread on Android); no pointers.
++    unsafe {
++        // Only ever raise: a thread started by one the system already runs
++        // ahead (a host app's UI thread) inherits that nice value, and setting
++        // -4 would put it behind where it started.
++        if libc::getpriority(libc::PRIO_PROCESS as _, 0) <= -4 {
++            return true;
++        }
++        libc::setpriority(libc::PRIO_PROCESS as _, 0, -4) == 0
++    }
+ }
+ 
+ #[cfg(not(any(target_vendor = "apple", windows, target_os = "android")))]
+@@ -406,7 +416,9 @@ pub fn idle_current() -> bool {
+     idle()
+ }
+ 
+-#[cfg(target_os = "linux")]
++// Android too: without it the far decoration and ring search threads ran at the
++// render thread's own priority there.
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ fn idle() -> bool {
+     let param = libc::sched_param { sched_priority: 0 };
+     // SAFETY: sets the calling thread's own policy (pid 0); `param` lives
+@@ -429,7 +441,12 @@ fn idle() -> bool {
+     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE) != 0 }
+ }
+ 
+-#[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
++#[cfg(not(any(
++    target_os = "linux",
++    target_os = "android",
++    target_vendor = "apple",
++    windows
++)))]
+ fn idle() -> bool {
+     false
+ }
+@@ -811,7 +828,12 @@ mod tests {
+         let took = std::thread::spawn(super::idle_current).join().unwrap();
+         assert_eq!(
+             took,
+-            cfg!(any(target_os = "linux", target_vendor = "apple", windows))
++            cfg!(any(
++                target_os = "linux",
++                target_os = "android",
++                target_vendor = "apple",
++                windows
++            ))
+         );
+         #[cfg(target_os = "linux")]
+         std::thread::spawn(|| {
 diff --git a/packaging/android/AndroidManifest.xml b/packaging/android/AndroidManifest.xml
 index 9e2475b..b00f6bb 100644
 --- a/packaging/android/AndroidManifest.xml
@@ -10399,12 +11242,12 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..fe71ea7
+index 0000000..9959b8b
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,765 @@
+@@ -0,0 +1,1291 @@
 +diff --git a/ZalithLauncher/build.gradle.kts b/ZalithLauncher/build.gradle.kts
-+index b4dbdb4..b4e8509 100644
++index b4dbdb4..73c0d3c 100644
 +--- a/ZalithLauncher/build.gradle.kts
 ++++ b/ZalithLauncher/build.gradle.kts
 +@@ -34,6 +34,25 @@ val defaultCurseForgeApiKey = project.findProperty("curseforge_api_key") as? Str
@@ -10448,17 +11291,18 @@ index 0000000..fe71ea7
 +         writeAssetManifest(assetsDir, it)
 +     }
 + }
-+@@ -234,7 +253,8 @@ android {
++@@ -233,8 +252,8 @@ android {
++     }
 + 
 +     defaultConfig {
-+         applicationId = zalithPackageName
++-        applicationId = zalithPackageName
 +-        applicationIdSuffix = ".v2"
-++        // Unofficial modified version: its own package, installable next to the original
-++        applicationIdSuffix = ".horizon"
+++        // Own application id (installs beside the original); the code namespace stays zalithPackageName
+++        applicationId = "com.zarust.launcher"
 +         minSdk = 26
 +         targetSdk = 34
 +         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-+@@ -291,6 +311,8 @@ android {
++@@ -291,6 +310,8 @@ android {
 +         jniLibs {
 +             useLegacyPackaging = true
 +             pickFirsts += listOf("**/libbytehook.so")
@@ -10467,7 +11311,7 @@ index 0000000..fe71ea7
 +         }
 +     }
 + 
-+@@ -376,6 +398,13 @@ androidComponents {
++@@ -376,6 +397,13 @@ androidComponents {
 +                                 }
 +                             }
 +                         }
@@ -10481,45 +11325,38 @@ index 0000000..fe71ea7
 +                         writeComponentAssetManifests(assetsDir)
 +                     }
 +                 }
-+@@ -401,7 +430,8 @@ kotlin {
-+ 
-+ buildKeys {
-+     string("OAUTH_CLIENT_ID", getKeyFromLocal("OAUTH_CLIENT_ID", ".oauth_client_id.txt", defaultOAuthClientID), true)
-+-    string("LAUNCHER_NAME", launcherAPPName, true)
-++    // GPLv3 section 7 additional terms: modified versions must state that they are unofficial
-++    string("LAUNCHER_NAME", "$launcherAPPName (Unofficial Modified Version)", true)
-+     string("LAUNCHER_IDENTIFIER", launcherName, true)
-+     string("LAUNCHER_SHORT_NAME", launcherShortName, true)
-+     string("URL_HOME", launcherUrl, true)
 +diff --git a/ZalithLauncher/gradle.properties b/ZalithLauncher/gradle.properties
-+index 75b3933..4621d55 100644
++index 75b3933..ec49481 100644
 +--- a/ZalithLauncher/gradle.properties
 ++++ b/ZalithLauncher/gradle.properties
-+@@ -1,6 +1,6 @@
++@@ -1,7 +1,7 @@
 + # launcher name & url
-+ launcher_name=ZalithLauncher
++-launcher_name=ZalithLauncher
 +-launcher_app_name=Zalith Launcher
-++launcher_app_name=Horizon Launcher
-+ launcher_short_name=ZL2
++-launcher_short_name=ZL2
+++launcher_name=ZaRust
+++launcher_app_name=ZaRust
+++launcher_short_name=ZaRust
 + url_home=https://github.com/ZalithLauncher/ZalithLauncher2
 + 
++ # your OAuth client id
 +@@ -16,7 +16,7 @@ default_key_password=sfv72ghSSNQaadf99-Q69!2
 + 
 + # launcher version
 + launcher_version_code=200051
 +-launcher_version_name=2.9.1
-++launcher_version_name=2.9.1-horizon.1
+++launcher_version_name=2.9.1-zarust.2
 + 
 + # 协议文件私有库固定 commit
 + # 更新协议文本后，与本模块 legal-docs.sha256 校验清单一并更新
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
 +new file mode 100644
-+index 0000000..69661b6
++index 0000000..e5dcad2
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
-+@@ -0,0 +1,323 @@
++@@ -0,0 +1,362 @@
 ++/*
-++ * Horizon Launcher (Unofficial Modified Version of Zalith Launcher 2)
+++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
 ++ * This file is an addition made for the modified version; it is not part of the
 ++ * original Zalith Launcher 2 source.
@@ -10545,6 +11382,7 @@ index 0000000..fe71ea7
 ++import android.view.Surface
 ++import androidx.annotation.Keep
 ++import com.movtery.zalithlauncher.game.path.getVersionsHome
+++import com.movtery.zalithlauncher.path.ZaRustStorage
 ++import kotlinx.coroutines.CompletableDeferred
 ++import kotlinx.coroutines.Dispatchers
 ++import kotlinx.coroutines.delay
@@ -10656,16 +11494,29 @@ index 0000000..fe71ea7
 ++            return 1
 ++        }
 ++
-++        val home = File(activity.filesDir, "horizon-engine")
+++        // Everything the engine keeps lives in the shared ZaRust folder; there is no
+++        // fallback to another location.
+++        val problem = ZaRustStorage.problem()
+++        if (problem != null) {
+++            log("The Rust engine cannot start: $problem.")
+++            log("Allow \"All files access\" for the launcher in the system settings, then start the game again.")
+++            return 1
+++        }
+++        val home = ZaRustStorage.engineHome()
 ++        if (!home.isDirectory && !home.mkdirs()) {
 ++            log("Cannot create the engine data directory: ${home.absolutePath}")
 ++            return 1
 ++        }
+++        // Downloaded Minecraft resources: one self-contained folder that survives a
+++        // reinstall and can be copied to another device.
+++        val data = ZaRustStorage.gameData(MINECRAFT_VERSION)
+++        adoptPrivateData(File(activity.filesDir, "horizon-engine"), data)
 ++        if (!gameDir.isDirectory && !gameDir.mkdirs()) {
 ++            log("Cannot create the game directory: ${gameDir.absolutePath}")
 ++            return 1
 ++        }
 ++        log("Engine data: ${home.absolutePath}")
+++        log("Minecraft $MINECRAFT_VERSION resources: ${data.absolutePath}")
 ++        log("Game directory: ${gameDir.absolutePath}")
 ++
 ++        // The surface can be recreated while the session is prepared.
@@ -10688,6 +11539,7 @@ index 0000000..fe71ea7
 ++                    target,
 ++                    home.absolutePath,
 ++                    gameDir.absolutePath,
+++                    data.absolutePath,
 ++                    player,
 ++                    activity.filesDir.absolutePath,
 ++                    Build.VERSION.SDK_INT
@@ -10706,6 +11558,29 @@ index 0000000..fe71ea7
 ++            return 1
 ++        }
 ++        return exit.await()
+++    }
+++
+++    /**
+++     * The first build kept the engine's files in the app-private folder. Its prepared
+++     * resources are moved to the shared folder once (the engine re-checks them and
+++     * fetches whatever is missing); the rest of that folder is dropped.
+++     */
+++    private fun adoptPrivateData(old: File, data: File) {
+++        if (!old.isDirectory) return
+++        val prepared = File(old, ".local/horizon-client/$MINECRAFT_VERSION")
+++        if (!data.exists() && File(prepared, "asset-index.json").isFile) {
+++            log("Moving the Minecraft $MINECRAFT_VERSION resources of the earlier build to ${data.absolutePath} (one time).")
+++            val staging = File(data.parentFile, "${data.name}.moving")
+++            val moved = runCatching {
+++                staging.deleteRecursively()
+++                prepared.copyRecursively(staging, overwrite = true) && staging.renameTo(data)
+++            }.getOrDefault(false)
+++            if (!moved) {
+++                runCatching { staging.deleteRecursively() }
+++                log("The earlier resources could not be moved; they will be downloaded again.")
+++            }
+++        }
+++        runCatching { old.deleteRecursively() }
 ++    }
 ++
 ++    /** The game TextureView got a new surface while the session is running. */
@@ -10809,6 +11684,7 @@ index 0000000..fe71ea7
 ++        surface: Surface,
 ++        home: String,
 ++        gameDir: String,
+++        dataDir: String,
 ++        player: String,
 ++        internalDir: String,
 ++        sdk: Int
@@ -10841,6 +11717,19 @@ index 0000000..fe71ea7
 ++    @JvmStatic
 ++    external fun nativeScroll(x: Double, y: Double)
 ++}
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/filemanager/config/FmConfig.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/filemanager/config/FmConfig.kt
++index 8f20a17..80c0569 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/filemanager/config/FmConfig.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/filemanager/config/FmConfig.kt
++@@ -39,7 +39,7 @@ private const val KEY_EDITOR_SEARCH_REGEX = "editor_search_regex"
++ 
++ /** 文件管理器配置存储 */
++ object FmConfig {
++-    private const val MMKV_ID = "zalith_file_manager"
+++    private const val MMKV_ID = "zarust_file_manager"
++ 
++     private fun mmkv(): MMKV = MMKV.mmkvWithID(MMKV_ID, MMKV.SINGLE_PROCESS_MODE)
++ 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameLaunchFlow.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameLaunchFlow.kt
 +index f611022..50dbb13 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameLaunchFlow.kt
@@ -10926,6 +11815,32 @@ index 0000000..fe71ea7
 +         ZLBridge.setupBridgeWindow(surface)
 + 
 +         MCOptions.setup(activity, version)
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/version/installed/CurrentGameInfo.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/version/installed/CurrentGameInfo.kt
++index 6417c1b..0b311ac 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/version/installed/CurrentGameInfo.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/version/installed/CurrentGameInfo.kt
++@@ -55,7 +55,7 @@ data class CurrentGameInfo(
++     }
++ }
++ 
++-private fun getInfoFile(gameHome: String) = File(gameHome, "zalith-game.cfg")
+++private fun getInfoFile(gameHome: String) = File(gameHome, "zarust-game.cfg")
++ 
++ /**
++  * 刷新并返回最新的游戏信息（自动处理旧配置迁移）
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/version/installed/Version.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/version/installed/Version.kt
++index f166d30..a240fd3 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/version/installed/Version.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/version/installed/Version.kt
++@@ -247,7 +247,7 @@ class Version(
++     fun getGameArgs(): String = versionConfig.gameArgs
++ 
++     fun getCustomInfo(): String = versionConfig.customInfo.getValueOrDefault(GameSettings.versionCustomInfo.getValue())
++-        .replace("[zl_version]", BuildConfig.VERSION_NAME)
+++        .replace("[zarust_version]", BuildConfig.VERSION_NAME)
++ 
++     fun getServerIp(): String? = versionConfig.serverIp.takeIf { it.isNotEmptyOrBlank() }
++ 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/version/installed/VersionsManager.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/version/installed/VersionsManager.kt
 +index 0ec17ee..0df2595 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/version/installed/VersionsManager.kt
@@ -10948,6 +11863,262 @@ index 0000000..fe71ea7
 +                 val newVersions = mutableListOf<Version>()
 +                 File(getVersionsHome(gameHome)).listFiles()?.forEach { versionFile ->
 +                     runCatching {
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/PathManager.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/PathManager.kt
++index e4208db..189f76f 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/PathManager.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/PathManager.kt
++@@ -19,9 +19,7 @@
++ package com.movtery.zalithlauncher.path
++ 
++ import android.content.Context
++-import android.os.Environment
++ import com.movtery.zalithlauncher.game.launch.LogName
++-import com.movtery.zalithlauncher.utils.file.ensureDirectorySilently
++ import com.movtery.zalithlauncher.utils.logging.Logger
++ import org.apache.commons.io.FileUtils
++ import java.io.File
++@@ -69,15 +67,9 @@ class PathManager {
++ 
++         fun refreshPaths(context: Context) {
++             DIR_FILES_PRIVATE = context.filesDir
++-            DIR_FILES_EXTERNAL = context.getExternalFilesDir(null) ?: run {
++-                //from FCL (commit 744156a)
++-                val externalDir = File(Environment.getExternalStorageDirectory(), "Android/data/${context.packageName}/files")
++-                if (externalDir.ensureDirectorySilently()) externalDir
++-                else {
++-                    Logger.warning(TAG, "External files dir is inaccessible, falling back to internal storage: ${externalDir.absolutePath}")
++-                    File(DIR_FILES_PRIVATE, "data_files")
++-                }
++-            }
+++            // Unofficial modified version: the launcher's external files live in
+++            // /storage/emulated/0/ZaRust (no Android/data folder, no fallback elsewhere)
+++            DIR_FILES_EXTERNAL = ZaRustStorage.prepare(context)
++             DIR_CACHE = context.cacheDir
++             DIR_NATIVE_LIB = context.applicationInfo.nativeLibraryDir
++             DIR_RUNTIME_MOD = context.getDir("runtime_mod", 0)
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/ZaRustStorage.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/ZaRustStorage.kt
++new file mode 100644
++index 0000000..22925f9
++--- /dev/null
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/ZaRustStorage.kt
++@@ -0,0 +1,167 @@
+++/*
+++ * ZaRust (modified version of Zalith Launcher 2)
+++ *
+++ * This file is an addition made for the modified version; it is not part of the
+++ * original Zalith Launcher 2 source.
+++ *
+++ * This program is free software: you can redistribute it and/or modify
+++ * it under the terms of the GNU General Public License as published by
+++ * the Free Software Foundation, either version 3 of the License, or
+++ * (at your option) any later version.
+++ *
+++ * This program is distributed in the hope that it will be useful,
+++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+++ * See the GNU General Public License for more details.
+++ *
+++ * You should have received a copy of the GNU General Public License
+++ * along with this program.  If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
+++ */
+++
+++package com.movtery.zalithlauncher.path
+++
+++import android.app.Activity
+++import android.content.Context
+++import android.os.Build
+++import android.os.Environment
+++import android.util.Log
+++import com.movtery.zalithlauncher.R
+++import com.movtery.zalithlauncher.context.refreshContext
+++import com.movtery.zalithlauncher.game.path.GamePathManager
+++import com.movtery.zalithlauncher.utils.canHandlePermission
+++import com.movtery.zalithlauncher.utils.checkStoragePermissions
+++import com.movtery.zalithlauncher.utils.hasStoragePermission
+++import java.io.File
+++
+++/**
+++ * Everything the launcher and the Rust engine keep on shared storage lives in one
+++ * folder, `/storage/emulated/0/ZaRust`, instead of `Android/data/<package>/files`.
+++ * It survives uninstalling the app and is reachable with any file manager.
+++ *
+++ * The folder needs the "all files access" permission the launcher already declares.
+++ * There is no fallback to another location: until the permission is granted the folder
+++ * is simply not usable, and the launcher's own permission dialog asks for it.
+++ */
+++object ZaRustStorage {
+++    private const val TAG = "ZaRustStorage"
+++    private const val FOLDER = "ZaRust"
+++    private const val ENGINE_HOME = "engine"
+++
+++    /** The folder exists and can be written. */
+++    @Volatile
+++    private var usable = false
+++    /** The permission dialog was shown in this process. */
+++    private var prompted = false
+++
+++    /** `/storage/emulated/0/ZaRust` for the device owner. */
+++    @JvmStatic
+++    fun root(): File = File(Environment.getExternalStorageDirectory(), FOLDER)
+++
+++    /** The Rust engine's own working files (settings, logs, its unpacked tables). */
+++    @JvmStatic
+++    fun engineHome(): File = File(root(), ENGINE_HOME)
+++
+++    /**
+++     * The downloaded and prepared Minecraft resources of one game version.
+++     * Self-contained: it can be copied into another device's ZaRust folder.
+++     */
+++    @JvmStatic
+++    fun gameData(minecraftVersion: String): File = File(root(), "minecraft-$minecraftVersion-data")
+++
+++    @JvmStatic
+++    fun isUsable(): Boolean = usable
+++
+++    /**
+++     * Why the folder cannot be used right now, or null when it can.
+++     * Creates the folder when it is missing.
+++     */
+++    @JvmStatic
+++    fun problem(): String? {
+++        val root = root()
+++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+++            return "the launcher has no \"All files access\" permission, so it cannot use ${root.absolutePath}"
+++        }
+++        if (root.isFile) return "${root.absolutePath} is a file, not a folder"
+++        if (!root.isDirectory && !root.mkdirs() && !root.isDirectory) {
+++            return "the folder ${root.absolutePath} cannot be created"
+++        }
+++        val probe = File(root, ".write-probe")
+++        val written = runCatching {
+++            probe.writeText("ok")
+++            true
+++        }.getOrDefault(false)
+++        runCatching { probe.delete() }
+++        if (!written) return "the folder ${root.absolutePath} cannot be written"
+++        return null
+++    }
+++
+++    /**
+++     * Called whenever the launcher works out its paths.
+++     * @return the folder that replaces the launcher's external files directory
+++     */
+++    @JvmStatic
+++    fun prepare(context: Context): File {
+++        val root = root()
+++        val problem = problem()
+++        usable = problem == null
+++        if (problem != null) {
+++            Log.w(TAG, "Shared folder is not usable yet: $problem")
+++            return root
+++        }
+++        // Thousands of textures and sounds must not show up in the gallery or music apps
+++        runCatching { File(root, ".nomedia").takeIf { !it.exists() }?.createNewFile() }
+++        runCatching { adoptLegacyFiles(context, root) }
+++            .onFailure { Log.w(TAG, "Could not move the earlier external files", it) }
+++        return root
+++    }
+++
+++    /**
+++     * A build that kept its files in `Android/data/<package>/files` was used before
+++     * (only possible when this build was installed over it): move them once.
+++     */
+++    private fun adoptLegacyFiles(context: Context, root: File) {
+++        // Not getExternalFilesDir(): that would create the folder this build no longer uses
+++        val legacy = File(Environment.getExternalStorageDirectory(), "Android/data/${context.packageName}/files")
+++        if (!legacy.isDirectory) return
+++        for (name in listOf(".minecraft", "control_layouts")) {
+++            val from = File(legacy, name)
+++            val to = File(root, name)
+++            if (!from.isDirectory || to.exists()) continue
+++            if (from.renameTo(to)) continue
+++            val staging = File(root, "$name.moving")
+++            staging.deleteRecursively()
+++            if (from.copyRecursively(staging, overwrite = true) && staging.renameTo(to)) {
+++                from.deleteRecursively()
+++            } else {
+++                staging.deleteRecursively()
+++                Log.w(TAG, "Could not move ${from.absolutePath} to ${to.absolutePath}")
+++            }
+++        }
+++    }
+++
+++    /**
+++     * Called from the launcher's main screen activity each time it comes to the front,
+++     * after the launcher refreshed its own permission state.
+++     * Asks for the permission with the launcher's existing dialog (once per start), and
+++     * sets the folders up as soon as the permission is there.
+++     */
+++    @JvmStatic
+++    fun onLauncherResumed(activity: Activity) {
+++        if (hasStoragePermission) {
+++            if (!usable) {
+++                // Creates the folders now that they can exist
+++                refreshContext(activity)
+++                if (usable) GamePathManager.reloadPath()
+++            }
+++            return
+++        }
+++        usable = false
+++        if (!canHandlePermission || prompted) return
+++        prompted = true
+++        checkStoragePermissions(
+++            activity = activity,
+++            message = activity.getString(R.string.versions_manage_game_storage_permissions),
+++            messageSdk30 = activity.getString(R.string.versions_manage_game_storage_permissions_sdk30)
+++        )
+++    }
+++}
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/provider/FolderProvider.java b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/provider/FolderProvider.java
++index 951f9bd..4ca28dc 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/provider/FolderProvider.java
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/provider/FolderProvider.java
++@@ -77,7 +77,10 @@ public class FolderProvider extends DocumentsProvider {
++     public void attachInfo(Context context, ProviderInfo info) {
++         super.attachInfo(context, info);
++         packageName = context.getPackageName();
++-        File externalFilesDir = context.getExternalFilesDir(null);
+++        // Unofficial modified version: the launcher keeps its files in ZaRust, so the
+++        // Android/data folder is only looked at, never created (getExternalFilesDir creates it)
+++        File externalFilesDir = new File(android.os.Environment.getExternalStorageDirectory(),
+++                "Android/data/" + packageName + "/files");
++         if (externalFilesDir != null) {
++             androidDataDir = externalFilesDir.getParentFile();
++         }
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/setting/GameSettings.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/setting/GameSettings.kt
++index 5964f27..c997a72 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/setting/GameSettings.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/setting/GameSettings.kt
++@@ -34,7 +34,7 @@ object GameSettings : SettingsRegistry() {
++     /**
++      * 版本自定义信息
++      */
++-    val versionCustomInfo = stringSetting("versionCustomInfo", "${BuildKeys.LAUNCHER_IDENTIFIER}[zl_version]")
+++    val versionCustomInfo = stringSetting("versionCustomInfo", "${BuildKeys.LAUNCHER_IDENTIFIER}[zarust_version]")
++ 
++     /**
++      * 启动器的Java环境
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt
++index c851f2d..c9c8f4e 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt
++@@ -55,6 +55,7 @@ import com.movtery.zalithlauncher.game.version.installed.Version
++ import com.movtery.zalithlauncher.game.version.installed.VersionsManager
++ import com.movtery.zalithlauncher.notification.NotificationManager
++ import com.movtery.zalithlauncher.path.PathManager
+++import com.movtery.zalithlauncher.path.ZaRustStorage
++ import com.movtery.zalithlauncher.path.URL_SUPPORT
++ import com.movtery.zalithlauncher.setting.LauncherSettings
++ import com.movtery.zalithlauncher.setting.MiscSettings
++@@ -804,6 +805,8 @@ class MainActivity : BaseAppCompatActivity() {
++ 
++     override fun onResume() {
++         super.onResume()
+++        // Shared ZaRust folder: ask for the storage permission with the launcher's own dialog
+++        ZaRustStorage.onLauncherResumed(this@MainActivity)
++         ControlManager.checkDefaultAndRefresh(this@MainActivity)
++         LocalFileRevisions.revalidateAll()
++     }
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/SplashActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/SplashActivity.kt
 +index 5ae7d63..88fb480 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/SplashActivity.kt
@@ -11046,7 +12217,7 @@ index 0000000..fe71ea7
 +     }
 + 
 +diff --git a/ZalithLauncher/src/main/java/org/lwjgl/glfw/CallbackBridge.java b/ZalithLauncher/src/main/java/org/lwjgl/glfw/CallbackBridge.java
-+index 71466c7..dbb7a42 100644
++index 71466c7..f4a724c 100644
 +--- a/ZalithLauncher/src/main/java/org/lwjgl/glfw/CallbackBridge.java
 ++++ b/ZalithLauncher/src/main/java/org/lwjgl/glfw/CallbackBridge.java
 +@@ -19,6 +19,7 @@ import androidx.annotation.Nullable;
@@ -11057,6 +12228,50 @@ index 0000000..fe71ea7
 + import com.movtery.zalithlauncher.bridge.LoggerBridge;
 + import com.movtery.zalithlauncher.bridge.NativeLibraryLoader;
 + import com.movtery.zalithlauncher.bridge.ZLBridgeStates;
++@@ -92,7 +93,7 @@ public class CallbackBridge {
++     @Keep
++     public static boolean notifyLauncher(int type, int... action) {
++         if (action == null || action.length == 0) {
++-            LoggerBridge.append("ZalithLauncher: SDL notification has no action");
+++            LoggerBridge.append("ZaRust: SDL notification has no action");
++             return false;
++         }
++         switch (type) {
++@@ -102,13 +103,13 @@ public class CallbackBridge {
++                         return true;
++                     }
++                     try {
++-                        LoggerBridge.append("ZalithLauncher: loading SDL3");
+++                        LoggerBridge.append("ZaRust: loading SDL3");
++                         System.loadLibrary("SDL3");
++-                        LoggerBridge.append("ZalithLauncher: loading SDL2");
+++                        LoggerBridge.append("ZaRust: loading SDL2");
++                         System.loadLibrary("SDL2");
++-                        LoggerBridge.append("ZalithLauncher: setting up SDL JNI");
+++                        LoggerBridge.append("ZaRust: setting up SDL JNI");
++                         SdlBridge.setupJNI();
++-                        LoggerBridge.append("ZalithLauncher: binding SDL surface");
+++                        LoggerBridge.append("ZaRust: binding SDL surface");
++                         SdlBridge.setSdlEnabled(true);
++                         SDLSurface surface = SDLActivity.getSDLSurface();
++                         if (surface != null) {
++@@ -117,14 +118,14 @@ public class CallbackBridge {
++                                 surface.nativeResize(windowWidth, windowHeight);
++                             }
++                         }
++-                        LoggerBridge.append("ZalithLauncher: SDL support enabled!");
+++                        LoggerBridge.append("ZaRust: SDL support enabled!");
++                         return true;
++                     } catch (Throwable e) {
++                         SdlBridge.setSdlEnabled(false);
++                         SdlBridge.clearSdlInitialized();
++                         StringWriter trace = new StringWriter();
++                         e.printStackTrace(new PrintWriter(trace));
++-                        LoggerBridge.append("ZalithLauncher: SDL launcher integration is unavailable:\n" + trace);
+++                        LoggerBridge.append("ZaRust: SDL launcher integration is unavailable:\n" + trace);
++                     }
++                 }
++                 if (action[0] == ACTION_SEND_TEXTBOX_RECT) {
 +@@ -178,6 +179,10 @@ public class CallbackBridge {
 +         mouseY = y;
 +         deltaX = 0f;
@@ -11151,6 +12366,15 @@ index 0000000..fe71ea7
 +         if (SdlBridge.getSdlEnabled() && sMouseButtonState != 0) {
 +             SDLActivity.onNativeMouse(0, MotionEvent.ACTION_UP, mouseX, mouseY, false);
 +         }
++@@ -442,7 +480,7 @@ public class CallbackBridge {
++     @SuppressWarnings("unused")
++     @Keep
++     private static void onDirectInputEnable() {
++-        LoggerBridge.append("ZalithLauncher: Direct gamepad input enabled");
+++        LoggerBridge.append("ZaRust: Direct gamepad input enabled");
++         sGamepadDirectInput = true;
++         DirectGamepadEnableHandler enableHandler =
++                 sDirectGamepadEnableHandler == null ? null : sDirectGamepadEnableHandler.get();
 +@@ -521,6 +559,16 @@ public class CallbackBridge {
 +         }, 16);
 +     }
@@ -11168,6 +12392,151 @@ index 0000000..fe71ea7
 +     private static GraphicOutputListener sGraphicOutputListener;
 +     public static void setGraphicOutputListener(GraphicOutputListener listener) {
 +         sGraphicOutputListener = listener;
++diff --git a/ZalithLauncher/src/main/res/values-es/strings.xml b/ZalithLauncher/src/main/res/values-es/strings.xml
++index f082f8f..2574209 100644
++--- a/ZalithLauncher/src/main/res/values-es/strings.xml
+++++ b/ZalithLauncher/src/main/res/values-es/strings.xml
++@@ -705,7 +705,7 @@
++     <string name="settings_game_skip_game_integrity_check_title">Omitir comprobación de integridad</string>
++     <string name="settings_game_skip_game_integrity_check_summary">Al iniciar el juego, los archivos existentes del juego no se volverán a descargar incluso si no coinciden con los archivos reales</string>
++     <string name="settings_game_version_custom_info_title">Información de versión personalizada</string>
++-    <string name="settings_game_version_custom_info_summary">La información personalizada se muestra en la parte inferior izquierda del menú principal y en la parte superior izquierda de la pantalla de depuración F3. Puede no funcionar para versiones especiales o inicios de sesión de cuentas externas. Puedes añadir la etiqueta [zl_version], que se reemplazará con el número de versión actual automáticamente</string>
+++    <string name="settings_game_version_custom_info_summary">La información personalizada se muestra en la parte inferior izquierda del menú principal y en la parte superior izquierda de la pantalla de depuración F3. Puede no funcionar para versiones especiales o inicios de sesión de cuentas externas. Puedes añadir la etiqueta [zarust_version], que se reemplazará con el número de versión actual automáticamente</string>
++     <string name="settings_game_auto_pick_java_runtime_title">Selección automática de Java</string>
++     <string name="settings_game_auto_pick_java_runtime_summary">Cuando se requiera Java, el launcher seleccionará automáticamente el entorno apropiado. Si no puede determinarlo, utilizará el entorno Java predeterminado</string>
++     <string name="settings_game_java_runtime_title">Java Runtime</string>
++diff --git a/ZalithLauncher/src/main/res/values-in/strings.xml b/ZalithLauncher/src/main/res/values-in/strings.xml
++index 62258a0..dd5012b 100644
++--- a/ZalithLauncher/src/main/res/values-in/strings.xml
+++++ b/ZalithLauncher/src/main/res/values-in/strings.xml
++@@ -590,7 +590,7 @@
++     <string name="settings_game_skip_game_integrity_check_title">Lewati Pengecekan File</string>
++     <string name="settings_game_skip_game_integrity_check_summary">Saat meluncurkan game, file game yang tidak sesuai tidak akan diunduh ulang</string>
++     <string name="settings_game_version_custom_info_title">Info Versi Kustom</string>
++-    <string name="settings_game_version_custom_info_summary">Info kustom ditampilkan di kiri bawah menu utama dan kiri atas layar debug F3. Fitur ini mungkin tidak berfungsi untuk versi khusus atau login akun eksternal. Kamu bisa menambahkan tag [zl_version], yang bakal diganti dengan nomor versi saat ini secara otomatis</string>
+++    <string name="settings_game_version_custom_info_summary">Info kustom ditampilkan di kiri bawah menu utama dan kiri atas layar debug F3. Fitur ini mungkin tidak berfungsi untuk versi khusus atau login akun eksternal. Kamu bisa menambahkan tag [zarust_version], yang bakal diganti dengan nomor versi saat ini secara otomatis</string>
++     <string name="settings_game_auto_pick_java_runtime_title">Pilih Otomatis Java</string>
++     <string name="settings_game_auto_pick_java_runtime_summary">Saat Java dibutuhkan, launcher bakal otomatis memilih lingkungan yang sesuai. Jika tidak bisa ditentukan, launcher bakal menggunakan lingkungan Java bawaan</string>
++     <string name="settings_game_java_runtime_title">Runtime Java</string>
++diff --git a/ZalithLauncher/src/main/res/values-ja/strings.xml b/ZalithLauncher/src/main/res/values-ja/strings.xml
++index bbbd6bb..fa3865a 100644
++--- a/ZalithLauncher/src/main/res/values-ja/strings.xml
+++++ b/ZalithLauncher/src/main/res/values-ja/strings.xml
++@@ -805,7 +805,7 @@
++     <string name="shader_pack_manage_no_packs">このバージョンにはシェーダーパックがありません</string>
++     <string name="minecraft_download_failed_notfound">一部の依存ファイルをダウンロードできませんでした。複数回試しても問題が解決しない場合は、ゲームに必要なライブラリファイルが不足してる可能性があります。ゲームを再インストールすることを勧めます。</string>
++     <string name="settings_game_skip_game_integrity_check_summary">ゲームを起動する際、既存のゲームファイルが実際のファイルと一致しない場合でも再ダウンロードしません</string>
++-    <string name="settings_game_version_custom_info_summary">カスタム情報はゲームのメインメニューの左下とF3画面の右上に表示されます。特別なバージョンや外部アカウントでのログインしてる場合は表示されない可能性があります。[zl_version]タグで現在のバージョンの番号になります</string>
+++    <string name="settings_game_version_custom_info_summary">カスタム情報はゲームのメインメニューの左下とF3画面の右上に表示されます。特別なバージョンや外部アカウントでのログインしてる場合は表示されない可能性があります。[zarust_version]タグで現在のバージョンの番号になります</string>
++     <string name="settings_game_auto_pick_java_runtime_summary">Javaが必要な場合に、ランチャーは適切な環境を自動で選択します。判断できなかったら、デフォルのJava環境を使用します</string>
++     <string name="settings_game_java_memory_summary">Minecraftのメモリー割り当て量を調整</string>
++     <string name="settings_game_jvm_args_summary">JVMの起動時に追加されるJVM引数。適切な知識がない状態で変更するとクラッシュする可能性があるため、推奨しません</string>
++diff --git a/ZalithLauncher/src/main/res/values-pt-rBR/strings.xml b/ZalithLauncher/src/main/res/values-pt-rBR/strings.xml
++index a145203..5128da7 100644
++--- a/ZalithLauncher/src/main/res/values-pt-rBR/strings.xml
+++++ b/ZalithLauncher/src/main/res/values-pt-rBR/strings.xml
++@@ -739,7 +739,7 @@
++     <string name="settings_game_skip_game_integrity_check_title">Ignorar verificação de integridade</string>
++     <string name="settings_game_skip_game_integrity_check_summary">Ao iniciar o jogo, arquivos de jogo incompatíveis não serão baixados novamente</string>
++     <string name="settings_game_version_custom_info_title">Informações da Versão Personalizada</string>
++-    <string name="settings_game_version_custom_info_summary">As informações personalizadas são exibidas no canto inferior esquerdo do menu principal e no canto superior esquerdo da tela de depuração F3. Pode não funcionar para versões especiais ou logins de contas externas. Você pode adicionar a tag [zl_version], que será substituída automaticamente pelo número da versão atual.</string>
+++    <string name="settings_game_version_custom_info_summary">As informações personalizadas são exibidas no canto inferior esquerdo do menu principal e no canto superior esquerdo da tela de depuração F3. Pode não funcionar para versões especiais ou logins de contas externas. Você pode adicionar a tag [zarust_version], que será substituída automaticamente pelo número da versão atual.</string>
++     <string name="settings_game_auto_pick_java_runtime_title">Seleção automática da Runtime</string>
++     <string name="settings_game_auto_pick_java_runtime_summary">Quando o Java for necessário, o launcher selecionará automaticamente o ambiente apropriado. Se não for possível determinar, ele usará o ambiente Java padrão.</string>
++     <string name="settings_game_java_runtime_title">JRE</string>
++diff --git a/ZalithLauncher/src/main/res/values-pt/strings.xml b/ZalithLauncher/src/main/res/values-pt/strings.xml
++index 7557bad..7259766 100644
++--- a/ZalithLauncher/src/main/res/values-pt/strings.xml
+++++ b/ZalithLauncher/src/main/res/values-pt/strings.xml
++@@ -565,7 +565,7 @@
++     <string name="settings_renderer_shader_dump_summary">Manifesta o código do shader durante o tempo de execução do jogo em um arquivo de log para facilitar a depuração e a análise da renderização gráfica</string>
++     <string name="settings_game_version_isolation_title">Isolamento global da versão</string>
++     <string name="settings_game_version_custom_info_title">Informações da versão personalizada</string>
++-    <string name="settings_game_version_custom_info_summary">Informações personalizadas são exibidas no canto inferior esquerdo do menu principal e no canto superior esquerdo da tela de depuração do F3. Pode não funcionar para versões especiais ou logins de contas externas. Você pode adicionar a tag [zl_version], que será substituída automaticamente pelo número da versão atual</string>
+++    <string name="settings_game_version_custom_info_summary">Informações personalizadas são exibidas no canto inferior esquerdo do menu principal e no canto superior esquerdo da tela de depuração do F3. Pode não funcionar para versões especiais ou logins de contas externas. Você pode adicionar a tag [zarust_version], que será substituída automaticamente pelo número da versão atual</string>
++     <string name="settings_game_auto_pick_java_runtime_summary">Quando o Java é necessário, o launcher automaticamente irá selecionar a versão adequada. Caso não seja possível determiná-la, ele usará o ambiente Java padrão</string>
++     <string name="settings_game_java_runtime_title">Java Runtime</string>
++     <string name="settings_game_java_runtime_summary">Especifica o ambiente Java padrão utilizado</string>
++diff --git a/ZalithLauncher/src/main/res/values-ru/strings.xml b/ZalithLauncher/src/main/res/values-ru/strings.xml
++index deeb729..5b20476 100644
++--- a/ZalithLauncher/src/main/res/values-ru/strings.xml
+++++ b/ZalithLauncher/src/main/res/values-ru/strings.xml
++@@ -373,7 +373,7 @@
++     <string name="settings_game_skip_game_integrity_check_title">Пропустить проверку целостности</string>
++     <string name="settings_game_skip_game_integrity_check_summary">Пропускает проверку целостности необходимых файлов при запуске версии</string>
++     <string name="settings_game_version_custom_info_title">Пользовательская информация о версии</string>
++-    <string name="settings_game_version_custom_info_summary">Ваша информация появится в левом нижнем углу меню и в углу экрана отладки (F3). На некоторых версиях или при входе не через обычный способ функция может не сработать. Кстати, добавьте тег [zl_version], произойдет авто-замена на номер текущей версии!</string>
+++    <string name="settings_game_version_custom_info_summary">Ваша информация появится в левом нижнем углу меню и в углу экрана отладки (F3). На некоторых версиях или при входе не через обычный способ функция может не сработать. Кстати, добавьте тег [zarust_version], произойдет авто-замена на номер текущей версии!</string>
++     <string name="settings_game_auto_pick_java_runtime_title">Автовыбор Java</string>
++     <string name="settings_game_auto_pick_java_runtime_summary">Когда требуется Java, лаунчер автоматически выберет подходящую среду. Если определить не удаётся, будет использована среда Java по умолчанию</string>
++     <string name="settings_game_java_runtime_title">Среда Java</string>
++diff --git a/ZalithLauncher/src/main/res/values-tr/strings.xml b/ZalithLauncher/src/main/res/values-tr/strings.xml
++index 4bbba7a..fedab79 100644
++--- a/ZalithLauncher/src/main/res/values-tr/strings.xml
+++++ b/ZalithLauncher/src/main/res/values-tr/strings.xml
++@@ -508,7 +508,7 @@
++     <string name="settings_game_skip_game_integrity_check_title">Bütünlük Kontrolünü Atla</string>
++     <string name="settings_game_skip_game_integrity_check_summary">Oyunu başlatırken, uyumsuz oyun dosyaları yeniden indirilmeyecektir</string>
++     <string name="settings_game_version_custom_info_title">Özel Sürüm Bilgisi</string>
++-    <string name="settings_game_version_custom_info_summary">Özel bilgiler, oyun ana menüsünün sol alt köşesinde ve F3 hata ayıklama ekranının sol üst köşesinde görüntülenir. Bazı özel sürümlerde veya harici hesapla giriş yapıldığında geçerli olmayabilir. Ayrıca [zl_version] alanını ekleyebilirsiniz; başlatıcı bunu otomatik olarak mevcut sürüm numarasıyla değiştirir</string>
+++    <string name="settings_game_version_custom_info_summary">Özel bilgiler, oyun ana menüsünün sol alt köşesinde ve F3 hata ayıklama ekranının sol üst köşesinde görüntülenir. Bazı özel sürümlerde veya harici hesapla giriş yapıldığında geçerli olmayabilir. Ayrıca [zarust_version] alanını ekleyebilirsiniz; başlatıcı bunu otomatik olarak mevcut sürüm numarasıyla değiştirir</string>
++     <string name="settings_game_auto_pick_java_runtime_title">Java\'yı Otomatik Seç</string>
++     <string name="settings_game_auto_pick_java_runtime_summary">Java kullanılması gerektiğinde, başlatıcı uygun ortamı otomatik olarak seçecektir. Eğer belirleyemezse, varsayılan Java ortamı kullanılacaktır</string>
++     <string name="settings_game_java_runtime_title">Java Ortamı</string>
++diff --git a/ZalithLauncher/src/main/res/values-vi/strings.xml b/ZalithLauncher/src/main/res/values-vi/strings.xml
++index e2fad1d..8f61783 100644
++--- a/ZalithLauncher/src/main/res/values-vi/strings.xml
+++++ b/ZalithLauncher/src/main/res/values-vi/strings.xml
++@@ -535,7 +535,7 @@
++     <string name="settings_game_skip_game_integrity_check_title">Bỏ qua kiểm tra game</string>
++     <string name="settings_game_skip_game_integrity_check_summary">Không tải lại file dù có không khớp</string>
++     <string name="settings_game_version_custom_info_title">Thông tin tùy chỉnh</string>
++-    <string name="settings_game_version_custom_info_summary">Hiển thị ở góc trái màn hình chính game. Thêm [zl_version] sẽ tự thay bằng số phiên bản</string>
+++    <string name="settings_game_version_custom_info_summary">Hiển thị ở góc trái màn hình chính game. Thêm [zarust_version] sẽ tự thay bằng số phiên bản</string>
++     <string name="settings_game_auto_pick_java_runtime_title">Tự chọn Java</string>
++     <string name="settings_game_auto_pick_java_runtime_summary">Launcher sẽ tự chọn Java phù hợp. Nếu không biết, dùng mặc định.</string>
++     <string name="settings_game_java_runtime_title">Java mặc định</string>
++diff --git a/ZalithLauncher/src/main/res/values-zh-rCN/strings.xml b/ZalithLauncher/src/main/res/values-zh-rCN/strings.xml
++index 2406b41..f8d4aa1 100644
++--- a/ZalithLauncher/src/main/res/values-zh-rCN/strings.xml
+++++ b/ZalithLauncher/src/main/res/values-zh-rCN/strings.xml
++@@ -1028,7 +1028,7 @@
++     <string name="settings_game_skip_game_integrity_check_title">不检查游戏完整性</string>
++     <string name="settings_game_skip_game_integrity_check_summary">启动游戏时，若已存在的游戏文件与实际不匹配，是否进行重新下载</string>
++     <string name="settings_game_version_custom_info_title">自定义版本信息</string>
++-    <string name="settings_game_version_custom_info_summary">自定义信息会显示在游戏主菜单左下角和 F3 调试界面左上角。部分特殊版本或使用外置账号登录时可能不生效。您也可以添加 [zl_version] 字段，启动器会自动替换为当前版本号</string>
+++    <string name="settings_game_version_custom_info_summary">自定义信息会显示在游戏主菜单左下角和 F3 调试界面左上角。部分特殊版本或使用外置账号登录时可能不生效。您也可以添加 [zarust_version] 字段，启动器会自动替换为当前版本号</string>
++     <string name="settings_game_auto_pick_java_runtime_title">自动选择 Java 环境</string>
++     <string name="settings_game_auto_pick_java_runtime_summary">在需要使用 Java 时，启动器将自动选择合适的环境。若无法判断，将使用默认 Java 环境</string>
++     <string name="settings_game_java_runtime_title">游戏 Java 环境</string>
++diff --git a/ZalithLauncher/src/main/res/values-zh-rTW/strings.xml b/ZalithLauncher/src/main/res/values-zh-rTW/strings.xml
++index 3504b9b..804f07b 100644
++--- a/ZalithLauncher/src/main/res/values-zh-rTW/strings.xml
+++++ b/ZalithLauncher/src/main/res/values-zh-rTW/strings.xml
++@@ -924,7 +924,7 @@
++     <string name="settings_game_skip_game_integrity_check_title">不檢查遊戲完整性</string>
++     <string name="settings_game_skip_game_integrity_check_summary">啟動遊戲時，若已存在的遊戲檔案與實際不符，是否進行重新下載</string>
++     <string name="settings_game_version_custom_info_title">自訂版本資訊</string>
++-    <string name="settings_game_version_custom_info_summary">自訂資訊會顯示在遊戲主選單左下角和 F3 偵錯介面左上角。部分特殊版本或使用外部帳號登入時可能不生效。您也可以加入 [zl_version] 欄位，啟動器會自動替換為目前版本號</string>
+++    <string name="settings_game_version_custom_info_summary">自訂資訊會顯示在遊戲主選單左下角和 F3 偵錯介面左上角。部分特殊版本或使用外部帳號登入時可能不生效。您也可以加入 [zarust_version] 欄位，啟動器會自動替換為目前版本號</string>
++     <string name="settings_game_auto_pick_java_runtime_title">自動選擇 Java 環境</string>
++     <string name="settings_game_auto_pick_java_runtime_summary">在需要使用 Java 時，啟動器將自動選擇合適的環境。若無法判斷，將使用預設 Java 環境</string>
++     <string name="settings_game_java_runtime_title">遊戲 Java 環境</string>
++diff --git a/ZalithLauncher/src/main/res/values/strings.xml b/ZalithLauncher/src/main/res/values/strings.xml
++index c8e9537..2775d5d 100644
++--- a/ZalithLauncher/src/main/res/values/strings.xml
+++++ b/ZalithLauncher/src/main/res/values/strings.xml
++@@ -1960,8 +1960,8 @@
++     <string name="settings_game_skip_game_integrity_check_summary">When launching the game, mismatched game files will not be re-downloaded</string>
++     <!-- Text field title in the Game tab and version settings for custom text shown inside the game -->
++     <string name="settings_game_version_custom_info_title">Custom Version Info</string>
++-    <!-- Summary of the custom version info field, explaining where the text appears and the [zl_version] tag -->
++-    <string name="settings_game_version_custom_info_summary">Custom info is shown at the bottom-left of the main menu and top-left of the F3 debug screen. It may not work for special versions or external account logins. You can add the [zl_version] tag, which will be replaced with the current version number automatically</string>
+++    <!-- Summary of the custom version info field, explaining where the text appears and the [zarust_version] tag -->
+++    <string name="settings_game_version_custom_info_summary">Custom info is shown at the bottom-left of the main menu and top-left of the F3 debug screen. It may not work for special versions or external account logins. You can add the [zarust_version] tag, which will be replaced with the current version number automatically</string>
++     <!-- Switch title in the Game settings tab to let the launcher pick a matching Java runtime -->
++     <string name="settings_game_auto_pick_java_runtime_title">Auto-Select Java</string>
++     <!-- Summary of the auto-select Java switch in the Game settings tab -->
 diff --git a/third_party/winit/src/platform/android.rs b/third_party/winit/src/platform/android.rs
 index 42038b5..ed1c7e3 100644
 --- a/third_party/winit/src/platform/android.rs

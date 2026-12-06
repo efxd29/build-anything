@@ -11697,12 +11697,12 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..489b0c8
+index 0000000..f0f5e8c
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,5331 @@
+@@ -0,0 +1,5330 @@
 +diff --git a/ZalithLauncher/build.gradle.kts b/ZalithLauncher/build.gradle.kts
-+index b4dbdb4..bd00c1c 100644
++index b4dbdb4..04fbf53 100644
 +--- a/ZalithLauncher/build.gradle.kts
 ++++ b/ZalithLauncher/build.gradle.kts
 +@@ -34,6 +34,25 @@ val defaultCurseForgeApiKey = project.findProperty("curseforge_api_key") as? Str
@@ -11770,7 +11770,15 @@ index 0000000..489b0c8
 +             proguardFiles(
 +                 getDefaultProguardFile("proguard-android-optimize.txt"),
 +                 "proguard-rules.pro"
-+@@ -291,6 +314,8 @@ android {
++@@ -256,7 +279,6 @@ android {
++         debug {
++             isMinifyEnabled = false
++             applicationIdSuffix = ".debug"
++-            versionNameSuffix = "-debug"
++             signingConfig = signingConfigs.getByName("debugBuild")
++         }
++     }
++@@ -291,6 +313,8 @@ android {
 +         jniLibs {
 +             useLegacyPackaging = true
 +             pickFirsts += listOf("**/libbytehook.so")
@@ -11779,7 +11787,7 @@ index 0000000..489b0c8
 +         }
 +     }
 + 
-+@@ -376,6 +401,13 @@ androidComponents {
++@@ -376,6 +400,13 @@ androidComponents {
 +                                 }
 +                             }
 +                         }
@@ -11794,7 +11802,7 @@ index 0000000..489b0c8
 +                     }
 +                 }
 +diff --git a/ZalithLauncher/gradle.properties b/ZalithLauncher/gradle.properties
-+index 75b3933..ec49481 100644
++index 75b3933..7ea952b 100644
 +--- a/ZalithLauncher/gradle.properties
 ++++ b/ZalithLauncher/gradle.properties
 +@@ -1,7 +1,7 @@
@@ -11808,15 +11816,6 @@ index 0000000..489b0c8
 + url_home=https://github.com/ZalithLauncher/ZalithLauncher2
 + 
 + # your OAuth client id
-+@@ -16,7 +16,7 @@ default_key_password=sfv72ghSSNQaadf99-Q69!2
-+ 
-+ # launcher version
-+ launcher_version_code=200051
-+-launcher_version_name=2.9.1
-++launcher_version_name=2.9.1-zarust.2
-+ 
-+ # 协议文件私有库固定 commit
-+ # 更新协议文本后，与本模块 legal-docs.sha256 校验清单一并更新
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
 +new file mode 100644
 +index 0000000..f8ceb6a
@@ -17343,7 +17342,7 @@ index e7f62d1..fdfa43a 100644
          &mut self,
          android_app: &AndroidApp,
 diff --git a/tools/android_build.py b/tools/android_build.py
-index ed2d68c..3c2ddff 100644
+index ed2d68c..9981348 100644
 --- a/tools/android_build.py
 +++ b/tools/android_build.py
 @@ -180,9 +180,21 @@ def main():
@@ -17374,9 +17373,9 @@ index ed2d68c..3c2ddff 100644
      shutil.copyfile(ROOT / 'THIRD_PARTY_NOTICES.md', assets / 'THIRD_PARTY_NOTICES.md')
      shutil.copyfile(engine_data(args.public), assets / 'engine-data.zip')
 +    if hosted:
-+        apk = output / 'horizon-android-public.apk'
-+        zalith_host_build.package(host_environment, args.abi, staging / 'libhorizon_android.so',
-+                                  assets / 'engine-data.zip', apk)
++        # The finished app is delivered as ZaRust.apk; the path below only gets a text note
++        apk = zalith_host_build.package(host_environment, args.abi, staging / 'libhorizon_android.so',
++                                        assets / 'engine-data.zip', output / 'horizon-android-public.apk')
 +        print(f'APK: {apk}', flush=True)
 +        return
      controls = ROOT / '.local/android/bedrock-controls.zip'
@@ -17384,10 +17383,10 @@ index ed2d68c..3c2ddff 100644
          import sys
 diff --git a/tools/zalith_host_build.py b/tools/zalith_host_build.py
 new file mode 100644
-index 0000000..2b86a7a
+index 0000000..3851f56
 --- /dev/null
 +++ b/tools/zalith_host_build.py
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,288 @@
 +#!/usr/bin/env python3
 +"""Package the engine inside an embedding launcher (host mode).
 +
@@ -17401,6 +17400,7 @@ index 0000000..2b86a7a
 +"""
 +from __future__ import annotations
 +
++import hashlib
 +import os
 +import re
 +import shutil
@@ -17430,6 +17430,11 @@ index 0000000..2b86a7a
 +    'libunpack200.so', 'libvirgl_test_server.so', 'libvulkan_freedreno.so', 'libmobileglues.so',
 +    'libng_gl4es.so', 'libSimpleFPEWrapper.so', 'libEGL_mesa.so', 'libcutils.so', 'libglapi.so',
 +    'libglxshim.so', 'libzink_dri.so', 'libopenal.so', 'libspirv-cross-c-shared.so'}
++# The one file the user installs. The CI workflow uploads the whole `dist` directory beside
++# the engine checkout, so the finished APK is written there under its final name.
++APP_FILE = ROOT.parent / 'dist' / 'ZaRust.apk'
++PLACEHOLDER_TEXT = ('This file is not the app. Install ZaRust.apk from the same folder.\n'
++                    'It only exists because the build workflow expects a file at this path.\n')
 +GRADLE_ARCH = {'arm64-v8a': 'arm64', 'armeabi-v7a': 'arm', 'x86': 'x86', 'x86_64': 'x86_64'}
 +INTERESTING = re.compile(
 +    r'^(e: |error|warning: unused|FAILURE|\* What went wrong|Caused by|> Task .* FAILED|.*\berror: |.*\bError: |'
@@ -17586,8 +17591,12 @@ index 0000000..2b86a7a
 +                  'Host launcher compile (Kotlin/Java)', check=False)
 +
 +
-+def package(environment: dict[str, str], abi: str, library: Path, engine_data: Path, output: Path) -> None:
-+    """Stage the engine into the host launcher and build its APK."""
++def package(environment: dict[str, str], abi: str, library: Path, engine_data: Path, legacy_output: Path) -> Path:
++    """Stage the engine into the host launcher, build its APK and deliver it as `ZaRust.apk`.
++
++    `legacy_output` is the path the CI workflow copies from; it receives a short text note
++    instead of a second copy of the APK. Returns the path of the real APK.
++    """
 +    module = HOST_SOURCE / 'ZalithLauncher'
 +    libraries = module / 'src/main/jniLibs' / abi
 +    libraries.mkdir(parents=True, exist_ok=True)
@@ -17641,18 +17650,28 @@ index 0000000..2b86a7a
 +    libraries = sorted((entry.compress_size, entry.filename.rsplit('/', 1)[-1])
 +                       for entry in entries if entry.filename.startswith('lib/'))
 +    libraries.reverse()
++    output = APP_FILE
 +    output.parent.mkdir(parents=True, exist_ok=True)
 +    shutil.copyfile(apk, output)
 +    size = output.stat().st_size
-+    message = (f'Host launcher APK ({variant} build): {apk.name}, {size} bytes ({size / 1048576:.1f} MiB); '
++    digest = hashlib.sha256()
++    with open(output, 'rb') as handle:
++        for block in iter(lambda: handle.read(1 << 20), b''):
++            digest.update(block)
++    # The workflow copies this path into the artifact as well; a note there avoids a second full copy.
++    legacy_output.parent.mkdir(parents=True, exist_ok=True)
++    legacy_output.write_text(PLACEHOLDER_TEXT, encoding='utf-8')
++    message = (f'{output.name} ({variant} build): {size} bytes ({size / 1048576:.1f} MiB), sha256 {digest.hexdigest()}; '
 +               f'engine library {library.stat().st_size} bytes; engine data {engine_data.stat().st_size} bytes; '
-+               f'host launcher {HOST_COMMIT[:12]}')
-+    annotate('notice', 'Host launcher APK built', message)
++               f'host launcher {HOST_COMMIT[:12]}. Install {output.name}; the other .apk entry in the artifact '
++               f'is a {len(PLACEHOLDER_TEXT)}-byte text note, not an app')
++    annotate('notice', 'ZaRust.apk built', message)
 +    removed = ('Not packaged (Java game runtime): assets ' + ', '.join(prefix.removeprefix('assets/').rstrip('/')
 +                                                                  for prefix in JAVA_GAME_ASSET_PREFIXES)
 +               + '; native libraries ' + ', '.join(sorted(JAVA_GAME_LIBRARIES)))
-+    annotate('notice', 'Host launcher APK: Java game runtime removed', removed)
++    annotate('notice', 'ZaRust.apk: Java game runtime removed', removed)
 +    layout = ('Packed size by part: ' + ', '.join(f'{name} {size / 1048576:.1f} MiB' for name, size in largest)
 +              + '. Native libraries kept: ' + ', '.join(f'{name} {size / 1048576:.1f}' for size, name in libraries))
-+    annotate('notice', 'Host launcher APK layout', layout)
-+    summary('### Host launcher APK built\n\n' + message + '\n\n' + removed + '\n\n' + layout)
++    annotate('notice', 'ZaRust.apk layout', layout)
++    summary('### ZaRust.apk built\n\n' + message + '\n\n' + removed + '\n\n' + layout)
++    return output

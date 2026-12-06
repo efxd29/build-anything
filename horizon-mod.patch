@@ -34,6 +34,47 @@ diff -ruN a/crates/horizon-client/src/android/launcher_pages.rs b/crates/horizon
                  };
                  let preset_row_title = format!("{} Preset Selector", sys_name);
                  let copy_title = format!("Copy {} Preset ('{}')", sys_name, touch_cfg.preset_name);
+diff -ruN a/crates/horizon-client/src/android_main.rs b/crates/horizon-client/src/android_main.rs
+--- a/crates/horizon-client/src/android_main.rs	2026-11-11 05:53:58.000000000 +0800
++++ b/crates/horizon-client/src/android_main.rs	2026-12-06 08:53:59.231402987 +0800
+@@ -103,9 +103,27 @@
+         catalog::InputHost::KeyboardMouse
+     });
+ }
++/// Mod: keep all Horizon data in /storage/emulated/0/Horizon (shared storage)
++/// instead of the app's private files dir, so uninstalling the APK no longer
++/// deletes the downloaded game data and a reinstall rescans the same folder.
++/// Needs Android all-files access; until it is granted (or if the folder
++/// cannot be created or written), fall back to the private dir.
++pub(crate) fn shared_storage_home() -> Option<std::path::PathBuf> {
++    let dir = std::path::PathBuf::from("/storage/emulated/0/Horizon");
++    std::fs::create_dir_all(&dir).ok()?;
++    let probe = dir.join(".horizon-write-probe");
++    std::fs::write(&probe, b"ok").ok()?;
++    let _ = std::fs::remove_file(&probe);
++    Some(dir)
++}
++
+ pub(crate) fn save_input_mode() {
+     APP.with(|app| {
+-        if let Some(home) = app.borrow().as_ref().and_then(|a| a.internal_data_path()) {
++        if let Some(home) = app
++            .borrow()
++            .as_ref()
++            .and_then(|a| shared_storage_home().or_else(|| a.internal_data_path()))
++        {
+             let mut config = catalog::Config::load(&home);
+             let mode = horizon_client::android_runtime::input_mode();
+             if config.input_host != mode {
+@@ -210,7 +228,7 @@
+         app.enable_motion_axis(axis);
+     }
+     init_logging();
+-    let Some(home) = app.internal_data_path() else {
++    let Some(home) = shared_storage_home().or_else(|| app.internal_data_path()) else {
+         log::error!("Android supplied no application data directory");
+         return;
+     };
 diff -ruN a/crates/horizon-client/src/game/boat_passengers.rs b/crates/horizon-client/src/game/boat_passengers.rs
 --- a/crates/horizon-client/src/game/boat_passengers.rs	2026-11-11 05:53:58.000000000 +0800
 +++ b/crates/horizon-client/src/game/boat_passengers.rs	2026-12-06 07:01:14.459616381 +0800
@@ -2237,6 +2278,76 @@ diff -ruN a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-re
          self.fingers.clear();
          self.passthrough_fingers.clear();
          self.builtin_swipe_ctrl.clear();
+diff -ruN a/packaging/android/AndroidManifest.xml b/packaging/android/AndroidManifest.xml
+--- a/packaging/android/AndroidManifest.xml	2026-11-11 05:53:58.000000000 +0800
++++ b/packaging/android/AndroidManifest.xml	2026-12-06 08:53:59.218402987 +0800
+@@ -4,6 +4,7 @@
+     <uses-permission android:name="android.permission.VIBRATE" />
+     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
++    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+     <uses-feature android:name="android.hardware.vulkan.level" android:version="1" android:required="false" />
+     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+diff -ruN a/packaging/android/java/dev/horizon/android/HorizonActivity.java b/packaging/android/java/dev/horizon/android/HorizonActivity.java
+--- a/packaging/android/java/dev/horizon/android/HorizonActivity.java	2026-11-11 05:53:58.000000000 +0800
++++ b/packaging/android/java/dev/horizon/android/HorizonActivity.java	2026-12-06 08:53:59.215402987 +0800
+@@ -27,6 +27,22 @@
+         loadGame();
+         super.onCreate(savedInstanceState);
+         applyHighRefreshRate(this, 0);
++        requestSharedStorageAccess();
++    }
++
++    /** This build keeps its data in /storage/emulated/0/Horizon, which needs
++     *  Android's all-files access; send the user to grant it once. */
++    private void requestSharedStorageAccess() {
++        try {
++            if (android.os.Build.VERSION.SDK_INT >= 30
++                    && !android.os.Environment.isExternalStorageManager()) {
++                android.content.Intent intent = new android.content.Intent(
++                        android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
++                        android.net.Uri.parse("package:" + getPackageName()));
++                startActivity(intent);
++            }
++        } catch (Throwable ignored) {
++        }
+     }
+ 
+     private void loadGame() {
+diff -ruN a/packaging/android/java/dev/horizon/android/HorizonDocumentsProvider.java b/packaging/android/java/dev/horizon/android/HorizonDocumentsProvider.java
+--- a/packaging/android/java/dev/horizon/android/HorizonDocumentsProvider.java	2026-11-11 05:53:58.000000000 +0800
++++ b/packaging/android/java/dev/horizon/android/HorizonDocumentsProvider.java	2026-12-06 08:53:59.232402987 +0800
+@@ -29,8 +29,19 @@
+         System.loadLibrary("horizon_android");
+         return true;
+     }
++    private String homePath() {
++        java.io.File shared = new java.io.File(
++                android.os.Environment.getExternalStorageDirectory(), "Horizon");
++        try {
++            if (shared.isDirectory() || shared.mkdirs()) {
++                return shared.getAbsolutePath();
++            }
++        } catch (Throwable ignored) {
++        }
++        return getContext().getFilesDir().getAbsolutePath();
++    }
+     private String call(String operation, String id, String arg) throws FileNotFoundException {
+-        return nativeCall(getContext().getFilesDir().getAbsolutePath(), operation, id, arg);
++        return nativeCall(homePath(), operation, id, arg);
+     }
+     private Cursor query(String operation, String id, String[] projection, String[] defaults)
+             throws FileNotFoundException {
+@@ -95,7 +106,7 @@
+             throws FileNotFoundException {
+         if (signal != null) signal.throwIfCanceled();
+         return ParcelFileDescriptor.adoptFd(nativeOpen(
+-                getContext().getFilesDir().getAbsolutePath(), id, mode));
++                homePath(), id, mode));
+     }
+     @Override public String createDocument(String parent, String mime, String name)
+             throws FileNotFoundException {
 diff -ruN a/third_party/winit/Cargo.toml.orig b/third_party/winit/Cargo.toml.orig
 --- a/third_party/winit/Cargo.toml.orig	2026-11-11 05:53:58.000000000 +0800
 +++ b/third_party/winit/Cargo.toml.orig	1970-01-01 08:00:00.000000000 +0800

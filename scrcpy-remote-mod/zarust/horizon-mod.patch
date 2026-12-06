@@ -18,6 +18,78 @@ index 97da450..eef9917 100644
  pub fn input_mode() -> InputMode {
      INPUT_MODE.lock().unwrap().0
  }
+diff --git a/crates/horizon-client-render/src/auth.rs b/crates/horizon-client-render/src/auth.rs
+index ef322c8..3fe8295 100644
+--- a/crates/horizon-client-render/src/auth.rs
++++ b/crates/horizon-client-render/src/auth.rs
+@@ -54,6 +54,11 @@ impl AuthSession {
+             ely: false,
+         }
+     }
++    /// An Ely.by account: its joins go to Ely.by's session service, never to Minecraft
++    /// services, and its textures come from Ely.by's skin system.
++    pub fn is_ely(&self) -> bool {
++        self.ely
++    }
+     /// The session file's JSON: {"name", "uuid", "access_token", "user_type": "msa", "xuid"}.
+     pub fn parse(text: &str) -> Result<Self, String> {
+         let v: serde_json::Value =
+@@ -502,7 +507,7 @@ const MINECRAFT_PROFILE: &str = "https://api.minecraftservices.com/minecraft/pro
+ /// one without the equipped cape; the client asks the profile endpoint once.
+ pub fn own_textures(session: &AuthSession) -> Option<crate::skins::Textures> {
+     if session.ely {
+-        return None;
++        return ely_own_textures(&session.name);
+     }
+     let response = agent()
+         .get(MINECRAFT_PROFILE)
+@@ -517,6 +522,25 @@ pub fn own_textures(session: &AuthSession) -> Option<crate::skins::Textures> {
+     Some(crate::skins::services_profile_textures(&profile))
+ }
+ 
++/// An Ely.by account's skin and cape from Ely.by's skin system: `GET /textures/{nickname}`
++/// (https://docs.ely.by/en/skins-system.html), 204 and no body when it has none. No
++/// credential is sent.
++fn ely_own_textures(name: &str) -> Option<crate::skins::Textures> {
++    let response = agent()
++        .get(&format!(
++            "https://skinsystem.ely.by/textures/{}",
++            url_encode(name)
++        ))
++        .call()
++        .ok()?;
++    if response.status() != 200 {
++        return None;
++    }
++    let body = response.into_string().ok()?;
++    let answer: serde_json::Value = serde_json::from_str(&body).ok()?;
++    Some(crate::skins::ely_textures(&answer))
++}
++
+ /// What the session service says about a player joining this server
+ /// (MinecraftServicesSessionService.hasJoinedServer).
+ #[derive(Clone, Debug, PartialEq)]
+@@ -675,7 +699,19 @@ mod tests {
+         let session=AuthSession::parse(r#"{"name":"Player","uuid":"0123456789abcdef0123456789abcdef","access_token":"ely-private","user_type":"ely"}"#).unwrap();
+         assert!(session.ely);
+         assert!(!format!("{session:?}").contains("ely-private"));
+-        assert!(own_textures(&session).is_none());
++        // Its own textures come from Ely.by's skin system, on Ely.by's hosts only.
++        let textures = crate::skins::ely_textures(&serde_json::json!({
++            "SKIN": {"url": "http://ely.by/storage/skins/69c6740d.png", "metadata": {"model": "slim"}},
++            "CAPE": {"url": "https://example.com/cape.png"},
++        }));
++        assert_eq!(
++            textures.skin.as_deref(),
++            Some("http://ely.by/storage/skins/69c6740d.png")
++        );
++        assert!(textures.slim && textures.cape.is_none() && !textures.signed);
++        assert!(!crate::skins::is_ely_texture("https://ely.by.example.com/x.png"));
++        assert!(!crate::skins::is_ely_texture("https://ely.by@example.com/x.png"));
++        assert!(crate::skins::is_ely_texture("https://skinsystem.ely.by/skins/a.png"));
+         assert!(matches!(
+             fetch_chat_keys(&session),
+             Err(JoinError::Unavailable)
 diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
 index 49c8a4d..c504edb 100644
 --- a/crates/horizon-client-render/src/hud.rs
@@ -83,6 +155,86 @@ index 1b409ff..84473a8 100644
                  | Opt::ImprovedTransparency
                  | Opt::ChunkBuilder
                  // Saved, but the mouse doesn't read it yet.
+diff --git a/crates/horizon-client-render/src/skins.rs b/crates/horizon-client-render/src/skins.rs
+index 5468d97..d105b93 100644
+--- a/crates/horizon-client-render/src/skins.rs
++++ b/crates/horizon-client-render/src/skins.rs
+@@ -69,9 +69,11 @@ pub fn unpack(value: &str, signature: Signature, valid_uris: &[&str]) -> Texture
+         let Some(url) = texture.get("url").and_then(|u| u.as_str()) else {
+             return empty;
+         };
++        // An Ely.by account also sees the textures Ely.by's session and skin services name.
+         let allowed = valid_uris
+             .iter()
+-            .any(|u| url.starts_with(&u.replace("{textureId}", "")));
++            .any(|u| url.starts_with(&u.replace("{textureId}", "")))
++            || ely_account() && is_ely_texture(url);
+         if !allowed {
+             return empty;
+         }
+@@ -93,6 +95,62 @@ pub fn unpack(value: &str, signature: Signature, valid_uris: &[&str]) -> Texture
+     out
+ }
+ 
++/// The game was started with an Ely.by account (`auth::AuthSession::is_ely`).
++fn ely_account() -> bool {
++    crate::auth::current().is_some_and(|session| session.is_ely())
++}
++
++/// A texture URL on Ely.by's hosts: `ely.by` or one of its subdomains, the `skinDomains`
++/// of Ely.by's authlib-injector metadata (https://authserver.ely.by/api/authlib-injector).
++pub fn is_ely_texture(url: &str) -> bool {
++    let Some(rest) = url
++        .strip_prefix("https://")
++        .or_else(|| url.strip_prefix("http://"))
++    else {
++        return false;
++    };
++    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
++    if authority.contains('@') {
++        return false;
++    }
++    let host = authority
++        .split(':')
++        .next()
++        .unwrap_or_default()
++        .to_ascii_lowercase();
++    host == "ely.by" || host.ends_with(".ely.by")
++}
++
++/// The textures of Ely.by's skin system answer (`GET /textures/{nickname}`,
++/// https://docs.ely.by/en/skins-system.html): `{"SKIN": {"url", "metadata": {"model"}},
++/// "CAPE": {"url"}}`. Unsigned, like the local player's own textures; only URLs on
++/// Ely.by's hosts or the services' texture host count (Ely.by proxies premium skins).
++pub fn ely_textures(answer: &serde_json::Value) -> Textures {
++    let url = |kind: &str| -> Option<String> {
++        answer
++            .get(kind)?
++            .get("url")?
++            .as_str()
++            .filter(|url| {
++                is_ely_texture(url)
++                    || TEXTURE_URIS
++                        .iter()
++                        .any(|u| url.starts_with(&u.replace("{textureId}", "")))
++            })
++            .map(str::to_owned)
++    };
++    Textures {
++        skin: url("SKIN"),
++        slim: answer
++            .pointer("/SKIN/metadata/model")
++            .and_then(|model| model.as_str())
++            == Some("slim"),
++        cape: url("CAPE"),
++        elytra: None,
++        signed: false,
++    }
++}
++
+ /// The skin URL of a `minecraft:profile` component's property list. Player
+ /// heads and mannequins read their profile this way, and `SkinManager` lets
+ /// those textures be unsigned (`getInsecureSkinInformation`).
 diff --git a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-render/src/touch.rs
 index 9a49d22..d3ccde5 100644
 --- a/crates/horizon-client-render/src/touch.rs
@@ -5214,10 +5366,10 @@ index 60f580c..d05ca61 100644
                  )
 diff --git a/crates/horizon-client/src/android/host.rs b/crates/horizon-client/src/android/host.rs
 new file mode 100644
-index 0000000..4b1714c
+index 0000000..add0896
 --- /dev/null
 +++ b/crates/horizon-client/src/android/host.rs
-@@ -0,0 +1,944 @@
+@@ -0,0 +1,1090 @@
 +//! Host mode: the engine runs inside another launcher's Activity.
 +//!
 +//! The embedding launcher (a Kotlin/Java app) owns the Activity, the surface, every
@@ -5308,6 +5460,77 @@ index 0000000..4b1714c
 +    home: PathBuf,
 +    game_dir: PathBuf,
 +    player: String,
++    /// The launcher's selected account: `offline`, `ely` (Ely.by) or `msa` (Microsoft).
++    account_kind: String,
++    /// The account's profile UUID, with or without dashes (unused when offline).
++    account_uuid: String,
++    /// The account's game access token. Never logged; empty when offline.
++    access_token: String,
++    /// The host's app-private files directory: the one-time session file is written here.
++    private_dir: PathBuf,
++}
++
++/// Hands the launcher's signed-in account to the game the way Horizon's own launcher does:
++/// a one-time session file (`horizon_client::auth::AuthSession::load`), readable by this
++/// app only, which the game reads once and deletes. `None` keeps the game offline under
++/// the player's name: an offline account, or a session that cannot be handed over.
++fn write_session(config: &Config) -> Option<PathBuf> {
++    let (user_type, provider) = match config.account_kind.as_str() {
++        "ely" => ("ely", "Ely.by"),
++        "msa" => ("msa", "Microsoft"),
++        _ => return None,
++    };
++    let name = crate::catalog::truncate_player_name(&config.player);
++    if name.is_empty()
++        || config.access_token.is_empty()
++        || horizon_client::auth::parse_uuid(&config.account_uuid).is_none()
++    {
++        log("Horizon engine: the account has no usable session; playing offline.");
++        return None;
++    }
++    let dir = config.private_dir.join("horizon-session");
++    if let Err(error) = std::fs::create_dir_all(&dir) {
++        log(&format!(
++            "Horizon engine: the account session could not be handed over ({error}); playing offline."
++        ));
++        return None;
++    }
++    // Leftovers of a game that never started.
++    if let Ok(entries) = std::fs::read_dir(&dir) {
++        for entry in entries.flatten() {
++            let _ = std::fs::remove_file(entry.path());
++        }
++    }
++    let stamp = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map_or(0, |elapsed| elapsed.as_nanos());
++    let path = dir.join(format!("session-{stamp:x}.json"));
++    let body = serde_json::json!({
++        "name": name,
++        "uuid": config.account_uuid,
++        "access_token": config.access_token,
++        "user_type": user_type,
++    })
++    .to_string();
++    let mut options = std::fs::OpenOptions::new();
++    options.write(true).create_new(true);
++    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
++    let written = options
++        .open(&path)
++        .and_then(|mut file| std::io::Write::write_all(&mut file, body.as_bytes()));
++    match written {
++        Ok(()) => {
++            log(&format!("Horizon engine: signed in as {name} ({provider})."));
++            Some(path)
++        }
++        Err(error) => {
++            let _ = std::fs::remove_file(&path);
++            log(&format!(
++                "Horizon engine: the account session could not be handed over ({error}); playing offline."
++            ));
++            None
++        }
++    }
 +}
 +
 +static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -5345,7 +5568,9 @@ index 0000000..4b1714c
 +    let Ok(vm) = (unsafe { JavaVM::from_raw(vm as *mut jni::sys::JavaVM) }) else {
 +        return;
 +    };
-+    let Ok(mut env) = vm.attach_current_thread() else {
++    // Attached once per thread and kept: attaching and detaching for every
++    // line made each log line cost a round trip into the runtime.
++    let Ok(mut env) = vm.attach_current_thread_permanently() else {
 +        return;
 +    };
 +    let result = env.with_local_frame(8, |env| -> jni::errors::Result<()> {
@@ -5382,7 +5607,21 @@ index 0000000..4b1714c
 +pub(crate) fn first_frame() {
 +    if !FIRST_FRAME.swap(true, Ordering::AcqRel) {
 +        notify(EVENT_FIRST_FRAME, 0, "");
++        log(&format!(
++            "Horizon engine: startup timing: first frame on screen at {} ms.",
++            since_start()
++        ));
 +    }
++}
++
++/// When the host called `nativeStart`; the startup timing lines count from here.
++static STARTED_AT: Mutex<Option<Instant>> = Mutex::new(None);
++
++fn since_start() -> u128 {
++    STARTED_AT
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .map_or(0, |at| at.elapsed().as_millis())
 +}
 +
 +fn send_exit(code: i32) {
@@ -5433,30 +5672,53 @@ index 0000000..4b1714c
 +        let (sender, receiver) = mpsc::channel();
 +        self.install = Some(receiver);
 +        std::thread::spawn(move || {
-+            let shown: Mutex<(String, u64)> = Mutex::new((String::new(), u64::MAX));
++            // Stage, last line and when it was written: a new line whenever the stage
++            // changes or finishes, otherwise at most one every 60 ms, so the host's
++            // log keeps moving without the log itself slowing the work down.
++            let shown: Mutex<(&'static str, String, Option<std::time::Instant>)> =
++                Mutex::new(("", String::new(), None));
 +            // Reuses the shared resources folder when it is complete and fetches only
 +            // what is missing or damaged; a full download happens only without it.
 +            let result = horizon_client::official_install::ensure_with_progress(
 +                &home,
 +                |text| log(&format!("Horizon engine: {text}")),
 +                |update| {
++                    use horizon_client::official_install::InstallStage;
 +                    let label = update.stage.label();
-+                    let percent = if update.total > 0 {
-+                        update.done.saturating_mul(100) / update.total
-+                    } else {
-+                        0
-+                    };
-+                    let step = percent / 5;
++                    let (done, total) = (update.done, update.total);
 +                    let mut shown = shown.lock().unwrap_or_else(|e| e.into_inner());
-+                    if shown.0 != label || shown.1 != step {
-+                        *shown = (label.to_owned(), step);
-+                        drop(shown);
-+                        if update.total > 0 {
-+                            log(&format!("Horizon engine: {label} {percent}%"));
-+                        } else {
-+                            log(&format!("Horizon engine: {label}"));
-+                        }
++                    let fresh = shown.0 != label;
++                    let finished = total > 0 && done >= total;
++                    if !fresh
++                        && !finished
++                        && shown.2.is_some_and(|at| {
++                            at.elapsed() < std::time::Duration::from_millis(60)
++                        })
++                    {
++                        return;
 +                    }
++                    let text = if total > 0 {
++                        let percent = done.saturating_mul(100) / total;
++                        if matches!(update.stage, InstallStage::Download) {
++                            format!(
++                                "Horizon engine: {label} {percent}% ({}/{} MiB)",
++                                done / 1_048_576,
++                                total / 1_048_576
++                            )
++                        } else {
++                            format!("Horizon engine: {label} {percent}% ({done}/{total})")
++                        }
++                    } else if done > 0 {
++                        format!("Horizon engine: {label} ({done} files)")
++                    } else {
++                        format!("Horizon engine: {label}")
++                    };
++                    if !fresh && shown.1 == text {
++                        return;
++                    }
++                    *shown = (label, text.clone(), Some(std::time::Instant::now()));
++                    drop(shown);
++                    log(&text);
 +                },
 +            );
 +            let _ = sender.send(result.map_err(|error| error.to_string()));
@@ -5472,7 +5734,10 @@ index 0000000..4b1714c
 +            match receiver.try_recv() {
 +                Ok(Ok(())) => {
 +                    self.install = None;
-+                    log("Horizon engine: resources ready.");
++                    log(&format!(
++                        "Horizon engine: startup timing: resources ready at {} ms.",
++                        since_start()
++                    ));
 +                }
 +                Ok(Err(error)) => {
 +                    self.install = None;
@@ -5511,7 +5776,9 @@ index 0000000..4b1714c
 +        let request = crate::game_launch::LaunchRequest {
 +            resources,
 +            game_home: self.config.game_dir.clone(),
-+            session_file: None,
++            // Written just before the start: the game refuses a session file older than
++            // two minutes. A signed-in account wins over the offline name.
++            session_file: write_session(&self.config),
 +            offline_name: crate::catalog::truncate_player_name(&self.config.player),
 +            server: String::new(),
 +            control_socket: None,
@@ -5519,14 +5786,28 @@ index 0000000..4b1714c
 +            open_gl: false,
 +            gpu_batching: false,
 +        };
-+        log("Horizon engine: starting Minecraft 26.3 (Rust).");
++        log(&format!(
++            "Horizon engine: starting Minecraft 26.3 (Rust). Startup timing: surface and resources ready at {} ms.",
++            since_start()
++        ));
 +        crate::document_store::set_game_active(true);
 +        match crate::game_launch::start(request) {
 +            Ok(mut game) => {
++                log(&format!(
++                    "Horizon engine: startup timing: game created at {} ms.",
++                    since_start()
++                ));
 +                game.resumed(events);
++                log(&format!(
++                    "Horizon engine: startup timing: window and renderer set up at {} ms; loading until the first frame.",
++                    since_start()
++                ));
 +                self.game = Some(game);
 +            }
 +            Err(error) => {
++                // The folder passed the quick check and the game still could not
++                // start from it: every file is checked again at the next launch.
++                horizon_client::official_install::request_full_check();
 +                crate::document_store::set_game_active(false);
 +                self.fail(events, error);
 +            }
@@ -5690,6 +5971,10 @@ index 0000000..4b1714c
 +    }
 +    horizon_client::android_runtime::configure_worker_limit(settings.worker_limit);
 +    horizon_client::android_runtime::configure_cache_budget(settings.cache_budget_mib);
++    log(&format!(
++        "Horizon engine: startup timing: engine thread running at {} ms.",
++        since_start()
++    ));
 +    let mut app = HostApp {
 +        home: home.clone(),
 +        config,
@@ -5839,8 +6124,13 @@ index 0000000..4b1714c
 +}
 +
 +/// `HorizonBridge.nativeStart(Activity, Surface, String home, String gameDir, String dataDir,
-+/// String player, String internalDir, int sdk)`; main thread only. Returns an error text,
-+/// or null. `dataDir` is the self-contained folder of the prepared Minecraft resources.
++/// String player, String accountKind, String accountUuid, String accessToken,
++/// String internalDir, int sdk)`; main thread only. Returns an error text, or null.
++/// JNI: `(Landroid/app/Activity;Landroid/view/Surface;Ljava/lang/String;Ljava/lang/String;
++/// Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;
++/// Ljava/lang/String;I)Ljava/lang/String;`.
++/// `dataDir` is the self-contained folder of the prepared Minecraft resources.
++/// `accountKind` is `offline`, `ely` or `msa`; uuid and token are empty when offline.
 +#[unsafe(no_mangle)]
 +pub extern "system" fn Java_com_movtery_zalithlauncher_bridge_HorizonBridge_nativeStart<'local>(
 +    mut env: JNIEnv<'local>,
@@ -5851,15 +6141,23 @@ index 0000000..4b1714c
 +    game_dir: JString<'local>,
 +    data_dir: JString<'local>,
 +    player: JString<'local>,
++    account_kind: JString<'local>,
++    account_uuid: JString<'local>,
++    access_token: JString<'local>,
 +    internal: JString<'local>,
 +    sdk: jint,
 +) -> JString<'local> {
++    *STARTED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
++    let internal = string(&mut env, &internal);
 +    let config = Config {
 +        home: PathBuf::from(string(&mut env, &home)),
 +        game_dir: PathBuf::from(string(&mut env, &game_dir)),
 +        player: string(&mut env, &player),
++        account_kind: string(&mut env, &account_kind),
++        account_uuid: string(&mut env, &account_uuid),
++        access_token: string(&mut env, &access_token),
++        private_dir: PathBuf::from(&internal),
 +    };
-+    let internal = string(&mut env, &internal);
 +    let data_dir = PathBuf::from(string(&mut env, &data_dir));
 +    let outcome = if !config.home.is_absolute()
 +        || !config.game_dir.is_absolute()
@@ -6384,7 +6682,7 @@ index 0aacf3f..34855be 100644
      let result = android_event_loop()
          .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
 diff --git a/crates/horizon-client/src/android_resources.rs b/crates/horizon-client/src/android_resources.rs
-index ba8b006..0500ed8 100644
+index ba8b006..bb15fd1 100644
 --- a/crates/horizon-client/src/android_resources.rs
 +++ b/crates/horizon-client/src/android_resources.rs
 @@ -29,8 +29,10 @@ fn walk(root: &Path, files: &mut Vec<std::path::PathBuf>) -> Result<()> {
@@ -6400,16 +6698,26 @@ index ba8b006..0500ed8 100644
              walk(&path, files)?;
          } else {
              files.push(path);
-@@ -65,30 +67,35 @@ fn aggregate(root: &Path, source: &str, target: &str) -> Result<()> {
+@@ -65,30 +67,64 @@ fn aggregate(root: &Path, source: &str, target: &str) -> Result<()> {
  }
  
  pub fn rebuild(root: &Path) -> Result<()> {
 -    for (name, source) in WORLDGEN {
 -        aggregate(root, source, &format!("worldgen/{name}.json"))?;
 -    }
-+    use crate::official_install::{DIRECT_WRITERS, Folders, parallel};
++    plan(root)?.run(root, &|| {})
++}
++
++/// The files [`rebuild`] generates, listed first so that the caller knows how
++/// many steps there are before the work starts.
++pub struct Plan {
++    tables: Vec<(String, &'static str)>,
++    templates: Vec<std::path::PathBuf>,
++}
++
++pub fn plan(root: &Path) -> Result<Plan> {
 +    // Each table reads hundreds of small files; the tables are independent.
-+    let mut tables: Vec<(String, &str)> = WORLDGEN
++    let mut tables: Vec<(String, &'static str)> = WORLDGEN
 +        .iter()
 +        .map(|(name, source)| (format!("worldgen/{name}.json"), *source))
 +        .collect();
@@ -6421,33 +6729,58 @@ index ba8b006..0500ed8 100644
 -        aggregate(root, source, &format!("{name}.json"))?;
 +        tables.push((format!("{name}.json"), source));
      }
-+    parallel(&tables, DIRECT_WRITERS, |(target, source)| {
-+        aggregate(root, source, target)
-+    })?;
-     let base = root.join("data/minecraft/structure");
-     let mut files = Vec::new();
-     walk(&base, &mut files)?;
+-    let base = root.join("data/minecraft/structure");
+-    let mut files = Vec::new();
+-    walk(&base, &mut files)?;
 -    for file in files {
 -        if file.extension().is_none_or(|v| v != "nbt") {
 -            continue;
 -        }
-+    files.retain(|file| file.extension().is_some_and(|v| v == "nbt"));
-+    let folders = Folders::default();
-+    parallel(&files, DIRECT_WRITERS, |file| {
-         let target = root
-             .join("worldgen/structure/minecraft")
-             .join(file.strip_prefix(&base)?);
+-        let target = root
+-            .join("worldgen/structure/minecraft")
+-            .join(file.strip_prefix(&base)?);
 -        fs::create_dir_all(target.parent().ok_or("Missing structure parent")?)?;
-+        folders.ensure(&target)?;
-         fs::copy(file, target)?;
--    }
+-        fs::copy(file, target)?;
++    let mut templates = Vec::new();
++    walk(&root.join("data/minecraft/structure"), &mut templates)?;
++    templates.retain(|file| file.extension().is_some_and(|v| v == "nbt"));
++    Ok(Plan { tables, templates })
++}
++
++impl Plan {
++    pub fn len(&self) -> u64 {
++        (self.tables.len() + self.templates.len()) as u64
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.len() == 0
++    }
++
++    /// `tick` is called once for every finished table and copied template.
++    pub fn run(&self, root: &Path, tick: &(dyn Fn() + Sync)) -> Result<()> {
++        use crate::official_install::{DIRECT_WRITERS, Folders, parallel};
++        parallel(&self.tables, DIRECT_WRITERS, |(target, source)| {
++            aggregate(root, source, target)?;
++            tick();
++            Ok(())
++        })?;
++        let base = root.join("data/minecraft/structure");
++        let folders = Folders::default();
++        parallel(&self.templates, DIRECT_WRITERS, |file| {
++            let target = root
++                .join("worldgen/structure/minecraft")
++                .join(file.strip_prefix(&base)?);
++            folders.ensure(&target)?;
++            fs::copy(file, target)?;
++            tick();
++            Ok(())
++        })
+     }
 -    Ok(())
-+        Ok(())
-+    })
  }
  
  /// Repair the generated table omitted from earlier public APKs. Vanilla template
-@@ -131,9 +138,10 @@ pub fn repair_structure_transforms(engine: &Path, root: &Path) -> Result<()> {
+@@ -131,9 +167,10 @@ pub fn repair_structure_transforms(engine: &Path, root: &Path) -> Result<()> {
  pub fn controls(root: &Path) -> Result<()> {
      controls_with_progress(root, |_, _| {})
  }
@@ -6459,7 +6792,7 @@ index ba8b006..0500ed8 100644
      let manifest: serde_json::Value = serde_json::from_str(include_str!(
          "../../../packaging/android/bedrock-controls.json"
      ))?;
-@@ -143,14 +151,17 @@ pub fn controls_with_progress(root: &Path, progress: impl Fn(u64, u64)) -> Resul
+@@ -143,14 +180,17 @@ pub fn controls_with_progress(root: &Path, progress: impl Fn(u64, u64)) -> Resul
      let target = root.join("assets/minecraft/textures/gui/bedrock");
      let agent = ureq::AgentBuilder::new()
          .redirects(0)
@@ -6479,7 +6812,7 @@ index ba8b006..0500ed8 100644
          let name = entry["path"].as_str().ok_or("Missing control path")?;
          let hash = entry["sha256"].as_str().ok_or("Missing control checksum")?;
          let size = entry["size"]
-@@ -168,8 +179,8 @@ pub fn controls_with_progress(root: &Path, progress: impl Fn(u64, u64)) -> Resul
+@@ -168,8 +208,8 @@ pub fn controls_with_progress(root: &Path, progress: impl Fn(u64, u64)) -> Resul
          if fs::read(&file).is_ok_and(|data| {
              data.len() as u64 == size && format!("{:x}", Sha256::digest(data)) == hash
          }) {
@@ -6490,7 +6823,7 @@ index ba8b006..0500ed8 100644
          }
          let source = if name == "LICENSE.md" {
              "LICENSE.md".into()
-@@ -193,9 +204,9 @@ pub fn controls_with_progress(root: &Path, progress: impl Fn(u64, u64)) -> Resul
+@@ -193,9 +233,9 @@ pub fn controls_with_progress(root: &Path, progress: impl Fn(u64, u64)) -> Resul
          }
          fs::create_dir_all(file.parent().ok_or("Missing texture parent")?)?;
          fs::write(file, bytes)?;
@@ -7250,10 +7583,10 @@ index 79d4a50..8814d28 100644
                  self.menu.controls.editor.as_mut(),
                  self.menu.touch.preset_dialog.as_mut(),
 diff --git a/crates/horizon-client/src/official_install.rs b/crates/horizon-client/src/official_install.rs
-index 69ff64c..e34cf51 100644
+index 69ff64c..4b10264 100644
 --- a/crates/horizon-client/src/official_install.rs
 +++ b/crates/horizon-client/src/official_install.rs
-@@ -20,6 +20,51 @@ const CATALOG: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v
+@@ -20,6 +20,57 @@ const CATALOG: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v
  const LOCK: &str = include_str!("../../../research-lock.json");
  static INSTALLATION: Mutex<()> = Mutex::new(());
  static DOWNLOAD_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -7264,12 +7597,18 @@ index 69ff64c..e34cf51 100644
 +/// Every prepared file with its size, written last by the installer.
 +const DATA_MANIFEST: &str = "data-manifest.json";
 +/// Files that may change after installation and are therefore not listed.
-+const UNLISTED: [&str; 3] = [
++const UNLISTED: [&str; 4] = [
 +    DATA_MANIFEST,
 +    "worldgen/blocks/structure-blocks.json",
 +    ".nomedia",
++    RECHECK,
 +];
 +const CONTROL_TEXTURES: &str = "minecraft/textures/gui/bedrock/";
++/// An empty file of this name in the data folder asks for one full check of
++/// every file at the next launch (the file is removed afterwards).
++const RECHECK: &str = "check-all-files";
++/// Written by the installer itself when it finishes.
++const MARKERS: [&str; 2] = ["android-downloads-v2.json", "audio-complete.json"];
 +
 +/// Host mode: keep the prepared resources in one self-contained folder (shared
 +/// storage) instead of `home/.local/horizon-client/<version>`. Nothing in that
@@ -7305,7 +7644,7 @@ index 69ff64c..e34cf51 100644
  
  /// Android supplies Context.getCacheDir(), keeping temporary downloads out of files/.
  pub fn configure_download_cache_dir(directory: PathBuf) {
-@@ -37,12 +82,7 @@ fn download_cache(home: &Path) -> PathBuf {
+@@ -37,12 +88,7 @@ fn download_cache(home: &Path) -> PathBuf {
  /// Earlier Android packages installed textures only. An audio-capable APK must
  /// upgrade those resources before entering the game, not silently stay mute.
  pub fn ready(home: &Path) -> bool {
@@ -7319,7 +7658,7 @@ index 69ff64c..e34cf51 100644
  }
  
  /// Discard redundant installer inputs only after the prepared installation is complete.
-@@ -134,6 +174,11 @@ fn agent() -> ureq::Agent {
+@@ -134,6 +180,11 @@ fn agent() -> ureq::Agent {
          .get_or_init(|| {
              ureq::AgentBuilder::new()
                  .redirects(0)
@@ -7331,7 +7670,7 @@ index 69ff64c..e34cf51 100644
                  .timeout_connect(std::time::Duration::from_secs(30))
                  .timeout_read(std::time::Duration::from_secs(120))
                  .build()
-@@ -437,9 +482,17 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
+@@ -437,9 +488,17 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
      if let Some(error) = error.into_inner().unwrap() {
          return Err(error.into());
      }
@@ -7351,7 +7690,7 @@ index 69ff64c..e34cf51 100644
      if stage.exists() {
          fs::remove_dir_all(&stage)?;
      }
-@@ -495,8 +548,8 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
+@@ -495,8 +554,8 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
          if cfg!(feature = "audio") {
              fs::write(stage.join("audio-complete.json"), b"{}")?;
          }
@@ -7362,7 +7701,7 @@ index 69ff64c..e34cf51 100644
          if backup.exists() && !destination.exists() {
              fs::rename(&backup, &destination)?;
          }
-@@ -534,6 +587,741 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
+@@ -534,6 +593,1158 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
      result
  }
  
@@ -7638,7 +7977,18 @@ index 69ff64c..e34cf51 100644
 +    let engine = home.join("engine-data.zip");
 +    crate::resource_install::extract(&engine, &stage)?;
 +    report(InstallStage::WorldData, 0, 0);
-+    crate::android_resources::rebuild(&stage)?;
++    {
++        let plan = crate::android_resources::plan(&stage)?;
++        let total = plan.len();
++        let done = AtomicU64::new(0);
++        plan.run(&stage, &|| {
++            report(
++                InstallStage::WorldData,
++                done.fetch_add(1, Ordering::Relaxed) + 1,
++                total,
++            )
++        })?;
++    }
 +    report(InstallStage::Controls, 0, 0);
 +    crate::android_resources::controls_with_progress(&stage, |done, total| {
 +        report(InstallStage::Controls, done, total)
@@ -7653,7 +8003,9 @@ index 69ff64c..e34cf51 100644
 +    if cfg!(feature = "audio") {
 +        fs::write(stage.join("audio-complete.json"), b"{}")?;
 +    }
-+    write_data_manifest(&stage, &engine, Some(listed))?;
++    write_data_manifest_with(&stage, &engine, Some(listed), &|count| {
++        report(InstallStage::Finalize, count, 0)
++    })?;
 +    let backup = sibling(&destination, ".previous");
 +    if backup.exists() {
 +        fs::remove_dir_all(&backup)?;
@@ -7685,19 +8037,118 @@ index 69ff64c..e34cf51 100644
 +    serde_json::from_slice(&fs::read(path).ok()?).ok()
 +}
 +
-+/// Size and SHA-1 of this build's engine tables archive (unpacked from the APK
-+/// on every launch). Prepared tables of another build are rebuilt, not reused.
-+fn engine_stamp(engine: &Path) -> Value {
-+    let Ok(file) = fs::File::open(engine) else {
-+        return Value::Null;
-+    };
-+    let Ok(size) = file.metadata().map(|m| m.len()) else {
-+        return Value::Null;
-+    };
-+    match hash(&file) {
-+        Ok(sha1) => serde_json::json!({"size": size, "sha1": sha1}),
-+        Err(_) => Value::Null,
++/// Bumped when `android_resources::rebuild` starts to produce different files
++/// from the same client data. A manifest without the field counts as 1.
++const DERIVED_SCHEMA: u64 = 1;
++
++/// One table of this build's engine archive (`engine-data.zip` from the APK).
++pub(crate) struct EngineEntry {
++    name: String,
++    size: u64,
++    crc: u32,
++}
++
++/// The tables in this build's engine archive, read from its directory only
++/// (nothing is decompressed).
++pub(crate) fn engine_entries(engine: &Path) -> Option<Vec<EngineEntry>> {
++    let mut zip = zip::ZipArchive::new(fs::File::open(engine).ok()?).ok()?;
++    let mut entries = Vec::new();
++    for i in 0..zip.len() {
++        let entry = zip.by_index_raw(i).ok()?;
++        if entry.is_dir() {
++            continue;
++        }
++        let name = entry
++            .enclosed_name()?
++            .to_string_lossy()
++            .replace('\\', "/");
++        entries.push(EngineEntry {
++            name,
++            size: entry.size(),
++            crc: entry.crc32(),
++        });
 +    }
++    entries.sort_by(|a, b| a.name.cmp(&b.name));
++    Some(entries)
++}
++
++/// Identifies the engine tables by their content (name, size and CRC-32 of every
++/// table), not by the archive's bytes: every build packs a new archive with new
++/// timestamps, and identical tables must not count as a different build.
++fn engine_stamp(entries: &[EngineEntry]) -> Value {
++    let mut digest = Sha1::new();
++    for entry in entries {
++        digest.update(format!("{}:{}:{:08x}\n", entry.name, entry.size, entry.crc).as_bytes());
++    }
++    serde_json::json!({"content": format!("{:x}", digest.finalize()), "files": entries.len()})
++}
++
++fn crc32(mut file: impl Read) -> std::io::Result<u32> {
++    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
++    let table = TABLE.get_or_init(|| {
++        let mut table = [0u32; 256];
++        for (i, slot) in table.iter_mut().enumerate() {
++            let mut c = i as u32;
++            for _ in 0..8 {
++                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
++            }
++            *slot = c;
++        }
++        table
++    });
++    let mut crc = !0u32;
++    let mut buffer = vec![0u8; 1 << 16];
++    loop {
++        let count = file.read(&mut buffer)?;
++        if count == 0 {
++            break;
++        }
++        for &byte in &buffer[..count] {
++            crc = table[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
++        }
++    }
++    Ok(!crc)
++}
++
++/// The tables on disk are exactly the ones in this build's archive.
++fn engine_files_match(root: &Path, entries: &[EngineEntry]) -> bool {
++    entries.iter().all(|entry| {
++        let path = root.join(&entry.name);
++        sized(&path, entry.size)
++            && fs::File::open(&path)
++                .ok()
++                .and_then(|file| crc32(file).ok())
++                .is_some_and(|crc| crc == entry.crc)
++    })
++}
++
++/// Unpacks the engine tables over the prepared folder (a few dozen files).
++fn extract_engine(engine: &Path, root: &Path, tick: &dyn Fn()) -> Result<()> {
++    let mut zip = zip::ZipArchive::new(fs::File::open(engine)?)?;
++    let mut bytes = Vec::new();
++    for i in 0..zip.len() {
++        let mut entry = zip.by_index(i)?;
++        if entry.is_dir() {
++            continue;
++        }
++        if entry.is_symlink() || entry.size() > 512 * 1024 * 1024 {
++            return Err("Invalid engine table in this APK".into());
++        }
++        let path = root.join(
++            entry
++                .enclosed_name()
++                .ok_or("Engine archive contains an unsafe path")?,
++        );
++        bytes.clear();
++        entry.read_to_end(&mut bytes)?;
++        if let Some(parent) = path.parent() {
++            fs::create_dir_all(parent)?;
++        }
++        fs::write(&path, &bytes)
++            .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
++        tick();
++    }
++    Ok(())
 +}
 +
 +/// Lists every prepared file with its size. Paths are relative, so the folder
@@ -7710,6 +8161,17 @@ index 69ff64c..e34cf51 100644
 +    engine: &Path,
 +    known: Option<&serde_json::Map<String, Value>>,
 +) -> Result<()> {
++    write_data_manifest_with(root, engine, known, &|_| {})
++}
++
++/// As [`write_data_manifest`]; `listed` is told how many files were listed so far.
++fn write_data_manifest_with(
++    root: &Path,
++    engine: &Path,
++    known: Option<&serde_json::Map<String, Value>>,
++    listed: &dyn Fn(u64),
++) -> Result<()> {
++    let entries = engine_entries(engine).ok_or("This APK has no readable engine data")?;
 +    let mut files = serde_json::Map::new();
 +    let mut pending = vec![root.to_path_buf()];
 +    while let Some(directory) = pending.pop() {
@@ -7739,18 +8201,72 @@ index 69ff64c..e34cf51 100644
 +                None => item.metadata()?.len(),
 +            };
 +            files.insert(name, Value::from(size));
++            if files.len() % 256 == 0 {
++                listed(files.len() as u64);
++            }
 +        }
 +    }
++    listed(files.len() as u64);
 +    let manifest = serde_json::json!({
 +        "schema": 1,
 +        "minecraft": horizon_core::VANILLA_VERSION,
-+        "engine_data": engine_stamp(engine),
++        "engine_data": engine_stamp(&entries),
++        "engine_files": entries.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
++        "derived": DERIVED_SCHEMA,
 +        "files": files,
 +    });
++    store_manifest(root, &manifest)
++}
++
++fn store_manifest(root: &Path, manifest: &Value) -> Result<()> {
 +    let part = root.join("data-manifest.partial");
-+    fs::write(&part, serde_json::to_vec(&manifest)?)?;
++    fs::write(&part, serde_json::to_vec(manifest)?)?;
 +    fs::rename(part, root.join(DATA_MANIFEST))?;
 +    Ok(())
++}
++
++/// The engine tables changed (or only their stamp did) and nothing else: the
++/// existing manifest is updated in place instead of listing ~28 thousand files
++/// on shared storage again. `false` when there is no usable manifest to update.
++fn patch_manifest(root: &Path, entries: &[EngineEntry]) -> Result<bool> {
++    let Some(mut manifest) = read_json(&root.join(DATA_MANIFEST)) else {
++        return Ok(false);
++    };
++    let previous: Vec<String> = manifest["engine_files"]
++        .as_array()
++        .map(|names| {
++            names
++                .iter()
++                .filter_map(|name| name.as_str().map(str::to_owned))
++                .collect()
++        })
++        .unwrap_or_default();
++    let Some(files) = manifest["files"].as_object_mut() else {
++        return Ok(false);
++    };
++    for name in previous {
++        if !entries.iter().any(|entry| entry.name == name) {
++            files.remove(&name);
++        }
++    }
++    for entry in entries {
++        if !UNLISTED.contains(&entry.name.as_str()) {
++            files.insert(entry.name.clone(), Value::from(entry.size));
++        }
++    }
++    for (marker, size) in [("android-downloads-v2.json", 12u64), ("audio-complete.json", 2)] {
++        if sized(&root.join(marker), size) {
++            files.insert(marker.to_owned(), Value::from(size));
++        }
++    }
++    manifest["engine_data"] = engine_stamp(entries);
++    manifest["engine_files"] = entries
++        .iter()
++        .map(|entry| Value::from(entry.name.as_str()))
++        .collect();
++    manifest["derived"] = Value::from(DERIVED_SCHEMA);
++    store_manifest(root, &manifest)?;
++    Ok(true)
 +}
 +
 +#[derive(Default)]
@@ -7759,14 +8275,21 @@ index 69ff64c..e34cf51 100644
 +    objects: Vec<(String, String, u64)>,
 +    /// Files unpacked from the official client archive.
 +    client: bool,
-+    /// Engine tables: missing, damaged, or prepared by another engine build.
++    /// Engine tables from the APK: missing, damaged, or different in this build.
 +    engine: bool,
++    /// Tables and structure copies generated from the client data.
++    derived: bool,
 +    /// Touch control textures.
 +    controls: bool,
 +}
 +impl Damage {
 +    fn none(&self) -> bool {
-+        self.objects.is_empty() && !self.client && !self.engine && !self.controls
++        self.objects.is_empty() && !self.client && !self.engine && !self.derived && !self.controls
++    }
++    /// Only the few engine tables from the APK: refreshed in about a second,
++    /// nothing downloaded and nothing regenerated.
++    fn engine_only(&self) -> bool {
++        self.engine && self.objects.is_empty() && !self.client && !self.derived && !self.controls
 +    }
 +    fn describe(&self) -> String {
 +        let mut parts = Vec::new();
@@ -7777,7 +8300,10 @@ index 69ff64c..e34cf51 100644
 +            parts.push("files from the game client archive".to_owned());
 +        }
 +        if self.engine {
-+            parts.push("engine tables (rebuilt from this APK, no download)".to_owned());
++            parts.push("engine tables (copied from this APK, no download)".to_owned());
++        }
++        if self.derived && !self.client {
++            parts.push("world tables (regenerated on this device, no download)".to_owned());
 +        }
 +        if self.controls {
 +            parts.push("touch control textures".to_owned());
@@ -7787,22 +8313,25 @@ index 69ff64c..e34cf51 100644
 +}
 +
 +enum Inspection {
-+    Complete,
++    /// `restamp`: the tables are intact but were recorded by another build.
++    Complete { restamp: bool },
 +    Damaged(Damage),
 +    Absent(&'static str),
 +}
 +
 +/// Compares the prepared folder with the installer's own lists: the Mojang asset
 +/// index (name, size, SHA-1) and the data manifest (every file and its size).
-+/// `deep` also hashes each asset index object.
-+fn inspect(root: &Path, engine: &Path, deep: bool) -> Inspection {
++/// `deep` also hashes each asset index object. `tick` is told how many of the
++/// files were checked so far; the checks run on several threads because every
++/// one of them is a round trip to (slow, shared) storage.
++fn inspect(root: &Path, engine: &Path, deep: bool, tick: &(dyn Fn(u64, u64) + Sync)) -> Inspection {
 +    let Some(index) = read_json(&root.join("asset-index.json")) else {
 +        return Inspection::Absent("no usable asset index");
 +    };
 +    let Some(objects) = index["objects"].as_object() else {
 +        return Inspection::Absent("no usable asset index");
 +    };
-+    let mut damage = Damage::default();
++    let mut assets: Vec<(&String, &str, u64)> = Vec::with_capacity(objects.len());
 +    for (name, object) in objects {
 +        if !cfg!(feature = "audio")
 +            && (name.starts_with("minecraft/sounds/") || name == "minecraft/sounds.json")
@@ -7819,35 +8348,70 @@ index 69ff64c..e34cf51 100644
 +        {
 +            return Inspection::Absent("the asset index is damaged");
 +        }
-+        let path = root.join("assets").join(name);
-+        let intact = sized(&path, size)
-+            && (!deep
-+                || fs::File::open(&path)
-+                    .ok()
-+                    .and_then(|file| hash(file).ok())
-+                    .is_some_and(|found| found == checksum));
-+        if !intact {
-+            damage.objects.push((name.clone(), checksum.to_owned(), size));
-+        }
++        assets.push((name, checksum, size));
 +    }
 +    let manifest = read_json(&root.join(DATA_MANIFEST))
 +        .filter(|m| m["schema"] == 1 && m["minecraft"] == horizon_core::VANILLA_VERSION);
 +    let files = manifest.as_ref().and_then(|m| m["files"].as_object());
-+    if let (Some(manifest), Some(files)) = (&manifest, files) {
-+        for (path, size) in files {
-+            // Already judged against the asset index above.
-+            if path
-+                .strip_prefix("assets/")
-+                .is_some_and(|name| objects.contains_key(name))
-+            {
-+                continue;
++    // Files of the manifest that the asset index does not already cover.
++    let others: Vec<(&String, Option<u64>)> = files
++        .map(|files| {
++            files
++                .iter()
++                .filter(|(path, _)| {
++                    !path
++                        .strip_prefix("assets/")
++                        .is_some_and(|name| objects.contains_key(name))
++                })
++                .map(|(path, size)| (path, size.as_u64()))
++                .collect()
++        })
++        .unwrap_or_default();
++    let total = (assets.len() + others.len()) as u64;
++    let checked = AtomicU64::new(0);
++    let advance = || {
++        let done = checked.fetch_add(1, Ordering::Relaxed) + 1;
++        if done % 64 == 0 || done == total {
++            tick(done, total);
++        }
++    };
++    tick(0, total);
++    let mut damage = Damage::default();
++    let broken: Mutex<Vec<(String, String, u64)>> = Mutex::new(Vec::new());
++    let _ = parallel(&assets, DIRECT_WRITERS, |(name, checksum, size)| {
++        let path = root.join("assets").join(name);
++        let intact = sized(&path, *size)
++            && (!deep
++                || fs::File::open(&path)
++                    .ok()
++                    .and_then(|file| hash(file).ok())
++                    .is_some_and(|found| found == *checksum));
++        if !intact {
++            broken.lock().unwrap_or_else(|e| e.into_inner()).push((
++                (*name).clone(),
++                (*checksum).to_owned(),
++                *size,
++            ));
++        }
++        advance();
++        Ok(())
++    });
++    damage.objects = broken.into_inner().unwrap_or_else(|e| e.into_inner());
++    let entries = engine_entries(engine);
++    if let Some(manifest) = &manifest
++        && files.is_some()
++    {
++        let missing: Mutex<Vec<&String>> = Mutex::new(Vec::new());
++        let _ = parallel(&others, DIRECT_WRITERS, |(path, size)| {
++            let intact =
++                size.is_some_and(|size| relative(path).is_ok() && sized(&root.join(path), size));
++            if !intact {
++                missing.lock().unwrap_or_else(|e| e.into_inner()).push(path);
 +            }
-+            if size
-+                .as_u64()
-+                .is_some_and(|size| relative(path).is_ok() && sized(&root.join(path), size))
-+            {
-+                continue;
-+            }
++            advance();
++            Ok(())
++        });
++        for path in missing.into_inner().unwrap_or_else(|e| e.into_inner()) {
 +            if let Some(name) = path.strip_prefix("assets/") {
 +                if name.starts_with(CONTROL_TEXTURES) {
 +                    damage.controls = true;
@@ -7856,25 +8420,47 @@ index 69ff64c..e34cf51 100644
 +                }
 +            } else if path.starts_with("data/") {
 +                damage.client = true;
-+            } else {
++            } else if entries
++                .as_ref()
++                .is_none_or(|entries| entries.iter().any(|entry| &entry.name == path))
++                || MARKERS.contains(&path.as_str())
++            {
 +                damage.engine = true;
++            } else {
++                damage.derived = true;
 +            }
 +        }
-+        let stamp = engine_stamp(engine);
-+        if stamp.is_null() || manifest["engine_data"] != stamp {
-+            damage.engine = true;
++        if manifest["derived"].as_u64().unwrap_or(1) != DERIVED_SCHEMA {
++            damage.derived = true;
 +        }
 +    } else {
 +        // Prepared before manifests existed, or the manifest was not copied.
 +        damage.client = true;
 +        damage.engine = true;
++        damage.derived = true;
 +        damage.controls = true;
 +    }
 +    if !marked(root) {
 +        damage.engine = true;
 +    }
++    // Tables recorded by another build: every build packs a new archive, so the
++    // tables themselves are compared. Identical ones are kept as they are.
++    let mut restamp = false;
++    match (&entries, &manifest) {
++        (None, _) => damage.engine = true,
++        (Some(entries), Some(manifest)) if !damage.engine => {
++            if manifest["engine_data"] != engine_stamp(entries) {
++                if engine_files_match(root, entries) {
++                    restamp = true;
++                } else {
++                    damage.engine = true;
++                }
++            }
++        }
++        _ => {}
++    }
 +    if damage.none() {
-+        Inspection::Complete
++        Inspection::Complete { restamp }
 +    } else {
 +        Inspection::Damaged(damage)
 +    }
@@ -7935,15 +8521,20 @@ index 69ff64c..e34cf51 100644
 +
 +/// Fetches and restores only what [`inspect`] found missing or damaged, in place.
 +/// An interrupted repair is simply found again by the next inspection.
++///
++/// Returns whether the whole folder has to be inspected again afterwards; a
++/// refresh of the engine tables alone is checked right here instead.
 +fn repair(
 +    home: &Path,
 +    root: &Path,
 +    damage: &Damage,
 +    progress: &(impl Fn(InstallProgress) + Sync),
-+) -> Result<()> {
++) -> Result<bool> {
 +    let _guard = INSTALLATION.lock().unwrap_or_else(|e| e.into_inner());
 +    let report = |stage, done, total| progress(InstallProgress { stage, done, total });
 +    let folders = Folders::default();
++    let engine = home.join("engine-data.zip");
++    let entries = engine_entries(&engine).ok_or("This APK has no readable engine data")?;
 +    let index = read_json(&root.join("asset-index.json")).ok_or("Missing asset index")?;
 +    let listed = index["objects"]
 +        .as_object()
@@ -8005,25 +8596,66 @@ index 69ff64c..e34cf51 100644
 +            report(InstallStage::Extract, done, total)
 +        })?;
 +    }
-+    if damage.engine || damage.client {
-+        report(InstallStage::WorldData, 0, 0);
-+        // Tables of the build that prepared this folder must not linger.
-+        if let Some(manifest) = read_json(&root.join(DATA_MANIFEST))
-+            && let Some(listed) = manifest["files"].as_object()
-+        {
-+            for path in listed.keys() {
-+                if path.starts_with("assets/")
-+                    || path.starts_with("data/")
-+                    || path.as_str() == "asset-index.json"
-+                    || relative(path).is_err()
-+                {
-+                    continue;
++    // The generated tables depend on the client data only: a new build's engine
++    // tables do not make them stale.
++    let derived = damage.derived || damage.client;
++    if damage.engine || derived {
++        let previous = read_json(&root.join(DATA_MANIFEST));
++        let is_entry = |path: &str| entries.iter().any(|entry| entry.name == path);
++        let mut stale: Vec<PathBuf> = Vec::new();
++        if let Some(previous) = &previous {
++            if damage.engine
++                && let Some(names) = previous["engine_files"].as_array()
++            {
++                // Tables the earlier build had and this one no longer has.
++                for name in names.iter().filter_map(Value::as_str) {
++                    if !is_entry(name) && relative(name).is_ok() {
++                        stale.push(root.join(name));
++                    }
 +                }
-+                let _ = fs::remove_file(root.join(path));
++            }
++            if derived && let Some(files) = previous["files"].as_object() {
++                for path in files.keys() {
++                    if path.starts_with("assets/")
++                        || path.starts_with("data/")
++                        || path.as_str() == "asset-index.json"
++                        || is_entry(path)
++                        || relative(path).is_err()
++                    {
++                        continue;
++                    }
++                    stale.push(root.join(path));
++                }
 +            }
 +        }
-+        crate::resource_install::extract(&home.join("engine-data.zip"), root)?;
-+        crate::android_resources::rebuild(root)?;
++        let plan = if derived {
++            Some(crate::android_resources::plan(root)?)
++        } else {
++            None
++        };
++        let total = stale.len() as u64
++            + if damage.engine { entries.len() as u64 } else { 0 }
++            + plan.as_ref().map_or(0, |plan| plan.len());
++        let done = AtomicU64::new(0);
++        let advance = || {
++            report(
++                InstallStage::WorldData,
++                done.fetch_add(1, Ordering::Relaxed) + 1,
++                total,
++            )
++        };
++        report(InstallStage::WorldData, 0, total);
++        parallel(&stale, DIRECT_WRITERS, |path| {
++            let _ = fs::remove_file(path);
++            advance();
++            Ok(())
++        })?;
++        if damage.engine {
++            extract_engine(&engine, root, &advance)?;
++        }
++        if let Some(plan) = plan {
++            plan.run(root, &advance)?;
++        }
 +    }
 +    if damage.controls {
 +        report(InstallStage::Controls, 0, 0);
@@ -8039,11 +8671,21 @@ index 69ff64c..e34cf51 100644
 +    if cfg!(feature = "audio") {
 +        fs::write(root.join("audio-complete.json"), b"{}")?;
 +    }
-+    write_data_manifest(root, &home.join("engine-data.zip"), Some(listed))?;
++    // Only the engine tables changed: update the manifest in place instead of
++    // listing every file on shared storage again.
++    let light = damage.engine_only() && patch_manifest(root, &entries)?;
++    if !light {
++        write_data_manifest_with(root, &engine, Some(listed), &|count| {
++            report(InstallStage::Finalize, count, 0)
++        })?;
++    }
 +    if let Err(error) = cleanup_completed_downloads_inner(home) {
 +        log::warn!("Could not clean completed Minecraft downloads: {error}");
 +    }
-+    Ok(())
++    if light && !(marked(root) && entries.iter().all(|e| sized(&root.join(&e.name), e.size))) {
++        return Err("The engine tables could not be written".into());
++    }
++    Ok(!light)
 +}
 +
 +/// Host mode entry: reuse the prepared resources when they are complete, fetch
@@ -8057,6 +8699,42 @@ index 69ff64c..e34cf51 100644
 +    let version = horizon_core::VANILLA_VERSION;
 +    let root = resources_dir(home);
 +    let engine = home.join("engine-data.zip");
++    let started = std::time::Instant::now();
++    // The usual launch: this installation has already checked exactly this
++    // folder (its manifest is the one recorded then), so the ~28 thousand files
++    // are not asked for one by one again. Only the handful of facts that can
++    // change between launches are looked at: the completion markers, and
++    // whether this build carries other engine tables.
++    if let Some(entries) = quick_check(&root, &engine) {
++        let recorded = read_json(&root.join(DATA_MANIFEST));
++        let current = recorded
++            .as_ref()
++            .is_some_and(|manifest| manifest["engine_data"] == engine_stamp(&entries));
++        let mut usable = true;
++        if !current {
++            if engine_files_match(&root, &entries) {
++                usable = patch_manifest(&root, &entries).unwrap_or(false);
++                if usable {
++                    note("the engine tables of this build are identical to the installed ones: nothing to rebuild");
++                }
++            } else {
++                note("updating the engine tables for this build (copied from the APK, no download)");
++                let damage = Damage {
++                    engine: true,
++                    ..Damage::default()
++                };
++                usable = matches!(repair(home, &root, &damage, &|_| {}), Ok(false));
++            }
++        }
++        if usable {
++            accept(home, &root);
++            note(&format!(
++                "Minecraft {version} resources are complete (checked earlier; quick check took {} ms).",
++                started.elapsed().as_millis()
++            ));
++            return Ok(());
++        }
++    }
 +    let deep = needs_deep_check(&root);
 +    if root.is_dir() {
 +        note(&if deep {
@@ -8068,8 +8746,37 @@ index 69ff64c..e34cf51 100644
 +            format!("checking Minecraft {version} resources in {}", root.display())
 +        });
 +    }
-+    let changed = match inspect(&root, &engine, deep) {
-+        Inspection::Complete => false,
++    // At most ten lines a second while thousands of files are checked.
++    let last = Mutex::new(std::time::Instant::now());
++    let checking = |done: u64, total: u64| {
++        if total == 0 {
++            return;
++        }
++        let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
++        if done != total && last.elapsed() < std::time::Duration::from_millis(100) {
++            return;
++        }
++        *last = std::time::Instant::now();
++        drop(last);
++        note(&format!(
++            "checking Minecraft {version} resources: {done}/{total} files"
++        ));
++    };
++    let changed = match inspect(&root, &engine, deep, &checking) {
++        Inspection::Complete { restamp } => {
++            if restamp {
++                // Same tables, packed by another build: nothing to rebuild.
++                let entries = engine_entries(&engine).unwrap_or_default();
++                match patch_manifest(&root, &entries) {
++                    Ok(true) => note(
++                        "the engine tables of this build are identical to the installed ones: nothing to rebuild",
++                    ),
++                    Ok(false) => {}
++                    Err(error) => log::warn!("Could not update the data manifest: {error}"),
++                }
++            }
++            false
++        }
 +        Inspection::Absent(reason) => {
 +            note(&format!(
 +                "Minecraft {version} resources are not installed yet ({reason}). Downloading them from Mojang (about 500 MiB)."
@@ -8078,27 +8785,76 @@ index 69ff64c..e34cf51 100644
 +            // Every file was written and verified by this run just now.
 +            false
 +        }
++        Inspection::Damaged(damage) if damage.engine_only() => {
++            // A few dozen small files copied out of the APK: about a second, no
++            // download, nothing regenerated. Not announced as a repair.
++            note("updating the engine tables for this build (copied from the APK, no download)");
++            repair(home, &root, &damage, &|_| {})?
++        }
 +        Inspection::Damaged(damage) => {
 +            note(&format!(
 +                "Minecraft {version} resources need repair: {}. Only these are fetched or rebuilt.",
 +                damage.describe()
 +            ));
-+            repair(home, &root, &damage, &progress)?;
-+            true
++            repair(home, &root, &damage, &progress)?
 +        }
 +    };
-+    if changed && !matches!(inspect(&root, &engine, false), Inspection::Complete) {
-+        return Err("Minecraft resources are still incomplete after installation".into());
++    if changed {
++        note(&format!("checking the repaired Minecraft {version} resources"));
++        if !matches!(
++            inspect(&root, &engine, false, &checking),
++            Inspection::Complete { .. }
++        ) {
++            return Err("Minecraft resources are still incomplete after installation".into());
++        }
 +    }
-+    if let (Some(marker), Some(digest)) = (verification_marker(), manifest_digest(&root)) {
++    let _ = fs::remove_file(root.join(RECHECK));
++    accept(home, &root);
++    note(&format!(
++        "Minecraft {version} resources are complete (full check took {} ms).",
++        started.elapsed().as_millis()
++    ));
++    Ok(())
++}
++
++/// Records that this installation checked the folder as it is now.
++fn accept(home: &Path, root: &Path) {
++    if let (Some(marker), Some(digest)) = (verification_marker(), manifest_digest(root)) {
 +        if let Some(parent) = marker.parent() {
 +            let _ = fs::create_dir_all(parent);
 +        }
 +        let _ = fs::write(marker, digest);
 +    }
 +    *VERIFIED.lock().unwrap_or_else(|e| e.into_inner()) = Some(home.to_path_buf());
-+    note(&format!("Minecraft {version} resources are complete."));
-+    Ok(())
++}
++
++/// The folder is the one this installation fully checked before: same manifest,
++/// completion markers present, derived tables of the current kind. Returns this
++/// build's engine tables then. Costs a few file reads, whatever the folder's size.
++fn quick_check(root: &Path, engine: &Path) -> Option<Vec<EngineEntry>> {
++    if needs_deep_check(root) || verification_marker().is_none() || !marked(root) {
++        return None;
++    }
++    if !root.join("asset-index.json").is_file() || root.join(RECHECK).exists() {
++        return None;
++    }
++    let manifest = read_json(&root.join(DATA_MANIFEST))?;
++    if manifest["schema"] != 1
++        || manifest["minecraft"] != horizon_core::VANILLA_VERSION
++        || manifest["derived"].as_u64().unwrap_or(1) != DERIVED_SCHEMA
++    {
++        return None;
++    }
++    engine_entries(engine)
++}
++
++/// Makes the next launch check every file again: called when the game could not
++/// start from a folder that the quick check had accepted.
++pub fn request_full_check() {
++    if let Some(marker) = verification_marker() {
++        let _ = fs::remove_file(marker);
++    }
++    *VERIFIED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 +}
 +
  #[cfg(test)]
@@ -11698,10 +12454,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..d79cc80
+index 0000000..3ffe32e
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,7015 @@
+@@ -0,0 +1,7622 @@
 +diff --git a/ZalithLauncher/build.gradle.kts b/ZalithLauncher/build.gradle.kts
 +index b4dbdb4..04fbf53 100644
 +--- a/ZalithLauncher/build.gradle.kts
@@ -11828,10 +12584,10 @@ index 0000000..d79cc80
 + # 更新协议文本后，与本模块 legal-docs.sha256 校验清单一并更新
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
 +new file mode 100644
-+index 0000000..f8ceb6a
++index 0000000..695d686
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
-+@@ -0,0 +1,419 @@
++@@ -0,0 +1,460 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -11858,6 +12614,10 @@ index 0000000..d79cc80
 ++import android.os.Build
 ++import android.view.Surface
 ++import androidx.annotation.Keep
+++import com.movtery.zalithlauncher.game.account.Account
+++import com.movtery.zalithlauncher.game.account.auth_server.isElyByAccount
+++import com.movtery.zalithlauncher.game.account.isLocalAccount
+++import com.movtery.zalithlauncher.game.account.isMicrosoftAccount
 ++import com.movtery.zalithlauncher.game.path.getVersionsHome
 ++import com.movtery.zalithlauncher.path.ZaRustStorage
 ++import kotlinx.coroutines.CompletableDeferred
@@ -12007,9 +12767,20 @@ index 0000000..d79cc80
 ++
 ++    /**
 ++     * Starts the engine and suspends until the game ends.
+++     *
+++     * The account decides how the engine plays online: an Ely.by account joins servers
+++     * through Ely.by's session service, a Microsoft account through Minecraft services,
+++     * an offline account (and an account of any other auth server, whose session service
+++     * the engine does not know) plays under its name only.
 ++     * @return the exit code: 0 for a normal quit
 ++     */
-++    suspend fun launch(activity: Activity, gameDir: File, player: String): Int {
+++    suspend fun launch(activity: Activity, gameDir: File, account: Account): Int {
+++        val player = account.username
+++        val accountKind = accountKind(account)
+++        val signedIn = accountKind != ACCOUNT_OFFLINE
+++        // Only a signed-in account hands over its profile id and access token (never logged).
+++        val accountUuid = if (signedIn) account.profileId else ""
+++        val accessToken = if (signedIn) account.accessToken else ""
 ++        engaged = true
 ++        dataPreparingSeen = false
 ++        val exit = CompletableDeferred<Int>()
@@ -12070,6 +12841,9 @@ index 0000000..d79cc80
 ++                    gameDir.absolutePath,
 ++                    data.absolutePath,
 ++                    player,
+++                    accountKind,
+++                    accountUuid,
+++                    accessToken,
 ++                    activity.filesDir.absolutePath,
 ++                    Build.VERSION.SDK_INT
 ++                )
@@ -12212,6 +12986,13 @@ index 0000000..d79cc80
 ++        }
 ++    }
 ++
+++    /**
+++     * JNI: (Landroid/app/Activity;Landroid/view/Surface;Ljava/lang/String;Ljava/lang/String;
+++     * Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;
+++     * Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;
+++     * [accountKind] is [ACCOUNT_OFFLINE], [ACCOUNT_ELY] or [ACCOUNT_MICROSOFT];
+++     * [accountUuid] and [accessToken] are empty for an offline account.
+++     */
 ++    @JvmStatic
 ++    external fun nativeStart(
 ++        hostActivity: Activity,
@@ -12220,9 +13001,25 @@ index 0000000..d79cc80
 ++        gameDir: String,
 ++        dataDir: String,
 ++        player: String,
+++        accountKind: String,
+++        accountUuid: String,
+++        accessToken: String,
 ++        internalDir: String,
 ++        sdk: Int
 ++    ): String?
+++
+++    /** Account kinds of [nativeStart]; the names are the engine's (host.rs `write_session`). */
+++    private const val ACCOUNT_OFFLINE = "offline"
+++    private const val ACCOUNT_ELY = "ely"
+++    private const val ACCOUNT_MICROSOFT = "msa"
+++
+++    private fun accountKind(account: Account): String = when {
+++        account.isLocalAccount() -> ACCOUNT_OFFLINE
+++        account.isElyByAccount() -> ACCOUNT_ELY
+++        account.isMicrosoftAccount() -> ACCOUNT_MICROSOFT
+++        // Any other auth server: the engine has no session service for it.
+++        else -> ACCOUNT_OFFLINE
+++    }
 ++
 ++    @JvmStatic
 ++    external fun nativeSurfaceCreated(surface: Surface)
@@ -12251,6 +13048,64 @@ index 0000000..d79cc80
 ++    @JvmStatic
 ++    external fun nativeScroll(x: Double, y: Double)
 ++}
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/LogHistory.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/LogHistory.kt
++new file mode 100644
++index 0000000..2208487
++--- /dev/null
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/LogHistory.kt
++@@ -0,0 +1,52 @@
+++package com.movtery.zalithlauncher.bridge
+++
+++import kotlinx.coroutines.channels.Channel
+++
+++/**
+++ * The game log of the running session, kept in memory whether the log panel is
+++ * shown or not, so that the panel has every line the moment it is opened.
+++ * Bounded: only the newest [MAX_LINES] lines are kept.
+++ */
+++object LogHistory : LoggerBridge.EventLogListener {
+++    const val MAX_LINES = 2048
+++
+++    class Line(val id: Long, val text: String)
+++
+++    private val lines = ArrayDeque<Line>()
+++    private var nextId = 1L
+++
+++    /** Holds at most one pending "something was added" signal for the panel. */
+++    val changed = Channel<Unit>(Channel.CONFLATED)
+++
+++    /** Starts (or keeps) collecting. Safe to call any number of times. */
+++    @JvmStatic
+++    fun install() {
+++        try {
+++            LoggerBridge.setListener(this)
+++        } catch (_: Throwable) {
+++        }
+++    }
+++
+++    override fun onEventLogged(text: String?) {
+++        val line = text ?: return
+++        synchronized(lines) {
+++            lines.addLast(Line(nextId++, line))
+++            while (lines.size > MAX_LINES) lines.removeFirst()
+++        }
+++        changed.trySend(Unit)
+++    }
+++
+++    /** The kept lines newer than [id], oldest first. */
+++    fun since(id: Long): List<Line> = synchronized(lines) {
+++        val first = lines.firstOrNull() ?: return@synchronized emptyList()
+++        if (id < first.id) return@synchronized lines.toList()
+++        //Ids are consecutive, so the position follows from the id.
+++        val from = (id - first.id + 1).toInt()
+++        if (from >= lines.size) emptyList() else lines.subList(from, lines.size).toList()
+++    }
+++
+++    @JvmStatic
+++    fun clear() {
+++        synchronized(lines) { lines.clear() }
+++    }
+++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/filemanager/config/FmConfig.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/filemanager/config/FmConfig.kt
 +index 8f20a17..80c0569 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/filemanager/config/FmConfig.kt
@@ -12263,6 +13118,197 @@ index 0000000..d79cc80
 ++    private const val MMKV_ID = "zarust_file_manager"
 + 
 +     private fun mmkv(): MMKV = MMKV.mmkvWithID(MMKV_ID, MMKV.SINGLE_PROCESS_MODE)
++ 
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/Account.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/Account.kt
++index f97e438..c293d46 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/Account.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/Account.kt
++@@ -22,6 +22,8 @@ import android.os.Parcelable
++ import androidx.annotation.Keep
++ import androidx.room.Entity
++ import androidx.room.PrimaryKey
+++import com.movtery.zalithlauncher.game.account.auth_server.ElyBy
+++import com.movtery.zalithlauncher.game.account.auth_server.isElyByAccount
++ import com.movtery.zalithlauncher.game.account.wardrobe.CapeFileDownloader
++ import com.movtery.zalithlauncher.game.account.wardrobe.SkinFileDownloader
++ import com.movtery.zalithlauncher.game.account.wardrobe.SkinModelType
++@@ -78,6 +80,7 @@ data class Account(
++     suspend fun downloadYggdrasil(refresh: Boolean = true) = withContext(Dispatchers.IO) {
++         val baseUrl = when {
++             isMicrosoftAccount() -> "https://sessionserver.mojang.com"
+++            isElyByAccount() -> ElyBy.BASE_URL
++             isAuthServerAccount() -> otherBaseUrl!!.removeSuffix("/") + "/sessionserver/"
++             else -> null
++         }
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/auth_server/AuthServerApi.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/auth_server/AuthServerApi.kt
++index c1f87c1..09910fb 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/auth_server/AuthServerApi.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/auth_server/AuthServerApi.kt
++@@ -56,6 +56,10 @@ class AuthServerApi(private var baseUrl: String) {
++         baseUrl = formatUrl(baseUrl)
++     }
++ 
+++    /** Ely.by's own service uses `/auth/...`; every other auth server `/authserver/...`. */
+++    private val elyBy = ElyBy.isElyBy(baseUrl)
+++    private val authPath = if (elyBy) "/auth" else "/authserver"
+++
++     @Throws(IOException::class)
++     suspend fun authenticate(context: Context, userName: String, password: String): AuthResult {
++         requireBaseUrl(context)
++@@ -73,7 +77,7 @@ class AuthServerApi(private var baseUrl: String) {
++ 
++         return requestAuth(
++             data = Gson().toJson(authRequest),
++-            url = "/authserver/authenticate",
+++            url = "$authPath/authenticate",
++             stage = LoginStage.AUTH_SERVER_AUTHENTICATE
++         )
++     }
++@@ -113,7 +117,7 @@ class AuthServerApi(private var baseUrl: String) {
++ 
++         return requestAuth(
++             data = Gson().toJson(refresh),
++-            url = "/authserver/refresh",
+++            url = "$authPath/refresh",
++             stage = LoginStage.AUTH_SERVER_REFRESH
++         )
++     }
++@@ -144,7 +148,7 @@ class AuthServerApi(private var baseUrl: String) {
++         requireBaseUrl(context)
++ 
++         return withContext(Dispatchers.IO) {
++-            val response = GLOBAL_CLIENT.post("$baseUrl/authserver/validate") {
+++            val response = GLOBAL_CLIENT.post("$baseUrl$authPath/validate") {
++                 contentType(ContentType.Application.Json)
++                 expectSuccess = false
++                 setBody(
++@@ -159,6 +163,8 @@ class AuthServerApi(private var baseUrl: String) {
++             when {
++                 response.status.isSuccess() -> true
++                 response.status.value == 403 -> false
+++                //Ely.by answers an invalid or expired token with 400 or 401
+++                elyBy && (response.status.value == 400 || response.status.value == 401) -> false
++                 else -> throw AccountLoginException(
++                     LoginError.Api(
++                         stage = LoginStage.AUTH_SERVER_VALIDATE,
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/auth_server/AuthServerHelper.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/auth_server/AuthServerHelper.kt
++index 1ecf2b8..9bfb0b1 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/auth_server/AuthServerHelper.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/auth_server/AuthServerHelper.kt
++@@ -125,7 +125,10 @@ class AuthServerHelper(
++             true
++         } catch (e: AccountLoginException) {
++             val apiError = e.error as? LoginError.Api
++-            if (apiError?.stage == LoginStage.AUTH_SERVER_REFRESH && apiError.httpStatus == 403) {
+++            val rejected = apiError?.httpStatus == 403 ||
+++                    //Ely.by refuses a token it no longer accepts with 400 or 401
+++                    (ElyBy.isElyBy(baseUrl) && (apiError?.httpStatus == 400 || apiError?.httpStatus == 401))
+++            if (apiError?.stage == LoginStage.AUTH_SERVER_REFRESH && rejected) {
++                 false
++             } else {
++                 throw e
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/auth_server/ElyBy.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/auth_server/ElyBy.kt
++new file mode 100644
++index 0000000..48c72fe
++--- /dev/null
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/auth_server/ElyBy.kt
++@@ -0,0 +1,63 @@
+++/*
+++ * ZaRust (modified version of Zalith Launcher 2)
+++ *
+++ * This file is an addition made for the modified version; it is not part of the
+++ * original Zalith Launcher 2 source.
+++ *
+++ * This program is free software: you can redistribute it and/or modify
+++ * it under the terms of the GNU General Public License as published by
+++ * the Free Software Foundation, either version 3 of the License, or
+++ * (at your option) any later version.
+++ *
+++ * This program is distributed in the hope that it will be useful,
+++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+++ * See the GNU General Public License for more details.
+++ *
+++ * You should have received a copy of the GNU General Public License
+++ * along with this program.  If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
+++ */
+++
+++package com.movtery.zalithlauncher.game.account.auth_server
+++
+++import com.movtery.zalithlauncher.game.account.Account
+++import com.movtery.zalithlauncher.game.account.auth_server.data.AuthServer
+++import com.movtery.zalithlauncher.game.account.isAuthServerAccount
+++
+++/**
+++ * The built-in Ely.by entry of the add-account dialog.
+++ *
+++ * Ely.by's own authentication service is used as documented at
+++ * https://docs.ely.by/en/minecraft-auth.html : every request goes to
+++ * `https://authserver.ely.by`, with `/auth/authenticate`, `/auth/refresh`,
+++ * `/auth/validate` and `/session/profile/{uuid}` (not the `/authserver/...` and
+++ * `/sessionserver/...` layout of other auth servers).
+++ *
+++ * An Ely.by account is stored exactly like any other auth-server account:
+++ * [Account.otherBaseUrl] is [BASE_URL] and [Account.accountType] is [SERVER_NAME].
+++ */
+++object ElyBy {
+++    const val BASE_URL = "https://authserver.ely.by"
+++    const val SERVER_NAME = "Ely.by"
+++    private const val REGISTER_URL = "https://account.ely.by/register"
+++
+++    /** Not saved in the auth-server table: it is always offered and cannot be deleted. */
+++    val SERVER = AuthServer(
+++        baseUrl = BASE_URL,
+++        serverName = SERVER_NAME,
+++        register = REGISTER_URL
+++    )
+++
+++    /** Whether an auth-server base URL is Ely.by's authentication service. */
+++    @JvmStatic
+++    fun isElyBy(baseUrl: String?): Boolean {
+++        if (baseUrl == null) return false
+++        return baseUrl.trim().removeSuffix("/").equals(BASE_URL, ignoreCase = true)
+++    }
+++
+++    /** `GET /session/profile/{uuid}`: the profile with its `textures` property. */
+++    @JvmStatic
+++    fun profileUrl(uuid: String): String = "$BASE_URL/session/profile/$uuid"
+++}
+++
+++fun Account.isElyByAccount(): Boolean = isAuthServerAccount() && ElyBy.isElyBy(otherBaseUrl)
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/WardrobeDownloader.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/WardrobeDownloader.kt
++index 656c25b..ea8e517 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/WardrobeDownloader.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/WardrobeDownloader.kt
++@@ -19,6 +19,7 @@
++ package com.movtery.zalithlauncher.game.account.wardrobe
++ 
++ import com.google.gson.JsonObject
+++import com.movtery.zalithlauncher.game.account.auth_server.ElyBy
++ import com.movtery.zalithlauncher.utils.GSON
++ import com.movtery.zalithlauncher.utils.logging.Logger
++ import com.movtery.zalithlauncher.utils.network.downloadFile
++@@ -34,10 +35,19 @@ abstract class WardrobeDownloader {
++         url: String,
++         uuid: String
++     ): JsonObject {
++-        val profileJson = fetchStringFromUrl("${url.removeSuffix("/")}/session/minecraft/profile/$uuid")
+++        val profileUrl = if (ElyBy.isElyBy(url)) {
+++            //Ely.by: GET /session/profile/{uuid}
+++            ElyBy.profileUrl(uuid)
+++        } else {
+++            "${url.removeSuffix("/")}/session/minecraft/profile/$uuid"
+++        }
+++        val profileJson = fetchStringFromUrl(profileUrl)
++         val profileObject = GSON.fromJson(profileJson, JsonObject::class.java)
++         val properties = profileObject.get("properties").asJsonArray
++-        val rawValue = properties.get(0).asJsonObject.get("value").asString
+++        val texturesProperty = properties.firstOrNull { property ->
+++            property.isJsonObject && property.asJsonObject.get("name")?.asString == "textures"
+++        } ?: properties.get(0)
+++        val rawValue = texturesProperty.asJsonObject.get("value").asString
++ 
++         val value = decodeBase64(rawValue)
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameLaunchFlow.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameLaunchFlow.kt
 +index f611022..50dbb13 100644
@@ -12300,7 +13346,7 @@ index 0000000..d79cc80
 +                 addTask(
 +                     icon = R.drawable.ic_assignment_filled,
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameLauncher.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameLauncher.kt
-+index fa6ff62..0ca18dc 100644
++index fa6ff62..07eba51 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameLauncher.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameLauncher.kt
 +@@ -29,6 +29,7 @@ import com.movtery.zalithlauncher.R
@@ -12317,7 +13363,7 @@ index 0000000..d79cc80
 +     override suspend fun launch(screenSize: IntSize): Int {
 ++        if (HorizonBridge.isEngine(version.getVersionPath())) {
 ++            // Rust engine: no JVM, no LWJGL; the launcher's game screen and controls stay in charge
-++            return HorizonBridge.launch(activity, version.getGameDir(), usingAccount.username)
+++            return HorizonBridge.launch(activity, version.getGameDir(), usingAccount)
 ++        }
 ++
 +         val manifest = GSON.fromJson(File(version.getVersionPath(), "${version.getVersionName()}.json").readText(), GameManifest::class.java)
@@ -12782,7 +13828,7 @@ index 0000000..d79cc80
 +         //检查应用 assets 目录
 +         listAssetsPath("runtimes").forEach { filePath ->
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
-+index f97b65f..b995ce6 100644
++index f97b65f..be774aa 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
 +@@ -95,6 +95,7 @@ import com.movtery.zalithlauncher.BuildKeys
@@ -12809,7 +13855,17 @@ index 0000000..d79cc80
 + 
 +                 sender = LWJGLCharSender
 + 
-+@@ -709,6 +715,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -677,6 +683,9 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++             // LoggerBridge 的初始化必须保持在主线程
++             withContext(Dispatchers.Main) {
++                 LoggerBridge.start(logFile.absolutePath)
+++                //Collect the log from its first line, whether the log panel is shown or not
+++                com.movtery.zalithlauncher.bridge.LogHistory.clear()
+++                com.movtery.zalithlauncher.bridge.LogHistory.install()
++             }
++ 
++             val layout = vmViewModel.publishSession(session)
++@@ -709,6 +718,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         if (vmViewModel.currentLayout == null) return
 +         CallbackBridge.nativeSetWindowAttrib(LwjglGlfwKeycode.GLFW_FOCUSED, nativeWindowFocused)
 +         CallbackBridge.nativeSetWindowAttrib(LwjglGlfwKeycode.GLFW_HOVERED, nativeWindowHovered)
@@ -12817,7 +13873,7 @@ index 0000000..d79cc80
 +     }
 + 
 +     private fun onLauncherExit(exitCode: Int, isSignal: Boolean) {
-+@@ -1072,7 +1079,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1072,7 +1082,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         val layout = vmViewModel.currentLayout
 +         if (vmViewModel.isRunning) {
 +             val runningLayout = layout ?: error("Running game without a launch session")
@@ -12830,7 +13886,7 @@ index 0000000..d79cc80
 +             // surface 重建后新 SurfaceTexture 的渲染 buffer 回落视图尺寸，须重新恢复渲染状态；
 +             // 复用分支若不重置销毁标记，后续尺寸回调会被持续阻塞，错位状态将无法自愈
 +             runningLayout.session.handler.mIsSurfaceDestroyed = false
-+@@ -1103,6 +1114,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1103,6 +1117,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +             SdlBridge.unregisterSurface(nativeSurface)
 +         }
 +         vmViewModel.currentLayout?.session?.handler?.mIsSurfaceDestroyed = true
@@ -13126,6 +14182,43 @@ index 0000000..d79cc80
 + @Composable
 + private fun SelectGameVersionContent(
 +     isVisible: Boolean,
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt
++index 2e6a1e2..889e274 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt
++@@ -118,6 +118,7 @@ import com.movtery.zalithlauncher.game.account.AccountType
++ import com.movtery.zalithlauncher.game.account.AccountsManager
++ import com.movtery.zalithlauncher.game.account.accountErrorText
++ import com.movtery.zalithlauncher.game.account.accountUUID
+++import com.movtery.zalithlauncher.game.account.auth_server.ElyBy
++ import com.movtery.zalithlauncher.game.account.auth_server.data.AuthServer
++ import com.movtery.zalithlauncher.game.account.auth_server.models.AuthResult
++ import com.movtery.zalithlauncher.game.account.getAccountTypeName
++@@ -503,6 +504,15 @@ fun LoginMenuDialog(
++                                     onDismissRequest()
++                                 }
++                             )
+++                            //Ely.by (built-in auth server)
+++                            LoginItem(
+++                                modifier = Modifier.fillMaxWidth(),
+++                                title = stringResource(R.string.account_type_elyby),
+++                                onClick = {
+++                                    onAuthServerLogin(ElyBy.SERVER)
+++                                    onDismissRequest()
+++                                }
+++                            )
++                         }
++ 
++                         LazyColumn(
++@@ -1156,6 +1166,8 @@ fun OtherServerLoginDialog(
++                             supportingText = {
++                                 if (password.isEmpty()) {
++                                     Text(text = stringResource(R.string.account_supporting_password_invalid_empty))
+++                                } else if (ElyBy.isElyBy(server.baseUrl)) {
+++                                    Text(text = stringResource(R.string.account_elyby_two_factor_hint))
++                                 }
++                             },
++                             keyboardOptions = KeyboardOptions.Default.copy(
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/home/HomeCards.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/home/HomeCards.kt
 +index 0a375a0..8280f9b 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/home/HomeCards.kt
@@ -13144,6 +14237,243 @@ index 0000000..d79cc80
 + 
 +     /**
 +      * debug版本关不掉的警告，防止有人把测试版当正式版用 XD
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/LogBox.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/LogBox.kt
++index dedf9ec..1952c52 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/LogBox.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/LogBox.kt
++@@ -43,7 +43,10 @@ import androidx.compose.runtime.getValue
++ import androidx.compose.runtime.mutableStateListOf
++ import androidx.compose.runtime.mutableStateOf
++ import androidx.compose.runtime.remember
+++import androidx.compose.runtime.rememberCoroutineScope
++ import androidx.compose.runtime.setValue
+++import androidx.compose.runtime.snapshotFlow
+++import androidx.compose.runtime.withFrameNanos
++ import androidx.compose.ui.Modifier
++ import androidx.compose.ui.graphics.Color
++ import androidx.compose.ui.res.painterResource
++@@ -52,31 +55,17 @@ import androidx.compose.ui.unit.TextUnit
++ import androidx.compose.ui.unit.TextUnitType
++ import androidx.compose.ui.unit.dp
++ import com.movtery.zalithlauncher.R
++-import com.movtery.zalithlauncher.bridge.LoggerBridge
+++import com.movtery.zalithlauncher.bridge.LogHistory
++ import com.movtery.zalithlauncher.setting.GameSettings
++ import com.movtery.zalithlauncher.ui.screens.game.elements.log_parser.LogHighlighter
++ import kotlinx.coroutines.CancellationException
++-import kotlinx.coroutines.Dispatchers
++-import kotlinx.coroutines.channels.Channel
++-import kotlinx.coroutines.delay
++-import kotlinx.coroutines.ensureActive
++-import kotlinx.coroutines.flow.consumeAsFlow
++ import kotlinx.coroutines.isActive
++ import kotlinx.coroutines.launch
++-import kotlinx.coroutines.sync.Mutex
++-import kotlinx.coroutines.sync.withLock
++-import kotlinx.coroutines.withContext
++-import java.util.Collections
++-import java.util.concurrent.atomic.AtomicLong
++-import kotlin.time.Duration.Companion.milliseconds
++-
++-/** 游戏日志的最大保留行数 */
++-private const val MAX_LOG_LINES = 2048
++ 
++ /**
++  * 单条游戏日志
++  */
++-private data class LogLine(val id: Long, val text: AnnotatedString)
+++private class LogLine(val id: Long, val raw: String)
++ 
++ @Composable
++ fun LogBox(
++@@ -85,88 +74,69 @@ fun LogBox(
++     modifier: Modifier = Modifier
++ ) {
++     val scrollState = rememberLazyListState()
+++    val scope = rememberCoroutineScope()
++ 
++     val logList = remember { mutableStateListOf<LogLine>() }
++-    val buffer = remember { Collections.synchronizedList(mutableListOf<String>()) }
++-    //元素表示该次滚动是否使用动画，自动跟随日志的滚动不带动画
++-    val scrollChannel = remember { mutableStateOf<Channel<Boolean>?>(null) }
++-    val lineId = remember { AtomicLong(0) }
++-
++     val logHighlighter = remember { LogHighlighter() }
++     var autoScrollDown by remember { mutableStateOf(true) }
+++    //The user dragged the list away from its end: do not pull it back
+++    var scrolledAway by remember { mutableStateOf(false) }
++ 
++-    val config = remember {
++-        object {
++-            /** 缓冲区刷新间隔，单位：ms */
++-            val BUFFER_FLUSH_INTERVAL: Long = GameSettings.logBufferFlushInterval.getValue().toLong()
++-        }
+++    //The lines are collected by LogHistory all the time, also while this panel
+++    //is closed, so the whole current log is here in the first frame after opening
+++    LaunchedEffect(Unit) {
+++        LogHistory.install()
++     }
++ 
++     LaunchedEffect(enableLog) {
++         if (enableLog) {
++-            scrollChannel.value = Channel(capacity = 100)
++-
++-            LoggerBridge.setListener { log ->
++-                synchronized(buffer) {
++-                    buffer.add(log)
+++            LogHistory.install()
+++            var lastId = 0L
+++            var first = true
+++            scrolledAway = false
+++            logList.clear()
+++            while (isActive) {
+++                val fresh = LogHistory.since(lastId)
+++                if (fresh.isNotEmpty()) {
+++                    lastId = fresh.last().id
+++                    logList.addAll(fresh.map { LogLine(it.id, it.text) })
+++                    val overflow = logList.size - LogHistory.MAX_LINES
+++                    if (overflow > 0) logList.removeRange(0, overflow)
+++                    if (first || (autoScrollDown && !scrolledAway)) {
+++                        //Follows the newest line right away, without animation
+++                        runCatching { scrollState.scrollToItem(logList.lastIndex) }
+++                            .onFailure { if (it is CancellationException) throw it }
+++                    }
+++                    first = false
+++                    //At most one batch per displayed frame, however fast lines arrive
+++                    withFrameNanos { }
+++                } else {
+++                    //Woken by the next line; a line that arrived meanwhile is already pending
+++                    LogHistory.changed.receive()
++                 }
++             }
+++        } else {
+++            logList.clear()
+++        }
+++    }
++ 
++-            launch(Dispatchers.Default) {
++-                val mutex = Mutex()
++-                while (isActive) {
++-                    try {
++-                        ensureActive()
++-                        delay(config.BUFFER_FLUSH_INTERVAL.milliseconds)
++-                        val pending = mutableListOf<String>()
++-
++-                        mutex.withLock {
++-                            synchronized(buffer) {
++-                                if (buffer.isNotEmpty()) {
++-                                    pending.addAll(buffer)
++-                                    buffer.clear()
++-                                }
++-                            }
++-                        }
++-                        if (pending.isNotEmpty()) {
++-                            val lines = pending.map { raw ->
++-                                LogLine(lineId.incrementAndGet(), logHighlighter.highlight(raw))
++-                            }
++-                            withContext(Dispatchers.Main) {
++-                                logList.addAll(lines)
++-                                val overflow = logList.size - MAX_LOG_LINES
++-                                if (overflow > 0) logList.subList(0, overflow).clear()
++-                                if (autoScrollDown) {
++-                                    //尝试进行滚动
++-                                    scrollChannel.value?.trySend(false)
++-                                }
++-                            }
++-                        }
++-                    } catch (_: CancellationException) {
++-                        break
++-                    }
++-                }
+++    LaunchedEffect(enableLog) {
+++        if (enableLog) {
+++            snapshotFlow { scrollState.isScrollInProgress }.collect { moving ->
+++                if (!moving) scrolledAway = scrollState.canScrollForward
++             }
+++        }
+++    }
++ 
++-            //自动滚动部分
++-            launch(Dispatchers.Main) {
++-                scrollChannel.value?.consumeAsFlow()?.collect { animated ->
++-                    runCatching {
++-                        val targetIndex = logList.lastIndex
++-                        if (targetIndex >= 0 && targetIndex < logList.size) {
++-                            if (animated) scrollState.animateScrollToItem(targetIndex)
++-                            else scrollState.scrollToItem(targetIndex)
++-                        }
++-                    }.onFailure {
++-                        if (it is CancellationException) throw it
++-                    }
+++    val scrollToEnd: (Boolean) -> Unit = { animated ->
+++        scope.launch {
+++            runCatching {
+++                val targetIndex = logList.lastIndex
+++                if (targetIndex >= 0) {
+++                    if (animated) scrollState.animateScrollToItem(targetIndex)
+++                    else scrollState.scrollToItem(targetIndex)
++                 }
++-            }
++-        } else {
++-            scrollChannel.value = null
++-            LoggerBridge.setListener(null)
++-            logList.clear()
++-            buffer.clear()
+++            }.onFailure { if (it is CancellationException) throw it }
++         }
++     }
++ 
++@@ -186,6 +156,8 @@ fun LogBox(
++                     state = scrollState
++                 ) {
++                     items(logList, key = { it.id }) { line ->
+++                        //Only the lines on screen are coloured
+++                        val text = remember(line.id) { logHighlighter.highlight(line.raw) }
++                         val textSize = GameSettings.logTextSize.state
++                         val fontSize = remember(textSize) {
++                             TextUnit(textSize.toFloat(), TextUnitType.Sp)
++@@ -196,7 +168,7 @@ fun LogBox(
++                         }
++ 
++                         Text(
++-                            text = line.text,
+++                            text = text,
++                             modifier = Modifier.fillParentMaxWidth(),
++                             fontSize = fontSize,
++                             lineHeight = lineHeight
++@@ -235,10 +207,8 @@ fun LogBox(
++                     //清理
++                     LogBoxIconButton(
++                         onClick = {
++-                            synchronized(buffer) {
++-                                logList.clear()
++-                                buffer.clear()
++-                            }
+++                            LogHistory.clear()
+++                            logList.clear()
++                         },
++                         toggle = false
++                     ) {
++@@ -254,7 +224,8 @@ fun LogBox(
++                             val value = !autoScrollDown
++                             autoScrollDown = value
++                             if (value) {
++-                                scrollChannel.value?.trySend(true)
+++                                scrolledAway = false
+++                                scrollToEnd(true)
++                             }
++                         },
++                         toggle = autoScrollDown,
++@@ -268,7 +239,8 @@ fun LogBox(
++                     //滚动到底部
++                     LogBoxIconButton(
++                         onClick = {
++-                            scrollChannel.value?.trySend(true)
+++                            scrolledAway = false
+++                            scrollToEnd(true)
++                         },
++                         toggle = false
++                     ) {
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/log_parser/Highlighter.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/log_parser/Highlighter.kt
 +index f2892dd..08733c4 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/log_parser/Highlighter.kt
@@ -13559,6 +14889,21 @@ index 0000000..d79cc80
 +     private static GraphicOutputListener sGraphicOutputListener;
 +     public static void setGraphicOutputListener(GraphicOutputListener listener) {
 +         sGraphicOutputListener = listener;
++diff --git a/ZalithLauncher/src/main/jni/stdio_is.c b/ZalithLauncher/src/main/jni/stdio_is.c
++index 6960f3b..f6eab42 100644
++--- a/ZalithLauncher/src/main/jni/stdio_is.c
+++++ b/ZalithLauncher/src/main/jni/stdio_is.c
++@@ -31,8 +31,9 @@ static bool recordBuffer(char* buf, ssize_t len) {
++     if (strstr(buf, "Session ID is")) return false;
++     if (latestlog_fd != -1)
++     {
+++        // No fdatasync per line: the log file is on shared storage, where a sync
+++        // for every line blocked the thread that was logging for milliseconds.
++         write(latestlog_fd, buf, len);
++-        fdatasync(latestlog_fd);
++     }
++     return true;
++ }
 +diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/ic_launcher_photo.webp b/ZalithLauncher/src/main/res/drawable-nodpi/ic_launcher_photo.webp
 +new file mode 100644
 +index 0000000000000000000000000000000000000000..90f6de7db2d7670da44e1716b6da17295837b6ba
@@ -18586,10 +19931,18 @@ index 0000000..d79cc80
 +     <string name="settings_game_auto_pick_java_runtime_summary">Cuando se requiera Java, el launcher seleccionará automáticamente el entorno apropiado. Si no puede determinarlo, utilizará el entorno Java predeterminado</string>
 +     <string name="settings_game_java_runtime_title">Java Runtime</string>
 +diff --git a/ZalithLauncher/src/main/res/values-in/strings.xml b/ZalithLauncher/src/main/res/values-in/strings.xml
-+index 62258a0..dd5012b 100644
++index 62258a0..cfac9e5 100644
 +--- a/ZalithLauncher/src/main/res/values-in/strings.xml
 ++++ b/ZalithLauncher/src/main/res/values-in/strings.xml
-+@@ -590,7 +590,7 @@
++@@ -317,6 +317,7 @@
++     <string name="account_logging_not_purchased_minecraft">Kepemilikan Minecraft tidak terverifikasi. Silakan beli dari situs web resmi Minecraft.</string>
++     <string name="account_type_microsoft">Microsoft</string>
++     <string name="account_type_local">Offline</string>
+++    <string name="account_elyby_two_factor_hint">Pakai 2FA? Ketik sandi, titik dua, lalu kodenya (sandi:123456)</string>
++     <string name="account_add_new_server">Tambahkan server autentikasi</string>
++     <string name="account_add_new_server_button">Tambahkan autentikasi</string>
++     <string name="account_add_new_account">Tambahkan Akun</string>
++@@ -590,7 +591,7 @@
 +     <string name="settings_game_skip_game_integrity_check_title">Lewati Pengecekan File</string>
 +     <string name="settings_game_skip_game_integrity_check_summary">Saat meluncurkan game, file game yang tidak sesuai tidak akan diunduh ulang</string>
 +     <string name="settings_game_version_custom_info_title">Info Versi Kustom</string>
@@ -18703,10 +20056,20 @@ index 0000000..d79cc80
 +     <string name="settings_game_auto_pick_java_runtime_summary">在需要使用 Java 時，啟動器將自動選擇合適的環境。若無法判斷，將使用預設 Java 環境</string>
 +     <string name="settings_game_java_runtime_title">遊戲 Java 環境</string>
 +diff --git a/ZalithLauncher/src/main/res/values/strings.xml b/ZalithLauncher/src/main/res/values/strings.xml
-+index c8e9537..2775d5d 100644
++index c8e9537..563c2d9 100644
 +--- a/ZalithLauncher/src/main/res/values/strings.xml
 ++++ b/ZalithLauncher/src/main/res/values/strings.xml
-+@@ -1960,8 +1960,8 @@
++@@ -1000,6 +1000,9 @@
++     <string name="account_type_microsoft">Microsoft</string>
++     <!-- Offline login option in the add account menu; also the type label on account cards -->
++     <string name="account_type_local">Offline</string>
+++    <string name="account_type_elyby" translatable="false">Ely.by</string>
+++    <!-- Hint under the password field of the Ely.by login dialog, for accounts with two-factor login -->
+++    <string name="account_elyby_two_factor_hint">Two-factor login: type your password, a colon and the code (password:123456)</string>
++     <!-- Title of the dialog for adding a new authentication server -->
++     <string name="account_add_new_server">Add Auth Server</string>
++     <!-- Item in the add account menu that opens the add auth server dialog -->
++@@ -1960,8 +1963,8 @@
 +     <string name="settings_game_skip_game_integrity_check_summary">When launching the game, mismatched game files will not be re-downloaded</string>
 +     <!-- Text field title in the Game tab and version settings for custom text shown inside the game -->
 +     <string name="settings_game_version_custom_info_title">Custom Version Info</string>
@@ -19069,10 +20432,10 @@ index ed2d68c..9981348 100644
          import sys
 diff --git a/tools/zalith_host_build.py b/tools/zalith_host_build.py
 new file mode 100644
-index 0000000..3851f56
+index 0000000..602f38e
 --- /dev/null
 +++ b/tools/zalith_host_build.py
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,329 @@
 +#!/usr/bin/env python3
 +"""Package the engine inside an embedding launcher (host mode).
 +
@@ -19119,6 +20482,10 @@ index 0000000..3851f56
 +# The one file the user installs. The CI workflow uploads the whole `dist` directory beside
 +# the engine checkout, so the finished APK is written there under its final name.
 +APP_FILE = ROOT.parent / 'dist' / 'ZaRust.apk'
++# Optional one-line file on the build branch, relative to the checked-out repository, holding
++# the owner's own Microsoft application (client) id for the launcher's Microsoft sign-in.
++MICROSOFT_CLIENT_ID_FILE = 'scrcpy-remote-mod/zarust/microsoft-client-id.txt'
++MICROSOFT_CLIENT_ID_FORMAT = re.compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
 +PLACEHOLDER_TEXT = ('This file is not the app. Install ZaRust.apk from the same folder.\n'
 +                    'It only exists because the build workflow expects a file at this path.\n')
 +GRADLE_ARCH = {'arm64-v8a': 'arm64', 'armeabi-v7a': 'arm', 'x86': 'x86', 'x86_64': 'x86_64'}
@@ -19231,11 +20598,48 @@ index 0000000..3851f56
 +    return None
 +
 +
++def microsoft_client_id() -> str | None:
++    """The owner's own Microsoft application (client) id, if the branch supplies one.
++
++    It is read from the optional one-line file `scrcpy-remote-mod/zarust/microsoft-client-id.txt`
++    of the repository the job checked out (or the file named by ZARUST_MICROSOFT_CLIENT_ID_FILE).
++    Without that file, or with an empty one, nothing changes: the host launcher is built
++    without a client id, exactly as before. The value itself is never printed.
++    """
++    named = os.environ.get('ZARUST_MICROSOFT_CLIENT_ID_FILE')
++    workspace = os.environ.get('GITHUB_WORKSPACE')
++    if named:
++        source = Path(named)
++    elif workspace:
++        source = Path(workspace) / MICROSOFT_CLIENT_ID_FILE
++    else:
++        return None
++    try:
++        text = source.read_text(encoding='utf-8-sig', errors='replace')
++    except OSError:
++        return None
++    lines = [line.strip() for line in text.splitlines()]
++    lines = [line for line in lines if line and not line.startswith('#')]
++    if not lines:
++        return None
++    if len(lines) > 1 or not MICROSOFT_CLIENT_ID_FORMAT.fullmatch(lines[0]):
++        annotate('warning', 'Microsoft client id ignored',
++                 f'{source.name} must hold exactly one application (client) id of the form '
++                 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx; this build has no Microsoft client id')
++        return None
++    return lines[0].lower()
++
++
 +def prepare(sdk: Path) -> dict[str, str]:
 +    """Fetch the pinned host launcher, apply the host patch and set up its toolchains."""
 +    environment = host_environment()
 +    environment['ANDROID_HOME'] = str(sdk)
 +    environment['ANDROID_SDK_ROOT'] = str(sdk)
++    client_id = microsoft_client_id()
++    if client_id:
++        # The host launcher's build reads this variable first (getKeyFromLocal in its build.gradle.kts).
++        environment['OAUTH_CLIENT_ID'] = client_id
++        annotate('notice', 'Microsoft client id', 'This build uses the client id from ' + MICROSOFT_CLIENT_ID_FILE)
 +    if not (HOST_SOURCE / '.git').is_dir():
 +        HOST_SOURCE.mkdir(parents=True, exist_ok=True)
 +        run_logged(['git', 'init', '-q'], 'Host launcher checkout', cwd=HOST_SOURCE)

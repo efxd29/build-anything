@@ -21,6 +21,38 @@ diff -ruN a/crates/horizon-client/src/android/chooser.rs b/crates/horizon-client
                      },
                      choices,
                  )
+diff -ruN a/crates/horizon-client/src/android/launcher.rs b/crates/horizon-client/src/android/launcher.rs
+--- a/crates/horizon-client/src/android/launcher.rs	2026-11-10 21:53:58.000000000 +0000
++++ b/crates/horizon-client/src/android/launcher.rs	2026-12-06 10:16:24.831081543 +0000
+@@ -618,11 +618,24 @@
+             horizon_client::android_runtime::clear_gamepads();
+             self.controller_edges = Default::default();
+             self.controller_repeat = None;
++            // Load from the fast internal mirror of the prepared
++            // tree when one is current; the shared-storage tree
++            // stays canonical (it survives uninstall) and is used
++            // directly while a mirror is (re)built in the
++            // background. Falls back to the shared tree when no
++            // cache dir is available.
++            let shared_resources = self
++                .home
++                .join(".local/horizon-client")
++                .join(horizon_core::VANILLA_VERSION);
++            let resources = match crate::platform::cache_dir() {
++                Some(cache) => {
++                    horizon_client::official_install::mirrored_resources_root(&self.home, &cache)
++                }
++                None => shared_resources,
++            };
+             let request = crate::game_launch::LaunchRequest {
+-                resources: self
+-                    .home
+-                    .join(".local/horizon-client")
+-                    .join(horizon_core::VANILLA_VERSION),
++                resources,
+                 game_home,
+                 session_file: self.prepared_session.take(),
+                 offline_name: crate::catalog::truncate_player_name(&self.catalog.config.name),
 diff -ruN a/crates/horizon-client/src/android/launcher_pages.rs b/crates/horizon-client/src/android/launcher_pages.rs
 --- a/crates/horizon-client/src/android/launcher_pages.rs	2026-11-10 21:53:58.000000000 +0000
 +++ b/crates/horizon-client/src/android/launcher_pages.rs	2026-12-06 05:16:42.299265175 +0000
@@ -844,8 +876,155 @@ diff -ruN a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.r
                      self.pad.touch.clear();
 diff -ruN a/crates/horizon-client/src/official_install.rs b/crates/horizon-client/src/official_install.rs
 --- a/crates/horizon-client/src/official_install.rs	2026-11-10 21:53:58.000000000 +0000
-+++ b/crates/horizon-client/src/official_install.rs	2026-12-06 05:27:06.071255679 +0000
-@@ -225,29 +225,28 @@
++++ b/crates/horizon-client/src/official_install.rs	2026-12-06 10:19:56.951088181 +0000
+@@ -45,6 +45,146 @@
+         && (!cfg!(feature = "audio") || root.join("audio-complete.json").is_file())
+ }
+ 
++/// File inside a mirrored resources tree recording the install stamp
++/// of the shared tree it was copied from.
++const MIRROR_STAMP_FILE: &str = ".horizon-mirror-stamp";
++static MIRROR_BUILDING: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++
++/// The O(1) install stamp of a prepared-resources root: the tree is
++/// written by the installer as one unit, so the marker files' names,
++/// sizes and modification times identify its contents (the same
++/// stamp the sprite cache keys on). `None` when no marker is
++/// present — such a tree is never mirrored.
++fn install_stamp(root: &Path) -> Option<u64> {
++    use std::hash::{DefaultHasher, Hash, Hasher};
++    let mut hasher = DefaultHasher::new();
++    let mut stamped = false;
++    for name in [
++        "horizon-resources.json",
++        "asset-index.json",
++        "android-downloads-v2.json",
++    ] {
++        if let Ok(meta) = fs::metadata(root.join(name)) {
++            name.hash(&mut hasher);
++            meta.len().hash(&mut hasher);
++            meta.modified().ok()?.hash(&mut hasher);
++            stamped = true;
++        }
++    }
++    stamped.then(|| hasher.finish())
++}
++
++/// The prepared-resources root under `home`.
++fn resources_root(home: &Path) -> PathBuf {
++    home.join(".local/horizon-client")
++        .join(horizon_core::VANILLA_VERSION)
++}
++
++/// The resources root the game should load from.
++///
++/// The canonical tree lives under `home` on Android shared storage
++/// so it survives uninstalling the app — but shared storage is a
++/// FUSE filesystem where every `read_dir`/`metadata`/`open` costs
++/// roughly a millisecond, and the engine enumerates the whole tree
++/// (~28k files) on every start: that enumeration, not decoding, is
++/// the 20–30 s behind the loading screen. So the tree is mirrored
++/// once into the app's internal cache directory (fast flash, and
++/// like the sprite and download caches a reconstructible copy —
++/// Android may clear it, the shared tree stays canonical) and the
++/// mirror is used whenever its stamp matches the shared tree's.
++///
++/// A missing or stale mirror never blocks a launch: this returns
++/// the shared root for the current launch and rebuilds the mirror
++/// on a background thread, so the next launch is fast. Any error
++/// (no stamp, no space, I/O failure) also falls back to the shared
++/// root.
++pub fn mirrored_resources_root(home: &Path, cache_base: &Path) -> PathBuf {
++    let shared = resources_root(home);
++    if !ready(home) {
++        return shared;
++    }
++    let Some(stamp) = install_stamp(&shared) else {
++        return shared;
++    };
++    let mirror = cache_base
++        .join("resources-mirror")
++        .join(horizon_core::VANILLA_VERSION);
++    if mirror_stamp_matches(&mirror, stamp) {
++        return mirror;
++    }
++    spawn_mirror_rebuild(shared.clone(), mirror, stamp);
++    shared
++}
++
++/// Whether `mirror` holds a complete copy of the tree stamped
++/// `stamp`: the stamp file must match and the tree's root marker
++/// must be present (a half-renamed or cache-cleared mirror fails
++/// one of the two).
++fn mirror_stamp_matches(mirror: &Path, stamp: u64) -> bool {
++    fs::read_to_string(mirror.join(MIRROR_STAMP_FILE))
++        .ok()
++        .and_then(|text| text.trim().parse::<u64>().ok())
++        == Some(stamp)
++        && mirror.join("horizon-resources.json").is_file()
++}
++
++/// Rebuilds the mirror on a background thread (at most one build at
++/// a time): copy into a sibling temp dir, stamp it, then rename it
++/// into place so a concurrent launch never sees a partial tree.
++fn spawn_mirror_rebuild(shared: PathBuf, mirror: PathBuf, stamp: u64) {
++    use std::sync::atomic::Ordering;
++    if MIRROR_BUILDING.swap(true, Ordering::SeqCst) {
++        return;
++    }
++    std::thread::spawn(move || {
++        let _guard = MirrorBuildGuard;
++        let Some(parent) = mirror.parent() else {
++            return;
++        };
++        let tmp = parent.join(format!(".mirror-tmp-{}", std::process::id()));
++        let _ = fs::remove_dir_all(&tmp);
++        let copied = copy_tree(&shared, &tmp)
++            .and_then(|()| fs::write(tmp.join(MIRROR_STAMP_FILE), stamp.to_string()));
++        if copied.is_ok() {
++            let _ = fs::remove_dir_all(&mirror);
++            if fs::rename(&tmp, &mirror).is_err() {
++                let _ = fs::remove_dir_all(&tmp);
++            }
++        } else {
++            let _ = fs::remove_dir_all(&tmp);
++        }
++    });
++}
++
++struct MirrorBuildGuard;
++
++impl Drop for MirrorBuildGuard {
++    fn drop(&mut self) {
++        MIRROR_BUILDING.store(false, std::sync::atomic::Ordering::SeqCst);
++    }
++}
++
++/// Recursive copy of a directory tree (files and directories only;
++/// the prepared tree contains nothing else). Any error aborts the
++/// copy so the caller can discard the partial tree.
++fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
++    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
++    while let Some((from, to)) = stack.pop() {
++        fs::create_dir_all(&to)?;
++        for entry in fs::read_dir(&from)? {
++            let entry = entry?;
++            let target = to.join(entry.file_name());
++            if entry.file_type()?.is_dir() {
++                stack.push((entry.path(), target));
++            } else {
++                fs::copy(entry.path(), target)?;
++            }
++        }
++    }
++    Ok(())
++}
++
+ /// Discard redundant installer inputs only after the prepared installation is complete.
+ /// An interrupted download/preparation keeps its cache for the next attempt.
+ pub fn cleanup_download_cache(home: &Path) -> Result<()> {
+@@ -225,29 +365,28 @@
              }
          }
          let partial = self.path.with_extension("partial");
@@ -893,7 +1072,7 @@ diff -ruN a/crates/horizon-client/src/official_install.rs b/crates/horizon-clien
              if attempt == 2 {
                  return result.map_err(|error| {
                      format!(
-@@ -262,11 +261,94 @@
+@@ -262,11 +401,94 @@
          unreachable!()
      }
  
@@ -988,7 +1167,7 @@ diff -ruN a/crates/horizon-client/src/official_install.rs b/crates/horizon-clien
  fn relative(name: &str) -> Result<&Path> {
      let path = Path::new(name);
      if path
-@@ -445,10 +527,46 @@
+@@ -445,10 +667,46 @@
      }
      fs::create_dir(&stage)?;
      let result = (|| -> Result<()> {
@@ -1039,7 +1218,7 @@ diff -ruN a/crates/horizon-client/src/official_install.rs b/crates/horizon-clien
              let name = entry.name()?;
              if !(name.starts_with("assets/") || name.starts_with("data/")) || entry.is_dir() {
                  continue;
-@@ -459,12 +577,15 @@
+@@ -459,12 +717,15 @@
              }
              let path = stage.join(name);
              fs::create_dir_all(path.parent().ok_or("Missing resource parent")?)?;
@@ -1060,7 +1239,7 @@ diff -ruN a/crates/horizon-client/src/official_install.rs b/crates/horizon-clien
          for (name, from) in assets {
              let path = stage.join("assets").join(relative(name)?);
              fs::create_dir_all(path.parent().ok_or("Missing asset parent")?)?;
-@@ -473,10 +594,16 @@
+@@ -473,10 +734,16 @@
                  .ok_or("Missing asset download metadata")?;
              // Hold the verified source open throughout the copy, even if its
              // disposable cache directory is reclaimed in the meantime.
@@ -1078,7 +1257,7 @@ diff -ruN a/crates/horizon-client/src/official_install.rs b/crates/horizon-clien
          report(InstallStage::WorldData, 0, 0);
          crate::android_resources::rebuild(&stage)?;
          report(InstallStage::Controls, 0, 0);
-@@ -772,4 +899,97 @@
+@@ -772,4 +1039,170 @@
              assert!(relative(name).is_err());
          }
      }
@@ -1175,10 +1354,83 @@ diff -ruN a/crates/horizon-client/src/official_install.rs b/crates/horizon-clien
 +        assert_eq!(fs::read(&download.path).unwrap(), bytes);
 +        assert!(!cache.join("client.partial").exists());
 +    }
++
++    fn scratch_dir(tag: &str) -> CacheHome {
++        let stamp = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .unwrap()
++            .as_nanos();
++        let base = fs::canonicalize(std::env::temp_dir()).unwrap();
++        let path = base.join(format!(
++            "horizon-mirror-test-{tag}-{}-{stamp}",
++            std::process::id()
++        ));
++        fs::create_dir(&path).unwrap();
++        CacheHome(path)
++    }
++
++    #[test]
++    fn install_stamp_needs_a_marker_and_tracks_it() {
++        let dir = scratch_dir("stamp");
++        let root = dir.path().join("root");
++        fs::create_dir_all(&root).unwrap();
++        assert_eq!(install_stamp(&root), None);
++        fs::write(root.join("horizon-resources.json"), b"{}").unwrap();
++        let first = install_stamp(&root).expect("marker present");
++        assert_eq!(install_stamp(&root), Some(first), "stamp is stable");
++        fs::write(root.join("horizon-resources.json"), b"{ \"v\": 2 }").unwrap();
++        assert_ne!(install_stamp(&root), Some(first), "rewrite restamps");
++    }
++
++    #[test]
++    fn copy_tree_copies_nested_files_and_propagates_errors() {
++        let dir = scratch_dir("copy");
++        let src = dir.path().join("src");
++        fs::create_dir_all(src.join("a/b")).unwrap();
++        fs::write(src.join("top.txt"), b"top").unwrap();
++        fs::write(src.join("a/b/deep.txt"), b"deep").unwrap();
++        let dst = dir.path().join("dst");
++        copy_tree(&src, &dst).unwrap();
++        assert_eq!(fs::read(dst.join("top.txt")).unwrap(), b"top");
++        assert_eq!(fs::read(dst.join("a/b/deep.txt")).unwrap(), b"deep");
++        assert!(copy_tree(&dir.path().join("missing"), &dir.path().join("x")).is_err());
++    }
++
++    #[test]
++    fn mirror_stamp_matches_only_a_complete_stamped_copy() {
++        let dir = scratch_dir("match");
++        let mirror = dir.path().join("mirror");
++        assert!(!mirror_stamp_matches(&mirror, 42));
++        fs::create_dir_all(&mirror).unwrap();
++        fs::write(mirror.join(MIRROR_STAMP_FILE), "42").unwrap();
++        assert!(
++            !mirror_stamp_matches(&mirror, 42),
++            "stamp without the tree is not a mirror"
++        );
++        fs::write(mirror.join("horizon-resources.json"), b"{}").unwrap();
++        assert!(mirror_stamp_matches(&mirror, 42));
++        assert!(!mirror_stamp_matches(&mirror, 43), "stale stamp rejected");
++    }
++
++    #[test]
++    fn mirrored_root_falls_back_to_shared_until_a_mirror_exists() {
++        // Not a ready installation: the shared root is returned
++        // untouched and nothing is mirrored.
++        let dir = scratch_dir("fallback");
++        let home = dir.path().join("home");
++        fs::create_dir_all(&home).unwrap();
++        let cache = dir.path().join("cache");
++        fs::create_dir_all(&cache).unwrap();
++        assert_eq!(
++            mirrored_resources_root(&home, &cache),
++            resources_root(&home)
++        );
++        assert!(!cache.join("resources-mirror").exists());
++    }
  }
 diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/touch_ui.rs
 --- a/crates/horizon-client/src/touch_ui.rs	2026-11-10 21:53:58.000000000 +0000
-+++ b/crates/horizon-client/src/touch_ui.rs	2026-12-06 08:30:24.681508312 +0000
++++ b/crates/horizon-client/src/touch_ui.rs	2026-12-06 10:25:44.365099053 +0000
 @@ -146,6 +146,7 @@
      ToggleVirtualMouse,
      ToggleSprintMode,
@@ -1280,7 +1532,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
      let mut ui = Ui::mobile(a, b, (0.0, 0.0));
      let (w, h) = (ui.w, ui.h);
      let dp_to_gui = ui.density / ui.batch.scale;
-@@ -6948,6 +6979,8200 @@
+@@ -6948,6 +6979,8246 @@
      ui.finish();
  }
  
@@ -8433,6 +8685,34 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +    false
 +}
 +
++/// Drops every in-flight editor gesture that does not belong to a
++/// modal dialog: panel sliders (ids < 100), panel/menu/layers
++/// scrollbars and scroll-or-tap gestures, layer reorders, canvas
++/// drags and pending panel-open taps. Dialog-owned state (dialog
++/// scroll targets, style-editor sliders with ids >= 100, the colour
++/// picker) is left untouched. Idempotent; safe to call on every
++/// event while a modal surface is up, because none of the cleared
++/// gestures can legitimately complete underneath one.
++fn z_clear_non_dialog_gestures(ed: &mut crate::touch::Editor) {
++    let z = &mut ed.zalith;
++    if z.slider.is_some_and(|(_, sid, _)| sid < 100) {
++        z.slider = None;
++    }
++    if z.scroll_drag
++        .is_some_and(|(_, _, _, target)| target != ZScrollTarget::Dialog)
++    {
++        z.scroll_drag = None;
++    }
++    if z.content_gesture
++        .is_some_and(|g| g.target != ZScrollTarget::Dialog)
++    {
++        z.content_gesture = None;
++    }
++    z.layer_reorder = None;
++    z.drag = None;
++    z.tap_open = None;
++}
++
 +/// Touch handling for the Zalith editor; returns true when the editor
 +/// should close (saved or discarded).
 +///
@@ -8469,14 +8749,25 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +        ed.zalith.session_init = true;
 +    }
 +
-+    // 0. A modal dialog owns all touches while open.
++    // 0. A modal dialog owns all touches while open. It only
++    // services gesture state that belongs to the dialog itself, so
++    // any non-dialog gesture in flight when the dialog opened would
++    // never see its owner's release (the dialog eats it) and would
++    // stay wedged with a dead pointer id. Android reuses pointer
++    // ids, so the next press carrying that id would be swallowed by
++    // the owner checks in steps 2/2b/2c/2d below — dead top bar,
++    // dead canvas, an editor that looks frozen. Clear every
++    // non-dialog gesture up front; a gesture that cannot complete
++    // under a modal must not outlive it.
 +    if !matches!(ed.zalith.dialog, ZDialog::None) {
++        z_clear_non_dialog_gestures(ed);
 +        return z_touch_dialog(tc, ed, w, h, id, p, started, ended, &inside);
 +    }
 +
 +    // 1. Back-confirm dialog (the shared Editor's; the Zalith path
 +    // uses its own ExitConfirm dialog, this stays for safety).
 +    if ed.back_confirm_open {
++        z_clear_non_dialog_gestures(ed);
 +        if started {
 +            let d = [(w - 320.0) / 2.0, (h - 110.0) / 2.0, 320.0, 110.0];
 +            for i in 0..3 {
@@ -8647,7 +8938,14 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
 +    // 2d. Active layer reorder drag (owned by its pointer).
 +    if let Some((owner, idx, _)) = ed.zalith.layer_reorder {
 +        if owner == id {
-+        if ended {
++        // The grabbed index was captured when the drag began; if
++        // the layer list shrank underneath the drag (a delete that
++        // ran while this gesture was in flight), `remove(idx)`
++        // below would panic. Drop the stale drag instead; this one
++        // event is consumed, later events route normally again.
++        if idx >= tc.settings.zalith_layout.layers.len() {
++            ed.zalith.layer_reorder = None;
++        } else if ended {
 +            ed.zalith.layer_reorder = None;
 +        } else if !started {
 +            let panel = z_layers_rect(w, h);
@@ -9481,7 +9779,7 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
  /// Handles touch input for the MCPE + GoyControl Editor (`draw_hud_editor`).
  /// Returns `true` when the user completes saving or discarding to exit the editor.
  fn apply_props_slider(
-@@ -7027,6 +15252,13 @@
+@@ -7027,6 +15298,13 @@
          return false;
      };
      clamp_editor_custom_selection(&mut ed, &tc.settings);
@@ -9495,6 +9793,275 @@ diff -ruN a/crates/horizon-client/src/touch_ui.rs b/crates/horizon-client/src/to
  
      let closed = (|| -> bool {
          // 1. Handle ongoing drag / resize / floating-pod move / horizontal keyboard scroll
+@@ -8896,4 +17174,268 @@
+     fn a_release_without_ownership_stays_with_the_game() {
+         assert_eq!(aux_mouse_phase(false, false, true), None);
+     }
++
++    // --- Zalith editor router regressions (v7) -------------------
++    //
++    // The router test surface: a 640x360 editor (the units
++    // `zalith_screen` derives from a 1920x1080 viewport), driven
++    // exactly the way `touch_hud_editor` drives it.
++
++    const ZW: f32 = 640.0;
++    const ZH: f32 = 360.0;
++
++    fn zalith_editor_fixture() -> (crate::touch::TouchControls, crate::touch::Editor) {
++        let mut tc = crate::touch::TouchControls::default();
++        tc.viewport(1920, 1080);
++        tc.settings.control_style = crate::touch::ControlStyle::Zalith;
++        tc.settings.zalith_layout = crate::touch::zalith::ControlLayout::default_layout();
++        tc.open_editor();
++        let ed = tc.editor.take().expect("open_editor installs an editor");
++        (tc, ed)
++    }
++
++    fn z_send(
++        tc: &mut crate::touch::TouchControls,
++        ed: &mut crate::touch::Editor,
++        id: u64,
++        p: [f32; 2],
++        started: bool,
++        ended: bool,
++    ) -> bool {
++        touch_zalith_editor(tc, ed, ZW, ZH, id, p, [p[0] / ZW, p[1] / ZH], started, ended)
++    }
++
++    fn z_tap(
++        tc: &mut crate::touch::TouchControls,
++        ed: &mut crate::touch::Editor,
++        id: u64,
++        p: [f32; 2],
++    ) -> bool {
++        let a = z_send(tc, ed, id, p, true, false);
++        let b = z_send(tc, ed, id, p, false, true);
++        a || b
++    }
++
++    fn rect_center(r: [f32; 4]) -> [f32; 2] {
++        [r[0] + r[2] / 2.0, r[1] + r[3] / 2.0]
++    }
++
++    /// The device symptom behind the v7 "buttons can't be pressed /
++    /// editor looks frozen" reports: a gesture is in flight when a
++    /// modal dialog opens; the dialog eats the owner's release; the
++    /// gesture stays wedged under its pointer id; Android reuses
++    /// the id and the reused press is swallowed by the router's
++    /// owner checks — the top bar (Simpan/Tutup) never sees it.
++    #[test]
++    fn zalith_editor_dialog_eating_a_release_cannot_wedge_the_top_bar() {
++        use crate::touch::zalith::{
++            ZDialog, ZScrollGesture, ZScrollTarget, ZalithEditDrag, ZalithWidgetKind,
++            ZalithWidgetRef,
++        };
++        let (mut tc, mut ed) = zalith_editor_fixture();
++        let any_ref = ZalithWidgetRef {
++            layer: 0,
++            kind: ZalithWidgetKind::Button,
++            index: 0,
++        };
++        // Every kind of non-dialog gesture in flight under id 7.
++        ed.zalith.slider = Some((7, 3, [0.0, 0.0, 100.0, 20.0]));
++        ed.zalith.scroll_drag = Some((7, 100.0, 0.0, ZScrollTarget::Panel));
++        ed.zalith.content_gesture = Some(ZScrollGesture {
++            id: 7,
++            target: ZScrollTarget::Menu,
++            start: [10.0, 10.0],
++            start_scroll: 0.0,
++            scrolled: true,
++        });
++        ed.zalith.layer_reorder = Some((7, 0, 100.0));
++        ed.zalith.drag = Some(ZalithEditDrag {
++            id: 7,
++            target: any_ref,
++            corner: 0,
++            grab: [0.0, 0.0],
++            rect0: [0.0, 0.0, 10.0, 10.0],
++        });
++        ed.zalith.tap_open = Some((7, any_ref, [0.0, 0.0]));
++        // A modal dialog opens over them and eats the owner's
++        // release (and a stray move for good measure).
++        ed.zalith.dialog = ZDialog::WarnNoLayers;
++        z_send(&mut tc, &mut ed, 7, [10.0, 10.0], false, false);
++        z_send(&mut tc, &mut ed, 7, [10.0, 10.0], false, true);
++        // No non-dialog gesture may survive underneath a modal.
++        assert!(ed.zalith.slider.is_none(), "panel slider wedged");
++        assert!(ed.zalith.scroll_drag.is_none(), "scroll drag wedged");
++        assert!(ed.zalith.content_gesture.is_none(), "content gesture wedged");
++        assert!(ed.zalith.layer_reorder.is_none(), "layer reorder wedged");
++        assert!(ed.zalith.drag.is_none(), "canvas drag wedged");
++        assert!(ed.zalith.tap_open.is_none(), "tap_open wedged");
++        // The user dismisses the dialog with its own button.
++        ed.zalith.dialog = ZDialog::None;
++        // Android reuses pointer id 7 for the next press: Tutup
++        // (no unsaved changes, so it closes immediately) must act.
++        let close = rect_center(z_topbar_btn(ZW, 4));
++        assert!(
++            z_send(&mut tc, &mut ed, 7, close, true, false),
++            "Tutup must close the editor after a dialog interrupted another gesture"
++        );
++    }
++
++    /// The top bar's Tutup with unsaved changes opens ExitConfirm,
++    /// and its confirm button closes the editor and reverts.
++    #[test]
++    fn zalith_editor_close_with_changes_confirms_and_closes() {
++        use crate::touch::zalith::ZDialog;
++        let (mut tc, mut ed) = zalith_editor_fixture();
++        tc.settings.zalith_snap_enabled = !tc.settings.zalith_snap_enabled;
++        let close = rect_center(z_topbar_btn(ZW, 4));
++        assert!(!z_send(&mut tc, &mut ed, 1, close, true, false));
++        assert!(
++            matches!(ed.zalith.dialog, ZDialog::ExitConfirm),
++            "Tutup with changes must ask first, got {:?}",
++            ed.zalith.dialog
++        );
++        let (_, confirm) = z_alert_rects(ZW, ZH);
++        assert!(
++            z_send(&mut tc, &mut ed, 1, rect_center(confirm), true, false),
++            "ExitConfirm's confirm must close the editor"
++        );
++        assert_eq!(tc.settings, ed.original, "confirm discards the changes");
++    }
++
++    /// A layer-reorder drag whose grabbed index outlives the layer
++    /// list (a delete landed while the drag was in flight) used to
++    /// panic in `Vec::remove` — a force close from a plain press.
++    #[test]
++    fn zalith_editor_stale_layer_reorder_is_dropped_not_panicked() {
++        let (mut tc, mut ed) = zalith_editor_fixture();
++        ed.zalith.layer_reorder = Some((7, 99, 100.0));
++        z_send(&mut tc, &mut ed, 7, [100.0, 200.0], false, false);
++        assert!(ed.zalith.layer_reorder.is_none());
++        // The editor is still fully responsive afterwards.
++        let close = rect_center(z_topbar_btn(ZW, 4));
++        assert!(z_send(&mut tc, &mut ed, 7, close, true, false));
++    }
++
++    /// Every widget of the factory layout can be selected by
++    /// tapping its centre through the full router (chrome steps
++    /// included), not just by the canvas hit test in isolation.
++    #[test]
++    fn zalith_editor_every_factory_widget_is_selectable() {
++        use crate::touch::zalith::{ZalithWidgetKind, ZalithWidgetRef};
++        let layout = crate::touch::zalith::ControlLayout::default_layout();
++        let mut refs: Vec<ZalithWidgetRef> = Vec::new();
++        for (li, layer) in layout.layers.iter().enumerate() {
++            for i in 0..layer.buttons.len() {
++                refs.push(ZalithWidgetRef {
++                    layer: li,
++                    kind: ZalithWidgetKind::Button,
++                    index: i,
++                });
++            }
++            for i in 0..layer.texts.len() {
++                refs.push(ZalithWidgetRef {
++                    layer: li,
++                    kind: ZalithWidgetKind::Text,
++                    index: i,
++                });
++            }
++            for i in 0..layer.joysticks.len() {
++                refs.push(ZalithWidgetRef {
++                    layer: li,
++                    kind: ZalithWidgetKind::Joystick,
++                    index: i,
++                });
++            }
++        }
++        assert!(refs.len() > 10, "factory layout enumeration: {}", refs.len());
++        // Rects are layout-identical across fixtures; compute once.
++        let (probe, _ed) = zalith_editor_fixture();
++        let rects: Vec<[f32; 4]> = refs
++            .iter()
++            .map(|&r| probe.zalith_editor_rect(r).expect("factory widget rect"))
++            .collect();
++        let contains = |r: [f32; 4], p: [f32; 2]| {
++            p[0] >= r[0] && p[0] <= r[0] + r[2] && p[1] >= r[1] && p[1] <= r[1] + r[3]
++        };
++        for (i, &r) in refs.iter().enumerate() {
++            let c = rect_center(rects[i]);
++            // The editor's own top bar owns its strip; a widget
++            // centre underneath it belongs to the chrome, as in
++            // Zalith's editor.
++            if (0..5).any(|b| contains(z_topbar_btn(ZW, b), c)) {
++                continue;
++            }
++            let (mut tc, mut ed) = zalith_editor_fixture();
++            z_tap(&mut tc, &mut ed, 1, c);
++            let sel = ed
++                .zalith
++                .selected
++                .unwrap_or_else(|| panic!("tapping {r:?} at {c:?} selects nothing"));
++            let sel_rect = tc.zalith_editor_rect(sel).expect("selection rect");
++            assert!(
++                contains(sel_rect, c),
++                "tap at {c:?} selected {sel:?} whose rect {sel_rect:?} misses the point"
++            );
++            // When no other widget covers the centre, the tap must
++            // select exactly this widget.
++            let covered = rects
++                .iter()
++                .enumerate()
++                .any(|(j, &o)| j != i && contains(o, c));
++            if !covered {
++                assert_eq!(sel, r, "tap at {c:?} must select {r:?}");
++            }
++        }
++    }
++
++    /// Android Back closing a dialog must retire every gesture that
++    /// was in flight underneath it, not just the dialog's own.
++    #[test]
++    fn zalith_editor_back_closing_a_dialog_clears_all_gestures() {
++        use crate::touch::zalith::{
++            ZDialog, ZScrollGesture, ZScrollTarget, ZalithEditDrag, ZalithWidgetKind,
++            ZalithWidgetRef,
++        };
++        let mut tc = crate::touch::TouchControls::default();
++        tc.viewport(1920, 1080);
++        tc.settings.control_style = crate::touch::ControlStyle::Zalith;
++        tc.settings.zalith_layout = crate::touch::zalith::ControlLayout::default_layout();
++        tc.open_editor();
++        let any_ref = ZalithWidgetRef {
++            layer: 0,
++            kind: ZalithWidgetKind::Button,
++            index: 0,
++        };
++        {
++            let ed = tc.editor.as_mut().expect("editor");
++            ed.zalith.dialog = ZDialog::WarnNoLayers;
++            ed.zalith.slider = Some((7, 3, [0.0, 0.0, 100.0, 20.0]));
++            ed.zalith.scroll_drag = Some((7, 100.0, 0.0, ZScrollTarget::Panel));
++            ed.zalith.content_gesture = Some(ZScrollGesture {
++                id: 7,
++                target: ZScrollTarget::Layers,
++                start: [10.0, 10.0],
++                start_scroll: 0.0,
++                scrolled: false,
++            });
++            ed.zalith.layer_reorder = Some((7, 0, 100.0));
++            ed.zalith.drag = Some(ZalithEditDrag {
++                id: 7,
++                target: any_ref,
++                corner: 0,
++                grab: [0.0, 0.0],
++                rect0: [0.0, 0.0, 10.0, 10.0],
++            });
++            ed.zalith.tap_open = Some((7, any_ref, [0.0, 0.0]));
++        }
++        assert!(!tc.request_editor_back(), "back closes the dialog first");
++        let ed = tc.editor.as_ref().expect("editor still open");
++        assert!(matches!(ed.zalith.dialog, ZDialog::None));
++        assert!(ed.zalith.slider.is_none());
++        assert!(ed.zalith.scroll_drag.is_none());
++        assert!(ed.zalith.content_gesture.is_none());
++        assert!(ed.zalith.layer_reorder.is_none());
++        assert!(ed.zalith.drag.is_none());
++        assert!(ed.zalith.tap_open.is_none());
++    }
+ }
 diff -ruN a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
 --- a/crates/horizon-client-render/src/hud.rs	2026-11-10 21:53:58.000000000 +0000
 +++ b/crates/horizon-client-render/src/hud.rs	2026-12-06 04:24:02.093313286 +0000
@@ -9608,7 +10175,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/custom.rs b/crates/horizon-cl
              p.visible_in_game
 diff -ruN a/crates/horizon-client-render/src/touch/editor.rs b/crates/horizon-client-render/src/touch/editor.rs
 --- a/crates/horizon-client-render/src/touch/editor.rs	2026-11-10 21:53:58.000000000 +0000
-+++ b/crates/horizon-client-render/src/touch/editor.rs	2026-12-06 05:22:45.227259650 +0000
++++ b/crates/horizon-client-render/src/touch/editor.rs	2026-12-06 10:15:20.400079526 +0000
 @@ -104,6 +104,9 @@
      pub editing_button_label: bool,
      /// Buffer for the custom button name being typed.
@@ -9646,7 +10213,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/editor.rs b/crates/horizon-cl
          });
      }
      pub fn cancel_editor(&mut self) {
-@@ -180,6 +196,45 @@
+@@ -180,6 +196,55 @@
          let Some(e) = self.editor.as_mut() else {
              return true;
          };
@@ -9657,8 +10224,18 @@ diff -ruN a/crates/horizon-client-render/src/touch/editor.rs b/crates/horizon-cl
 +            // it ask about unsaved changes.
 +            if !matches!(e.zalith.dialog, super::zalith::ZDialog::None) {
 +                e.zalith.dialog = super::zalith::ZDialog::None;
++                // Closing a modal must also retire every gesture
++                // that was in flight underneath it: the dialog ate
++                // the owners' remaining events, so any survivor
++                // stays wedged under a dead pointer id and swallows
++                // that id's next presses in the editor router.
 +                e.zalith.content_gesture = None;
 +                e.zalith.color_drag = None;
++                e.zalith.slider = None;
++                e.zalith.scroll_drag = None;
++                e.zalith.layer_reorder = None;
++                e.zalith.drag = None;
++                e.zalith.tap_open = None;
 +                return false;
 +            }
 +            if e.zalith.add_open {
@@ -9692,7 +10269,7 @@ diff -ruN a/crates/horizon-client-render/src/touch/editor.rs b/crates/horizon-cl
          if e.picker_step != PickerStep::None {
              e.picker_step = PickerStep::None;
              return false;
-@@ -229,6 +284,15 @@
+@@ -229,6 +294,15 @@
              e.drag = None;
          }
          self.clicked |= started;
@@ -10128,8 +10705,8 @@ diff -ruN a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-cl
          loaded
 diff -ruN a/crates/horizon-client-render/src/touch/zalith.rs b/crates/horizon-client-render/src/touch/zalith.rs
 --- a/crates/horizon-client-render/src/touch/zalith.rs	1970-01-01 00:00:00.000000000 +0000
-+++ b/crates/horizon-client-render/src/touch/zalith.rs	2026-12-06 08:34:22.926518453 +0000
-@@ -0,0 +1,5004 @@
++++ b/crates/horizon-client-render/src/touch/zalith.rs	2026-12-06 10:16:40.425082031 +0000
+@@ -0,0 +1,5112 @@
 +//! Zalith Launcher 2's layered virtual controls, ported faithfully from the
 +//! real LayerController module.
 +//!
@@ -13674,7 +14251,11 @@ diff -ruN a/crates/horizon-client-render/src/touch/zalith.rs b/crates/horizon-cl
 +    /// `MIN_SIZE_PERCENTAGE` (joysticks `JOYSTICK_MIN_SIZE_PERCENTAGE`)
 +    /// of their reference dimension.
 +    fn zalith_min_size_px(&self, target: ZalithWidgetRef, screen: [f32; 2]) -> [f32; 2] {
-+        let layer = &self.settings.zalith_layout.layers[target.layer];
++        // A stale ref (its layer was deleted while the ref was held)
++        // must never panic the editor: fall back to the dp floor.
++        let Some(layer) = self.settings.zalith_layout.layers.get(target.layer) else {
++            return [5.0, 5.0];
++        };
 +        let joy = target.kind == ZalithWidgetKind::Joystick;
 +        let (size_type, size) = match target.kind {
 +            ZalithWidgetKind::Button => layer
@@ -13714,7 +14295,11 @@ diff -ruN a/crates/horizon-client-render/src/touch/zalith.rs b/crates/horizon-cl
 +    /// Whether the widget's size type is wrap-content (Zalith shows no
 +    /// resize handles for those).
 +    fn zalith_is_wrap(&self, target: ZalithWidgetRef) -> bool {
-+        let layer = &self.settings.zalith_layout.layers[target.layer];
++        // Stale refs (layer deleted while selected) read as non-wrap
++        // instead of panicking.
++        let Some(layer) = self.settings.zalith_layout.layers.get(target.layer) else {
++            return false;
++        };
 +        match target.kind {
 +            ZalithWidgetKind::Button => layer
 +                .buttons
@@ -13842,11 +14427,20 @@ diff -ruN a/crates/horizon-client-render/src/touch/zalith.rs b/crates/horizon-cl
 +            }
 +            // A tap on the already-selected widget (press + release
 +            // without turning into a drag) opens its property panel.
-+            if let Some((tid, _, _)) = state.tap_open
++            // The stored ref must still be the selection and still
++            // resolve to a rect: the selection can change under the
++            // gesture (another pointer, a dialog action), and opening
++            // the panel for a widget that is no longer selected (or
++            // no longer exists) leaves a panel bound to nothing.
++            if let Some((tid, widget, _)) = state.tap_open
 +                && tid == id
 +            {
 +                state.tap_open = None;
-+                state.panel_open = true;
++                if state.selected == Some(widget)
++                    && self.zalith_editor_rect(widget).is_some()
++                {
++                    state.panel_open = true;
++                }
 +            }
 +            return true;
 +        }
@@ -14018,7 +14612,9 @@ diff -ruN a/crates/horizon-client-render/src/touch/zalith.rs b/crates/horizon-cl
 +            return;
 +        };
 +        let pos = position_from_px(top_left, [rect[2], rect[3]], screen);
-+        let layer = &mut self.settings.zalith_layout.layers[target.layer];
++        let Some(layer) = self.settings.zalith_layout.layers.get_mut(target.layer) else {
++            return;
++        };
 +        match target.kind {
 +            ZalithWidgetKind::Button => {
 +                if let Some(b) = layer.buttons.get_mut(target.index) {
@@ -14044,7 +14640,9 @@ diff -ruN a/crates/horizon-client-render/src/touch/zalith.rs b/crates/horizon-cl
 +        size_px: [f32; 2],
 +        screen: [f32; 2],
 +    ) {
-+        let layer = &mut self.settings.zalith_layout.layers[target.layer];
++        let Some(layer) = self.settings.zalith_layout.layers.get_mut(target.layer) else {
++            return;
++        };
 +        match target.kind {
 +            ZalithWidgetKind::Button => {
 +                if let Some(b) = layer.buttons.get_mut(target.index) {
@@ -15132,6 +15730,93 @@ diff -ruN a/crates/horizon-client-render/src/touch/zalith.rs b/crates/horizon-cl
 +        assert!(st.drag.is_none());
 +        let after = t.zalith_editor_rect(sel).unwrap();
 +        assert!((after[0] - rect[0]).abs() > 1.0);
++    }
++
++    /// Editor: the panel-opening tap is only valid while the tapped
++    /// widget is still the selection. If the selection changed
++    /// under the gesture (another surface acted meanwhile), the
++    /// release must not open a panel bound to a widget that is no
++    /// longer selected.
++    #[test]
++    fn editor_tap_open_requires_the_selection_to_survive() {
++        let mut t = controls();
++        let mut st = ZalithEditorState::default();
++        let sel = ZalithWidgetRef {
++            layer: 3,
++            kind: ZalithWidgetKind::Button,
++            index: 1,
++        };
++        let rect = t.zalith_editor_rect(sel).unwrap();
++        let screen = t.zalith_screen();
++        let c = [
++            (rect[0] + rect[2] / 2.0) / screen[0],
++            (rect[1] + rect[3] / 2.0) / screen[1],
++        ];
++        // Select, then begin the panel-opening tap.
++        t.zalith_edit_touch(&mut st, 1, c, true, false);
++        t.zalith_edit_touch(&mut st, 1, c, false, true);
++        t.zalith_edit_touch(&mut st, 1, c, true, false);
++        assert!(st.tap_open.is_some());
++        // The selection is cleared underneath the gesture (the
++        // shape a modal interruption leaves behind).
++        st.selected = None;
++        t.zalith_edit_touch(&mut st, 1, c, false, true);
++        assert!(!st.panel_open, "a stale tap must not open the panel");
++        assert!(st.tap_open.is_none());
++    }
++
++    /// Editor: a selection whose layer no longer exists (deleted
++    /// while selected) must never panic the canvas handlers — the
++    /// wrap check and the resize floor used to index the layer
++    /// directly and crashed the whole app.
++    #[test]
++    fn editor_stale_selection_never_panics() {
++        let mut t = controls();
++        let mut st = ZalithEditorState::default();
++        let stale = ZalithWidgetRef {
++            layer: 99,
++            kind: ZalithWidgetKind::Button,
++            index: 0,
++        };
++        assert!(!t.zalith_is_wrap(stale));
++        assert_eq!(t.zalith_min_size_px(stale, t.zalith_screen()), [5.0, 5.0]);
++        assert!(t.zalith_editor_rect(stale).is_none());
++        st.selected = Some(stale);
++        // A press anywhere runs the resize-handle probe against the
++        // stale selection first; it must simply miss.
++        t.zalith_edit_touch(&mut st, 1, [0.5, 0.45], true, false);
++        t.zalith_edit_touch(&mut st, 1, [0.5, 0.45], false, true);
++    }
++
++    /// Editor: a press, an Android CANCEL (delivered as `ended`),
++    /// then a fresh press with the same pointer id must behave
++    /// exactly like a first press — no gesture state may survive
++    /// the cancel.
++    #[test]
++    fn editor_press_cancel_press_again_still_works() {
++        let mut t = controls();
++        let mut st = ZalithEditorState::default();
++        let sel = ZalithWidgetRef {
++            layer: 3,
++            kind: ZalithWidgetKind::Button,
++            index: 1,
++        };
++        let rect = t.zalith_editor_rect(sel).unwrap();
++        let screen = t.zalith_screen();
++        let c = [
++            (rect[0] + rect[2] / 2.0) / screen[0],
++            (rect[1] + rect[3] / 2.0) / screen[1],
++        ];
++        t.zalith_edit_touch(&mut st, 7, c, true, false);
++        t.zalith_edit_touch(&mut st, 7, c, false, true); // cancel == ended
++        assert!(st.drag.is_none() && st.tap_open.is_none());
++        // Same id again: selects, and a second tap opens the panel.
++        t.zalith_edit_touch(&mut st, 7, c, true, false);
++        t.zalith_edit_touch(&mut st, 7, c, false, true);
++        assert_eq!(st.selected, Some(sel));
++        t.zalith_edit_touch(&mut st, 7, c, true, false);
++        t.zalith_edit_touch(&mut st, 7, c, false, true);
++        assert!(st.panel_open);
 +    }
 +}
 diff -ruN a/crates/horizon-client-render/src/touch/zalith_default_layout.json b/crates/horizon-client-render/src/touch/zalith_default_layout.json

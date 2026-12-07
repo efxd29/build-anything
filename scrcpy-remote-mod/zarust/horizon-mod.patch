@@ -1,8 +1,8 @@
 diff --git a/crates/horizon-client-render/src/android_runtime.rs b/crates/horizon-client-render/src/android_runtime.rs
-index 97da450..439855f 100644
+index 97da450..4169ad0 100644
 --- a/crates/horizon-client-render/src/android_runtime.rs
 +++ b/crates/horizon-client-render/src/android_runtime.rs
-@@ -17,6 +17,30 @@ static INPUT_MODE: std::sync::Mutex<(InputMode, InputMode)> =
+@@ -17,6 +17,78 @@ static INPUT_MODE: std::sync::Mutex<(InputMode, InputMode)> =
      std::sync::Mutex::new((InputMode::Auto, InputMode::Touch));
  static GAMEPADS: std::sync::LazyLock<std::sync::Mutex<Devices>> =
      std::sync::LazyLock::new(|| std::sync::Mutex::new(Devices::default()));
@@ -20,8 +20,17 @@ index 97da450..439855f 100644
 +/// raw touches. 0 = off (the host's own controls), 1 = joystick and aim crosshair,
 +/// 2 = D-pad and tap to interact, 3 = joystick and tap to interact.
 +static HOST_MCPE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
++/// Set when the host changes the scheme, so the running game re-applies it to its
++/// touch settings on its next frame.
++static HOST_MCPE_CHANGED: AtomicBool = AtomicBool::new(false);
 +pub fn set_host_mcpe(mode: u8) {
-+    HOST_MCPE.store(if mode <= 3 { mode } else { 0 }, Ordering::Release);
++    let mode = if mode <= 3 { mode } else { 0 };
++    if HOST_MCPE.swap(mode, Ordering::AcqRel) != mode {
++        HOST_MCPE_CHANGED.store(true, Ordering::Release);
++    }
++}
++pub fn take_host_mcpe_changed() -> bool {
++    HOST_MCPE_CHANGED.swap(false, Ordering::AcqRel)
 +}
 +pub fn host_mcpe() -> u8 {
 +    if host_mode() {
@@ -29,6 +38,45 @@ index 97da450..439855f 100644
 +    } else {
 +        0
 +    }
++}
++/// Host mode, MCPE controls: the placements set in the host's MCPE layout editor,
++/// one `[x, y, size, opacity]` per touch control (the order of `touch::Control`),
++/// in the units of `touch::Placement`. A NaN x means "no placement from the host".
++static HOST_MCPE_LAYOUT: std::sync::RwLock<[[f32; 4]; 14]> =
++    std::sync::RwLock::new([[f32::NAN; 4]; 14]);
++pub fn set_host_mcpe_placement(index: usize, value: [f32; 4]) {
++    if index >= 14 {
++        return;
++    }
++    let value = if value.iter().all(|v| v.is_finite()) {
++        [
++            value[0].clamp(0.0, 1.0),
++            value[1].clamp(0.0, 1.0),
++            value[2].clamp(0.045, 0.45),
++            value[3].clamp(0.0, 1.0),
++        ]
++    } else {
++        [f32::NAN; 4]
++    };
++    if let Ok(mut layout) = HOST_MCPE_LAYOUT.write() {
++        layout[index] = value;
++    }
++}
++pub fn host_mcpe_placement(index: usize) -> Option<[f32; 4]> {
++    if host_mcpe() == 0 || index >= 14 {
++        return None;
++    }
++    let value = HOST_MCPE_LAYOUT.read().ok()?[index];
++    if value[0].is_nan() { None } else { Some(value) }
++}
++/// Host mode, MCPE controls: the host's MCPE layout editor is open over the game
++/// and draws the controls itself, so the engine does not draw them meanwhile.
++static HOST_MCPE_EDITING: AtomicBool = AtomicBool::new(false);
++pub fn set_host_mcpe_editing(editing: bool) {
++    HOST_MCPE_EDITING.store(editing, Ordering::Release);
++}
++pub fn host_mcpe_editing() -> bool {
++    host_mcpe() != 0 && HOST_MCPE_EDITING.load(Ordering::Acquire)
 +}
  pub fn input_mode() -> InputMode {
      INPUT_MODE.lock().unwrap().0
@@ -259,10 +307,10 @@ index 5468d97..d105b93 100644
  /// heads and mannequins read their profile this way, and `SkinManager` lets
  /// those textures be unsigned (`getInsecureSkinInformation`).
 diff --git a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-render/src/touch.rs
-index 9a49d22..ce5b7e7 100644
+index 9a49d22..2a7d926 100644
 --- a/crates/horizon-client-render/src/touch.rs
 +++ b/crates/horizon-client-render/src/touch.rs
-@@ -32,7 +32,31 @@ pub mod custom;
+@@ -32,7 +32,32 @@ pub mod custom;
  pub mod editor;
  pub use custom::CustomButton;
  pub use editor::{Editor, EditorDragKind, PickerStep};
@@ -275,7 +323,8 @@ index 9a49d22..ce5b7e7 100644
 +/// network for them). The four top buttons use the themed-button sprite names, so
 +/// a pressed variant from elsewhere is dropped with them.
 +pub fn host_mcpe_sprites(images: &mut Vec<(String, u32, u32, Vec<u8>)>) {
-+    if crate::android_runtime::host_mcpe() == 0 {
++    // Always in host mode: the host can switch to the MCPE controls while the game runs.
++    if !crate::android_runtime::host_mode() {
 +        return;
 +    }
 +    for (name, png) in host_mcpe::SPRITES {
@@ -294,7 +343,7 @@ index 9a49d22..ce5b7e7 100644
  pub use layout::{
      Control, ControlStyle, JoystickMoveArea, JoystickStyle, Mode, Placement, PresetMeta, Settings,
  };
-@@ -205,6 +229,25 @@ pub struct TouchControls {
+@@ -205,6 +230,25 @@ pub struct TouchControls {
      custom_fingers: BTreeMap<u64, Vec<String>>,
      custom_last_pos: BTreeMap<u64, [f32; 2]>,
      custom_swipe_btn: BTreeMap<u64, usize>,
@@ -320,7 +369,7 @@ index 9a49d22..ce5b7e7 100644
      builtin_swipe_ctrl: BTreeMap<u64, Control>,
      latched_custom: BTreeSet<String>,
      latched_controls: u16,
-@@ -254,6 +297,16 @@ impl Default for TouchControls {
+@@ -254,6 +298,16 @@ impl Default for TouchControls {
              custom_fingers: BTreeMap::new(),
              custom_last_pos: BTreeMap::new(),
              custom_swipe_btn: BTreeMap::new(),
@@ -337,7 +386,7 @@ index 9a49d22..ce5b7e7 100644
              builtin_swipe_ctrl: BTreeMap::new(),
              latched_custom: BTreeSet::new(),
              latched_controls: 0,
-@@ -571,6 +624,10 @@ impl TouchControls {
+@@ -571,6 +625,14 @@ impl TouchControls {
          })
      }
      pub fn draw(&self, b: &mut HudBatch, a: &HudAtlas) {
@@ -345,10 +394,14 @@ index 9a49d22..ce5b7e7 100644
 +        if crate::android_runtime::host_mode() && crate::android_runtime::host_mcpe() == 0 {
 +            return;
 +        }
++        // The host's MCPE layout editor is open and shows the controls itself.
++        if crate::android_runtime::host_mcpe_editing() {
++            return;
++        }
          set_current_hud_opacity_scale(if self.editor.is_some() {
              1.0
          } else {
-@@ -583,6 +640,11 @@ impl TouchControls {
+@@ -583,6 +645,11 @@ impl TouchControls {
          if self.editor.is_some() {
              self.draw_editor_toolbar(b, a);
          }
@@ -360,7 +413,7 @@ index 9a49d22..ce5b7e7 100644
          let state = self.state();
          for control in Control::ALL {
              if !self.visible_for_state(control, self.in_menu) {
-@@ -877,6 +939,11 @@ impl TouchControls {
+@@ -877,6 +944,11 @@ impl TouchControls {
      }
      /// Coordinates are fractions of the drawable surface. Returns a look delta.
      pub fn update(&mut self, id: u64, point: [f32; 2], started: bool, ended: bool) -> [f32; 2] {
@@ -372,7 +425,7 @@ index 9a49d22..ce5b7e7 100644
          if self.custom_update(id, point, started, ended) {
              return [0.0; 2];
          }
-@@ -1179,6 +1246,7 @@ impl TouchControls {
+@@ -1179,6 +1251,7 @@ impl TouchControls {
      pub fn clear(&mut self) {
          self.inventory_shift = false;
          self.clear_custom();
@@ -1207,7 +1260,7 @@ literal 0
 HcmV?d00001
 
 diff --git a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-client-render/src/touch/layout.rs
-index 63a14e3..41ee5f2 100644
+index 63a14e3..76a03fc 100644
 --- a/crates/horizon-client-render/src/touch/layout.rs
 +++ b/crates/horizon-client-render/src/touch/layout.rs
 @@ -94,30 +94,38 @@ pub enum ControlStyle {
@@ -1611,6 +1664,21 @@ index 63a14e3..41ee5f2 100644
          }
          let _ = loaded.save_to(&game_home.join("horizon-touch.json"));
          loaded
+@@ -2119,6 +2272,14 @@ impl Settings {
+         if self.left_handed {
+             p.center[0] = 1.0 - p.center[0];
+         }
++        // Host mode, MCPE controls: the host's MCPE layout editor owns where the
++        // control sits, how large and how opaque it is.
++        if let Some([x, y, size, opacity]) = crate::android_runtime::host_mcpe_placement(c as usize)
++        {
++            p.center = [x, y];
++            p.size = size;
++            p.opacity = opacity;
++        }
+         p
+     }
+ }
 diff --git a/crates/horizon-client-render/src/touch/zalith.rs b/crates/horizon-client-render/src/touch/zalith.rs
 new file mode 100644
 index 0000000..4013525
@@ -6233,10 +6301,10 @@ index 0282883..f6887a3 100644
      }
 diff --git a/crates/horizon-client/src/android/host.rs b/crates/horizon-client/src/android/host.rs
 new file mode 100644
-index 0000000..eb82735
+index 0000000..fb5d4ba
 --- /dev/null
 +++ b/crates/horizon-client/src/android/host.rs
-@@ -0,0 +1,1248 @@
+@@ -0,0 +1,1326 @@
 +//! Host mode: the engine runs inside another launcher's Activity.
 +//!
 +//! The embedding launcher (a Kotlin/Java app) owns the Activity, the surface, every
@@ -6925,7 +6993,41 @@ index 0000000..eb82735
 +}
 +
 +/// `android_main` in host mode, after the shared process setup.
++/// A Rust panic anywhere in the engine is written, with its backtrace, to the host's
++/// log (logs/latest.log) and to `logs/rust-panic.txt` next to it, before the process
++/// can go down. A panic of the engine thread itself also ends the session with an
++/// error code, so the host shows its crash screen instead of just closing.
++fn install_panic_report(home: &std::path::Path) {
++    let engine_thread = std::thread::current().id();
++    let file = home
++        .parent()
++        .map(|root| root.join("logs").join("rust-panic.txt"));
++    let previous = std::panic::take_hook();
++    std::panic::set_hook(Box::new(move |info| {
++        let thread = std::thread::current();
++        let text = format!(
++            "Horizon engine: PANIC in thread '{}': {info}\n{}",
++            thread.name().unwrap_or("unnamed"),
++            std::backtrace::Backtrace::force_capture()
++        );
++        if let Some(file) = &file {
++            if let Some(folder) = file.parent() {
++                let _ = std::fs::create_dir_all(folder);
++            }
++            let _ = std::fs::write(file, &text);
++        }
++        log(&text);
++        previous(info);
++        if thread.id() == engine_thread {
++            send_exit(1);
++            // Time for the host to write its log and open its crash screen.
++            std::thread::sleep(Duration::from_millis(1500));
++        }
++    }));
++}
++
 +pub(crate) fn run(home: PathBuf) {
++    install_panic_report(&home);
 +    let Some(config) = CONFIG.get().cloned() else {
 +        log::error!("Host mode without a host configuration");
 +        return;
@@ -7461,6 +7563,50 @@ index 0000000..eb82735
 +    mode: jint,
 +) {
 +    horizon_client::android_runtime::set_host_mcpe(u8::try_from(mode).unwrap_or(0));
++    // While the game runs the scheme switches at once: the input host follows here,
++    // the game re-applies the scheme to its touch settings on its next frame.
++    if horizon_client::android_runtime::host_mode() {
++        crate::configure_input_mode(if horizon_client::android_runtime::host_mcpe() == 0 {
++            crate::catalog::InputHost::KeyboardMouse
++        } else {
++            crate::catalog::InputHost::Touch
++        });
++    }
++}
++
++/// `HorizonBridge.nativeMcpePlacement(int control, float x, float y, float size,
++/// float opacity)`: one control's placement from the host's MCPE layout editor.
++/// `control` is the index of the engine's touch control; x and y are the centre as a
++/// fraction of the surface, size a fraction of the surface height, opacity 0..1.
++/// A NaN x clears it. May be called before `nativeStart` and while the game runs.
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_com_movtery_zalithlauncher_bridge_HorizonBridge_nativeMcpePlacement<
++    'local,
++>(
++    _env: JNIEnv<'local>,
++    _class: JClass<'local>,
++    control: jint,
++    x: jfloat,
++    y: jfloat,
++    size: jfloat,
++    opacity: jfloat,
++) {
++    if let Ok(index) = usize::try_from(control) {
++        horizon_client::android_runtime::set_host_mcpe_placement(index, [x, y, size, opacity]);
++    }
++}
++
++/// `HorizonBridge.nativeMcpeEditing(boolean)`: the host's MCPE layout editor is open
++/// over the running game and draws the controls itself meanwhile.
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_com_movtery_zalithlauncher_bridge_HorizonBridge_nativeMcpeEditing<
++    'local,
++>(
++    _env: JNIEnv<'local>,
++    _class: JClass<'local>,
++    editing: jboolean,
++) {
++    horizon_client::android_runtime::set_host_mcpe_editing(editing != 0);
 +}
 +
 +/// `HorizonBridge.nativeTouch(int id, int phase, float x, float y)`: one finger of the
@@ -7943,7 +8089,7 @@ index ba8b006..bb15fd1 100644
  
  #[cfg(test)]
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..d43fead 100644
+index d45b62a..d2175dc 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -9830,10 +9830,7 @@ impl Game<'_> {
@@ -8016,10 +8162,15 @@ index d45b62a..d43fead 100644
              && !self.shows_panorama()
              && menu_blur.is_some())
              || in_world_stationary_overlay;
-@@ -15132,9 +15139,18 @@ impl Game<'_> {
+@@ -15132,9 +15139,23 @@ impl Game<'_> {
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
              self.pad.touch.goy_rendered_by_ui = true;
++            // Host mode: the host switched the MCPE control scheme while the game runs.
++            if horizon_client::android_runtime::take_host_mcpe_changed() {
++                self.settings.touch.apply_host_mcpe();
++                self.pad.touch.settings.apply_host_mcpe();
++            }
 +            // Zalith layers hide themselves while a physical mouse or
 +            // gamepad is the active input host.
 +            self.pad.touch.zalith_mouse_active = horizon_client::android_runtime::active_input()
@@ -8035,7 +8186,7 @@ index d45b62a..d43fead 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -16606,6 +16622,42 @@ impl Game<'_> {
+@@ -16606,6 +16627,42 @@ impl Game<'_> {
              }
          }
          #[cfg(target_os = "android")]
@@ -8078,7 +8229,7 @@ index d45b62a..d43fead 100644
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
              && (self
-@@ -16849,6 +16901,11 @@ impl Game<'_> {
+@@ -16849,6 +16906,11 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -8090,7 +8241,7 @@ index d45b62a..d43fead 100644
                  if self.pad.touch.chat_requested {
                      self.audio.play_button_click();
                      self.pad.touch.clear();
-@@ -18171,7 +18228,11 @@ impl Game<'_> {
+@@ -18171,7 +18233,11 @@ impl Game<'_> {
                      self.advance_flight();
                      self.tick_world_icon();
                      let ticked = Instant::now();
@@ -8102,7 +8253,7 @@ index d45b62a..d43fead 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18283,6 +18344,12 @@ impl Game<'_> {
+@@ -18283,6 +18349,12 @@ impl Game<'_> {
                          if self.frames == 0 {
                              #[cfg(target_os = "android")]
                              crate::android::first_frame_shown();
@@ -8115,7 +8266,7 @@ index d45b62a..d43fead 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -19054,6 +19121,39 @@ impl WorldRestLoader {
+@@ -19054,6 +19126,39 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -8155,7 +8306,7 @@ index d45b62a..d43fead 100644
      fn defer_world_entry(&mut self, entry: PendingWorldEntry) -> Result<bool> {
          self.poll_world_rest()?;
          if self.rest_loader.is_none() && self.world_loader.is_none() {
-@@ -19403,6 +19503,16 @@ impl Progress {
+@@ -19403,6 +19508,16 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -8172,7 +8323,7 @@ index d45b62a..d43fead 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -20583,6 +20693,8 @@ impl Loading {
+@@ -20583,6 +20698,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -8181,7 +8332,7 @@ index d45b62a..d43fead 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20616,6 +20728,11 @@ impl Loading {
+@@ -20616,6 +20733,11 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -8193,7 +8344,7 @@ index d45b62a..d43fead 100644
                  self.renderer = Some(r);
              }
              Err(e) => {
-@@ -20787,6 +20904,13 @@ impl Loading {
+@@ -20787,6 +20909,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -8207,7 +8358,7 @@ index d45b62a..d43fead 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20937,6 +21061,11 @@ impl Loading {
+@@ -20937,6 +21066,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -8219,7 +8370,7 @@ index d45b62a..d43fead 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21171,6 +21300,9 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,6 +21305,9 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -13760,10 +13911,200 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..1d1bae5
+index 0000000..1bd7e66
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,14547 @@
+@@ -0,0 +1,16155 @@
++diff --git a/LayerController/src/main/java/com/movtery/layer_controller/layout/Buttons.kt b/LayerController/src/main/java/com/movtery/layer_controller/layout/Buttons.kt
++index 831794c..c75b5ff 100644
++--- a/LayerController/src/main/java/com/movtery/layer_controller/layout/Buttons.kt
+++++ b/LayerController/src/main/java/com/movtery/layer_controller/layout/Buttons.kt
++@@ -43,6 +43,7 @@ import com.movtery.layer_controller.observable.ObservableNormalData
++ import com.movtery.layer_controller.observable.ObservableTextData
++ import com.movtery.layer_controller.observable.ObservableTranslatableString
++ import com.movtery.layer_controller.observable.ObservableWidget
+++import com.movtery.layer_controller.utils.buttonAlpha
++ import com.movtery.layer_controller.utils.buttonContentColorAsState
++ import com.movtery.layer_controller.utils.buttonFontSizeAsState
++ import com.movtery.layer_controller.utils.buttonSize
++@@ -103,14 +104,26 @@ internal fun TextButton(
++ 
++         val locale = LocalConfiguration.current.locales[0]
++ 
+++        //ZaRust: MCPE controls - buttons take the blank Bedrock texture, every text the Mojangles font
+++        val mcpeSkin = LocalMcpeButtonSkin.current
+++        val styleModifier = if (mcpeSkin != null && data is ObservableNormalData) {
+++            Modifier.mcpeBlankButton(
+++                skin = mcpeSkin,
+++                alpha = buttonAlpha(style = style, isDark = isDark, isPressed = isPressed),
+++                isPressed = isPressed
+++            )
+++        } else {
+++            Modifier.buttonStyle(
+++                style = style,
+++                isDark = isDark,
+++                isPressed = isPressed
+++            )
+++        }
+++
++         Box(
++             modifier = Modifier
++                 .buttonSize(data, screenSize)
++-                .buttonStyle(
++-                    style = style,
++-                    isDark = isDark,
++-                    isPressed = isPressed
++-                )
+++                .then(styleModifier)
++                 .editMode(
++                     isEditMode = isEditMode,
++                     data = data,
++@@ -157,6 +170,7 @@ internal fun TextButton(
++                 text = buttonTextStyle.text.translate(locale),
++                 color = color,
++                 fontSize = fontSize.sp,
+++                fontFamily = mcpeSkin?.fontFamily,
++                 textAlign = buttonTextStyle.textAlignment.textAlign,
++                 fontWeight = if (buttonTextStyle.textBold) FontWeight.Bold else null,
++                 fontStyle = if (buttonTextStyle.textItalic) FontStyle.Italic else null,
++diff --git a/LayerController/src/main/java/com/movtery/layer_controller/layout/McpeSkin.kt b/LayerController/src/main/java/com/movtery/layer_controller/layout/McpeSkin.kt
++new file mode 100644
++index 0000000..fcbd0de
++--- /dev/null
+++++ b/LayerController/src/main/java/com/movtery/layer_controller/layout/McpeSkin.kt
++@@ -0,0 +1,105 @@
+++/*
+++ * ZaRust (modified version of Zalith Launcher 2)
+++ *
+++ * This file is an addition made for the modified version; it is not part of the
+++ * original Zalith Launcher 2 source.
+++ *
+++ * This program is free software: you can redistribute it and/or modify
+++ * it under the terms of the GNU General Public License as published by
+++ * the Free Software Foundation, either version 3 of the License, or
+++ * (at your option) any later version.
+++ *
+++ * This program is distributed in the hope that it will be useful,
+++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+++ * See the GNU General Public License for more details.
+++ *
+++ * You should have received a copy of the GNU General Public License
+++ * along with this program.  If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
+++
+++package com.movtery.layer_controller.layout
+++
+++import androidx.compose.runtime.staticCompositionLocalOf
+++import androidx.compose.ui.Modifier
+++import androidx.compose.ui.draw.alpha
+++import androidx.compose.ui.draw.drawBehind
+++import androidx.compose.ui.graphics.BlendMode
+++import androidx.compose.ui.graphics.Color
+++import androidx.compose.ui.graphics.ColorFilter
+++import androidx.compose.ui.graphics.FilterQuality
+++import androidx.compose.ui.graphics.ImageBitmap
+++import androidx.compose.ui.graphics.drawscope.DrawScope
+++import androidx.compose.ui.text.font.FontFamily
+++import androidx.compose.ui.unit.IntOffset
+++import androidx.compose.ui.unit.IntSize
+++import kotlin.math.max
+++import kotlin.math.min
+++import kotlin.math.roundToInt
+++
+++/**
+++ * MCPE look of the launcher's own buttons: the blank Bedrock button texture and the
+++ * Mojangles font (characters the font does not have fall back to the system font).
+++ */
+++class McpeButtonSkin(
+++    val blank: ImageBitmap,
+++    val fontFamily: FontFamily
+++)
+++
+++/** Provided while the MCPE controls are chosen; null keeps the buttons' own style. */
+++val LocalMcpeButtonSkin = staticCompositionLocalOf<McpeButtonSkin?> { null }
+++
+++/**
+++ * Draws the blank Bedrock button behind the content, nearest filtered: the border of
+++ * the 18x18 texture keeps a whole-pixel size, only its plain middle stretches.
+++ */
+++internal fun Modifier.mcpeBlankButton(
+++    skin: McpeButtonSkin,
+++    alpha: Float,
+++    isPressed: Boolean
+++): Modifier = this
+++    .alpha(alpha)
+++    .drawBehind { drawMcpeBlank(skin.blank, isPressed) }
+++
+++private const val SLICE_LEFT = 2
+++private const val SLICE_TOP = 2
+++private const val SLICE_RIGHT = 2
+++private const val SLICE_BOTTOM = 4
+++
+++private fun DrawScope.drawMcpeBlank(image: ImageBitmap, isPressed: Boolean) {
+++    val width = size.width.roundToInt()
+++    val height = size.height.roundToInt()
+++    if (width <= 0 || height <= 0 || image.width < 8 || image.height < 8) return
+++    // One texture pixel on screen, a whole number
+++    val unit = max(1, (min(width, height) / image.height.toFloat()).roundToInt())
+++    val left = min(SLICE_LEFT * unit, width / 2)
+++    val right = min(SLICE_RIGHT * unit, width / 2)
+++    val top = min(SLICE_TOP * unit, height / 2)
+++    val bottom = min(SLICE_BOTTOM * unit, height / 2)
+++    val srcX = intArrayOf(0, SLICE_LEFT, image.width - SLICE_RIGHT, image.width)
+++    val srcY = intArrayOf(0, SLICE_TOP, image.height - SLICE_BOTTOM, image.height)
+++    val dstX = intArrayOf(0, left, width - right, width)
+++    val dstY = intArrayOf(0, top, height - bottom, height)
+++    val filter = if (isPressed) {
+++        ColorFilter.tint(Color(0x40000000), BlendMode.SrcAtop)
+++    } else {
+++        null
+++    }
+++    for (row in 0..2) {
+++        for (column in 0..2) {
+++            val srcW = srcX[column + 1] - srcX[column]
+++            val srcH = srcY[row + 1] - srcY[row]
+++            val dstW = dstX[column + 1] - dstX[column]
+++            val dstH = dstY[row + 1] - dstY[row]
+++            if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) continue
+++            drawImage(
+++                image = image,
+++                srcOffset = IntOffset(srcX[column], srcY[row]),
+++                srcSize = IntSize(srcW, srcH),
+++                dstOffset = IntOffset(dstX[column], dstY[row]),
+++                dstSize = IntSize(dstW, dstH),
+++                colorFilter = filter,
+++                filterQuality = FilterQuality.None
+++            )
+++        }
+++    }
+++}
++diff --git a/LayerController/src/main/java/com/movtery/layer_controller/utils/Buttons.kt b/LayerController/src/main/java/com/movtery/layer_controller/utils/Buttons.kt
++index d853e31..e3ba01d 100644
++--- a/LayerController/src/main/java/com/movtery/layer_controller/utils/Buttons.kt
+++++ b/LayerController/src/main/java/com/movtery/layer_controller/utils/Buttons.kt
++@@ -396,6 +396,22 @@ internal fun buttonFontSizeAsState(
++     }
++ }
++ 
+++/**
+++ * ZaRust: the opacity the style gives the button in this state
+++ */
+++internal fun buttonAlpha(
+++    style: ObservableButtonStyle,
+++    isDark: Boolean,
+++    isPressed: Boolean
+++): Float {
+++    val themeStyle = if (style.commonStyle || !isDark) {
+++        style.lightStyle
+++    } else {
+++        style.darkStyle
+++    }
+++    return if (isPressed) themeStyle.pressedAlpha else themeStyle.alpha
+++}
+++
++ /**
++  * 自动处理按钮样式 - 优化版本
++  * @param isPressed 按钮是否处于按下的状态
 +diff --git a/ZalithLauncher/build.gradle.kts b/ZalithLauncher/build.gradle.kts
 +index b4dbdb4..04fbf53 100644
 +--- a/ZalithLauncher/build.gradle.kts
@@ -13958,10 +14299,10 @@ index 0000000..1d1bae5
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
 +new file mode 100644
-+index 0000000..721d896
++index 0000000..acb1155
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
-+@@ -0,0 +1,508 @@
++@@ -0,0 +1,619 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -13984,6 +14325,8 @@ index 0000000..1d1bae5
 ++
 ++package com.movtery.zalithlauncher.bridge
 ++
+++import androidx.compose.runtime.mutableFloatStateOf
+++import androidx.compose.runtime.mutableStateOf
 ++import android.app.Activity
 ++import android.os.Build
 ++import android.view.Surface
@@ -13992,6 +14335,7 @@ index 0000000..1d1bae5
 ++import com.movtery.zalithlauncher.game.account.auth_server.isElyByAccount
 ++import com.movtery.zalithlauncher.game.account.isLocalAccount
 ++import com.movtery.zalithlauncher.game.account.isMicrosoftAccount
+++import com.movtery.zalithlauncher.game.control.McpeLayoutStore
 ++import com.movtery.zalithlauncher.game.path.getVersionsHome
 ++import com.movtery.zalithlauncher.path.ZaRustStorage
 ++import com.movtery.zalithlauncher.setting.ControlSettings
@@ -14076,6 +14420,93 @@ index 0000000..1d1bae5
 ++    /** Told when a text field of the game opens or closes while the MCPE controls run. */
 ++    @Volatile
 ++    private var keyboardListener: ((Boolean) -> Unit)? = null
+++
+++    /**
+++     * Start-up stage of the running launch, shown on the loading placeholder until the
+++     * engine presents its first frame: the engine's latest log line, and the progress
+++     * it carries ("done/total"), or a negative value when the line has no count.
+++     */
+++    val bootStage = mutableStateOf("")
+++    val bootProgress = mutableFloatStateOf(-1f)
+++    @Volatile
+++    private var bootDone = false
+++    private val BOOT_COUNT = Regex("""\b(\d+)/(\d+)\b""")
+++    private const val ENGINE_PREFIX = "Horizon engine: "
+++
+++    private fun noteBoot(line: String) {
+++        if (bootDone || !line.startsWith(ENGINE_PREFIX)) return
+++        val text = line.substring(ENGINE_PREFIX.length).lineSequence().firstOrNull()?.trim().orEmpty()
+++        if (text.isEmpty()) return
+++        val count = BOOT_COUNT.find(text)
+++        val done = count?.groupValues?.get(1)?.toDoubleOrNull()
+++        val total = count?.groupValues?.get(2)?.toDoubleOrNull()
+++        bootProgress.floatValue = if (done != null && total != null && total > 0.0) {
+++            (done / total).coerceIn(0.0, 1.0).toFloat()
+++        } else {
+++            -1f
+++        }
+++        bootStage.value = text
+++    }
+++
+++    /**
+++     * The control scheme was changed in the style collection while the game runs:
+++     * the engine switches at once (0 = the launcher's own controls, 1..3 = MCPE).
+++     */
+++    @JvmStatic
+++    fun setMcpeMode(mode: Int) {
+++        if (!started || mode == mcpeMode) return
+++        try {
+++            sendMcpeLayout(mode)
+++            nativeMcpe(mode)
+++            mcpeMode = mode
+++        } catch (e: Throwable) {
+++            log("The MCPE controls could not be switched: $e")
+++        }
+++    }
+++
+++    /** Hands the saved placements of a scheme's MCPE buttons to the engine. */
+++    private fun sendMcpeLayout(mode: Int) {
+++        if (mode == 0) return
+++        val shown = McpeLayoutStore.visibleControls(mode)
+++        for (control in 0 until McpeLayoutStore.CONTROL_COUNT) {
+++            if (control in shown) {
+++                val placement = McpeLayoutStore.placement(mode, control)
+++                nativeMcpePlacement(control, placement.x, placement.y, placement.size, placement.opacity)
+++            } else {
+++                nativeMcpePlacement(control, Float.NaN, 0f, 0f, 0f)
+++            }
+++        }
+++    }
+++
+++    /**
+++     * The MCPE layout editor changed or restored placements while the game runs: the
+++     * engine uses them from its next frame.
+++     */
+++    @JvmStatic
+++    fun refreshMcpeLayout() {
+++        if (!started || mcpeMode == 0) return
+++        try {
+++            sendMcpeLayout(mcpeMode)
+++        } catch (_: Throwable) {
+++        }
+++    }
+++
+++    /**
+++     * The MCPE layout editor is open over the running game and draws the buttons
+++     * itself, so the engine does not draw its own meanwhile.
+++     */
+++    @JvmStatic
+++    fun setMcpeEditing(editing: Boolean) {
+++        if (!started) return
+++        try {
+++            nativeMcpeEditing(editing)
+++        } catch (_: Throwable) {
+++        }
+++    }
+++
+++    /** The control scheme the running engine uses now. */
+++    @JvmStatic
+++    fun currentMcpeMode(): Int = mcpeMode
 ++
 ++    @JvmStatic
 ++    fun setKeyboardListener(listener: ((Boolean) -> Unit)?) {
@@ -14186,6 +14617,9 @@ index 0000000..1d1bae5
 ++        mcpeMode = ControlSettings.mcpeControlMode.getValue()
 ++        engaged = true
 ++        dataPreparingSeen = false
+++        bootDone = false
+++        bootProgress.floatValue = -1f
+++        bootStage.value = ""
 ++        val exit = CompletableDeferred<Int>()
 ++        exitSignal = exit
 ++
@@ -14199,6 +14633,12 @@ index 0000000..1d1bae5
 ++        try {
 ++            // Before the engine starts: it reads the scheme when it sets up its input.
 ++            nativeMcpe(mcpeMode)
+++            try {
+++                McpeLayoutStore.load()
+++                sendMcpeLayout(mcpeMode)
+++            } catch (e: Throwable) {
+++                log("The saved MCPE button layout could not be applied: $e")
+++            }
 ++        } catch (e: Throwable) {
 ++            mcpeMode = 0
 ++            log("The MCPE controls are not available in this engine build: $e")
@@ -14377,6 +14817,7 @@ index 0000000..1d1bae5
 ++            EVENT_LOG -> {
 ++                val line = text ?: ""
 ++                if (!dataPreparingSeen && announcesDataPreparing(line)) onDataPreparing()
+++                noteBoot(line)
 ++                log(line)
 ++            }
 ++            EVENT_DATA_PREPARING -> onDataPreparing()
@@ -14385,7 +14826,10 @@ index 0000000..1d1bae5
 ++                keyboardListener?.invoke(value != 0)
 ++            } catch (_: Throwable) {
 ++            }
-++            EVENT_FIRST_FRAME -> CallbackBridge.horizonGraphicOutput()
+++            EVENT_FIRST_FRAME -> {
+++                bootDone = true
+++                CallbackBridge.horizonGraphicOutput()
+++            }
 ++            EVENT_EXIT -> {
 ++                started = false
 ++                exitSignal?.complete(value)
@@ -14469,6 +14913,14 @@ index 0000000..1d1bae5
 ++    /** JNI: (IIFF)V. */
 ++    @JvmStatic
 ++    external fun nativeTouch(id: Int, phase: Int, x: Float, y: Float)
+++
+++    /** One MCPE button's placement from the MCPE layout editor; a NaN x clears it. */
+++    @JvmStatic
+++    external fun nativeMcpePlacement(control: Int, x: Float, y: Float, size: Float, opacity: Float)
+++
+++    /** The MCPE layout editor is open over the game (the engine hides its buttons). */
+++    @JvmStatic
+++    external fun nativeMcpeEditing(editing: Boolean)
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/LogHistory.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/LogHistory.kt
 +new file mode 100644
@@ -14732,6 +15184,189 @@ index 0000000..1d1bae5
 + 
 +         val value = decodeBase64(rawValue)
 + 
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt
++new file mode 100644
++index 0000000..ea2b213
++--- /dev/null
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt
++@@ -0,0 +1,177 @@
+++/*
+++ * ZaRust (modified version of Zalith Launcher 2)
+++ *
+++ * This file is an addition made for the modified version; it is not part of the
+++ * original Zalith Launcher 2 source.
+++ *
+++ * This program is free software: you can redistribute it and/or modify
+++ * it under the terms of the GNU General Public License as published by
+++ * the Free Software Foundation, either version 3 of the License, or
+++ * (at your option) any later version.
+++ *
+++ * This program is distributed in the hope that it will be useful,
+++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+++ * See the GNU General Public License for more details.
+++ *
+++ * You should have received a copy of the GNU General Public License
+++ * along with this program.  If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
+++
+++package com.movtery.zalithlauncher.game.control
+++
+++import androidx.compose.runtime.mutableStateMapOf
+++import com.movtery.zalithlauncher.path.ZaRustStorage
+++import org.json.JSONArray
+++import org.json.JSONObject
+++import java.io.File
+++
+++/**
+++ * Where the built-in MCPE buttons sit, how large and how opaque they are: edited in the
+++ * MCPE layout editor, saved per scheme, and handed to the Rust engine, which draws and
+++ * handles those buttons. Units are the engine's: centre as a fraction of the screen,
+++ * size as a fraction of the screen height (the button is a square), opacity 0..1.
+++ */
+++object McpeLayoutStore {
+++    data class Placement(val x: Float, val y: Float, val size: Float, val opacity: Float)
+++
+++    /** Indices of the engine's touch controls (touch/layout.rs `Control`). */
+++    const val MOVE = 0
+++    const val SPRINT = 1
+++    const val JUMP = 2
+++    const val SNEAK = 3
+++    const val ATTACK = 4
+++    const val USE = 5
+++    const val CHAT = 6
+++    const val PAUSE = 7
+++    const val INVENTORY = 9
+++    const val DEBUG = 10
+++    const val PERSPECTIVE = 11
+++    const val CONTROL_COUNT = 14
+++
+++    const val MIN_SIZE = 0.045f
+++    const val MAX_SIZE = 0.45f
+++    const val DEFAULT_OPACITY = 0.65f
+++
+++    /** Scheme 1 = joystick and aim crosshair, 2 = D-pad and tap, 3 = joystick and tap. */
+++    private const val MODE_CROSSHAIR = 1
+++    private const val MODE_DPAD = 2
+++
+++    private val placements = mutableStateMapOf<Int, Placement>()
+++    @Volatile
+++    private var loaded = false
+++
+++    private fun key(mode: Int, control: Int) = mode * 16 + control
+++
+++    private fun folder(): File = File(ZaRustStorage.root(), "mcpe_controls")
+++    private fun layoutFile(): File = File(folder(), "layout.json")
+++
+++    /** The engine's factory placement of a control in a scheme (touch/layout.rs). */
+++    fun defaultPlacement(mode: Int, control: Int): Placement {
+++        val dpad = mode == MODE_DPAD
+++        return when (control) {
+++            MOVE -> Placement(0.13f, 0.76f, 0.32f, DEFAULT_OPACITY)
+++            SPRINT -> Placement(0.72f, 0.78f, 0.105f, DEFAULT_OPACITY)
+++            JUMP -> if (dpad) Placement(0.90f, 0.78f, 0.14f, DEFAULT_OPACITY) else Placement(0.92f, 0.78f, 0.16f, DEFAULT_OPACITY)
+++            SNEAK -> if (dpad) Placement(0.13f, 0.76f, 0.10f, DEFAULT_OPACITY) else Placement(0.81f, 0.86f, 0.115f, DEFAULT_OPACITY)
+++            ATTACK -> Placement(0.80f, 0.64f, 0.16f, DEFAULT_OPACITY)
+++            USE -> Placement(0.92f, 0.52f, 0.16f, DEFAULT_OPACITY)
+++            CHAT -> Placement(0.46f, 0.055f, 0.075f, DEFAULT_OPACITY)
+++            PAUSE -> Placement(0.50f, 0.055f, 0.075f, DEFAULT_OPACITY)
+++            INVENTORY -> Placement(0.73f, 0.95f, 0.075f, DEFAULT_OPACITY)
+++            DEBUG -> Placement(0.42f, 0.055f, 0.075f, DEFAULT_OPACITY)
+++            PERSPECTIVE -> Placement(0.58f, 0.055f, 0.075f, DEFAULT_OPACITY)
+++            else -> Placement(0.5f, 0.5f, 0.075f, DEFAULT_OPACITY)
+++        }
+++    }
+++
+++    /** The buttons a scheme shows, in drawing order. */
+++    fun visibleControls(mode: Int): List<Int> = when (mode) {
+++        MODE_CROSSHAIR -> listOf(MOVE, SPRINT, JUMP, SNEAK, ATTACK, USE, CHAT, PAUSE, INVENTORY, DEBUG, PERSPECTIVE)
+++        MODE_DPAD -> listOf(MOVE, JUMP, SNEAK, CHAT, PAUSE, INVENTORY, DEBUG, PERSPECTIVE)
+++        else -> listOf(MOVE, SPRINT, JUMP, SNEAK, CHAT, PAUSE, INVENTORY, DEBUG, PERSPECTIVE)
+++    }
+++
+++    fun placement(mode: Int, control: Int): Placement {
+++        ensureLoaded()
+++        return placements[key(mode, control)] ?: defaultPlacement(mode, control)
+++    }
+++
+++    fun setPlacement(mode: Int, control: Int, placement: Placement) {
+++        ensureLoaded()
+++        placements[key(mode, control)] = Placement(
+++            x = placement.x.coerceIn(0f, 1f),
+++            y = placement.y.coerceIn(0f, 1f),
+++            size = placement.size.coerceIn(MIN_SIZE, MAX_SIZE),
+++            opacity = placement.opacity.coerceIn(0f, 1f)
+++        )
+++    }
+++
+++    /** Back to the factory placements of one scheme. */
+++    fun reset(mode: Int) {
+++        ensureLoaded()
+++        for (control in 0 until CONTROL_COUNT) placements.remove(key(mode, control))
+++    }
+++
+++    private fun ensureLoaded() {
+++        if (!loaded) load()
+++    }
+++
+++    /** Reads the saved placements again, dropping changes that were not saved. */
+++    @Synchronized
+++    fun load() {
+++        loaded = true
+++        val read = HashMap<Int, Placement>()
+++        runCatching {
+++            val file = layoutFile()
+++            if (file.isFile) {
+++                val root = JSONObject(file.readText())
+++                for (mode in 1..3) {
+++                    val scheme = root.optJSONObject(mode.toString()) ?: continue
+++                    for (control in 0 until CONTROL_COUNT) {
+++                        val values = scheme.optJSONArray(control.toString()) ?: continue
+++                        if (values.length() < 4) continue
+++                        val x = values.optDouble(0, Double.NaN).toFloat()
+++                        val y = values.optDouble(1, Double.NaN).toFloat()
+++                        val size = values.optDouble(2, Double.NaN).toFloat()
+++                        val opacity = values.optDouble(3, Double.NaN).toFloat()
+++                        if (x.isNaN() || y.isNaN() || size.isNaN() || opacity.isNaN()) continue
+++                        read[key(mode, control)] = Placement(
+++                            x.coerceIn(0f, 1f),
+++                            y.coerceIn(0f, 1f),
+++                            size.coerceIn(MIN_SIZE, MAX_SIZE),
+++                            opacity.coerceIn(0f, 1f)
+++                        )
+++                    }
+++                }
+++            }
+++        }
+++        placements.clear()
+++        placements.putAll(read)
+++    }
+++
+++    /** Writes the placements; returns whether the file was written. */
+++    @Synchronized
+++    fun save(): Boolean = runCatching {
+++        ensureLoaded()
+++        val root = JSONObject()
+++        for (mode in 1..3) {
+++            val scheme = JSONObject()
+++            for (control in 0 until CONTROL_COUNT) {
+++                val placement = placements[key(mode, control)] ?: continue
+++                scheme.put(
+++                    control.toString(),
+++                    JSONArray()
+++                        .put(placement.x.toDouble())
+++                        .put(placement.y.toDouble())
+++                        .put(placement.size.toDouble())
+++                        .put(placement.opacity.toDouble())
+++                )
+++            }
+++            root.put(mode.toString(), scheme)
+++        }
+++        val folder = folder()
+++        if (!folder.isDirectory) folder.mkdirs()
+++        layoutFile().writeText(root.toString())
+++        true
+++    }.getOrDefault(false)
+++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/download/jvm_server/JvmService.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/download/jvm_server/JvmService.kt
 +index df4cfdb..b685583 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/download/jvm_server/JvmService.kt
@@ -15610,7 +16245,7 @@ index 0000000..1d1bae5
 + 
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
-+index f97b65f..20df20a 100644
++index f97b65f..8882e88 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
 +@@ -95,6 +95,7 @@ import com.movtery.zalithlauncher.BuildKeys
@@ -15792,7 +16427,7 @@ index 0000000..1d1bae5
 +         return true
 +     }
 + 
-+@@ -1179,11 +1256,23 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1179,11 +1256,25 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +                 }
 +             )
 + 
@@ -15802,7 +16437,9 @@ index 0000000..1d1bae5
 ++            if (mojangBoot) {
 ++                MojangBootScreen(
 ++                    state = vmViewModel.mojangBoot,
-++                    renderSize = renderSize
+++                    renderSize = renderSize,
+++                    progress = HorizonBridge.bootProgress.floatValue,
+++                    stage = HorizonBridge.bootStage.value
 ++                )
 ++            }
 ++
@@ -15819,7 +16456,7 @@ index 0000000..1d1bae5
 +                 }
 +                 is VMOperation.Layout -> {
 +                     content(operation)
-+@@ -1302,6 +1391,7 @@ fun runGame(
++@@ -1302,6 +1393,7 @@ fun runGame(
 +     val intent = Intent(context, VMActivity::class.java).apply {
 +         putExtra(INTENT_RUN_GAME, true)
 +         putExtra(INTENT_GAME_CONFIG, LaunchConfig(version, account))
@@ -16332,10 +16969,20 @@ index 0000000..1d1bae5
 + 
 +             Row(
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
-+index 3d0dcf1..325f1ec 100644
++index 3d0dcf1..15a9d97 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
-+@@ -72,6 +72,7 @@ import com.movtery.layer_controller.layout.loadLayoutFromFile
++@@ -18,6 +18,9 @@
++ 
++ package com.movtery.zalithlauncher.ui.screens.game
++ 
+++import com.movtery.zalithlauncher.ui.screens.game.rememberMcpeButtonSkin
+++import com.movtery.layer_controller.layout.LocalMcpeButtonSkin
+++import androidx.compose.runtime.CompositionLocalProvider
++ import androidx.compose.animation.AnimatedVisibility
++ import androidx.compose.animation.fadeIn
++ import androidx.compose.animation.fadeOut
++@@ -72,6 +75,7 @@ import com.movtery.layer_controller.layout.loadLayoutFromFile
 + import com.movtery.layer_controller.observable.ObservableControlLayout
 + import com.movtery.zalithlauncher.R
 + import com.movtery.zalithlauncher.bridge.CURSOR_DISABLED
@@ -16343,16 +16990,35 @@ index 0000000..1d1bae5
 + import com.movtery.zalithlauncher.bridge.ZLBridgeStates
 + import com.movtery.zalithlauncher.bridge.ZLNativeInvoker
 + import com.movtery.zalithlauncher.game.input.LWJGLCharSender
-+@@ -675,6 +676,24 @@ fun GameScreen(
++@@ -675,6 +679,45 @@ fun GameScreen(
 +                 )
 +             }
 + 
 ++            //ZaRust: MCPE controls - the engine draws its own touch controls and takes the raw touches
-++            //The scheme is fixed for the session: the engine reads it once when the game starts
-++            val mcpeControls = remember {
-++                HorizonBridge.isEngine(version.getVersionPath()) && ControlSettings.mcpeControlMode.getValue() != 0
+++            //The scheme follows the style collection at once, also while the game runs; the
+++            //launcher's own buttons stay on screen with the MCPE look
+++            val isEngineGame = remember { HorizonBridge.isEngine(version.getVersionPath()) }
+++            val mcpeMode = if (isEngineGame) ControlSettings.mcpeControlMode.state else 0
+++            LaunchedEffect(mcpeMode) {
+++                if (isEngineGame) HorizonBridge.setMcpeMode(mcpeMode)
 ++            }
+++            val mcpeControls = mcpeMode != 0
 ++            if (mcpeControls) {
+++                val controlsOpacity by GameUiSettings.controlsOpacity.flow.collectAsStateWithLifecycle()
+++                CompositionLocalProvider(LocalMcpeButtonSkin provides rememberMcpeButtonSkin()) {
+++                ControlBoxLayout(
+++                    modifier = Modifier.fillMaxSize(),
+++                    observedLayout = viewModel.observableLayout,
+++                    eventHandler = viewModel.eventHandler,
+++                    checkOccupiedPointers = { viewModel.occupiedPointers.contains(it) },
+++                    opacity = { (controlsOpacity.toFloat() / 100f).coerceIn(0f, 1f) },
+++                    markPointerAsMoveOnly = { viewModel.moveOnlyPointers.add(it) },
+++                    onOccupiedPointer = { viewModel.occupiedPointers.add(it) },
+++                    onReleasePointer = { viewModel.occupiedPointers.remove(it) },
+++                    isCursorGrabbing = isGrabbing,
+++                    hideLayerWhen = viewModel.controlLayerHideState,
+++                    isDark = isLauncherInDarkTheme()
+++                ) {
 ++                McpeTouchLayer(
 ++                    modifier = Modifier.fillMaxSize(),
 ++                    mapToGame = { position -> displayLayoutState.current.mapToGame(position) },
@@ -16364,11 +17030,13 @@ index 0000000..1d1bae5
 ++                        )
 ++                    }
 ++                )
+++                }
+++                }
 ++            } else {
 +             //控制布局层
 +             val controlsOpacity by GameUiSettings.controlsOpacity.flow.collectAsStateWithLifecycle()
 +             ControlBoxLayout(
-+@@ -725,6 +744,7 @@ fun GameScreen(
++@@ -725,6 +768,7 @@ fun GameScreen(
 +                 onOccupiedPointer = { viewModel.occupiedPointers.add(it) },
 +                 onReleasePointer = { viewModel.occupiedPointers.remove(it) }
 +             )
@@ -16376,12 +17044,59 @@ index 0000000..1d1bae5
 +         }
 + 
 +         //陀螺仪控制
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeSkin.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeSkin.kt
++new file mode 100644
++index 0000000..28a9693
++--- /dev/null
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeSkin.kt
++@@ -0,0 +1,41 @@
+++/*
+++ * ZaRust (modified version of Zalith Launcher 2)
+++ *
+++ * This file is an addition made for the modified version; it is not part of the
+++ * original Zalith Launcher 2 source.
+++ *
+++ * This program is free software: you can redistribute it and/or modify
+++ * it under the terms of the GNU General Public License as published by
+++ * the Free Software Foundation, either version 3 of the License, or
+++ * (at your option) any later version.
+++ *
+++ * This program is distributed in the hope that it will be useful,
+++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+++ * See the GNU General Public License for more details.
+++ *
+++ * You should have received a copy of the GNU General Public License
+++ * along with this program.  If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
+++
+++package com.movtery.zalithlauncher.ui.screens.game
+++
+++import androidx.compose.runtime.Composable
+++import androidx.compose.runtime.remember
+++import androidx.compose.ui.graphics.ImageBitmap
+++import androidx.compose.ui.res.imageResource
+++import androidx.compose.ui.text.font.Font
+++import androidx.compose.ui.text.font.FontFamily
+++import com.movtery.layer_controller.layout.McpeButtonSkin
+++import com.movtery.zalithlauncher.R
+++
+++/** ZaRust: the MCPE look of the launcher's own buttons (blank Bedrock button, Mojangles). */
+++@Composable
+++fun rememberMcpeButtonSkin(): McpeButtonSkin {
+++    val blank = ImageBitmap.imageResource(R.drawable.mcpe_blank_button)
+++    return remember(blank) {
+++        McpeButtonSkin(
+++            blank = blank,
+++            fontFamily = FontFamily(Font(R.font.mojangles))
+++        )
+++    }
+++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeTouchLayer.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeTouchLayer.kt
 +new file mode 100644
-+index 0000000..732edc2
++index 0000000..df37a47
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeTouchLayer.kt
-+@@ -0,0 +1,93 @@
++@@ -0,0 +1,104 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -16422,8 +17137,9 @@ index 0000000..1d1bae5
 ++/**
 ++ * MCPE controls: the Rust engine draws and handles its own Bedrock-style touch
 ++ * controls, so this layer only hands every finger of the game screen to it, in
-++ * game-surface pixels. It takes the place of the launcher's control layout, virtual
-++ * mouse and hotbar layers while an MCPE scheme is chosen.
+++ * game-surface pixels. It takes the place of the launcher's virtual mouse and hotbar
+++ * layers while an MCPE scheme is chosen; the launcher's own buttons stay above it, and
+++ * a finger that pressed one of them is not passed on.
 ++ */
 ++@Composable
 ++fun McpeTouchLayer(
@@ -16444,6 +17160,8 @@ index 0000000..1d1bae5
 ++    Box(
 ++        modifier = modifier.pointerInput(Unit) {
 ++            val down = HashSet<Long>()
+++            // Fingers that pressed one of the launcher's own buttons: not the engine's
+++            val foreign = HashSet<Long>()
 ++            try {
 ++                awaitPointerEventScope {
 ++                    while (true) {
@@ -16452,6 +17170,14 @@ index 0000000..1d1bae5
 ++                            val id = change.id.value
 ++                            val position = currentMapToGame(change.position)
 ++                            val number = (id and 0x7fffffffL).toInt()
+++                            if (foreign.contains(id)) {
+++                                if (!change.pressed) foreign.remove(id)
+++                                continue
+++                            }
+++                            if (change.pressed && !down.contains(id) && change.isConsumed) {
+++                                foreign.add(id)
+++                                continue
+++                            }
 ++                            if (change.pressed) {
 ++                                if (down.add(id)) {
 ++                                    HorizonBridge.touch(number, PHASE_DOWN, position.x, position.y)
@@ -16477,10 +17203,10 @@ index 0000000..1d1bae5
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/MojangBootScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/MojangBootScreen.kt
 +new file mode 100644
-+index 0000000..7059e6d
++index 0000000..133616a
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/MojangBootScreen.kt
-+@@ -0,0 +1,198 @@
++@@ -0,0 +1,236 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -16505,7 +17231,16 @@ index 0000000..1d1bae5
 ++
 ++import android.graphics.BitmapFactory
 ++import androidx.compose.foundation.Canvas
+++import androidx.compose.foundation.layout.BoxWithConstraints
 ++import androidx.compose.foundation.layout.fillMaxSize
+++import androidx.compose.foundation.layout.fillMaxWidth
+++import androidx.compose.foundation.layout.offset
+++import androidx.compose.material3.Text
+++import androidx.compose.ui.Alignment
+++import androidx.compose.ui.text.style.TextAlign
+++import androidx.compose.ui.text.style.TextOverflow
+++import androidx.compose.ui.unit.dp
+++import androidx.compose.ui.unit.sp
 ++import androidx.compose.runtime.Composable
 ++import androidx.compose.runtime.getValue
 ++import androidx.compose.runtime.mutableStateOf
@@ -16605,14 +17340,32 @@ index 0000000..1d1bae5
 ++fun MojangBootScreen(
 ++    state: MojangBootState,
 ++    renderSize: IntSize,
-++    modifier: Modifier = Modifier
+++    modifier: Modifier = Modifier,
+++    progress: Float = -1f,
+++    stage: String = ""
 ++) {
 ++    val background = Color(state.backgroundArgb)
 ++    val logo = state.logo
 ++    val requestedScale = state.guiScale
 ++    val forceUnicode = state.forceUnicode
 ++
-++    Canvas(modifier = modifier.fillMaxSize()) {
+++    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+++    // What the engine is doing right now, under the bar: its latest start-up line
+++    if (stage.isNotEmpty()) {
+++        Text(
+++            text = stage,
+++            color = Color.White,
+++            fontSize = 12.sp,
+++            maxLines = 2,
+++            overflow = TextOverflow.Ellipsis,
+++            textAlign = TextAlign.Center,
+++            modifier = Modifier
+++                .align(Alignment.TopCenter)
+++                .fillMaxWidth(0.8f)
+++                .offset(y = maxHeight * 0.8325f + 14.dp)
+++        )
+++    }
+++    Canvas(modifier = Modifier.fillMaxSize()) {
 ++        drawRect(color = background)
 ++
 ++        val frameW = if (renderSize.width > 0) renderSize.width else size.width.toInt()
@@ -16675,8 +17428,19 @@ index 0000000..1d1bae5
 ++        fill(x0 + 1, y1 - 1, x1 - 1, y1)
 ++        fill(x0, y0, x0 + 1, y1)
 ++        fill(x1 - 1, y0, x1, y1)
-++        // At progress 0 the engine's inner fill is a two unit wide column at the left
-++        fill(x0, y0 + 2, x0 + 2, y1 - 2)
+++        // At progress 0 the engine's inner fill is a two unit wide column at the left;
+++        // a start-up step that counts its work fills the bar like the engine's own does
+++        val inner = if (progress > 0f) {
+++            ((x1 - x0 - 4) * progress.coerceIn(0f, 1f)).toInt().coerceAtLeast(2)
+++        } else {
+++            2
+++        }
+++        if (progress > 0f) {
+++            fill(x0 + 2, y0 + 2, x0 + 2 + inner, y1 - 2)
+++        } else {
+++            fill(x0, y0 + 2, x0 + 2, y1 - 2)
+++        }
+++    }
 ++    }
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/LogBox.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/LogBox.kt
@@ -17001,6 +17765,689 @@ index 0000000..1d1bae5
 +                 IconButton(
 +                     onClick = openFileManager
 +                 ) {
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/ControlEditor.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/ControlEditor.kt
++index 31c580e..40df3e4 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/ControlEditor.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/ControlEditor.kt
++@@ -30,6 +30,10 @@ import androidx.compose.material3.MaterialTheme
++ import androidx.compose.material3.Surface
++ import androidx.compose.material3.Text
++ import androidx.compose.runtime.Composable
+++import androidx.compose.runtime.CompositionLocalProvider
+++import androidx.compose.runtime.mutableStateOf
+++import androidx.compose.runtime.remember
+++import androidx.compose.runtime.setValue
++ import androidx.compose.runtime.LaunchedEffect
++ import androidx.compose.runtime.getValue
++ import androidx.compose.ui.Alignment
++@@ -57,7 +61,10 @@ import com.movtery.layer_controller.data.VisibilityType
++ import com.movtery.layer_controller.data.createAdaptiveButtonSize
++ import com.movtery.layer_controller.data.createWidgetWithUUID
++ import com.movtery.layer_controller.data.lang.createTranslatable
+++import com.movtery.layer_controller.layout.LocalMcpeButtonSkin
+++import com.movtery.zalithlauncher.ui.screens.game.rememberMcpeButtonSkin
++ import com.movtery.zalithlauncher.R
+++import com.movtery.zalithlauncher.setting.ControlSettings
++ import com.movtery.zalithlauncher.setting.GameUiSettings
++ import com.movtery.zalithlauncher.setting.enums.isLauncherInDarkTheme
++ import com.movtery.zalithlauncher.ui.components.MenuState
++@@ -82,7 +89,14 @@ fun BoxWithConstraintsScope.ControlEditor(
++     exit: () -> Unit,
++     menuExit: () -> Unit
++ ) {
+++    //ZaRust: with an MCPE scheme chosen the launcher's buttons take the MCPE look, and the
+++    //MCPE layout editor for the built-in MCPE buttons is laid over the launcher's editor layer
+++    val mcpeMode = ControlSettings.mcpeControlMode.state
+++    val mcpeSkin = if (mcpeMode != 0) rememberMcpeButtonSkin() else null
+++    var mcpeSelected by remember { mutableStateOf<Int?>(null) }
+++
++     val guides = rememberAppGuides()
+++    CompositionLocalProvider(LocalMcpeButtonSkin provides mcpeSkin) {
++     GuideHost(
++         guides.editorScreen, guides.joystickEvents,
++         nextTip = { NextTipLabel(it) }
++@@ -116,10 +130,14 @@ fun BoxWithConstraintsScope.ControlEditor(
++             ControlEditorLayer(
++                 observedLayout = viewModel.observableLayout,
++                 selectedWidget = viewModel.selectedWidget?.data,
++-                onButtonTap = viewModel::onWidgetTapped,
+++                onButtonTap = { data, layer ->
+++                    mcpeSelected = null
+++                    viewModel.onWidgetTapped(data, layer)
+++                },
++                 onBackgroundClick = {
++                     //点击背景层时清除选中的控件
++                     viewModel.selectedWidget = null
+++                    mcpeSelected = null
++                 },
++                 floatingButtons = {
++                     //设置属性
++@@ -157,6 +175,20 @@ fun BoxWithConstraintsScope.ControlEditor(
++                 focusedLayer = viewModel.selectedLayer?.takeIf { viewModel.isLayerFocus },
++                 isDark = isLauncherInDarkTheme()
++             )
+++
+++            if (mcpeMode != 0) {
+++                McpeLayoutEditor(
+++                    mode = mcpeMode,
+++                    selected = mcpeSelected,
+++                    onSelect = { control ->
+++                        if (control != null) viewModel.selectedWidget = null
+++                        mcpeSelected = control
+++                    },
+++                    onDone = {
+++                        viewModel.save(targetFile, onSaved = exit)
+++                    }
+++                )
+++            }
++         }
++ 
++         EditorMenu(
++@@ -303,6 +335,7 @@ fun BoxWithConstraintsScope.ControlEditor(
++         //全部对话框
++         EditorDialogHost(viewModel)
++     }
+++    }
++ }
++ 
++ @Composable
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/McpeLayoutEditor.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/McpeLayoutEditor.kt
++new file mode 100644
++index 0000000..0a4c6e7
++--- /dev/null
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/McpeLayoutEditor.kt
++@@ -0,0 +1,591 @@
+++/*
+++ * ZaRust (modified version of Zalith Launcher 2)
+++ *
+++ * This file is an addition made for the modified version; it is not part of the
+++ * original Zalith Launcher 2 source.
+++ *
+++ * This program is free software: you can redistribute it and/or modify
+++ * it under the terms of the GNU General Public License as published by
+++ * the Free Software Foundation, either version 3 of the License, or
+++ * (at your option) any later version.
+++ *
+++ * This program is distributed in the hope that it will be useful,
+++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+++ * See the GNU General Public License for more details.
+++ *
+++ * You should have received a copy of the GNU General Public License
+++ * along with this program.  If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
+++
+++package com.movtery.zalithlauncher.ui.screens.main.control_editor
+++
+++import androidx.compose.foundation.Canvas
+++import androidx.compose.foundation.Image
+++import androidx.compose.foundation.background
+++import androidx.compose.foundation.border
+++import androidx.compose.foundation.clickable
+++import androidx.compose.foundation.gestures.awaitEachGesture
+++import androidx.compose.foundation.gestures.awaitFirstDown
+++import androidx.compose.foundation.gestures.detectDragGestures
+++import androidx.compose.foundation.gestures.detectTapGestures
+++import androidx.compose.foundation.gestures.drag
+++import androidx.compose.foundation.interaction.MutableInteractionSource
+++import androidx.compose.foundation.layout.Arrangement
+++import androidx.compose.foundation.layout.Box
+++import androidx.compose.foundation.layout.BoxScope
+++import androidx.compose.foundation.layout.BoxWithConstraints
+++import androidx.compose.foundation.layout.Row
+++import androidx.compose.foundation.layout.fillMaxHeight
+++import androidx.compose.foundation.layout.fillMaxSize
+++import androidx.compose.foundation.layout.fillMaxWidth
+++import androidx.compose.foundation.layout.height
+++import androidx.compose.foundation.layout.offset
+++import androidx.compose.foundation.layout.padding
+++import androidx.compose.foundation.layout.size
+++import androidx.compose.material3.Icon
+++import androidx.compose.material3.Text
+++import androidx.compose.runtime.Composable
+++import androidx.compose.runtime.DisposableEffect
+++import androidx.compose.runtime.LaunchedEffect
+++import androidx.compose.runtime.getValue
+++import androidx.compose.runtime.key
+++import androidx.compose.runtime.mutableStateOf
+++import androidx.compose.runtime.remember
+++import androidx.compose.runtime.setValue
+++import androidx.compose.ui.Alignment
+++import androidx.compose.ui.Modifier
+++import androidx.compose.ui.draw.alpha
+++import androidx.compose.ui.geometry.Offset
+++import androidx.compose.ui.geometry.Size
+++import androidx.compose.ui.graphics.Color
+++import androidx.compose.ui.graphics.FilterQuality
+++import androidx.compose.ui.graphics.ImageBitmap
+++import androidx.compose.ui.input.pointer.pointerInput
+++import androidx.compose.ui.layout.ContentScale
+++import androidx.compose.ui.platform.LocalDensity
+++import androidx.compose.ui.res.imageResource
+++import androidx.compose.ui.res.painterResource
+++import androidx.compose.ui.text.font.FontFamily
+++import androidx.compose.ui.unit.Dp
+++import androidx.compose.ui.unit.IntOffset
+++import androidx.compose.ui.unit.TextUnit
+++import androidx.compose.ui.unit.dp
+++import com.movtery.zalithlauncher.ui.screens.game.rememberMcpeButtonSkin
+++import com.movtery.zalithlauncher.R
+++import com.movtery.zalithlauncher.bridge.HorizonBridge
+++import com.movtery.zalithlauncher.game.control.McpeLayoutStore
+++import kotlin.math.max
+++import kotlin.math.roundToInt
+++
+++private enum class McpePanel { NONE, OPACITY, SIZE }
+++
+++private val PanelFill = Color(0xFF252525)
+++private val ButtonFill = Color(0xFFC6C6C6)
+++private val ButtonShadow = Color(0xFF58585A)
+++private val ButtonText = Color(0xFF4C4C4C)
+++private val TrackDone = Color(0xFF808080)
+++private val TrackRest = Color(0xFF404040)
+++
+++private const val MIN_OPACITY = 0.10f
+++private const val MAX_OPACITY = 1.00f
+++private const val MIN_SCALE = 0.50f
+++private const val MAX_SCALE = 2.00f
+++
+++/**
+++ * ZaRust: the MCPE layout editor, drawn over the launcher's own editor layer while an
+++ * MCPE scheme is chosen. It moves, resizes and fades the built-in MCPE buttons (the
+++ * Rust engine draws and handles them in game); the launcher's own buttons under it
+++ * keep the launcher's edit tools. Every change is saved when the finger lifts.
+++ * Sizes follow Bedrock's editor on a 1080 unit high screen.
+++ * @param selected the selected MCPE button (engine control index), if any
+++ * @param onDone "Done": save the launcher buttons and leave the editor
+++ */
+++@Composable
+++fun McpeLayoutEditor(
+++    mode: Int,
+++    selected: Int?,
+++    onSelect: (Int?) -> Unit,
+++    onDone: () -> Unit
+++) {
+++    val skin = rememberMcpeButtonSkin()
+++    val font = skin.fontFamily
+++    var panel by remember { mutableStateOf(McpePanel.NONE) }
+++    var applyToAll by remember { mutableStateOf(false) }
+++
+++    LaunchedEffect(selected) {
+++        if (selected == null) panel = McpePanel.NONE
+++    }
+++    //While this editor is open over the running game, the engine does not draw its own copy
+++    DisposableEffect(Unit) {
+++        HorizonBridge.setMcpeEditing(true)
+++        onDispose {
+++            HorizonBridge.refreshMcpeLayout()
+++            HorizonBridge.setMcpeEditing(false)
+++        }
+++    }
+++
+++    fun commit() {
+++        McpeLayoutStore.save()
+++        HorizonBridge.refreshMcpeLayout()
+++    }
+++
+++    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+++        val density = LocalDensity.current
+++        val width = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+++        val height = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+++        val unit = height / 1080f
+++        fun u(value: Float): Dp = with(density) { (value * unit).toDp() }
+++        val textSize = with(density) { (36f * unit).toSp() }
+++        val shown = McpeLayoutStore.visibleControls(mode)
+++
+++        //The MCPE buttons
+++        for (control in shown) {
+++            key(mode, control) {
+++                val placement = McpeLayoutStore.placement(mode, control)
+++                val side = (placement.size * height).coerceAtLeast(1f)
+++                val left = (placement.x * width - side / 2f).coerceIn(0f, max(0f, width - side))
+++                val top = (placement.y * height - side / 2f).coerceIn(0f, max(0f, height - side))
+++                Box(
+++                    modifier = Modifier
+++                        .offset { IntOffset(left.roundToInt(), top.roundToInt()) }
+++                        .size(with(density) { side.toDp() })
+++                        .then(
+++                            if (selected == control) Modifier.border(2.dp, Color.White) else Modifier
+++                        )
+++                        .pointerInput(mode, control) {
+++                            detectTapGestures(onTap = { onSelect(control) })
+++                        }
+++                        .pointerInput(mode, control) {
+++                            detectDragGestures(
+++                                onDragStart = { onSelect(control) },
+++                                onDragEnd = { commit() },
+++                                onDragCancel = { commit() }
+++                            ) { change, drag ->
+++                                change.consume()
+++                                val now = McpeLayoutStore.placement(mode, control)
+++                                val half = now.size * height / 2f
+++                                val minX = (half / width).coerceAtMost(0.5f)
+++                                val minY = (half / height).coerceAtMost(0.5f)
+++                                McpeLayoutStore.setPlacement(
+++                                    mode, control,
+++                                    now.copy(
+++                                        x = (now.x + drag.x / width).coerceIn(minX, 1f - minX),
+++                                        y = (now.y + drag.y / height).coerceIn(minY, 1f - minY)
+++                                    )
+++                                )
+++                            }
+++                        }
+++                ) {
+++                    Box(
+++                        modifier = Modifier
+++                            .fillMaxSize()
+++                            .alpha(placement.opacity)
+++                    ) {
+++                        McpeControlImage(mode = mode, control = control)
+++                    }
+++                }
+++            }
+++        }
+++
+++        val chosen = selected?.takeIf { it in shown }
+++        if (chosen == null) {
+++            //"Touch and drag to reposition a button" over the Reset Default / Done bar
+++            HintLabel(
+++                text = "Touch and drag to reposition a button",
+++                font = font,
+++                textSize = textSize,
+++                modifier = Modifier
+++                    .align(Alignment.BottomCenter)
+++                    .padding(bottom = u(164f)),
+++                pad = u(8f)
+++            )
+++            BedrockPanel(
+++                modifier = Modifier
+++                    .align(Alignment.BottomCenter)
+++                    .size(width = u(1000f), height = u(160f)),
+++                border = u(6f)
+++            ) {
+++                Row(
+++                    modifier = Modifier
+++                        .fillMaxSize()
+++                        .padding(horizontal = u(16f)),
+++                    verticalAlignment = Alignment.CenterVertically,
+++                    horizontalArrangement = Arrangement.spacedBy(u(20f))
+++                ) {
+++                    BedrockButton(
+++                        text = "Reset Default",
+++                        font = font,
+++                        textSize = textSize,
+++                        edge = u(4f),
+++                        modifier = Modifier
+++                            .weight(1f)
+++                            .height(u(112f)),
+++                        onClick = {
+++                            McpeLayoutStore.reset(mode)
+++                            commit()
+++                        }
+++                    )
+++                    BedrockButton(
+++                        text = "Done",
+++                        font = font,
+++                        textSize = textSize,
+++                        edge = u(4f),
+++                        modifier = Modifier
+++                            .weight(1f)
+++                            .height(u(112f)),
+++                        onClick = {
+++                            commit()
+++                            onDone()
+++                        }
+++                    )
+++                }
+++            }
+++        } else {
+++            HintLabel(
+++                text = "Click outside to deselect",
+++                font = font,
+++                textSize = textSize,
+++                modifier = Modifier
+++                    .align(Alignment.BottomCenter)
+++                    .padding(bottom = u(118f)),
+++                pad = u(8f)
+++            )
+++            when (panel) {
+++                McpePanel.NONE -> BedrockPanel(
+++                    modifier = Modifier
+++                        .align(Alignment.TopCenter)
+++                        .size(width = u(1000f), height = u(160f)),
+++                    border = u(6f)
+++                ) {
+++                    Row(
+++                        modifier = Modifier
+++                            .fillMaxSize()
+++                            .padding(horizontal = u(16f)),
+++                        verticalAlignment = Alignment.CenterVertically,
+++                        horizontalArrangement = Arrangement.spacedBy(u(20f))
+++                    ) {
+++                        BedrockButton(
+++                            text = "Opacity",
+++                            font = font,
+++                            textSize = textSize,
+++                            edge = u(4f),
+++                            modifier = Modifier
+++                                .weight(1f)
+++                                .height(u(112f)),
+++                            onClick = { panel = McpePanel.OPACITY }
+++                        )
+++                        BedrockButton(
+++                            text = "Size",
+++                            font = font,
+++                            textSize = textSize,
+++                            edge = u(4f),
+++                            modifier = Modifier
+++                                .weight(1f)
+++                                .height(u(112f)),
+++                            onClick = { panel = McpePanel.SIZE }
+++                        )
+++                    }
+++                }
+++                McpePanel.OPACITY, McpePanel.SIZE -> {
+++                    val opacityPanel = panel == McpePanel.OPACITY
+++                    val placement = McpeLayoutStore.placement(mode, chosen)
+++                    val factory = McpeLayoutStore.defaultPlacement(mode, chosen)
+++                    val value = if (opacityPanel) {
+++                        placement.opacity
+++                    } else {
+++                        placement.size / factory.size
+++                    }
+++                    val low = if (opacityPanel) MIN_OPACITY else MIN_SCALE
+++                    val high = if (opacityPanel) MAX_OPACITY else MAX_SCALE
+++                    val percent = (value * 100f).roundToInt()
+++
+++                    fun apply(newValue: Float) {
+++                        val targets = if (applyToAll) shown else listOf(chosen)
+++                        for (target in targets) {
+++                            val now = McpeLayoutStore.placement(mode, target)
+++                            McpeLayoutStore.setPlacement(
+++                                mode, target,
+++                                if (opacityPanel) {
+++                                    now.copy(opacity = newValue)
+++                                } else {
+++                                    now.copy(size = McpeLayoutStore.defaultPlacement(mode, target).size * newValue)
+++                                }
+++                            )
+++                        }
+++                    }
+++
+++                    BedrockPanel(
+++                        modifier = Modifier
+++                            .align(Alignment.TopCenter)
+++                            .size(width = u(1200f), height = u(288f)),
+++                        border = u(6f)
+++                    ) {
+++                        Text(
+++                            text = if (opacityPanel) "Opacity: $percent%" else "Scale: $percent%",
+++                            color = Color.White,
+++                            fontFamily = font,
+++                            fontSize = textSize,
+++                            maxLines = 1,
+++                            modifier = Modifier.offset(x = u(26f), y = u(12f))
+++                        )
+++                        BedrockSlider(
+++                            fraction = ((value - low) / (high - low)).coerceIn(0f, 1f),
+++                            onChange = { fraction -> apply(low + (high - low) * fraction) },
+++                            onDone = { commit() },
+++                            unit = { u(it) },
+++                            modifier = Modifier
+++                                .offset(x = u(24f), y = u(60f))
+++                                .size(width = u(1038f), height = u(72f))
+++                        )
+++                        //Back to the factory value
+++                        Box(
+++                            modifier = Modifier
+++                                .offset(x = u(1106f), y = u(52f))
+++                                .size(u(72f))
+++                                .clickable(
+++                                    indication = null,
+++                                    interactionSource = remember { MutableInteractionSource() }
+++                                ) {
+++                                    apply(if (opacityPanel) McpeLayoutStore.DEFAULT_OPACITY else 1f)
+++                                    commit()
+++                                },
+++                            contentAlignment = Alignment.Center
+++                        ) {
+++                            Icon(
+++                                painter = painterResource(R.drawable.ic_restart_alt),
+++                                contentDescription = null,
+++                                tint = Color.White,
+++                                modifier = Modifier.size(u(60f))
+++                            )
+++                        }
+++                        //"Apply to all buttons"
+++                        Row(
+++                            modifier = Modifier
+++                                .offset(x = u(34f), y = u(170f))
+++                                .clickable(
+++                                    indication = null,
+++                                    interactionSource = remember { MutableInteractionSource() }
+++                                ) { applyToAll = !applyToAll },
+++                            verticalAlignment = Alignment.CenterVertically,
+++                            horizontalArrangement = Arrangement.spacedBy(u(30f))
+++                        ) {
+++                            Box(
+++                                modifier = Modifier
+++                                    .size(u(64f))
+++                                    .background(Color.Black)
+++                                    .padding(u(4f))
+++                                    .background(ButtonShadow),
+++                                contentAlignment = Alignment.Center
+++                            ) {
+++                                if (applyToAll) {
+++                                    Box(
+++                                        modifier = Modifier
+++                                            .size(u(28f))
+++                                            .background(Color.White)
+++                                    )
+++                                }
+++                            }
+++                            Text(
+++                                text = "Apply to all buttons",
+++                                color = Color.White,
+++                                fontFamily = font,
+++                                fontSize = textSize,
+++                                maxLines = 1
+++                            )
+++                        }
+++                    }
+++                }
+++            }
+++        }
+++    }
+++}
+++
+++/** Bedrock's dark panel with the black frame; taps on it do not reach what is under it. */
+++@Composable
+++private fun BedrockPanel(
+++    modifier: Modifier,
+++    border: Dp,
+++    content: @Composable BoxScope.() -> Unit
+++) {
+++    Box(
+++        modifier = modifier
+++            .clickable(
+++                indication = null,
+++                interactionSource = remember { MutableInteractionSource() },
+++                onClick = {}
+++            )
+++            .background(Color.Black)
+++            .padding(border)
+++            .background(PanelFill),
+++        content = content
+++    )
+++}
+++
+++/** Bedrock's light grey button: black outline, white top and left edge, dark bottom edge. */
+++@Composable
+++private fun BedrockButton(
+++    text: String,
+++    font: FontFamily,
+++    textSize: TextUnit,
+++    edge: Dp,
+++    modifier: Modifier,
+++    onClick: () -> Unit
+++) {
+++    Box(
+++        modifier = modifier
+++            .clickable(
+++                indication = null,
+++                interactionSource = remember { MutableInteractionSource() },
+++                onClick = onClick
+++            )
+++            .background(Color.Black)
+++            .padding(edge)
+++            .background(ButtonShadow)
+++            .padding(bottom = edge * 2)
+++            .background(Color.White)
+++            .padding(start = edge, top = edge)
+++            .background(ButtonFill),
+++        contentAlignment = Alignment.Center
+++    ) {
+++        Text(
+++            text = text,
+++            color = ButtonText,
+++            fontFamily = font,
+++            fontSize = textSize,
+++            maxLines = 1
+++        )
+++    }
+++}
+++
+++@Composable
+++private fun HintLabel(
+++    text: String,
+++    font: FontFamily,
+++    textSize: TextUnit,
+++    modifier: Modifier,
+++    pad: Dp
+++) {
+++    Text(
+++        text = text,
+++        color = Color.White,
+++        fontFamily = font,
+++        fontSize = textSize,
+++        maxLines = 1,
+++        modifier = modifier
+++            .background(Color(0x99000000))
+++            .padding(horizontal = pad * 2, vertical = pad)
+++    )
+++}
+++
+++/** Bedrock's slider: a framed track, lighter up to the value, with an upright handle. */
+++@Composable
+++private fun BedrockSlider(
+++    fraction: Float,
+++    onChange: (Float) -> Unit,
+++    onDone: () -> Unit,
+++    unit: (Float) -> Dp,
+++    modifier: Modifier
+++) {
+++    BoxWithConstraints(
+++        modifier = modifier.pointerInput(Unit) {
+++            awaitEachGesture {
+++                val down = awaitFirstDown()
+++                down.consume()
+++                val span = size.width.toFloat().coerceAtLeast(1f)
+++                onChange((down.position.x / span).coerceIn(0f, 1f))
+++                drag(down.id) { change ->
+++                    change.consume()
+++                    onChange((change.position.x / span).coerceIn(0f, 1f))
+++                }
+++                onDone()
+++            }
+++        }
+++    ) {
+++        val handle = unit(36f)
+++        Box(
+++            modifier = Modifier
+++                .align(Alignment.Center)
+++                .fillMaxWidth()
+++                .height(unit(36f))
+++                .background(Color.Black)
+++                .padding(unit(4f))
+++                .background(TrackRest)
+++        ) {
+++            Box(
+++                modifier = Modifier
+++                    .fillMaxHeight()
+++                    .fillMaxWidth(fraction.coerceIn(0f, 1f))
+++                    .background(TrackDone)
+++            )
+++        }
+++        Box(
+++            modifier = Modifier
+++                .offset(x = (maxWidth - handle) * fraction.coerceIn(0f, 1f))
+++                .size(width = handle, height = unit(60f))
+++                .align(Alignment.CenterStart)
+++                .background(Color.Black)
+++                .padding(unit(4f))
+++                .background(ButtonFill)
+++        )
+++    }
+++}
+++
+++@Composable
+++private fun Sprite(id: Int, modifier: Modifier) {
+++    Image(
+++        bitmap = ImageBitmap.imageResource(id),
+++        contentDescription = null,
+++        modifier = modifier,
+++        contentScale = ContentScale.FillBounds,
+++        filterQuality = FilterQuality.None
+++    )
+++}
+++
+++/** One MCPE button as the engine draws it, from the same sprites. */
+++@Composable
+++private fun BoxScope.McpeControlImage(mode: Int, control: Int) {
+++    val dpad = mode == 2
+++    when (control) {
+++        McpeLayoutStore.MOVE -> if (dpad) {
+++            val cell = Modifier.fillMaxSize(1f / 3f)
+++            Sprite(R.drawable.mcpe_controls_up, cell.align(Alignment.TopCenter))
+++            Sprite(R.drawable.mcpe_controls_left, cell.align(Alignment.CenterStart))
+++            Sprite(R.drawable.mcpe_controls_right, cell.align(Alignment.CenterEnd))
+++            Sprite(R.drawable.mcpe_controls_down, cell.align(Alignment.BottomCenter))
+++        } else {
+++            Sprite(R.drawable.mcpe_ui_joystick_frame, Modifier.fillMaxSize())
+++            Sprite(R.drawable.mcpe_ui_joystick_knob, Modifier.fillMaxSize(0.34f).align(Alignment.Center))
+++        }
+++        McpeLayoutStore.INVENTORY -> {
+++            //The engine's own icon for this button is downloaded game data, not in the app
+++            Sprite(R.drawable.mcpe_ui_joystick_knob, Modifier.fillMaxSize())
+++            Canvas(modifier = Modifier.fillMaxSize()) {
+++                val dot = size.minDimension / 9f
+++                for (index in 0..2) {
+++                    drawRect(
+++                        color = Color.White,
+++                        topLeft = Offset(
+++                            x = size.width / 2f - dot * 2.5f + index * dot * 2f,
+++                            y = size.height / 2f - dot / 2f
+++                        ),
+++                        size = Size(dot, dot)
+++                    )
+++                }
+++            }
+++        }
+++        else -> {
+++            val id = when (control) {
+++                McpeLayoutStore.SPRINT -> R.drawable.mcpe_ui_sprint
+++                McpeLayoutStore.JUMP -> if (dpad) R.drawable.mcpe_controls_jump_dpad else R.drawable.mcpe_ui_jump
+++                McpeLayoutStore.SNEAK -> if (dpad) R.drawable.mcpe_controls_sneak_dpad else R.drawable.mcpe_ui_sneak
+++                McpeLayoutStore.ATTACK -> R.drawable.mcpe_ui_attack
+++                McpeLayoutStore.USE -> R.drawable.mcpe_ui_interact
+++                McpeLayoutStore.CHAT -> R.drawable.mcpe_top_chat_normal
+++                McpeLayoutStore.PAUSE -> R.drawable.mcpe_top_pause_normal
+++                McpeLayoutStore.DEBUG -> R.drawable.mcpe_top_debug_normal
+++                else -> R.drawable.mcpe_top_perspective_normal
+++            }
+++            Sprite(id, Modifier.fillMaxSize())
+++        }
+++    }
+++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/style_cabinet/StyleCabinetDialog.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/style_cabinet/StyleCabinetDialog.kt
 +index 4141764..a82ed67 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/style_cabinet/StyleCabinetDialog.kt
@@ -22987,6 +24434,252 @@ index 0000000..1d1bae5
 +literal 0
 +HcmV?d00001
 +
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_blank_button.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_blank_button.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..24269b7d1e48e88cd76534fe863a6304433401ee
++GIT binary patch
++literal 142
++zcmeAS@N?(olHy`uVBq!ia0vp^LLkh+1|-AI^@RheP)`@fkcv6UDGd$AJX08j-DW8A
++z^75w4WVn3XrBhLYEs(iK$|UQ8f!T{gt=%co2AP*q*g!yR#({Hlt2N3mw(-6`Y4+gm
++k?(IAv&=X*HlvSGH&QTFLku|!>KnoZ=UHx3vIVCg!05M-F&j0`b
++
++literal 0
++HcmV?d00001
++
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_controls_down.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_controls_down.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..208e0f8bb835f5595430cf2f6b66b72f0016122a
++GIT binary patch
++literal 222
++zcmV<403rX0P)<h;3K|Lk000e1NJLTq000&M000&U1^@s6#I$TX0001`Nkl<Zc-p;{
++z%MrsM3`AENil9WwpbToT4{<A=NfGkFZb7-m9uo5r)(wyz%Q6U3RS=QFFjSQYfC4}W
++z!33I80sycj^qb|b3*P%CpopBtYyr*HG6uyku**%x7^@(;{AaDGQT!{HYYR$qxV7+Z
++zV{TDZavHAnvDAOpdr6N!5dPOldYX{COXyN8vYA;hP4ijty1wl_UY3^`@Hln=0FC-g
++YKc8$r+qQnhjQ{`u07*qoM6N<$f|>DJ3;+NC
++
++literal 0
++HcmV?d00001
++
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_controls_jump_dpad.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_controls_jump_dpad.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..02992cf51fe7973e770c4ff90f37f895d2e5e64b
++GIT binary patch
++literal 217
++zcmeAS@N?(olHy`uVBq!ia0vp^Vj#@H1|*Mc$*~4f3p`yMLn>~aopO-(umX>3y$=7u
++zj-H2xGZZaVR=d0sc(*We;odJ36sA~go%l<?p+`QRji=<&2ig0U&jk`RSsB=v8Z=(a
++zJ6fu+^owvnD1UZW!?vQ6vow?h1V1~bv~GK*SHPXpcsX{3=sB?h-a_kdE2L+<-`DlO
++ztmf$#opTpeGo~%dQ<<lBBwRYCFLZw5bhEz87eDT@dt`rN)0xBrxz!6-+x1;CdD3C{
++R><G}U44$rjF6*2UngC9qSoZ(`
++
++literal 0
++HcmV?d00001
++
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_controls_left.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_controls_left.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..dba88af43ec9d83e3e6e01fa90c350d4e8fe2176
++GIT binary patch
++literal 221
++zcmeAS@N?(olHy`uVBq!ia0vp^Vj#@H1|*Mc$*~4fOFUg1Ln>}vy}FV2u!2DA!~X)#
++z21?0yB+fh#`KUF`h(+^}s9tVQQX+@QLgxkk>J>6cX&oJg1v6%HBrq5rQ_S$<WH1-{
++zyQOBQfYS@6;&bggvt2_)Lzjk4$X@wMy29)Z&ljURU2#p-7qsqlo5kO&53zaLvwT@n
++zR$p~NyxF9v{T7E$t3An<uJdv|cRulF?6lh(ALUl})GNHMl4pDOo10<g*O~hm*BLn|
++Uo+uG(2D+EQ)78&qol`;+08nIBCjbBd
++
++literal 0
++HcmV?d00001
++
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_controls_right.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_controls_right.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..d7017f5f9f291913e4e093dd74c9f1e428c27ff1
++GIT binary patch
++literal 225
++zcmV<703QE|P)<h;3K|Lk000e1NJLTq000&M000&U1^@s6#I$TX0001}Nkl<Zc-qaC
++z%MAk|3`EBkMNlGTxD0C89I~yflp?%`Yzxjc%Y{#DDZU}#X=G*$nHh-4;8<ox1i%2G
++zl;Q%dwE_Ux6Z*|c?MBXd38<>KHTR$*0ukwg+q*ofXav3lo`v&lFGu0L@=zmiUbR&Z
++z&IqdiQXJCb5Lblwcs6;d9VBh$M}h4SO1%R=*-iCy^Y6Aj?uw7&<sXoJf4Tv$>kR;)
++bsL%8RLNY)hP1u`400000NkvXXu0mjfG`m}W
++
++literal 0
++HcmV?d00001
++
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_controls_sneak_dpad.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_controls_sneak_dpad.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..618f60668d84b9a2d2844bb3b1f1e60be035d2e2
++GIT binary patch
++literal 214
++zcmeAS@N?(olHy`uVBq!ia0vp^Vj#@H1|*Mc$*~4fb3I)gLn>~aopP49L4l`Lp4Ztx
++zDcOL{_<>`%VPQwr1<@~yIwk4_ytjx4X~dt_)(kjtWs~2vD8U8a<rqX58$?P@U;53Q
++z>?1Z|rt*B11@7f5Lq3;yO(=eM$$nFkXua~$o0G5q)%Mh2pR>r=Hg`_O=WPo_GNv6{
++z=~=Sw*#95Le>;9k<9NBdAzak>dy-H~z){idx$5f+FJDPIP$&~{CGGNjlP8O^9|{5;
++O%HZkh=d#Wzp$P!;T~!+Z
++
++literal 0
++HcmV?d00001
++
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_controls_up.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_controls_up.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..90baac1a7b1f740c6150f33979a2e7f7cb714147
++GIT binary patch
++literal 218
++zcmV<0044v4P)<h;3K|Lk000e1NJLTq000&M000&U1^@s6#I$TX0001?Nkl<Zc-qa?
++z%L&6U3<ls|!b5mOkD)O<Lvlz~33Lec(5#?dlTh$WhWchKeF!0BGBXg7!SR?G5dZ^#
++zl#&aYa|QsgCwjHQ^C8CA1*+=p&K~HmT*jnR4T}gw#23DTwK%t+EjYKLwK(@CmSVUU
++zEyYe7w=i1q@Erdq{9Gg>ODL2AhALKlyR~3h)_cXr@$&ESzHe^ed42!@H0v|{0=VQq
++U*)4eZWdHyG07*qoM6N<$f~+i9vH$=8
++
++literal 0
++HcmV?d00001
++
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_top_chat_normal.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_top_chat_normal.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..d679c686aee85d07249e2220fe12098e9621e1e7
++GIT binary patch
++literal 200
++zcmeAS@N?(olHy`uVBq!ia0vp^LLkh+1|-AI^@Rheeoq(2kcwMtryS&LFyL{m_jW5f
++zaAraCjqHPhHZK&)*!Y7s23?-;YoUP0=U<*qvU+P@Tz+8GGSjyu=6SWk`KVuB8H|x3
++z-rEw+)Xdk(FAUlJc&Yf(2-Zy<QP=iATBe-c?=h?Gig4kd_o5fpHLtpPi*;$7!^4c*
++zWuI>xFVvDfx})UnMD_-OG-HLO%nT3y{kq}D`N>7=`JW^IfKFrZboFyt=akR{08o)s
++A^#A|>
++
++literal 0
++HcmV?d00001
++
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_top_debug_normal.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_top_debug_normal.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..b63db87d3a006bfb928e0ca47d8c8114364e2437
++GIT binary patch
++literal 197
++zcmeAS@N?(olHy`uVBq!ia0vp^LLkh+1|-AI^@Rhe9#0p?kcwN$DGd$AJX08j-DW8A
++z^75w4WVn3XrBhLYEs#0jtb&+Hx>R!EugIKFCmu<#B?dR-aO_%mqDD<ds;6^nLyGvq
++zYW`SRVabcNVqLu_jW}kPf2`_l@GdwerOeEHSkf!VOs6#1JT-nt!NeS9HQ!l1Qf}7e
++t?-t&1l{Q<We!HRk{k=oXv$a^I87?}xbSJ*B=K#8k!PC{xWt~$(699yuK`#IR
++
++literal 0
++HcmV?d00001
++
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_top_pause_normal.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_top_pause_normal.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..f07c1784b3f338bb57039dff8bb8e0bace8ae8f7
++GIT binary patch
++literal 151
++zcmeAS@N?(olHy`uVBq!ia0vp^LLkh+1|-AI^@RheI8PVHkcwN$DGd$AJX08j-DW8A
++z^75w4WVn3XrBhLYEs%M`gUziIv?m-quq)$A_Ti)1A;p5i%*@P(Te-zgnk8IXa&kr7
++x?VZK^PxWqXNVL7lwx|00v_=q^7{w~hz<*3})w<%ln}Ielc)I$ztaD0e0st$bG-m(+
++
++literal 0
++HcmV?d00001
++
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_top_perspective_normal.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_top_perspective_normal.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..0628470e7d52400640edced0f3793aaae569144e
++GIT binary patch
++literal 194
++zcmeAS@N?(olHy`uVBq!ia0vp^LLkh+1|-AI^@RhePEQxdkcwMtr<~<&P~d5m=T){;
++zFn*v=q*}<rZ_#n)!NCa`tpRmaI_u-(H60&zGAD0b!D4u<L@-FU*P(8K<ihN^ODc6m
++zKNYWAJZVKpK$gc=Kg$3=Z{6fh*{!=O=V$9Z+U8v_@A{>+ChPY<-?waE4pW1`xx9w0
++tuggu|e=l@DmwUHCLZ6{w*4K@9ulKpGc=z+%3!tMIJYD@<);T3K0RWO?O(XyS
++
++literal 0
++HcmV?d00001
++
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_ui_attack.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_ui_attack.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..440dda0fa082e83b00b1f0bd6aa9156b82f04979
++GIT binary patch
++literal 237
++zcmV<J022R+P)<h;3K|Lk000e1NJLTq000&M000&U1^@s6#I$TX0002ANkl<Zc-p;{
++z!41P83`M`K48e$u;W3yYJv6IC>JaqMtl%7?NG*^Cs8b(7|M872n^YA<q%aIsB?6!T
++z;Jr72h7bS%Yzcj54e5n*t{NgD8E_A_fR?n}lWqzv1zSK%XM6?p5G*2@papvBco()p
++zzdG)9YFfM|aIe$<gVT<v>5iYeqQz}Cgkp@{g-f-=(b%hb==3XMe45SUalCyxp67?<
++ncG?_I)7=cXEH3~6UA0VC=>l01YMM*+00000NkvXXu0mjf%57iD
++
++literal 0
++HcmV?d00001
++
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_ui_interact.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_ui_interact.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..54c30bc68871f2d0fdae0c3e6b56055f648a0910
++GIT binary patch
++literal 219
++zcmV<103`p3P)<h;3K|Lk000e1NJLTq000&M000&U1^@s6#I$TX0001@Nkl<Zc-rli
++z!41P83;@rFAsCS{7=szoN3%+#4&gqU72I!wngT7URH^=1m=m0l5i>(XjDcZhB7gzJ
++z7>7V}&H%WP&_|Xp7eWYc0abOAyH;pQiImdrdb!teQ2ZX)w-&zg+YBxtz4`Z5)UMs4
++z#q~Ju@%(?s&zq;JyYr&vw;V#gR`8Ju)$1??({$RNcv&vvn>WwrVZe300U$?xrgxh}
++VKBqt`AZGvo002ovPDHLkV1m1nTk-$^
++
++literal 0
++HcmV?d00001
++
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_ui_joystick_frame.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_ui_joystick_frame.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..ce3f22e2e4d12539861c6ef53421b2463be1a08e
++GIT binary patch
++literal 306
++zcmeAS@N?(olHy`uVBq!ia0vp^4j|0I1|(Ny7TyC=KRsO>Ln>~)z3t1_WFXM?aOF$e
++zDv@307dK};lIy=T`9a&UTQ?LqC(eIAH&j(;#&Y9S#m8@Cn=@ODjXyt~di(E1?UcH`
++zbCTn#56=C+q9Q%*@btO$awad=t!tUw*)D$br`7&-tQWfW%Jmh#V*4rffX5=?=JukF
++z5C(?NQ4f}LD6X01;MECqUxWQT#_aEZu6#aYE1baybQVFtlJxC6<JbT1Ym{BM85WeX
++z>D+AwntD68F=EZ{xzEH`GB8Z5<aQBlu<=zjH22`XVPQF|e#JSy-G#cAw(q*QCo$-=
++WebXv0+0*qDWR<6@pUXO@geCyTsB%#N
++
++literal 0
++HcmV?d00001
++
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_ui_joystick_knob.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_ui_joystick_knob.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..80db81b334152e046b8786416e9f492dcc706ebb
++GIT binary patch
++literal 194
++zcmeAS@N?(olHy`uVBq!ia0vp^3LwnE1|*BCs=ffJPEQxdkcwMxr*GtCGURcczgSvH
++zIc>?A0+Bmf>V_?vJ4Ag>E3$}|eZK3u@yon@F*n2nXG8`B2qv<z9FR~JwR_I8AoM`|
++z%+tT!-~U~oP;S3BTJ4YU;=mZ82@NbN3XGf{4opH59DZ*zN?-Hz^!m0bEO*|&ytw}L
++u(>VwB-G7yqaC_a$2ahWl60Sb~Dg4}BCwt+N*-1c0F?hQAxvX<aXaWEWwoP&X
++
++literal 0
++HcmV?d00001
++
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_ui_jump.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_ui_jump.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..bc7dc6e413b7a6485f77c180c6b2f587abf3d513
++GIT binary patch
++literal 226
++zcmeAS@N?(olHy`uVBq!ia0vp^Vj#@H1|*Mc$*~4fD?MEtLn>~ay?T)MumTV3h5T+s
++ziHU|bY{n|>X;VF9580Y%@3_vg@R(*_h@VT_adDNFGdwOS964!jEC(1COc83j7RAUQ
++z)A?@g6|tgo_KmBmDxPs{F`vFy*p)@;QC!E~jP>>`-xc`Jg$L@-vnlB2QJ2fye(>e1
++z=#Te1&rhmbz5Ipli#*rri9In+FLMqABwY=^vC#K&jnAHS=YR00M9L*T*tVCEq2&7c
++aFU*mFPWPi<ai0J>n!(f6&t;ucLK6Ui0$C*h
++
++literal 0
++HcmV?d00001
++
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_ui_sneak.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_ui_sneak.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..cc22a499b43a24e5146edae33b6ef0ac7a79aeb7
++GIT binary patch
++literal 224
++zcmV<603ZK}P)<h;3K|Lk000e1NJLTq000&M000&U1^@s6#I$TX0001|Nkl<Zc-qaC
++z!41P83`L(2Logy^Fa|TEhh~*X9fBU372H#$BuZ0Cj9T9e=GlBBBdUssD2Ar0B7g$K
++z7)_u#X8@cfbjkADjSxZ;u#~d$odtC7tfQ0pnxK@@p}%L{D*lZW@2>n>Ka#|?fNOMi
++z-!{&)c}q|Yv`ORIB)(PS|9HpSL2_mY`A-3-DlX-2Cc!XV))i0F&0gbiyqW>$`2m3R
++a`b?jm9zx%^nQOxU0000<MNUMnLSTX<d0u<~
++
++literal 0
++HcmV?d00001
++
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_ui_sprint.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_ui_sprint.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..58275df4538709a542e87327a3d5bdeb81b03740
++GIT binary patch
++literal 219
++zcmeAS@N?(olHy`uVBq!ia0vp^Vj#@H1|*Mc$*~4fi#%N%Ln?0VoqCY>umX?kd_iXe
++zrDOv(<0b8BQ$1vx<YtN9$#(9HYV7nscFaHC%xKZ7j*g^^Ra#6M4m}rHW)-s?h;*`#
++z+~?OKu&ZI|l*2b89iq4Pc|JQYq`6dozo_-*{UX~H?mpOMu=Gk#sis_`zx2JYUCX~!
++zJPEDvzVY?&YVngNgg))p<I&W6nt81$b*HRo{_Vs2j=!!lXMXpan_=eHnfn;;Xaq;6
++Tt+iYPbS;CYtDnm{r-UW|{H0f^
++
++literal 0
++HcmV?d00001
++
 +diff --git a/ZalithLauncher/src/main/res/drawable/ic_launcher_foreground.xml b/ZalithLauncher/src/main/res/drawable/ic_launcher_foreground.xml
 +index d40dfe9..4b8a7c0 100644
 +--- a/ZalithLauncher/src/main/res/drawable/ic_launcher_foreground.xml
@@ -26269,6 +27962,72 @@ index 0000000..1d1bae5
 +         android:gravity="center"/>
 + </layer-list>
 +\ No newline at end of file
++diff --git a/ZalithLauncher/src/main/res/font/mojangles.otf b/ZalithLauncher/src/main/res/font/mojangles.otf
++new file mode 100644
++index 0000000000000000000000000000000000000000..fdecb83874902a35639e0c9c742241180520b1d4
++GIT binary patch
++literal 8124
++zcmeHMYit}>6+XK=Gi$GR?WT^c6x?)(8bs9E<3}DMYD8YRjg-eaj?%OZg|)r0H}>v2
++zGwaxn0ObcDh*bm<KM)EPNE8VXDj}gtg&@=)C@3isEl{-;AQDAY$`)1pK>P4|&3Ep-
++zGdt_uq_oNpgfh;~p8GoYobR0b-McqOjvYHf5jsyHGWQJ+o7v4<-XhW-CR(>)|LB3o
++zi6}ty&@b@aa%9vRw9g)X6IJ)2{Dtv!Vm5dtR3!>7pzhLCGBMHr_A}Sfb_t*DQ>ci%
++zqP-9KCO!{OrE?2=Uxq}1S$ta3iG^9(8|QKhUPdO7PJZ#1M}I}s^%zm)_-xk6(KVXD
++z{NF*l$(Hcv#`evZKi~1#zlp+sKn=a~T<f#7@9KW-lF^BB3kAgpF~;bu?kCbOp#E>#
++zB~{OZ<g=FucHm7x?PlOxq>~o96}m;Vx=DURo<KbwO^)C<+v7dMqsNZYZdiFv&Si84
++zE}MbC>hD)E=1F0ZDJ=*-f}xk?N8g6JyYLAi0(V1CGacHKHQj7C_u;zW_iFXc#@)##
++zz!t<OgwJ}s8Ogr`+E?-2E+S_D$w#S=K21;4xm94O%Kfy56057L*H_<I{qyRd0PmIh
++zIH2eM!t;OROMo=2q(C5YD0@1QnVd;FT<R}=oQgex;)78tZVVP53KchKOVPl_j%cuO
++zG8%e6sy!DqmhM|xy1($*j>3s`qz3|8-{U6|1AYBB&R_I&-8lb!b3WmiV{@sQoH?J$
++zO_{^lOl~x1&yD9I`?9l(c4~4eXJ%)T(`H({2m1#Hz47MJ<mB8;!uBe7T_T@iL>*wU
++zR@(Fc?ZrPPgA?=&P18AgD-aBf1%4Zh1djwS244#ehQ1oQtcA2Ev^nj0?G>$}e^NiB
++zpVME{-!&{_&Un$d9^M+xg|CF)Y3XWty5$G08(Kft`qS21ku8x-<Wl6_wvBDiwtctl
++zrM7=X_eUq9KZ;(7QS6D>bFnM!ZS8y7C)$6~{$@wK<3h))J^F?6@~^upFO;6rD=(}(
++zr7t|+Rg{I&3B9L0A1?p3yGQ><7>y_NBKN4gT$+)6sxKL`<{v9R@9HtuhkLZ289k-<
++z!tKT1v=`$`%XU{W9xm8MC6222(o$E!=Hjv)Ztu~z6>L#avbdr$QnEy|!=)9gGSXGf
++zbLW*lF~kWki-9GpyJWE}RmpcXAFjsA`L2Q!W^Im8FQ+TUjdIM_-w78Sqo;f|j0R-~
++zI!ZH9#&D?;CRby{IICofd6<Tl;s}qDEv_#m%kQW=s%A)?pVe5wuE79riX%KhWduGK
++zN4VvqO;L{3v=(eO6@J3hf?dtCd)1gBXOd2q`UEBp!yqEIHXaRj0(Fjt6|UwHDU`~2
++zh6Q@1M!Xw>3PU{is`+jNg0U1R<Go_B+vS)rR@AfMFbNpT5F%%ICU}B*OIBS+_yh$|
++zgIvHQum*h^ED&yZHu&L2oCMr5{bWBkS-GDp-!`5yP6}&bel-SUyn!XoVYmY;5e-Zu
++zTdFZ&#?e}ns|Y|19S)z3G`+^&0XFEsICNorYME8$Wby*DZ2Oa-nn&PyQI-)QVTB)f
++zfhVKafLNVFh?!V~SYRcqPP<6s23x$|)jZZj-RwezJ0q5yX!NC!gtIcjVPun~X?N-f
++zM4DL-JS06JwHa)m59K`LCjsH1O1oTt93in5c|G`HZ!bsDQHBH#vU1n)WygSDa-}uc
++z(y)Yj^zAaNSB2r_n9Odmsw#2Ce<G8XZKfWVV5%_{N@=Kv6uc{0aHB?2^-eL()u1fK
++zRR9&kR%0RtydovXiKQgM#8H<Rq7}~K?UKZY(c(n{<7Jk*S{f<Q%N(pdPi`djvY>en
++zm^<cpeSWyhwcCTW68BSaHCCIqWT8c}6=zVxa^=W*%~*EWc|M9sKI-wt!+mc-3qC<h
++zvwo5)YpKjs$rMtFbHF4wLuLwTo|wL5#GJkocV}&El1P=x2+;62wBXdXEWx235F9zd
++z@Cx{1T<xFG!UR-_y9rl)Pf;C`Ot2CM#Y?!dXmwKsOV0zO891E3Y^g7<Y;V2wTx#ei
++z*QdL`L$}Oy-`>NCC{}o7#2;h-WOr5q<0b3EM7a{(?S##74;2z-Kk-T#d#j8kwn?$F
++z{rS2qHhH85eB&)fP?Gf1%UL&dcyRq*v0_QOk*fj(<B<XAS3-q&U|yMf4JqU|77Xi)
++zkla<J3YP(EN|xY)uXF84RT+T^Fdto!YF;kLzHTlk+E7U5JzXM)+=JVQcP3%&YU(mN
++zi#6+MmQZ1&pH6{O{Rw0VNsFFt>`Hxp>t&m_zr$83qqn>6>X>3hZJ~DtosTi%u<X&`
++zvJJcHNxooXfA!oGIQtGBH6~j-w2Z@>yO+Utv9uWpvCx+t6+BU@3$ZUjkX<r)IYDr+
++zFZHRg$e0UOZJ-k{0W*lhDOIomoW~S$f0n0lXoU9Si2tM^bJxeWa)6A8JQp=&r@+IP
++zX0`mRr_{!EQO&RPfu%ZKx)7wnj=C!WGs5YDjEI{&tmn3wjlSh;Oaoq`_!C^FVNdCw
++z>PX-}1;7|f{R%>?yj3YysDwynl9*mZRiaWKIVKJFyaHexL5-3O1%=2lIOH^vJ|Ohg
++zi*Ey9!o|sl6ID6xMbl#?Rg)K88Z}F|*()D$-#%=&nFo;gvWgGNsKE)Q28aZWx!na&
++zOyZUN)62!cq|DTek{_zIW_lX@y2ZQ=jNyTUUj%|pyhM;KE?0PmOrLIs8b1u>?@(cv
++z{2eM)@HQ_tPQ2T3&D0+p_AZ+SJt;u<lUoYnJ_|RG;t8StsFF3>#5bGb(W#rhrep(s
++zE-E=p$LU2Sx6q>j_v*2g)(84keS{7MT>WkIWqC)5wkVwsvW5J_aQpF1DN-jL4T@V+
++zaecWVw8^_Ydmyw^$pLB&jVd`v;m}DXhfqJRWR2E^W|XW`Tj)zlHqhtmN)FQ_p>Hd>
++zg}OtRmE1~^(CbQ$(B{xzl-x$2(Zt;iY>m=xZMUkA(I>R?O75gB+7G3SOP;89m2VHV
++zR*V?b-cT~|*ISef{PmA18Tjj;QZn$@cPbh9>nD{A{B>K&z+eB0l7YYewvvIrVJI2+
++z8?JufZ=6!~z~8v3WZ)m3P%`ij|5(bfe?z!P`zTAZv`99kXp*KVM<!}!D2b~olhQtU
++zkou8VgLDXWrzt@h^yhvKvMLFA4y6S2G`2U^m}|xyhXxy(QqY~jyaTv<?Qf!KShVM8
++z6n5H}aa`D&!blTyo1!*>%ud2`wuODj(kZ-~jqJntEPArnIiTRsPO|WKO3mU3eR3AJ
++zZxd|Ho<>W}2QlY7Y+%dAU}*~IFt+oMa+tBXMUf9>OLI#lh7SC2pe>6TEktbqcn;83
++z8p7KWajlPGFItA~!t7ZQNB`Udw1c)`R@T1*bLW6S8h?w_i&$szHx0YkvZ1C?GU>30
++zN3Y0L9?7{f4lM~_YSKYS<EYEP-y}4o=q$b&b<Sv$&H()cdQ79tIg9@zLHjIx<*euU
++zoQ8fG9kxowZ2{k7=r@5I|2-IW0ManL$lw}xo_5i$555~-do}Fc5xbYh$CI{`%4SU5
++zNqcRz+h;T7m<cmyCnl2VggtF$Px-E<`^K~Bsa$T>*=bp)aAEC;3u~^e-BiEsDgEQ^
++z@3@;Q@#%ztj^#{c=dHnk{(-GS16JC-i0>U5`oQ5?Ta6yrv29>zXor<crPGVOnQV4?
++z>(-$mpSy>%ncjWbbUJB|rxG*f!PIy%<0OYuXOrewYSKJ2ml&T;WhTvY$=Rtz+c8gP
++zabureglh}tSaM>|p2-6f!vmQU^SgH4V>PUjd#vVwVeYXS@8bV8tKlTW|0~MR@4$G?
++Ip8!|?2SZxGq5uE@
++
++literal 0
++HcmV?d00001
++
 +diff --git a/ZalithLauncher/src/main/res/mipmap-anydpi-v26/ic_launcher.xml b/ZalithLauncher/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
 +index 1413a31..45783c1 100644
 +--- a/ZalithLauncher/src/main/res/mipmap-anydpi-v26/ic_launcher.xml

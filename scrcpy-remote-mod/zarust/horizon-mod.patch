@@ -793,10 +793,29 @@ index fa98329..250881b 100644
              if name == "oit.wgsl" {
                  // The shared maths: it needs the file it is appended to.
 diff --git a/crates/horizon-client-render/src/graphics.rs b/crates/horizon-client-render/src/graphics.rs
-index 5a5b72b..b916c91 100644
+index 5a5b72b..3a04838 100644
 --- a/crates/horizon-client-render/src/graphics.rs
 +++ b/crates/horizon-client-render/src/graphics.rs
-@@ -463,7 +463,7 @@ fn bool_text(v: bool) -> &'static str {
+@@ -379,6 +379,10 @@ pub struct Graphics {
+     /// Chunk worker threads; 0 uses every core but one. Applies at the next start.
+     pub workers: u32,
+     pub overlay: Overlay,
++    /// ZaRust host mode: the small "FPS n" badge at the top left of the game
++    /// ("Overlay FPS"). Its own setting, apart from `overlay`. On by default, so a
++    /// saved file without the key shows it.
++    pub fps_badge: bool,
+     /// World resolution as a percentage of the window's (50..=200).
+     pub resolution_scale: u32,
+     /// FXAA over the world.
+@@ -440,6 +444,7 @@ impl Default for Graphics {
+             pacing: Pacing::Efficient,
+             workers: 0,
+             overlay: Overlay::Off,
++            fps_badge: true,
+             resolution_scale: 100,
+             fxaa: false,
+             taa: false,
+@@ -463,7 +468,7 @@ fn bool_text(v: bool) -> &'static str {
  }
  impl Graphics {
      pub fn load(dir: &Path) -> Self {
@@ -805,6 +824,39 @@ index 5a5b72b..b916c91 100644
              .map(|t| Self::parse(&t))
              .unwrap_or_default();
          if fs::remove_file(dir.join(HDR_MARKER)).is_ok() && g.hdr {
+@@ -556,6 +561,7 @@ impl Graphics {
+                 "hdrKey" if value.starts_with("key.") => g.hdr_key = value.to_owned(),
+                 "batteryMode" => g.battery = flag(g.battery),
+                 "shadowCache" => g.shadow_cache = flag(g.shadow_cache),
++                "fpsBadge" => g.fps_badge = flag(g.fps_badge),
+                 "graphicsApi" => g.api = GraphicsApi::from_name(value).unwrap_or_default(),
+                 "pickedShaderPack" => g.shader_pack = value.to_owned(),
+                 "overlay" => {
+@@ -572,7 +578,7 @@ impl Graphics {
+     }
+     pub fn serialize(&self) -> String {
+         format!(
+-            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nscreenshotQuality:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiBrightness:{}\nhdrKey:{}\nbatteryMode:{}\nshadowCache:{}\ngraphicsApi:{}\npickedShaderPack:{}\n",
++            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nscreenshotQuality:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiBrightness:{}\nhdrKey:{}\nbatteryMode:{}\nshadowCache:{}\ngraphicsApi:{}\npickedShaderPack:{}\nfpsBadge:{}\n",
+             self.preset.name(),
+             self.lod_distance,
+             self.far_detail.name(),
+@@ -612,6 +618,7 @@ impl Graphics {
+             bool_text(self.shadow_cache),
+             self.api.name(),
+             self.shader_pack,
++            bool_text(self.fps_badge),
+         )
+     }
+     /// Binds Horizon's graphics key `name` (`HDR_KEY`); false for another name.
+@@ -756,6 +763,7 @@ mod tests {
+             pacing: Pacing::Precise,
+             workers: 6,
+             overlay: Overlay::Graph,
++            fps_badge: false,
+             resolution_scale: 75,
+             fxaa: true,
+             taa: true,
 diff --git a/crates/horizon-client-render/src/graphics_startup.rs b/crates/horizon-client-render/src/graphics_startup.rs
 index 0403789..9e697f3 100644
 --- a/crates/horizon-client-render/src/graphics_startup.rs
@@ -818,6 +870,69 @@ index 0403789..9e697f3 100644
              let _ = std::fs::remove_file(self.path);
          }
      }
+diff --git a/crates/horizon-client-render/src/graphics_ui.rs b/crates/horizon-client-render/src/graphics_ui.rs
+index 61d5ef2..c95b6ce 100644
+--- a/crates/horizon-client-render/src/graphics_ui.rs
++++ b/crates/horizon-client-render/src/graphics_ui.rs
+@@ -38,6 +38,8 @@ pub enum H {
+     Pacing,
+     Workers,
+     Overlay,
++    /// ZaRust host mode: `Graphics::fps_badge`.
++    FpsBadge,
+     ResolutionScale,
+     Antialiasing,
+     Upscaling,
+@@ -352,8 +354,17 @@ pub fn rows(level: Level) -> Vec<Row> {
+                 None,
+                 "Frame rate and frame times over the game, with a graph.",
+             ),
++            h(
++                H::FpsBadge,
++                None,
++                "A small FPS badge at the top left of the game.",
++            ),
+         ],
+     };
++    // The badge is ZaRust's (the engine inside the Zalith launcher).
++    if !crate::android_runtime::host_mode() {
++        rows.retain(|row| !matches!(row, Row::Setting(s) if s.item == Item::Horizon(H::FpsBadge)));
++    }
+     // Only Windows and Linux have more than one graphics API.
+     if cfg!(any(target_os = "macos", target_os = "android")) {
+         rows.retain(
+@@ -604,6 +615,7 @@ impl H {
+                     Overlay::Graph => "FPS and Graph",
+                 },
+             ),
++            H::FpsBadge => labelled("Overlay FPS", on_off(g.fps_badge)),
+         }
+     }
+     fn set_slider(self, s: &mut Settings, v: f32) {
+@@ -682,6 +694,7 @@ impl H {
+             H::Hdr => g.hdr = !g.hdr,
+             H::BatteryMode => g.battery = !g.battery,
+             H::ShadowCache => g.shadow_cache = !g.shadow_cache,
++            H::FpsBadge => g.fps_badge = !g.fps_badge,
+             H::GraphicsApi => {
+                 // Android selects the backend before creating the renderer in
+                 // launcher Settings. Stale/programmatic menu actions must not
+@@ -753,6 +766,7 @@ impl Item {
+             Item::Horizon(H::Hdr) => g.hdr,
+             Item::Horizon(H::BatteryMode) => g.battery,
+             Item::Horizon(H::ShadowCache) => g.shadow_cache,
++            Item::Horizon(H::FpsBadge) => g.fps_badge,
+             Item::Vanilla(Opt::ViewBobbing) => s.view_bobbing,
+             Item::Vanilla(Opt::Vsync) => s.vsync,
+             Item::Vanilla(Opt::Fullscreen) => s.fullscreen,
+@@ -808,6 +822,7 @@ impl Item {
+             Item::Horizon(
+                 H::Preset
+                     | H::Overlay
++                    | H::FpsBadge
+                     | H::ScreenshotQuality
+                     | H::Pacing
+                     | H::PresentMode
 diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
 index 49c8a4d..0868a8b 100644
 --- a/crates/horizon-client-render/src/hud.rs
@@ -2822,6 +2937,18 @@ N002ovPDHLkV1hAvZw~+f
 literal 0
 HcmV?d00001
 
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/hud_fps_badge.png b/crates/horizon-client-render/src/touch/host_mcpe/hud_fps_badge.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..3aa77b0f4caa4df9de82abaa5be4746230aeeb35
+GIT binary patch
+literal 119
+zcmeAS@N?(olHy`uVBq!ia0vp^7C<b_!3HFczCHIENZEP1IEGZ*dVBpKFM|RHi{pkO
+z@9*hJ>`&&rO<>}GQFVLj#nLrg`f@iMvwuEkVT1v9`P=^-wXJqAZ#vJkL~7%Tbf8HL
+Mp00i_>zopr0Q)N?ga7~l
+
+literal 0
+HcmV?d00001
+
 diff --git a/crates/horizon-client-render/src/touch/host_mcpe/hud_ping_1.png b/crates/horizon-client-render/src/touch/host_mcpe/hud_ping_1.png
 new file mode 100644
 index 0000000000000000000000000000000000000000..c978d4b79e0b07a0de407f3bf7872e528a31734e
@@ -4111,10 +4238,10 @@ HcmV?d00001
 
 diff --git a/crates/horizon-client-render/src/touch/host_mcpe/mod.rs b/crates/horizon-client-render/src/touch/host_mcpe/mod.rs
 new file mode 100644
-index 0000000..7804cc1
+index 0000000..bd6ebc3
 --- /dev/null
 +++ b/crates/horizon-client-render/src/touch/host_mcpe/mod.rs
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,202 @@
 +//! ZaRust host mode, MCPE controls: the player's own control textures.
 +//!
 +//! The PNGs beside this file are the pixel-exact originals of the textures the
@@ -4313,6 +4440,9 @@ index 0000000..7804cc1
 +    ("gui/zarust/hud/ping_4", include_bytes!("hud_ping_4.png")),
 +    ("gui/zarust/hud/ping_5", include_bytes!("hud_ping_5.png")),
 +    ("gui/zarust/hud/ping_unknown", include_bytes!("hud_ping_unknown.png")),
++    // The "Overlay FPS" badge, blank, at its native 56 x 19 (his file is a x16
++    // smooth upscale of it): black at half opacity with 3 x 3 corners cut out.
++    ("gui/zarust/hud/fps_badge", include_bytes!("hud_fps_badge.png")),
 +];
 diff --git a/crates/horizon-client-render/src/touch/host_mcpe/top_chat_normal.png b/crates/horizon-client-render/src/touch/host_mcpe/top_chat_normal.png
 new file mode 100644
@@ -12160,13 +12290,14 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..f9738ed 100644
+index d45b62a..bb2f727 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
-@@ -140,10 +140,12 @@ mod growth;
+@@ -140,10 +140,13 @@ mod growth;
  mod hand;
  mod headless;
  mod ime;
++mod host_fps;
 +mod host_ping;
  mod initial_spawn;
  mod integrated;
@@ -12176,7 +12307,7 @@ index d45b62a..f9738ed 100644
  mod item_particles;
  mod item_use;
  mod jigsaw_blocks;
-@@ -314,6 +316,7 @@ mod text_displays;
+@@ -314,6 +317,7 @@ mod text_displays;
  mod titles;
  mod tnt;
  mod totem;
@@ -12184,7 +12315,7 @@ index d45b62a..f9738ed 100644
  mod trading;
  mod transient_blocks;
  mod trial_spawner;
-@@ -2132,6 +2135,9 @@ struct Game<'a> {
+@@ -2132,6 +2136,9 @@ struct Game<'a> {
      res: Arc<Resources>,
      rest_loader: Option<WorldRestLoader>,
      pending_entry: Option<PendingWorldEntry>,
@@ -12194,7 +12325,7 @@ index d45b62a..f9738ed 100644
      world_loader: Option<world_loading::WorldLoader>,
      /// `DebugEntryChunkGeneration`'s `lastPos` and `result`: F3's `Density` line is sampled
      /// again only when the feet block (or the dimension) changes.
-@@ -2202,6 +2208,12 @@ struct Game<'a> {
+@@ -2202,6 +2209,12 @@ struct Game<'a> {
      craft_table: Option<[i32; 3]>,
      /// A quick craft drag over inventory slots: (button, game slots so far).
      inv_drag: Option<(i32, Vec<usize>)>,
@@ -12207,7 +12338,7 @@ index d45b62a..f9738ed 100644
      /// `AbstractContainerScreen`'s quick craft and skip-release state.
      inv_clicks: horizon_client::container_screen::Clicks,
      /// The Mouse Tweaks extra's drag and wheel (`tweaks`).
-@@ -6848,6 +6860,7 @@ impl Game<'_> {
+@@ -6848,6 +6861,7 @@ impl Game<'_> {
          self.block_reach = self.interaction_range("minecraft:block_interaction_range", 4.5, 5.0);
          self.tick_debug_keys()?;
          self.tick_debug_charts();
@@ -12215,7 +12346,7 @@ index d45b62a..f9738ed 100644
          self.tick_tutorial();
          if self.screen == Screen::Creative {
              self.refresh_creative_tabs();
-@@ -6952,7 +6965,7 @@ impl Game<'_> {
+@@ -6952,7 +6966,7 @@ impl Game<'_> {
          let riding = self.riding.is_some();
          let entity_collisions = self.player_entity_collisions();
          let spin_targets = self.spin_targets();
@@ -12224,7 +12355,7 @@ index d45b62a..f9738ed 100644
          self.sync_player_body();
          // Read before `player` borrows `self` mutably.
          let dialog = self.dialog_open();
-@@ -7430,7 +7443,7 @@ impl Game<'_> {
+@@ -7430,7 +7444,7 @@ impl Game<'_> {
      /// screen, which is why the on-screen Sneak and Sprint buttons went dead.
      fn hold_toggle(&mut self, slot: usize, down: bool) -> Result<()> {
          use horizon_client::keymapping::KeyAction;
@@ -12233,7 +12364,7 @@ index d45b62a..f9738ed 100644
          let action = if down {
              KeyAction::Press
          } else {
-@@ -7497,7 +7510,7 @@ impl Game<'_> {
+@@ -7497,7 +7511,7 @@ impl Game<'_> {
          }
          for (slot, mapping, needs_toggle) in [
              (0, "key.sneak", self.settings.toggle_crouch),
@@ -12242,7 +12373,7 @@ index d45b62a..f9738ed 100644
          ] {
              let held = match horizon_client::keybinds::key_code(self.settings.keys.get(mapping)) {
                  Some(KeyCode::ShiftLeft | KeyCode::ShiftRight) => shift,
-@@ -7525,7 +7538,7 @@ impl Game<'_> {
+@@ -7525,7 +7539,7 @@ impl Game<'_> {
          // behind a screen (KeyboardHandler.keyPress).
          let toggle = match key {
              KeyCode::ShiftLeft => Some((0, self.settings.toggle_crouch)),
@@ -12251,7 +12382,7 @@ index d45b62a..f9738ed 100644
              _ => None,
          };
          if let Some((slot, option)) = toggle {
-@@ -7567,7 +7580,7 @@ impl Game<'_> {
+@@ -7567,7 +7581,7 @@ impl Game<'_> {
          self.was_playing = playing;
          let options = [
              self.settings.toggle_crouch,
@@ -12260,7 +12391,7 @@ index d45b62a..f9738ed 100644
              self.settings.toggle_attack,
              self.settings.toggle_use,
          ];
-@@ -7672,7 +7685,10 @@ impl Game<'_> {
+@@ -7672,7 +7686,10 @@ impl Game<'_> {
      /// toggles keeps its toggle state (`shouldSetOnIngameFocus`).
      fn restore_held_keys(&mut self) {
          let held: Vec<KeyCode> = self.physical_keys.iter().copied().collect();
@@ -12272,7 +12403,7 @@ index d45b62a..f9738ed 100644
          for key in held {
              for mapped in self.settings.keys.translate_all(key) {
                  match mapped {
-@@ -7882,6 +7898,20 @@ impl Game<'_> {
+@@ -7882,6 +7899,20 @@ impl Game<'_> {
          x: f32,
          y: f32,
      ) {
@@ -12293,7 +12424,7 @@ index d45b62a..f9738ed 100644
          let carried;
          let (stack, capped) = match drag.and_then(|d| d.slots.get(&slot)) {
              Some(None) => return,
-@@ -7904,6 +7934,7 @@ impl Game<'_> {
+@@ -7904,6 +7935,7 @@ impl Game<'_> {
      /// `extractCarriedItem`: the carried stack at the cursor, showing what a
      /// quick craft drag over several slots leaves in hand.
      fn draw_carried(&mut self, batch: &mut HudBatch) {
@@ -12301,7 +12432,7 @@ index d45b62a..f9738ed 100644
          let Some(mut stack) = self.carried.clone() else {
              return;
          };
-@@ -8043,8 +8074,12 @@ impl Game<'_> {
+@@ -8043,8 +8075,12 @@ impl Game<'_> {
                  (b.height * b.scale).round() as u32,
              ];
              self.draw_debug_overlay(b, safe_size);
@@ -12316,7 +12447,7 @@ index d45b62a..f9738ed 100644
          });
          self.draw_pad_cursor(&mut batch);
          self.resolve_inline_profiles(&batch.inline_profiles);
-@@ -8129,6 +8164,20 @@ impl Game<'_> {
+@@ -8129,6 +8165,20 @@ impl Game<'_> {
                  self.poll_native_builds();
                  self.draw_native_builds(&mut batch);
              }
@@ -12337,17 +12468,18 @@ index d45b62a..f9738ed 100644
              return batch;
          }
          let atlas_ptr: *const HudAtlas = &self.gui.atlas;
-@@ -8377,6 +8426,9 @@ impl Game<'_> {
+@@ -8377,6 +8427,10 @@ impl Game<'_> {
              batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
          }
          self.draw_chat(&mut batch);
 +        if show_hud && !self.debug {
 +            self.draw_host_ping(&mut batch);
++            self.draw_host_fps(&mut batch);
 +        }
          self.draw_tab_list(&mut batch);
          // Screen.extractBlurredBackground blurs the world and HUD, while the
          // screen's background, widgets, toasts and debug overlay stay sharp.
-@@ -9055,6 +9107,21 @@ impl Game<'_> {
+@@ -9055,6 +9109,21 @@ impl Game<'_> {
          slot: Option<usize>,
          button: i32,
          input: horizon_client::menu::Input,
@@ -12369,7 +12501,7 @@ index d45b62a..f9738ed 100644
      ) -> bool {
          if let Some(slot) = slot
              && slot >= Creative::DISPLAY
-@@ -9830,10 +9897,7 @@ impl Game<'_> {
+@@ -9830,10 +9899,7 @@ impl Game<'_> {
              return;
          }
          let (slot, outside) = self.inventory_target();
@@ -12381,7 +12513,7 @@ index d45b62a..f9738ed 100644
          let shift = self.has_shift_down();
          let target = Target::of(slot, outside);
          let input = self.inv_clicks.press(
-@@ -11541,15 +11605,25 @@ impl Game<'_> {
+@@ -11541,15 +11607,25 @@ impl Game<'_> {
                  use horizon_client::clipboard::Clipboard;
                  self.clipboard.set(&text);
              }
@@ -12409,7 +12541,7 @@ index d45b62a..f9738ed 100644
                  self.connect_server_with_options(&address, &self.options.player_name(), None, lan)?
              }
              Action::DataPacks { dir, selected } => {
-@@ -11591,6 +11665,12 @@ impl Game<'_> {
+@@ -11591,6 +11667,12 @@ impl Game<'_> {
              return Ok(());
          }
          self.join_world_rest()?;
@@ -12422,7 +12554,7 @@ index d45b62a..f9738ed 100644
          // Create World's data packs, in the world before it opens.
          if let Some(dir) = create.and_then(|o| o.pack_dir.as_deref()) {
              let world = std::env::current_dir()?.join("saves").join(folder);
-@@ -13589,7 +13669,12 @@ impl Game<'_> {
+@@ -13589,7 +13671,12 @@ impl Game<'_> {
                  self.settings.touch.auto_jump = self.settings.auto_jump;
                  let _ = self.settings.touch.save();
              }
@@ -12436,7 +12568,7 @@ index d45b62a..f9738ed 100644
                  let s = self.settings.toggle_sprint || self.settings.touch.sprint_toggle;
                  self.settings.touch.sprint_toggle = s;
                  self.settings.touch.toggle_sprint = s;
-@@ -14813,6 +14898,20 @@ impl Game<'_> {
+@@ -14813,6 +14900,20 @@ impl Game<'_> {
                  );
                  return renderer.render(&loading_frame(&hud));
              }
@@ -12457,7 +12589,7 @@ index d45b62a..f9738ed 100644
              return Ok(false);
          }
          // A pack reload covers the frame with its progress
-@@ -14842,16 +14941,17 @@ impl Game<'_> {
+@@ -14842,16 +14943,17 @@ impl Game<'_> {
          #[cfg(target_os = "android")]
          self.pad.touch.viewport(size[0], size[1]);
          let raw_menu_blur = self.menu_blur();
@@ -12481,7 +12613,7 @@ index d45b62a..f9738ed 100644
          #[cfg(not(target_os = "android"))]
          let in_world_stationary_overlay = false;
          let menu_blur = if in_world_stationary_overlay {
-@@ -14859,7 +14959,10 @@ impl Game<'_> {
+@@ -14859,7 +14961,10 @@ impl Game<'_> {
          } else {
              raw_menu_blur
          };
@@ -12493,7 +12625,7 @@ index d45b62a..f9738ed 100644
              && !self.shows_panorama()
              && menu_blur.is_some())
              || in_world_stationary_overlay;
-@@ -15132,9 +15235,51 @@ impl Game<'_> {
+@@ -15132,9 +15237,51 @@ impl Game<'_> {
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
              self.pad.touch.goy_rendered_by_ui = true;
@@ -12545,7 +12677,7 @@ index d45b62a..f9738ed 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -15151,6 +15296,12 @@ impl Game<'_> {
+@@ -15151,6 +15298,12 @@ impl Game<'_> {
                  self.pad.touch.shield_available = self.touch_shield_available();
                  self.pad.touch.sneaking = self.keys.contains(&KeyCode::ShiftLeft);
                  self.pad.touch.break_progress = self.touch_mining_progress();
@@ -12558,7 +12690,7 @@ index d45b62a..f9738ed 100644
                  self.pad.touch.draw(&mut hud, &self.gui.atlas);
              }
              if !self.settings.keypad.enabled && (in_menu || !self.ui.hide_gui) {
-@@ -16606,6 +16757,42 @@ impl Game<'_> {
+@@ -16606,6 +16759,42 @@ impl Game<'_> {
              }
          }
          #[cfg(target_os = "android")]
@@ -12601,7 +12733,7 @@ index d45b62a..f9738ed 100644
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
              && (self
-@@ -16649,6 +16836,7 @@ impl Game<'_> {
+@@ -16649,6 +16838,7 @@ impl Game<'_> {
          if let WindowEvent::Touch(touch) = &event {
              use winit::event::TouchPhase;
              self.last_input = Instant::now();
@@ -12609,7 +12741,7 @@ index d45b62a..f9738ed 100644
              self.pad.menu.keyboard_focus = false;
              let size = if let Some(r) = self.renderer.as_ref() {
                  winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
-@@ -16658,6 +16846,27 @@ impl Game<'_> {
+@@ -16658,6 +16848,27 @@ impl Game<'_> {
                  return;
              };
              self.pad.touch.viewport(size.width, size.height);
@@ -12637,7 +12769,7 @@ index d45b62a..f9738ed 100644
              if self.pad.touch.editor.is_some() {
                  let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
                  let mut b = HudBatch::new([size.width, size.height]);
-@@ -16703,6 +16912,9 @@ impl Game<'_> {
+@@ -16703,6 +16914,9 @@ impl Game<'_> {
              self.pad.touch.in_menu = in_menu && !waiting_for_key;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -12647,7 +12779,7 @@ index d45b62a..f9738ed 100644
              let touch_controls_hidden = !crate::touch_visible()
                  && self.pad.touch.hud_opacity_scale <= 0.01
                  && self.pad.touch.editor.is_none();
-@@ -16849,8 +17061,18 @@ impl Game<'_> {
+@@ -16849,8 +17063,18 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -12667,7 +12799,7 @@ index d45b62a..f9738ed 100644
                      self.pad.touch.clear();
                      if let Err(error) = self.key_pressed(KeyCode::KeyT) {
                          log::warn!("Touch chat: {error}");
-@@ -16861,14 +17083,18 @@ impl Game<'_> {
+@@ -16861,14 +17085,18 @@ impl Game<'_> {
                      self.audio.play_button_click();
                      self.open_options(false);
                  } else if std::mem::take(&mut self.pad.touch.debug_requested) {
@@ -12688,7 +12820,7 @@ index d45b62a..f9738ed 100644
                      if let Err(error) = self.key_pressed(KeyCode::F5) {
                          log::warn!("Touch perspective: {error}");
                      }
-@@ -16886,6 +17112,22 @@ impl Game<'_> {
+@@ -16886,6 +17114,22 @@ impl Game<'_> {
                      self.android_virtual_touch(touch, event_loop, id);
                      return;
                  }
@@ -12711,7 +12843,7 @@ index d45b62a..f9738ed 100644
                  self.handle_window_event(
                      event_loop,
                      id,
-@@ -16894,7 +17136,19 @@ impl Game<'_> {
+@@ -16894,7 +17138,19 @@ impl Game<'_> {
                          position: touch.location,
                      },
                  );
@@ -12732,7 +12864,7 @@ index d45b62a..f9738ed 100644
                      self.handle_window_event(
                          event_loop,
                          id,
-@@ -16972,7 +17226,10 @@ impl Game<'_> {
+@@ -16972,7 +17228,10 @@ impl Game<'_> {
                  &mut self.physical_keys,
                  &self.settings.keys,
                  &mut self.toggles,
@@ -12744,7 +12876,7 @@ index d45b62a..f9738ed 100644
                  [
                      self.pad
                          .holds_action(&self.settings.controller, "key.sneak"),
-@@ -17322,7 +17579,7 @@ impl Game<'_> {
+@@ -17322,7 +17581,7 @@ impl Game<'_> {
                          // player sneaking or sprinting until the key is tapped.
                          for (slot, needs_toggle) in [
                              self.settings.toggle_crouch,
@@ -12753,7 +12885,7 @@ index d45b62a..f9738ed 100644
                              self.settings.toggle_attack,
                              self.settings.toggle_use,
                          ]
-@@ -18171,7 +18428,17 @@ impl Game<'_> {
+@@ -18171,7 +18430,17 @@ impl Game<'_> {
                      self.advance_flight();
                      self.tick_world_icon();
                      let ticked = Instant::now();
@@ -12771,7 +12903,7 @@ index d45b62a..f9738ed 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18277,12 +18544,45 @@ impl Game<'_> {
+@@ -18277,12 +18546,45 @@ impl Game<'_> {
                      if !consumed && let Some(Err(error)) = finished {
                          log::warn!("Horizon: couldn't save the world icon: {error}");
                      }
@@ -12817,7 +12949,7 @@ index d45b62a..f9738ed 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18379,7 +18679,12 @@ impl Game<'_> {
+@@ -18379,7 +18681,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -12831,7 +12963,7 @@ index d45b62a..f9738ed 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18433,6 +18738,17 @@ impl Game<'_> {
+@@ -18433,6 +18740,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -12849,7 +12981,7 @@ index d45b62a..f9738ed 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +18817,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +18819,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -12857,7 +12989,7 @@ index d45b62a..f9738ed 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +18862,9 @@ impl<'a> Game<'a> {
+@@ -18545,6 +18864,9 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -12867,7 +12999,7 @@ index d45b62a..f9738ed 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -19054,10 +19374,57 @@ impl WorldRestLoader {
+@@ -19054,10 +19376,57 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -12926,7 +13058,7 @@ index d45b62a..f9738ed 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19103,6 +19470,12 @@ impl Game<'_> {
+@@ -19103,6 +19472,12 @@ impl Game<'_> {
                  horizon_client::title::Mode::Main | horizon_client::title::Mode::Multiplayer(_)
              )
          });
@@ -12939,7 +13071,7 @@ index d45b62a..f9738ed 100644
          world_loading::preload_world_data(
              on_world_screens,
              &self.options.resources,
-@@ -19111,6 +19484,17 @@ impl Game<'_> {
+@@ -19111,6 +19486,17 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -12957,7 +13089,7 @@ index d45b62a..f9738ed 100644
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +19544,31 @@ impl Game<'_> {
+@@ -19160,14 +19546,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -12992,7 +13124,7 @@ index d45b62a..f9738ed 100644
              return;
          }
          if !self
-@@ -19403,6 +19804,24 @@ impl Progress {
+@@ -19403,6 +19806,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -13017,7 +13149,7 @@ index d45b62a..f9738ed 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19487,6 +19906,112 @@ struct GameplayTables {
+@@ -19487,6 +19908,112 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -13130,7 +13262,7 @@ index d45b62a..f9738ed 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19496,7 +20021,9 @@ fn load_core(
+@@ -19496,7 +20023,9 @@ fn load_core(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
@@ -13141,7 +13273,7 @@ index d45b62a..f9738ed 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,16 +20035,20 @@ fn load_core(
+@@ -19508,16 +20037,20 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -13171,7 +13303,7 @@ index d45b62a..f9738ed 100644
                  .map_err(|e| e.to_string());
                  Ok((render, item_renderer))
              });
-@@ -19527,18 +20058,22 @@ fn load_core(
+@@ -19527,18 +20060,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -13199,7 +13331,7 @@ index d45b62a..f9738ed 100644
              (
                  render.join(),
                  gameplay,
-@@ -19574,13 +20109,17 @@ fn gameplay_tables(
+@@ -19574,13 +20111,17 @@ fn gameplay_tables(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<GameplayTables, String> {
@@ -13223,7 +13355,7 @@ index d45b62a..f9738ed 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19590,10 +20129,13 @@ fn gameplay_tables(
+@@ -19590,10 +20131,13 @@ fn gameplay_tables(
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
          let light = Step::spawn(scope, parallel, || {
@@ -13240,7 +13372,7 @@ index d45b62a..f9738ed 100644
          (light.join(), motion)
      });
      Ok(GameplayTables {
-@@ -19621,6 +20163,38 @@ fn load_resources(
+@@ -19621,6 +20165,38 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -13279,7 +13411,7 @@ index d45b62a..f9738ed 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19746,10 +20320,10 @@ fn load_resources(
+@@ -19746,10 +20322,10 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -13292,7 +13424,7 @@ index d45b62a..f9738ed 100644
      }
      // Finish fallible CPU preparation before starting the tail, so an error
      // cannot detach a tail worker that races the next pack-loader generation.
-@@ -19767,7 +20341,14 @@ fn load_resources(
+@@ -19767,7 +20343,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -13308,7 +13440,7 @@ index d45b62a..f9738ed 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19793,10 +20374,10 @@ fn load_resources(
+@@ -19793,10 +20376,10 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -13321,7 +13453,7 @@ index d45b62a..f9738ed 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +20404,10 @@ fn load_resources(
+@@ -19823,10 +20406,10 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -13334,7 +13466,7 @@ index d45b62a..f9738ed 100644
          }
          None
      };
-@@ -19864,49 +20445,62 @@ fn load_world_rest(
+@@ -19864,49 +20447,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -13413,7 +13545,7 @@ index d45b62a..f9738ed 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +20540,21 @@ fn load_world_rest(
+@@ -19946,14 +20542,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -13437,7 +13569,7 @@ index d45b62a..f9738ed 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -20527,10 +21128,10 @@ impl Loading {
+@@ -20527,10 +21130,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -13450,7 +13582,7 @@ index d45b62a..f9738ed 100644
                      result
                  })?,
          );
-@@ -20583,6 +21184,8 @@ impl Loading {
+@@ -20583,6 +21186,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -13459,7 +13591,7 @@ index d45b62a..f9738ed 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20616,6 +21219,11 @@ impl Loading {
+@@ -20616,6 +21221,11 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -13471,7 +13603,7 @@ index d45b62a..f9738ed 100644
                  self.renderer = Some(r);
              }
              Err(e) => {
-@@ -20734,6 +21342,25 @@ impl Loading {
+@@ -20734,6 +21344,25 @@ impl Loading {
              ));
              return;
          }
@@ -13497,7 +13629,7 @@ index d45b62a..f9738ed 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,6 +21414,13 @@ impl Loading {
+@@ -20787,6 +21416,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -13511,7 +13643,7 @@ index d45b62a..f9738ed 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20937,6 +21571,11 @@ impl Loading {
+@@ -20937,6 +21573,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -13523,7 +13655,7 @@ index d45b62a..f9738ed 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +21675,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +21677,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -13536,7 +13668,7 @@ index d45b62a..f9738ed 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +21711,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +21713,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -13547,7 +13679,7 @@ index d45b62a..f9738ed 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21171,7 +21818,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,7 +21820,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -13559,7 +13691,7 @@ index d45b62a..f9738ed 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +21940,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +21942,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -13941,6 +14073,87 @@ index 7ffbede..bfc7287 100644
              self.settings.force_unicode,
              [batch.width as i32, batch.height as i32],
          );
+diff --git a/crates/horizon-client/src/game/host_fps.rs b/crates/horizon-client/src/game/host_fps.rs
+new file mode 100644
+index 0000000..0681e4a
+--- /dev/null
++++ b/crates/horizon-client/src/game/host_fps.rs
+@@ -0,0 +1,75 @@
++//! ZaRust host mode: the "Overlay FPS" badge, a small "FPS n" plate at the top
++//! left of the game (Graphics: Advanced > Overlay > Overlay FPS, on by default).
++//! It is apart from the performance overlay (`perf_overlay`), which keeps its own
++//! setting and its place at the top right, and it is part of the game's HUD, so it
++//! shows with both control styles.
++//!
++//! The number is `Game::fps`: the frames this game presented during the last full
++//! second, counted in the frame loop and renewed once a second. The F3 screen's
++//! figure is the same field.
++use super::*;
++
++// ---------------------------------------------------------------------------
++// Position and size. Measured from the player's reference picture (spec r7-img2,
++// 1280x576 = his 2400x1080 screen at GUI scale 4), where the badge covers
++// x 148..=257, y 8..=45 (110 x 38, about 51.6 x 17.8 GUI pixels).
++// ---------------------------------------------------------------------------
++/// The badge's left edge as a share of the screen's width (x 148 of 1280). Taken
++/// as a plain margin, not a display cutout inset: the GUI in that picture is
++/// centred on the full width.
++const LEFT: f32 = 148.0 / 1280.0;
++/// The badge's top edge as a share of the screen's height (y 8 of 576).
++const TOP: f32 = 8.0 / 576.0;
++/// The badge: the 56 x 19 texture at one texel per GUI pixel, so every texel is a
++/// whole number of screen pixels. The picture's badge is about 8% smaller (it is
++/// not a whole multiple of the texture: 3.68 screen pixels per texel there, 4 here).
++const BADGE: (f32, f32) = (56.0, 19.0);
++/// The text's top inside the badge, in texels: where the player's filled sample
++/// has it (capitals on rows 5..=11). Across, the text is centred, which puts
++/// "FPS 248" on column 8 as in the sample.
++const TEXT_TOP: f32 = 5.0;
++/// What stands before the number.
++const PREFIX: &str = "FPS ";
++// ---------------------------------------------------------------------------
++
++impl Game<'_> {
++    /// The badge, over the HUD of a world.
++    pub(super) fn draw_host_fps(&mut self, batch: &mut HudBatch) {
++        if !horizon_client::android_runtime::host_mode()
++            || !self.settings.horizon.fps_badge
++            || self.player.is_none()
++            || self.title.is_some()
++        {
++            return;
++        }
++        // Nothing is counted during the first second after the start.
++        if self.fps <= 0.0 {
++            return;
++        }
++        let Some(size) = self
++            .renderer
++            .as_ref()
++            .map(|r| [r.config.width as f32, r.config.height as f32])
++        else {
++            return;
++        };
++        let scale = batch.scale.max(1.0);
++        // Whole screen pixels.
++        let x = (LEFT * size[0]).round() / scale;
++        let y = (TOP * size[1]).round() / scale;
++        let atlas = &self.gui.atlas;
++        batch.sprite_scaled(
++            atlas,
++            "gui/zarust/hud/fps_badge",
++            x,
++            y,
++            BADGE.0,
++            BADGE.1,
++            u32::MAX,
++        );
++        let text = format!("{PREFIX}{}", self.fps.round() as i64);
++        let width = HudBatch::text_width(atlas, &text);
++        let tx = x + ((BADGE.0 - width) / 2.0).floor();
++        batch.text(atlas, &text, tx, y + TEXT_TOP, u32::MAX, false);
++    }
++}
 diff --git a/crates/horizon-client/src/game/host_ping.rs b/crates/horizon-client/src/game/host_ping.rs
 new file mode 100644
 index 0000000..60a85a5

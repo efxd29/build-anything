@@ -126,8 +126,88 @@ index 97da450..93ac2f3 100644
  pub fn input_mode() -> InputMode {
      INPUT_MODE.lock().unwrap().0
  }
+diff --git a/crates/horizon-client-render/src/atlas_sources.rs b/crates/horizon-client-render/src/atlas_sources.rs
+index c3e9b2a..bf66a08 100644
+--- a/crates/horizon-client-render/src/atlas_sources.rs
++++ b/crates/horizon-client-render/src/atlas_sources.rs
+@@ -8,7 +8,7 @@ use horizon_client_core::pattern::Pattern;
+ use serde_json::Value;
+ use std::{
+     collections::BTreeMap,
+-    fs,
++
+     path::{Path, PathBuf},
+ };
+ 
+@@ -174,7 +174,7 @@ fn decode_source(s: &Value) -> Option<SpriteSource> {
+ /// `assets/<namespace>/textures/<path>.png`.
+ pub fn list_textures(root: &Path) -> Vec<String> {
+     let mut out = Vec::new();
+-    let Ok(namespaces) = fs::read_dir(root.join("assets")) else {
++    let Ok(namespaces) = horizon_core::prepared_files::read_dir(root.join("assets")) else {
+         return out;
+     };
+     for ns in namespaces.flatten() {
+@@ -182,7 +182,7 @@ pub fn list_textures(root: &Path) -> Vec<String> {
+         let base = ns.path().join("textures");
+         let mut stack = vec![base.clone()];
+         while let Some(dir) = stack.pop() {
+-            let Ok(entries) = fs::read_dir(&dir) else {
++            let Ok(entries) = horizon_core::prepared_files::read_dir(&dir) else {
+                 continue;
+             };
+             for e in entries.flatten() {
+@@ -190,9 +190,9 @@ pub fn list_textures(root: &Path) -> Vec<String> {
+                 // `file_type` comes with the listing; `Path::is_dir` is a stat per
+                 // entry, kept for links (which it follows).
+                 let dir = match e.file_type() {
+-                    Ok(t) if t.is_symlink() => p.is_dir(),
++                    Ok(t) if t.is_symlink() => horizon_core::prepared_files::is_dir(&p),
+                     Ok(t) => t.is_dir(),
+-                    Err(_) => p.is_dir(),
++                    Err(_) => horizon_core::prepared_files::is_dir(&p),
+                 };
+                 if dir {
+                     stack.push(p);
+@@ -370,12 +370,12 @@ pub fn generate(
+ /// namespace), by atlas id.
+ pub fn atlases(root: &Path) -> BTreeMap<String, Vec<SpriteSource>> {
+     let mut out = BTreeMap::new();
+-    let Ok(namespaces) = fs::read_dir(root.join("assets")) else {
++    let Ok(namespaces) = horizon_core::prepared_files::read_dir(root.join("assets")) else {
+         return out;
+     };
+     for ns in namespaces.flatten() {
+         let namespace = ns.file_name().to_string_lossy().into_owned();
+-        let Ok(files) = fs::read_dir(ns.path().join("atlases")) else {
++        let Ok(files) = horizon_core::prepared_files::read_dir(ns.path().join("atlases")) else {
+             continue;
+         };
+         for f in files.flatten() {
+@@ -384,7 +384,7 @@ pub fn atlases(root: &Path) -> BTreeMap<String, Vec<SpriteSource>> {
+                 continue;
+             }
+             let name = path.file_stem().unwrap_or_default().to_string_lossy();
+-            if let Some(sources) = fs::read_to_string(&path).ok().and_then(|t| decode(&t)) {
++            if let Some(sources) = horizon_core::prepared_files::read_text(&path).ok().and_then(|t| decode(&t)) {
+                 out.insert(format!("{namespace}:{name}"), sources);
+             }
+         }
+diff --git a/crates/horizon-client-render/src/audio.rs b/crates/horizon-client-render/src/audio.rs
+index 9948fea..24cf8e4 100644
+--- a/crates/horizon-client-render/src/audio.rs
++++ b/crates/horizon-client-render/src/audio.rs
+@@ -774,7 +774,7 @@ fn default_output_name() -> Option<String> {
+ fn card_fingerprint() -> Option<String> {
+     #[cfg(target_os = "linux")]
+     {
+-        std::fs::read_to_string("/proc/asound/cards").ok()
++        horizon_core::prepared_files::read_text("/proc/asound/cards").ok()
+     }
+     #[cfg(target_os = "macos")]
+     {
 diff --git a/crates/horizon-client-render/src/auth.rs b/crates/horizon-client-render/src/auth.rs
-index ef322c8..3fe8295 100644
+index ef322c8..b6bb24d 100644
 --- a/crates/horizon-client-render/src/auth.rs
 +++ b/crates/horizon-client-render/src/auth.rs
 @@ -54,6 +54,11 @@ impl AuthSession {
@@ -142,6 +222,15 @@ index ef322c8..3fe8295 100644
      /// The session file's JSON: {"name", "uuid", "access_token", "user_type": "msa", "xuid"}.
      pub fn parse(text: &str) -> Result<Self, String> {
          let v: serde_json::Value =
+@@ -103,7 +108,7 @@ impl AuthSession {
+         if age > MAX_SESSION_FILE_AGE {
+             return refuse("it is too old (start the game from the launcher)");
+         }
+-        let text = std::fs::read_to_string(path);
++        let text = horizon_core::prepared_files::read_text(path);
+         let _ = std::fs::remove_file(path);
+         Self::parse(&text.map_err(|e| format!("{}: {e}", path.display()))?)
+     }
 @@ -502,7 +507,7 @@ const MINECRAFT_PROFILE: &str = "https://api.minecraftservices.com/minecraft/pro
  /// one without the equipped cape; the client asks the profile endpoint once.
  pub fn own_textures(session: &AuthSession) -> Option<crate::skins::Textures> {
@@ -198,11 +287,412 @@ index ef322c8..3fe8295 100644
          assert!(matches!(
              fetch_chat_keys(&session),
              Err(JoinError::Unavailable)
+diff --git a/crates/horizon-client-render/src/biome.rs b/crates/horizon-client-render/src/biome.rs
+index 57a494e..db1a46f 100644
+--- a/crates/horizon-client-render/src/biome.rs
++++ b/crates/horizon-client-render/src/biome.rs
+@@ -5,7 +5,7 @@ use horizon_core::{noise::SimplexNoise, position::BlockPos, random::LegacyRandom
+ use serde_json::Value;
+ use std::{
+     collections::{BTreeMap, HashMap},
+-    fs,
++
+     path::Path,
+     sync::Arc,
+ };
+@@ -171,7 +171,9 @@ fn color(v: &Value) -> Option<u32> {
+ }
+ fn colormap(root: &Path, name: &str) -> Result<Vec<u32>> {
+     let path = root.join(format!("assets/minecraft/textures/colormap/{name}.png"));
+-    let mut decoder = png::Decoder::new(std::io::BufReader::new(fs::File::open(path)?));
++    let mut decoder = png::Decoder::new(std::io::Cursor::new(
++        horizon_core::prepared_files::read_file(path)?,
++    ));
+     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+     let mut reader = decoder.read_info()?;
+     let mut bytes = vec![0; reader.output_buffer_size().ok_or("colormap too large")?];
+@@ -276,7 +278,7 @@ impl Biomes {
+             dry: colormap(root, "dry_foliage")?,
+         };
+         let mut list = Vec::new();
+-        let mut names: Vec<_> = fs::read_dir(root.join("data/minecraft/worldgen/biome"))?
++        let mut names: Vec<_> = horizon_core::prepared_files::read_dir(root.join("data/minecraft/worldgen/biome"))?
+             .filter_map(|e| e.ok())
+             .map(|e| e.path())
+             .filter(|p| p.extension().is_some_and(|e| e == "json"))
+@@ -289,7 +291,7 @@ impl Biomes {
+                     .and_then(|s| s.to_str())
+                     .ok_or("bad biome")?
+             );
+-            let v: Value = serde_json::from_slice(&fs::read(&path)?)?;
++            let v: Value = serde_json::from_slice(&horizon_core::prepared_files::read_file(&path)?)?;
+             list.push(BiomeInfo::from_json(name, &v, &maps));
+         }
+         let index = list
+diff --git a/crates/horizon-client-render/src/block_entity_render.rs b/crates/horizon-client-render/src/block_entity_render.rs
+index 2cf8ad7..33c4ecb 100644
+--- a/crates/horizon-client-render/src/block_entity_render.rs
++++ b/crates/horizon-client-render/src/block_entity_render.rs
+@@ -877,7 +877,7 @@ impl BlockEntityRenderer {
+         registry: &BlockRegistry,
+         visibility: FaceVisibility,
+     ) -> crate::Result<Self> {
+-        let all: Value = serde_json::from_slice(&std::fs::read(root.join("entity-models.json"))?)?;
++        let all: Value = serde_json::from_slice(&horizon_core::prepared_files::read_file(root.join("entity-models.json"))?)?;
+         let models = MODELS
+             .iter()
+             .filter_map(|(key, layer)| all.get(*layer).map(|v| (*key, ModelPart::parse(v))))
+@@ -896,7 +896,7 @@ impl BlockEntityRenderer {
+             };
+             let name = pattern.strip_prefix("minecraft:").unwrap_or(pattern);
+             let file = root.join(format!("data/minecraft/decorated_pot_pattern/{name}.json"));
+-            let Ok(def) = std::fs::read(file) else {
++            let Ok(def) = horizon_core::prepared_files::read_file(file) else {
+                 continue;
+             };
+             let def: Value = serde_json::from_slice(&def)?;
+@@ -2021,7 +2021,7 @@ mod tests {
+             "copper_chest",
+         ];
+         let mut facts: std::collections::BTreeMap<String, Value> =
+-            serde_json::from_slice(&std::fs::read(root.join("model-states.json"))?)?;
++            serde_json::from_slice(&horizon_core::prepared_files::read_file(root.join("model-states.json"))?)?;
+         let states = names.map(|name| {
+             let name = format!("minecraft:{name}");
+             let mut first = facts[&name]["states"][0].clone();
+@@ -2063,7 +2063,7 @@ mod tests {
+             };
+             assert_eq!(models[0].1.particle, Some(sprites.layers[particle]));
+         }
+-        let all: Value = serde_json::from_slice(&std::fs::read(root.join("entity-models.json"))?)?;
++        let all: Value = serde_json::from_slice(&horizon_core::prepared_files::read_file(root.join("entity-models.json"))?)?;
+         let renderer = BlockEntityRenderer::new(
+             MODELS
+                 .iter()
+diff --git a/crates/horizon-client-render/src/brewing.rs b/crates/horizon-client-render/src/brewing.rs
+index 086a519..33c4760 100644
+--- a/crates/horizon-client-render/src/brewing.rs
++++ b/crates/horizon-client-render/src/brewing.rs
+@@ -9,7 +9,7 @@ use crate::{
+ };
+ use horizon_world::loot::PackOverlay;
+ use serde_json::Value;
+-use std::{collections::HashSet, fs, path::Path};
++use std::{collections::HashSet, path::Path};
+ 
+ pub use horizon_client_core::potions::{
+     BASE_POTION_COLOR, Category, EFFECTS, EffectDef, POTIONS, PotionDef, all_effects,
+@@ -173,12 +173,12 @@ impl Brewing {
+             horizon_world::conditions::conditions_hold(v, &|id: &str| mods.iter().any(|m| m == id))
+         };
+         let mut sources: Vec<(String, Value)> =
+-            fs::read_dir(root.join("data/minecraft/recipe/brewing"))
++            horizon_core::prepared_files::read_dir(root.join("data/minecraft/recipe/brewing"))
+                 .into_iter()
+                 .flatten()
+                 .flatten()
+                 .filter_map(|e| {
+-                    let bytes = fs::read(e.path()).ok()?;
++                    let bytes = horizon_core::prepared_files::read_file(e.path()).ok()?;
+                     let v = serde_json::from_slice::<Value>(&bytes).ok()?;
+                     Some((
+                         format!(
+diff --git a/crates/horizon-client-render/src/chat.rs b/crates/horizon-client-render/src/chat.rs
+index fd541c9..da65216 100644
+--- a/crates/horizon-client-render/src/chat.rs
++++ b/crates/horizon-client-render/src/chat.rs
+@@ -506,7 +506,7 @@ impl Chat {
+     /// start the chat's history (`ChatComponent`'s constructor).
+     pub fn load_history(&mut self, game_folder: &std::path::Path) {
+         let file = game_folder.join(COMMAND_HISTORY_FILE);
+-        if let Ok(text) = std::fs::read_to_string(&file) {
++        if let Ok(text) = horizon_core::prepared_files::read_text(&file) {
+             self.commands = text.lines().map(str::to_owned).collect();
+             self.recent.extend(self.commands.iter().cloned());
+         }
+diff --git a/crates/horizon-client-render/src/crash.rs b/crates/horizon-client-render/src/crash.rs
+index cbdd3cf..59e9825 100644
+--- a/crates/horizon-client-render/src/crash.rs
++++ b/crates/horizon-client-render/src/crash.rs
+@@ -190,7 +190,7 @@ pub fn release_tag() -> Option<String> {
+ }
+ 
+ fn read(path: &str) -> Option<String> {
+-    std::fs::read_to_string(path).ok()
++    horizon_core::prepared_files::read_text(path).ok()
+ }
+ 
+ fn command_output(program: &str, args: &[&str]) -> Option<String> {
+@@ -718,7 +718,7 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&dir);
+         let saved = r.save(&dir).unwrap();
+         assert_eq!(saved, dir.join("crash-reports/crash-2026-10-14_09.05.07-client.txt"));
+-        assert_eq!(std::fs::read_to_string(&saved).unwrap(), text);
++        assert_eq!(horizon_core::prepared_files::read_text(&saved).unwrap(), text);
+         let _ = std::fs::remove_dir_all(&dir);
+     }
+ 
+diff --git a/crates/horizon-client-render/src/datapack.rs b/crates/horizon-client-render/src/datapack.rs
+index 7a9cd11..5aa1773 100644
+--- a/crates/horizon-client-render/src/datapack.rs
++++ b/crates/horizon-client-render/src/datapack.rs
+@@ -61,7 +61,7 @@ impl DataPack {
+     pub fn read(&self, path: &str) -> Option<Vec<u8>> {
+         match &self.source {
+             Source::Zip(z) => z.read(path).ok(),
+-            Source::Dir(root) => std::fs::read(root.join(path)).ok(),
++            Source::Dir(root) => horizon_core::prepared_files::read_file(root.join(path)).ok(),
+         }
+     }
+ 
+@@ -212,7 +212,7 @@ pub fn screen_packs(dir: &Path, resources: &Path) -> Vec<crate::pack_screen::Pac
+         description_style: Style::default(),
+         source: Source::BuiltIn,
+         compat: Compat::Compatible,
+-        icon: std::fs::read(resources.join("pack.png"))
++        icon: horizon_core::prepared_files::read_file(resources.join("pack.png"))
+             .ok()
+             .as_deref()
+             .and_then(load_icon),
+@@ -353,7 +353,7 @@ pub fn for_recreate(world: &Path) -> (Option<PathBuf>, Vec<String>) {
+     // it asks for (`for_recreate`'s selection only seeds the new world's
+     // `datapacks.json`).
+     let mut selected = enabled_ids(world, &packs, &[]);
+-    let vanilla_off = std::fs::read(world.join("datapacks.json"))
++    let vanilla_off = horizon_core::prepared_files::read_file(world.join("datapacks.json"))
+         .ok()
+         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+         .and_then(|v| v["disabled"].as_array().cloned())
+@@ -763,7 +763,7 @@ fn features_enabled(pack: &DataPack, enabled_features: &[String]) -> bool {
+ /// features the world enables is forced on however the world's selection
+ /// feels about it (`MinecraftServer.enableForcedFeaturePacks`).
+ pub fn enabled_ids(world: &Path, packs: &[DataPack], enabled_features: &[String]) -> Vec<String> {
+-    let saved: Option<serde_json::Value> = std::fs::read(world.join("datapacks.json"))
++    let saved: Option<serde_json::Value> = horizon_core::prepared_files::read_file(world.join("datapacks.json"))
+         .ok()
+         .and_then(|b| serde_json::from_slice(&b).ok());
+     let list = |key: &str| -> Vec<String> {
+@@ -1176,7 +1176,7 @@ mod tests {
+         let ids: Vec<&str> = packs.iter().map(|p| p.id.as_str()).collect();
+         assert_eq!(ids, ["file/fns", "file/off", "file/old.zip"]);
+         let saved: serde_json::Value =
+-            serde_json::from_slice(&std::fs::read(world.join("datapacks.json")).unwrap()).unwrap();
++            serde_json::from_slice(&horizon_core::prepared_files::read_file(world.join("datapacks.json")).unwrap()).unwrap();
+         assert_eq!(
+             saved,
+             serde_json::json!({"enabled": selected, "disabled": ["file/off"]})
+diff --git a/crates/horizon-client-render/src/environment.rs b/crates/horizon-client-render/src/environment.rs
+index d6f9ab6..b00a159 100644
+--- a/crates/horizon-client-render/src/environment.rs
++++ b/crates/horizon-client-render/src/environment.rs
+@@ -149,11 +149,11 @@ impl Environment {
+     /// A dimension's base attributes, optionally driven by the day timeline.
+     pub fn load_dimension(root: &Path, dimension: &str, day_cycle: bool) -> Result<Self> {
+         let timeline: Value = if day_cycle {
+-            serde_json::from_slice(&fs::read(root.join("data/minecraft/timeline/day.json"))?)?
++            serde_json::from_slice(&horizon_core::prepared_files::read_file(root.join("data/minecraft/timeline/day.json"))?)?
+         } else {
+             serde_json::json!({"period_ticks": 24000, "tracks": {}})
+         };
+-        let dimension: Value = serde_json::from_slice(&fs::read(
++        let dimension: Value = serde_json::from_slice(&horizon_core::prepared_files::read_file(
+             root.join(format!("data/minecraft/dimension_type/{dimension}.json")),
+         )?)?;
+         let mut tracks = HashMap::new();
+diff --git a/crates/horizon-client-render/src/extras.rs b/crates/horizon-client-render/src/extras.rs
+index 41e9645..fef682f 100644
+--- a/crates/horizon-client-render/src/extras.rs
++++ b/crates/horizon-client-render/src/extras.rs
+@@ -155,7 +155,7 @@ fn bool_text(v: bool) -> &'static str {
+ }
+ impl Extras {
+     pub fn load(dir: &Path) -> Self {
+-        fs::read_to_string(dir.join(FILE))
++        horizon_core::prepared_files::read_text(dir.join(FILE))
+             .map(|t| Self::parse(&t))
+             .unwrap_or_default()
+     }
+diff --git a/crates/horizon-client-render/src/fog.rs b/crates/horizon-client-render/src/fog.rs
+index 1bd7690..bcdaab4 100644
+--- a/crates/horizon-client-render/src/fog.rs
++++ b/crates/horizon-client-render/src/fog.rs
+@@ -44,7 +44,7 @@ impl FogTables {
+                 "data/minecraft/worldgen/biome/{}.json",
+                 name.trim_start_matches("minecraft:")
+             ));
+-            let Ok(bytes) = std::fs::read(path) else {
++            let Ok(bytes) = horizon_core::prepared_files::read_file(path) else {
+                 continue;
+             };
+             let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+diff --git a/crates/horizon-client-render/src/font.rs b/crates/horizon-client-render/src/font.rs
+index bc0fa4c..ae5d177 100644
+--- a/crates/horizon-client-render/src/font.rs
++++ b/crates/horizon-client-render/src/font.rs
+@@ -194,7 +194,7 @@ fn parse_hex(text: &[u8], out: &mut HashMap<u32, HexGlyph>) {
+     }
+ }
+ fn read_json(root: &Path, path: &str) -> Option<serde_json::Value> {
+-    serde_json::from_slice(&std::fs::read(root.join(path)).ok()?).ok()
++    serde_json::from_slice(&horizon_core::prepared_files::read_file(root.join(path)).ok()?).ok()
+ }
+ fn resource_path(id: &str, folder: &str, ext: &str) -> String {
+     let (ns, path) = id.split_once(':').unwrap_or(("minecraft", id));
+@@ -359,7 +359,7 @@ fn load_bitmap(
+ /// `font/`, its Unicode characters but the `skip` ones.
+ fn load_true_type(root: &Path, p: &serde_json::Value) -> Option<TrueType> {
+     let file = p["file"].as_str()?;
+-    let data = std::fs::read(root.join(resource_path(file, "font", "")))
++    let data = horizon_core::prepared_files::read_file(root.join(resource_path(file, "font", "")))
+         .map_err(|e| log::warn!("font file {file}: {e}"))
+         .ok()?;
+     // FT_Get_Font_Format must say TrueType: CFF outlines ("OTTO") are refused.
+@@ -502,10 +502,10 @@ fn load_hex(root: &Path, p: &serde_json::Value) -> HashMap<u32, HexGlyph> {
+ /// The ids of every font definition (`font/**/*.json` of each namespace).
+ fn font_ids(root: &Path) -> Vec<String> {
+     fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
++        for entry in horizon_core::prepared_files::read_dir(dir).into_iter().flatten().flatten() {
+             let path = entry.path();
+             let name = entry.file_name().to_string_lossy().into_owned();
+-            if path.is_dir() {
++            if horizon_core::prepared_files::is_dir(&path) {
+                 walk(&path, &format!("{prefix}{name}/"), out);
+             } else if let Some(stem) = name.strip_suffix(".json") {
+                 out.push(format!("{prefix}{stem}"));
+@@ -513,7 +513,7 @@ fn font_ids(root: &Path) -> Vec<String> {
+         }
+     }
+     let mut ids = Vec::new();
+-    for ns in std::fs::read_dir(root.join("assets"))
++    for ns in horizon_core::prepared_files::read_dir(root.join("assets"))
+         .into_iter()
+         .flatten()
+         .flatten()
+diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
+index fa98329..250881b 100644
+--- a/crates/horizon-client-render/src/gfx.rs
++++ b/crates/horizon-client-render/src/gfx.rs
+@@ -9857,7 +9857,7 @@ mod tests {
+         // Improved transparency's files are appended to terrain.wgsl and entity.wgsl.
+         let mut sources: Vec<(std::path::PathBuf, String)> = Vec::new();
+         for path in files {
+-            let text = std::fs::read_to_string(&path).unwrap();
++            let text = horizon_core::prepared_files::read_text(&path).unwrap();
+             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+             if name == "oit.wgsl" {
+                 // The shared maths: it needs the file it is appended to.
+diff --git a/crates/horizon-client-render/src/graphics.rs b/crates/horizon-client-render/src/graphics.rs
+index 5a5b72b..b916c91 100644
+--- a/crates/horizon-client-render/src/graphics.rs
++++ b/crates/horizon-client-render/src/graphics.rs
+@@ -463,7 +463,7 @@ fn bool_text(v: bool) -> &'static str {
+ }
+ impl Graphics {
+     pub fn load(dir: &Path) -> Self {
+-        let mut g: Self = fs::read_to_string(dir.join(FILE))
++        let mut g: Self = horizon_core::prepared_files::read_text(dir.join(FILE))
+             .map(|t| Self::parse(&t))
+             .unwrap_or_default();
+         if fs::remove_file(dir.join(HDR_MARKER)).is_ok() && g.hdr {
+diff --git a/crates/horizon-client-render/src/graphics_startup.rs b/crates/horizon-client-render/src/graphics_startup.rs
+index 0403789..9e697f3 100644
+--- a/crates/horizon-client-render/src/graphics_startup.rs
++++ b/crates/horizon-client-render/src/graphics_startup.rs
+@@ -41,7 +41,7 @@ impl Startup {
+     pub fn complete(self) {
+         let _lock = FILE.lock().unwrap_or_else(|e| e.into_inner());
+         // A late completion from the loading renderer cannot clear a newer renderer's marker.
+-        if std::fs::read_to_string(&self.path).ok().as_deref() == Some(self.token.as_str()) {
++        if horizon_core::prepared_files::read_text(&self.path).ok().as_deref() == Some(self.token.as_str()) {
+             let _ = std::fs::remove_file(self.path);
+         }
+     }
 diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
-index 49c8a4d..30f27ed 100644
+index 49c8a4d..0868a8b 100644
 --- a/crates/horizon-client-render/src/hud.rs
 +++ b/crates/horizon-client-render/src/hud.rs
-@@ -790,6 +790,7 @@ impl HudAtlas {
+@@ -113,7 +113,7 @@ pub const PACK_ICON_SIZE: u32 = 128;
+ /// size of the largest trim texture.
+ pub const TRIM_SLOTS: usize = 32;
+ pub fn decode(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
+-    decode_bytes(&fs::read(path)?)
++    decode_bytes(&horizon_core::prepared_files::read_file(path)?)
+ }
+ /// A PNG in memory as RGBA pixels.
+ pub fn decode_bytes(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+@@ -136,20 +136,21 @@ pub fn decode_bytes(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+ }
+ /// A PNG's width and height, from its header alone.
+ fn png_size(path: &Path) -> Option<(u32, u32)> {
+-    use std::io::Read;
+-    let mut header = [0u8; 24];
+-    fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
++    let header = horizon_core::prepared_files::read_head(path, 24).ok()?;
++    if header.len() < 24 {
++        return None;
++    }
+     let field = |at: usize| u32::from_be_bytes(header[at..at + 4].try_into().unwrap_or_default());
+     (header[..8] == *b"\x89PNG\r\n\x1a\n" && header[12..16] == *b"IHDR")
+         .then(|| (field(16), field(20)))
+ }
+ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+-    let Ok(entries) = fs::read_dir(dir) else {
++    let Ok(entries) = horizon_core::prepared_files::read_dir(dir) else {
+         return;
+     };
+     for entry in entries.flatten() {
+         let path = entry.path();
+-        if path.is_dir() {
++        if horizon_core::prepared_files::is_dir(&path) {
+             walk(&path, out);
+         } else if path.extension().is_some_and(|e| e == "png") {
+             out.push(path);
+@@ -271,7 +272,7 @@ fn atlas_sprites(root: &Path, packed: &[PackedImage]) -> (Vec<PackedImage>, Vec<
+                         // Animated strips keep their first frame and animate,
+                         // like the packed files.
+                         if path.starts_with("block/") || path.starts_with("item/") {
+-                            let mcmeta = fs::read_to_string(file.with_extension("png.mcmeta")).ok();
++                            let mcmeta = horizon_core::prepared_files::read_text(file.with_extension("png.mcmeta")).ok();
+                             let animation = animation_of(mcmeta.as_deref());
+                             animated = animation.is_some();
+                             first_frame(image, animation.as_ref())
+@@ -676,7 +677,7 @@ impl HudAtlas {
+         // A native mod's particle type names its textures `<ns>:particle/<path>`
+         // and needn't ship content, so every namespace's folder is packed.
+         if folders.contains(&"particle")
+-            && let Ok(namespaces) = fs::read_dir(&assets)
++            && let Ok(namespaces) = horizon_core::prepared_files::read_dir(&assets)
+         {
+             for ns in namespaces.flatten() {
+                 if ns.file_name() != "minecraft" {
+@@ -685,7 +686,7 @@ impl HudAtlas {
+             }
+         }
+         // Content mods' GUI textures, for their screens: `<namespace>:gui/...`.
+-        if full && let Ok(namespaces) = fs::read_dir(&assets) {
++        if full && let Ok(namespaces) = horizon_core::prepared_files::read_dir(&assets) {
+             for ns in namespaces.flatten() {
+                 if ns.file_name() != "minecraft" {
+                     walk(&ns.path().join("textures/gui"), &mut files);
+@@ -709,14 +710,14 @@ impl HudAtlas {
+             };
+             // LabPBR's maps beside a texture are the world's (sprites.rs), not images to draw.
+             if let Some(base) = name.strip_suffix("_n").or_else(|| name.strip_suffix("_s"))
+-                && textures.join(format!("{base}.png")).is_file()
++                && horizon_core::prepared_files::is_file(&textures.join(format!("{base}.png")))
+             {
+                 return None;
+             }
+             let image = decode(path)
+                 .map_err(|e| log::warn!("skipped GUI texture {}: {e}", path.display()))
+                 .ok()?;
+-            let mcmeta = fs::read_to_string(path.with_extension("png.mcmeta")).ok();
++            let mcmeta = horizon_core::prepared_files::read_text(path.with_extension("png.mcmeta")).ok();
+             let animation = animation_of(mcmeta.as_deref());
+             // An animated strip keeps its first frame.
+             let frames = name.starts_with("block/") || name.starts_with("item/");
+@@ -790,6 +791,7 @@ impl HudAtlas {
          }
          images.push(("horizon/white".into(), 4, 4, vec![255; 64]));
          if full {
@@ -210,7 +700,7 @@ index 49c8a4d..30f27ed 100644
              Self::slots(&mut images, crate::trims::slot_size(root));
              // MissingTextureAtlasSprite.generateMissingImage: 16x16, magenta
              // and black quarters.
-@@ -2282,6 +2283,26 @@ impl HudRenderer {
+@@ -2282,6 +2284,26 @@ impl HudRenderer {
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -237,6 +727,32 @@ index 49c8a4d..30f27ed 100644
      #[test]
      fn inset_only_moves_the_information_overlay_not_controls_or_viewport() {
          let mut batch = HudBatch::new([1280, 720]);
+diff --git a/crates/horizon-client-render/src/hud/pack_text.rs b/crates/horizon-client-render/src/hud/pack_text.rs
+index 8f5ea2c..e64a700 100644
+--- a/crates/horizon-client-render/src/hud/pack_text.rs
++++ b/crates/horizon-client-render/src/hud/pack_text.rs
+@@ -38,7 +38,7 @@ pub(super) fn load(root: &Path, defaults: &Path) -> Option<Arc<CoreProgram>> {
+     if root == defaults {
+         return None;
+     }
+-    let read = |base: &Path, path: &str| std::fs::read_to_string(base.join(path)).ok();
++    let read = |base: &Path, path: &str| horizon_core::prepared_files::read_text(base.join(path)).ok();
+     let own =
+         |path: &str| read(root, path).filter(|text| read(defaults, path).as_ref() != Some(text));
+     let (own_vertex, own_fragment) = (own(VERTEX), own(FRAGMENT));
+diff --git a/crates/horizon-client-render/src/keypad.rs b/crates/horizon-client-render/src/keypad.rs
+index 4c6892b..d2113d6 100644
+--- a/crates/horizon-client-render/src/keypad.rs
++++ b/crates/horizon-client-render/src/keypad.rs
+@@ -127,7 +127,7 @@ impl Settings {
+         self.bindings.insert(name.into(), vec![value]);
+     }
+     pub fn load(path: &std::path::Path) -> Self {
+-        std::fs::read(path)
++        horizon_core::prepared_files::read_file(path)
+             .ok()
+             .and_then(|b| serde_json::from_slice(&b).ok())
+             .unwrap_or_default()
 diff --git a/crates/horizon-client-render/src/lod.rs b/crates/horizon-client-render/src/lod.rs
 index 8237af3..fb125aa 100644
 --- a/crates/horizon-client-render/src/lod.rs
@@ -256,6 +772,125 @@ index 8237af3..fb125aa 100644
          let shared = Arc::new(Shared {
              jobs: Mutex::new(VecDeque::new()),
              mesh_jobs: Mutex::new(std::collections::BinaryHeap::new()),
+diff --git a/crates/horizon-client-render/src/mod_list.rs b/crates/horizon-client-render/src/mod_list.rs
+index 5b1cff4..9cae07f 100644
+--- a/crates/horizon-client-render/src/mod_list.rs
++++ b/crates/horizon-client-render/src/mod_list.rs
+@@ -119,7 +119,7 @@ pub struct NativePage {
+ 
+ impl ModList {
+     pub fn load(dir: &Path) -> Self {
+-        let loaded = Self::parse(&fs::read_to_string(dir.join(FILE)).unwrap_or_default());
++        let loaded = Self::parse(&horizon_core::prepared_files::read_text(dir.join(FILE)).unwrap_or_default());
+         sync_live_state(&loaded.enabled, &loaded.disabled);
+         loaded
+     }
+diff --git a/crates/horizon-client-render/src/model_library.rs b/crates/horizon-client-render/src/model_library.rs
+index 065f6c8..148a36c 100644
+--- a/crates/horizon-client-render/src/model_library.rs
++++ b/crates/horizon-client-render/src/model_library.rs
+@@ -10,7 +10,7 @@ pub struct ParsedModels {
+ impl ParsedModels {
+     /// Every `models/**.json` of a namespace directory, by identifier.
+     pub fn load(root: &Path) -> Self {
+-        let Ok(namespaces) = fs::read_dir(root.join("assets")) else {
++        let Ok(namespaces) = horizon_core::prepared_files::read_dir(root.join("assets")) else {
+             return Self::default();
+         };
+         // Listed first, then read and parsed at once: a content pack has tens
+@@ -21,7 +21,7 @@ impl ParsedModels {
+             let base = ns.path().join("models");
+             let mut stack = vec![base.clone()];
+             while let Some(dir) = stack.pop() {
+-                let Ok(entries) = fs::read_dir(&dir) else {
++                let Ok(entries) = horizon_core::prepared_files::read_dir(&dir) else {
+                     continue;
+                 };
+                 for e in entries.flatten() {
+@@ -30,7 +30,7 @@ impl ParsedModels {
+                     // (content roots link into the base) is followed.
+                     let is_dir = match e.file_type() {
+                         Ok(t) if !t.is_symlink() => t.is_dir(),
+-                        _ => path.is_dir(),
++                        _ => horizon_core::prepared_files::is_dir(&path),
+                     };
+                     if is_dir {
+                         stack.push(path);
+@@ -44,7 +44,7 @@ impl ParsedModels {
+             }
+         }
+         let parsed = crate::par::par_map(&files, |(_, path)| {
+-            let text = fs::read_to_string(path).ok()?;
++            let text = horizon_core::prepared_files::read_text(path).ok()?;
+             CuboidModel::from_json(&text).ok().map(Arc::new)
+         });
+         let models = files
+@@ -89,7 +89,7 @@ impl ParsedModels {
+                     let read = || -> Result<CuboidModel> {
+                         let (namespace, path) =
+                             name.split_once(':').ok_or("invalid model identifier")?;
+-                        let text = fs::read_to_string(
++                        let text = horizon_core::prepared_files::read_text(
+                             root.join(format!("assets/{namespace}/models/{path}.json")),
+                         )?;
+                         Ok(CuboidModel::from_json(&text)?)
+diff --git a/crates/horizon-client-render/src/models.rs b/crates/horizon-client-render/src/models.rs
+index ad5cce3..5eb2410 100644
+--- a/crates/horizon-client-render/src/models.rs
++++ b/crates/horizon-client-render/src/models.rs
+@@ -86,7 +86,7 @@ pub(crate) fn prepare_with_models(
+     models: &crate::model_library::ParsedModels,
+ ) -> Result<PreparedModels> {
+     let facts: std::collections::BTreeMap<String, Value> =
+-        serde_json::from_slice(&std::fs::read(root.join("model-states.json"))?)?;
++        serde_json::from_slice(&horizon_core::prepared_files::read_file(root.join("model-states.json"))?)?;
+     let blocks: Vec<&str> = facts
+         .keys()
+         .filter(|name| registry.default_state(name).is_some())
+@@ -140,7 +140,7 @@ pub fn load_visibility(
+     let file = BlockTableFile::open(&root.join("occlusion.nbt"), registry)?;
+     let occlusion = CachedCollisionRegistry::from_table(file.table("occlusion")?)?;
+     let raw: BTreeMap<String, Value> =
+-        serde_json::from_slice(&fs::read(root.join("render-definitions.json"))?)?;
++        serde_json::from_slice(&horizon_core::prepared_files::read_file(root.join("render-definitions.json"))?)?;
+     let definitions = raw
+         .into_iter()
+         .map(|(name, v)| {
+diff --git a/crates/horizon-client-render/src/models/catalog.rs b/crates/horizon-client-render/src/models/catalog.rs
+index db249cd..4be4cab 100644
+--- a/crates/horizon-client-render/src/models/catalog.rs
++++ b/crates/horizon-client-render/src/models/catalog.rs
+@@ -64,7 +64,7 @@ impl StateModels {
+         sprites: &mut Sprites,
+     ) -> Result<Self> {
+         let facts: BTreeMap<String, Value> =
+-            serde_json::from_slice(&fs::read(root.join("model-states.json"))?)?;
++            serde_json::from_slice(&horizon_core::prepared_files::read_file(root.join("model-states.json"))?)?;
+         Self::from_facts(root, registry, blocks, sprites, &facts)
+     }
+     /// Bind and bake models using an already parsed model-state document.
+@@ -147,7 +147,7 @@ impl StateModels {
+             // Vanilla's BlockStateModelLoader: a definition that does not
+             // read or bind is logged and its block gets no model; the other
+             // blocks still load.
+-            let loaded = fs::read_to_string(
++            let loaded = horizon_core::prepared_files::read_text(
+                 root.join(format!("assets/{namespace}/blockstates/{path}.json")),
+             )
+             .map_err(|e| e.to_string())
+diff --git a/crates/horizon-client-render/src/native_emissive.rs b/crates/horizon-client-render/src/native_emissive.rs
+index 2ed843e..75fd101 100644
+--- a/crates/horizon-client-render/src/native_emissive.rs
++++ b/crates/horizon-client-render/src/native_emissive.rs
+@@ -17,7 +17,7 @@ pub fn load(root: &Path, sprites: &mut Sprites) {
+     names.sort();
+     for name in names {
+         let file = crate::atlas_sources::texture_path(root, &name, "textures");
+-        if std::fs::metadata(file).is_ok_and(|m| m.len() <= 1 << 20) {
++        if horizon_core::prepared_files::file_len(file).is_ok_and(|len| len <= 1 << 20) {
+             let _ = sprites.insert(root, &name);
+         }
+     }
 diff --git a/crates/horizon-client-render/src/options_ui.rs b/crates/horizon-client-render/src/options_ui.rs
 index 1b409ff..84473a8 100644
 --- a/crates/horizon-client-render/src/options_ui.rs
@@ -271,8 +906,247 @@ index 1b409ff..84473a8 100644
                  | Opt::ImprovedTransparency
                  | Opt::ChunkBuilder
                  // Saved, but the mouse doesn't read it yet.
+diff --git a/crates/horizon-client-render/src/packs.rs b/crates/horizon-client-render/src/packs.rs
+index 6849e51..d21ae9b 100644
+--- a/crates/horizon-client-render/src/packs.rs
++++ b/crates/horizon-client-render/src/packs.rs
+@@ -438,14 +438,14 @@ impl Pack {
+     /// The pack's `pack.png` (`PackResources.getRootResource`), for its icon.
+     pub fn icon_png(&self) -> Option<Vec<u8>> {
+         match &self.source {
+-            Source::Dir(d) => fs::read(d.join("pack.png")).ok(),
++            Source::Dir(d) => horizon_core::prepared_files::read_file(d.join("pack.png")).ok(),
+             Source::Zip(z) => Zip::open(z).ok()?.read("pack.png").ok(),
+         }
+     }
+ }
+ fn read_meta(source: &Source) -> Option<serde_json::Value> {
+     let bytes = match source {
+-        Source::Dir(d) => fs::read(d.join("pack.mcmeta")).ok()?,
++        Source::Dir(d) => horizon_core::prepared_files::read_file(d.join("pack.mcmeta")).ok()?,
+         Source::Zip(z) => Zip::open(z).ok()?.read("pack.mcmeta").ok()?,
+     };
+     parse_meta(&bytes)
+@@ -675,13 +675,13 @@ fn build_overlay_uncached(
+         let mut layers = Vec::new();
+         dependencies.file(&vanilla.join(name));
+         if !filters.iter().any(|f| f.blocks(name))
+-            && let Ok(bytes) = fs::read(vanilla.join(name))
++            && let Ok(bytes) = horizon_core::prepared_files::read_file(vanilla.join(name))
+         {
+             layers.push(bytes);
+         }
+         for (owner, (path, inner)) in stack {
+             let bytes = match path {
+-                Some(p) => fs::read(p).ok(),
++                Some(p) => horizon_core::prepared_files::read_file(p).ok(),
+                 None => zips
+                     .get(*owner)
+                     .and_then(Option::as_ref)
+@@ -1462,21 +1462,21 @@ mod tests {
+         let out = base.join("overlay");
+         build_overlay(&vanilla, &packs, &out).unwrap();
+         assert_eq!(
+-            fs::read(out.join("assets/minecraft/textures/block/stone.png")).unwrap(),
++            horizon_core::prepared_files::read_file(out.join("assets/minecraft/textures/block/stone.png")).unwrap(),
+             b"pack"
+         );
+         assert_eq!(
+-            fs::read(out.join("assets/minecraft/textures/block/dirt.png")).unwrap(),
++            horizon_core::prepared_files::read_file(out.join("assets/minecraft/textures/block/dirt.png")).unwrap(),
+             b"vanilla dirt"
+         );
+         // A pack's language file adds to vanilla's instead of replacing it.
+         assert_eq!(
+-            fs::read(out.join("assets/minecraft/lang/en_us.json")).unwrap(),
++            horizon_core::prepared_files::read_file(out.join("assets/minecraft/lang/en_us.json")).unwrap(),
+             br#"{"a":"vanilla","b":"pack"}"#
+         );
+-        assert_eq!(fs::read(out.join("facts.json")).unwrap(), b"[]");
++        assert_eq!(horizon_core::prepared_files::read_file(out.join("facts.json")).unwrap(), b"[]");
+         assert_eq!(
+-            fs::read(out.join("assets/minecraft/textures/font/ascii.png")).unwrap(),
++            horizon_core::prepared_files::read_file(out.join("assets/minecraft/textures/font/ascii.png")).unwrap(),
+             b"font"
+         );
+         // Linked, not mirrored: a junction on Windows, a symlink on unix.
+@@ -1523,7 +1523,7 @@ mod tests {
+         let out = base.join("work/overlay");
+         build_overlay(&vanilla, &packs, &out).unwrap();
+         assert_eq!(
+-            fs::read(out.join("assets/minecraft/textures/block/stone.png")).unwrap(),
++            horizon_core::prepared_files::read_file(out.join("assets/minecraft/textures/block/stone.png")).unwrap(),
+             b"pack"
+         );
+         for escaped in [
+@@ -1633,7 +1633,7 @@ mod tests {
+         let out = base.join("overlay");
+         build_overlay(&vanilla, &packs, &out).unwrap();
+         assert_eq!(
+-            fs::read(out.join("assets/minecraft/textures/block/stone.png")).unwrap(),
++            horizon_core::prepared_files::read_file(out.join("assets/minecraft/textures/block/stone.png")).unwrap(),
+             b"overlay"
+         );
+         assert!(
+diff --git a/crates/horizon-client-render/src/particles.rs b/crates/horizon-client-render/src/particles.rs
+index fc4a08f..ca2adad 100644
+--- a/crates/horizon-client-render/src/particles.rs
++++ b/crates/horizon-client-render/src/particles.rs
+@@ -1147,10 +1147,10 @@ impl ParticleEngine {
+     /// and a native mod's (`assets/<namespace>/particles/<name>.json`).
+     fn load_sprites(&mut self, root: &Path) {
+         let assets = root.join("assets");
+-        if let Ok(namespaces) = std::fs::read_dir(&assets) {
++        if let Ok(namespaces) = horizon_core::prepared_files::read_dir(&assets) {
+             for namespace in namespaces.flatten() {
+                 let ns = namespace.file_name().to_string_lossy().into_owned();
+-                if ns == "minecraft" || !namespace.path().is_dir() {
++                if ns == "minecraft" || !horizon_core::prepared_files::is_dir(&namespace.path()) {
+                     continue;
+                 }
+                 self.load_mod_sprites(&ns, &namespace.path().join("particles"));
+@@ -1158,7 +1158,7 @@ impl ParticleEngine {
+         }
+         let dir = root.join("assets/minecraft/particles");
+         for &ty in ParticleType::ALL {
+-            let Ok(bytes) = std::fs::read(dir.join(format!("{}.json", ty.name()))) else {
++            let Ok(bytes) = horizon_core::prepared_files::read_file(dir.join(format!("{}.json", ty.name()))) else {
+                 continue;
+             };
+             let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+@@ -1184,7 +1184,7 @@ impl ParticleEngine {
+     /// A namespace's particle JSONs that vanilla has no type for: each becomes
+     /// one sprite set under `<ns>:<file name>`.
+     fn load_mod_sprites(&mut self, ns: &str, dir: &Path) {
+-        let Ok(files) = std::fs::read_dir(dir) else {
++        let Ok(files) = horizon_core::prepared_files::read_dir(dir) else {
+             return;
+         };
+         for file in files.flatten() {
+@@ -1199,7 +1199,7 @@ impl ParticleEngine {
+             if ParticleType::from_name(&key).is_some() {
+                 continue;
+             }
+-            let Ok(bytes) = std::fs::read(&path) else {
++            let Ok(bytes) = horizon_core::prepared_files::read_file(&path) else {
+                 continue;
+             };
+             let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+diff --git a/crates/horizon-client-render/src/post_chain.rs b/crates/horizon-client-render/src/post_chain.rs
+index a6c1535..e281641 100644
+--- a/crates/horizon-client-render/src/post_chain.rs
++++ b/crates/horizon-client-render/src/post_chain.rs
+@@ -684,7 +684,7 @@ impl PostEffects {
+         queue: &wgpu::Queue,
+         id: &str,
+     ) -> Result<Option<Chain>, String> {
+-        let Ok(text) = std::fs::read_to_string(resource_path(&self.root, id)) else {
++        let Ok(text) = horizon_core::prepared_files::read_text(resource_path(&self.root, id)) else {
+             return Ok(None);
+         };
+         let config = Config::parse(&text)?;
+diff --git a/crates/horizon-client-render/src/post_glsl.rs b/crates/horizon-client-render/src/post_glsl.rs
+index ca8f3ef..1e62851 100644
+--- a/crates/horizon-client-render/src/post_glsl.rs
++++ b/crates/horizon-client-render/src/post_glsl.rs
+@@ -69,7 +69,7 @@ fn read_source(root: &Path, id: &str, ext: &str) -> Result<String, String> {
+         .join(ns)
+         .join("shaders")
+         .join(format!("{path}.{ext}"));
+-    std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))
++    horizon_core::prepared_files::read_text(&file).map_err(|e| format!("{}: {e}", file.display()))
+ }
+ 
+ fn include(root: &Path, src: &str, depth: u32) -> Result<String, String> {
+@@ -92,7 +92,7 @@ fn include(root: &Path, src: &str, depth: u32) -> Result<String, String> {
+                 .join("shaders")
+                 .join("include")
+                 .join(path);
+-            let text = std::fs::read_to_string(&file)
++            let text = horizon_core::prepared_files::read_text(&file)
+                 .map_err(|e| format!("#include <{name}>: {}: {e}", file.display()))?;
+             out.push_str(&include(root, &text, depth + 1)?);
+         } else if t.starts_with("#version") || t.starts_with("#extension") {
+diff --git a/crates/horizon-client-render/src/providers.rs b/crates/horizon-client-render/src/providers.rs
+index 6dccea6..110ccba 100644
+--- a/crates/horizon-client-render/src/providers.rs
++++ b/crates/horizon-client-render/src/providers.rs
+@@ -2,7 +2,7 @@
+ //! fuel times, brewing times), evaluated from the data pack's JSON.
+ use crate::items::{ItemStack, Items};
+ use serde_json::Value;
+-use std::{collections::HashMap, fs, path::Path};
++use std::{collections::HashMap, path::Path};
+ 
+ /// Evaluator for `context_int_provider` / `context_float_provider` values.
+ pub struct Providers {
+@@ -10,7 +10,7 @@ pub struct Providers {
+     floats: HashMap<String, Value>,
+ }
+ fn load_dir(dir: &Path, prefix: &str, out: &mut HashMap<String, Value>) {
+-    let Ok(entries) = fs::read_dir(dir) else {
++    let Ok(entries) = horizon_core::prepared_files::read_dir(dir) else {
+         return;
+     };
+     for e in entries.flatten() {
+@@ -20,9 +20,9 @@ fn load_dir(dir: &Path, prefix: &str, out: &mut HashMap<String, Value>) {
+             .and_then(|s| s.to_str())
+             .unwrap_or("")
+             .to_owned();
+-        if p.is_dir() {
++        if horizon_core::prepared_files::is_dir(&p) {
+             load_dir(&p, &format!("{prefix}{name}/"), out);
+-        } else if let Ok(bytes) = fs::read(&p)
++        } else if let Ok(bytes) = horizon_core::prepared_files::read_file(&p)
+             && let Ok(v) = serde_json::from_slice(&bytes)
+         {
+             out.insert(format!("minecraft:{prefix}{name}"), v);
+diff --git a/crates/horizon-client-render/src/settings.rs b/crates/horizon-client-render/src/settings.rs
+index 1881f61..8c96178 100644
+--- a/crates/horizon-client-render/src/settings.rs
++++ b/crates/horizon-client-render/src/settings.rs
+@@ -351,7 +351,7 @@ impl Settings {
+             .unwrap_or_default();
+         let keypad = crate::keypad::Settings::load(&path.with_file_name("horizon-keypad.json"));
+         let touch = crate::touch::Settings::load_from(&path.with_file_name("horizon-touch.json"));
+-        let settings = match fs::read(path) {
++        let settings = match horizon_core::prepared_files::read_file(path) {
+             Ok(bytes) => Self {
+                 horizon,
+                 controller,
+diff --git a/crates/horizon-client-render/src/shader_pack_list.rs b/crates/horizon-client-render/src/shader_pack_list.rs
+index 3e88014..92b1155 100644
+--- a/crates/horizon-client-render/src/shader_pack_list.rs
++++ b/crates/horizon-client-render/src/shader_pack_list.rs
+@@ -82,7 +82,7 @@ fn entry(path: &Path) -> Option<Entry> {
+         // Its manifest's name; a pack that can't be read is still listed, under its file
+         // name: picking it says why in the chat.
+         let manifest = if path.is_dir() {
+-            std::fs::read_to_string(path.join(horizon_shader_api::MANIFEST))
++            horizon_core::prepared_files::read_text(path.join(horizon_shader_api::MANIFEST))
+                 .ok()
+                 .and_then(|t| horizon_shader_api::Manifest::parse(&t).ok())
+         } else {
+@@ -129,7 +129,7 @@ pub fn values_path(pack: &Path) -> PathBuf {
+ /// The value of each of `options` saved for the pack at `pack`, else its default; a value
+ /// out of the option's range is brought into it.
+ pub fn load_values(pack: &Path, options: &[PackOption]) -> Vec<f64> {
+-    let text = std::fs::read_to_string(values_path(pack)).unwrap_or_default();
++    let text = horizon_core::prepared_files::read_text(values_path(pack)).unwrap_or_default();
+     let saved: std::collections::HashMap<&str, f64> = text
+         .lines()
+         .filter_map(|l| l.split_once('='))
+@@ -315,7 +315,7 @@ mod tests {
+         let options = [option("a", float), option("b", choice)];
+         // Only what differs from the defaults is written; out of range comes back clamped.
+         save_values(&pack, &options, &[1.0, 2.0]).unwrap();
+-        let text = std::fs::read_to_string(values_path(&pack)).unwrap();
++        let text = horizon_core::prepared_files::read_text(values_path(&pack)).unwrap();
+         assert_eq!(text, "b=2\n");
+         std::fs::write(values_path(&pack), "a=9\nb=1\nzzz=4\n").unwrap();
+         assert_eq!(load_values(&pack, &options), [2.0, 1.0]);
 diff --git a/crates/horizon-client-render/src/skins.rs b/crates/horizon-client-render/src/skins.rs
-index 5468d97..d105b93 100644
+index 5468d97..599756a 100644
 --- a/crates/horizon-client-render/src/skins.rs
 +++ b/crates/horizon-client-render/src/skins.rs
 @@ -69,9 +69,11 @@ pub fn unpack(value: &str, signature: Signature, valid_uris: &[&str]) -> Texture
@@ -351,6 +1225,175 @@ index 5468d97..d105b93 100644
  /// The skin URL of a `minecraft:profile` component's property list. Player
  /// heads and mannequins read their profile this way, and `SkinManager` lets
  /// those textures be unsigned (`getInsecureSkinInformation`).
+@@ -615,7 +673,7 @@ pub fn offline_cape() -> Option<&'static [u8]> {
+     static CAPE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+     CAPE.get_or_init(|| {
+         let path = std::env::var_os("HORIZON_OFFLINE_CAPE").filter(|p| !p.is_empty())?;
+-        let image = std::fs::read(&path)
++        let image = horizon_core::prepared_files::read_file(&path)
+             .map_err(|e| e.to_string())
+             .and_then(|bytes| crate::hud::decode_bytes(&bytes).map_err(|e| e.to_string()))
+             .and_then(|(w, h, rgba)| process_cape(w, h, &rgba).ok_or("not an image".into()));
+@@ -642,7 +700,7 @@ pub fn offline_skin() -> Option<&'static (Vec<u8>, bool)> {
+     .as_ref()
+ }
+ fn read_offline_skin(path: &std::path::Path, model: &str) -> Result<(Vec<u8>, bool), String> {
+-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
++    let bytes = horizon_core::prepared_files::read_file(path).map_err(|e| e.to_string())?;
+     let (w, h, rgba) = crate::hud::decode_bytes(&bytes).map_err(|e| e.to_string())?;
+     let skin = process_legacy_skin(w, h, &rgba).ok_or("not a 64x64 or 64x32 skin")?;
+     Ok((skin, model == "slim"))
+@@ -777,7 +835,7 @@ impl Downloader {
+         let file = self
+             .resource_root
+             .join(format!("assets/{namespace}/textures/{path}.png"));
+-        let image = std::fs::read(file)
++        let image = horizon_core::prepared_files::read_file(file)
+             .ok()
+             .and_then(|b| crate::hud::decode_bytes(&b).ok())
+             .and_then(|(w, h, rgba)| resample_64(w, h, &rgba));
+@@ -821,7 +879,7 @@ impl Downloader {
+             .join(&digest);
+         let (url, send) = (url.to_owned(), self.send.clone());
+         std::thread::spawn(move || {
+-            let bytes = std::fs::read(&file).ok().or_else(|| {
++            let bytes = horizon_core::prepared_files::read_file(&file).ok().or_else(|| {
+                 let body = http_get(&url)?;
+                 let _ = std::fs::create_dir_all(file.parent()?);
+                 let _ = std::fs::write(&file, &body);
+@@ -885,7 +943,7 @@ impl Downloader {
+                 .root
+                 .join(if digest.len() > 2 { &digest[..2] } else { "xx" })
+                 .join(digest);
+-            let (w, h, rgba) = crate::hud::decode_bytes(&std::fs::read(&file).ok()?).ok()?;
++            let (w, h, rgba) = crate::hud::decode_bytes(&horizon_core::prepared_files::read_file(&file).ok()?).ok()?;
+             process(w, h, &rgba)
+         });
+         let Some(image) = image else {
+diff --git a/crates/horizon-client-render/src/sound_events.rs b/crates/horizon-client-render/src/sound_events.rs
+index ef35bbb..d9832c6 100644
+--- a/crates/horizon-client-render/src/sound_events.rs
++++ b/crates/horizon-client-render/src/sound_events.rs
+@@ -233,7 +233,7 @@ fn sound_files(namespace: &Path) -> HashSet<String> {
+     let mut files = HashSet::new();
+     let mut stack = vec![namespace.join("sounds")];
+     while let Some(dir) = stack.pop() {
+-        let Ok(entries) = fs::read_dir(&dir) else {
++        let Ok(entries) = horizon_core::prepared_files::read_dir(&dir) else {
+             continue;
+         };
+         for e in entries.flatten() {
+@@ -243,7 +243,7 @@ fn sound_files(namespace: &Path) -> HashSet<String> {
+                 continue;
+             };
+             let (dir, file) = if kind.is_symlink() {
+-                (path.is_dir(), path.is_file())
++                (horizon_core::prepared_files::is_dir(&path), horizon_core::prepared_files::is_file(&path))
+             } else {
+                 (kind.is_dir(), kind.is_file())
+             };
+@@ -261,7 +261,7 @@ impl SoundRegistry {
+     /// validated against `assets/<namespace>/sounds/`.
+     pub fn load(root: &Path) -> Self {
+         let assets = root.join("assets");
+-        let mut namespaces: Vec<String> = fs::read_dir(&assets)
++        let mut namespaces: Vec<String> = horizon_core::prepared_files::read_dir(&assets)
+             .into_iter()
+             .flatten()
+             .flatten()
+@@ -277,7 +277,7 @@ impl SoundRegistry {
+         let exists = |ns: &str, path: &str| files.get(ns).is_some_and(|f| f.contains(path));
+         let mut registry = Self::default();
+         for namespace in &namespaces {
+-            let Ok(text) = fs::read(assets.join(namespace).join("sounds.json")) else {
++            let Ok(text) = horizon_core::prepared_files::read_file(assets.join(namespace).join("sounds.json")) else {
+                 continue;
+             };
+             registry.add_file(namespace, &text, &exists);
+diff --git a/crates/horizon-client-render/src/split_profiles/store.rs b/crates/horizon-client-render/src/split_profiles/store.rs
+index 0c90007..8418150 100644
+--- a/crates/horizon-client-render/src/split_profiles/store.rs
++++ b/crates/horizon-client-render/src/split_profiles/store.rs
+@@ -82,7 +82,7 @@ mod tests {
+         assert!(names(&a).unwrap().is_empty());
+         assert!(restore(&a, "JordanK").is_err());
+         restore(&a, "jordank").unwrap();
+-        assert_eq!(fs::read_to_string(options).unwrap(), "guiScale:2\n");
++        assert_eq!(horizon_core::prepared_files::read_text(options).unwrap(), "guiScale:2\n");
+         assert_eq!(names(&a).unwrap(), ["jordank"]);
+         assert!(hide(&a, "../bad").is_err());
+         fs::remove_dir_all(root).unwrap();
+diff --git a/crates/horizon-client-render/src/sprite_cache.rs b/crates/horizon-client-render/src/sprite_cache.rs
+index 9cd1ad6..855c554 100644
+--- a/crates/horizon-client-render/src/sprite_cache.rs
++++ b/crates/horizon-client-render/src/sprite_cache.rs
+@@ -41,7 +41,7 @@ pub(crate) struct SpriteCache {
+ /// summed so the directory order does not matter.
+ fn fingerprint(root: &Path) -> Option<u64> {
+     fn walk(dir: &Path, base: &Path, sum: &mut u64) -> Option<()> {
+-        for entry in fs::read_dir(dir).ok()? {
++        for entry in horizon_core::prepared_files::read_dir(dir).ok()? {
+             let entry = entry.ok()?;
+             let meta = entry.metadata().ok()?;
+             if meta.is_dir() {
+@@ -57,9 +57,9 @@ fn fingerprint(root: &Path) -> Option<u64> {
+         Some(())
+     }
+     let mut sum = 0;
+-    for namespace in fs::read_dir(root.join("assets")).ok()? {
++    for namespace in horizon_core::prepared_files::read_dir(root.join("assets")).ok()? {
+         let textures = namespace.ok()?.path().join("textures");
+-        if textures.is_dir() {
++        if horizon_core::prepared_files::is_dir(&textures) {
+             walk(&textures, root, &mut sum)?;
+         }
+     }
+@@ -83,7 +83,7 @@ impl SpriteCache {
+             root.hash(&mut key);
+             cache.join(format!("{:016x}-{FILE}", key.finish()))
+         };
+-        let entries = fs::read(&path)
++        let entries = horizon_core::prepared_files::read_file(&path)
+             .ok()
+             .and_then(|bytes| parse(&bytes, fingerprint))
+             .unwrap_or_default();
+diff --git a/crates/horizon-client-render/src/sprites.rs b/crates/horizon-client-render/src/sprites.rs
+index b4ee210..a7e81eb 100644
+--- a/crates/horizon-client-render/src/sprites.rs
++++ b/crates/horizon-client-render/src/sprites.rs
+@@ -353,7 +353,7 @@ impl Sprites {
+     fn decode(root: &Path, name: &str) -> Result<crate::sprite_cache::Decoded> {
+         let (namespace, path) = name.split_once(':').ok_or("invalid sprite identifier")?;
+         let path = root.join(format!("assets/{namespace}/textures/{path}.png"));
+-        let metadata = match fs::read_to_string(path.with_extension("png.mcmeta")) {
++        let metadata = match horizon_core::prepared_files::read_text(path.with_extension("png.mcmeta")) {
+             Ok(text) => Some(serde_json::from_str::<
+                 BTreeMap<String, Box<serde_json::value::RawValue>>,
+             >(&text)?),
+@@ -511,7 +511,9 @@ impl Sprites {
+ 
+ /// A PNG's width, height and pixels as RGBA.
+ fn read_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
+-    let mut decoder = png::Decoder::new(BufReader::new(File::open(path)?));
++    let mut decoder = png::Decoder::new(std::io::Cursor::new(
++        horizon_core::prepared_files::read_file(path)?,
++    ));
+     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+     let mut reader = decoder.read_info()?;
+     let mut bytes = vec![
+diff --git a/crates/horizon-client-render/src/telemetry.rs b/crates/horizon-client-render/src/telemetry.rs
+index afd2dbc..fb57b41 100644
+--- a/crates/horizon-client-render/src/telemetry.rs
++++ b/crates/horizon-client-render/src/telemetry.rs
+@@ -314,7 +314,7 @@ impl Session {
+ /// The game's resident memory: the peak on Linux, what it uses now elsewhere.
+ fn peak_ram_mb() -> u32 {
+     let kib = if cfg!(target_os = "linux") {
+-        std::fs::read_to_string("/proc/self/status")
++        horizon_core::prepared_files::read_text("/proc/self/status")
+             .ok()
+             .and_then(|t| {
+                 t.lines()
 diff --git a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-render/src/touch.rs
 index 9a49d22..fdb4256 100644
 --- a/crates/horizon-client-render/src/touch.rs
@@ -1436,7 +2479,7 @@ literal 0
 HcmV?d00001
 
 diff --git a/crates/horizon-client-render/src/touch/layout.rs b/crates/horizon-client-render/src/touch/layout.rs
-index 63a14e3..049630b 100644
+index 63a14e3..d74bea9 100644
 --- a/crates/horizon-client-render/src/touch/layout.rs
 +++ b/crates/horizon-client-render/src/touch/layout.rs
 @@ -94,30 +94,38 @@ pub enum ControlStyle {
@@ -1573,6 +2616,15 @@ index 63a14e3..049630b 100644
          };
          if id.trim().is_empty() { "default" } else { id }
      }
+@@ -709,7 +765,7 @@ impl Settings {
+         Self::load_from(std::path::Path::new("horizon-touch.json"))
+     }
+     pub fn load_from(path: &std::path::Path) -> Self {
+-        let mut s: Self = std::fs::read(path)
++        let mut s: Self = horizon_core::prepared_files::read_file(path)
+             .ok()
+             .and_then(|b| serde_json::from_slice(&b).ok())
+             .unwrap_or_default();
 @@ -774,8 +830,70 @@ impl Settings {
          {
              s.floating_menu_pos = default_floating_pos();
@@ -1665,6 +2717,24 @@ index 63a14e3..049630b 100644
                  };
              }
          } else if self.preset_name.trim().is_empty()
+@@ -980,7 +1105,7 @@ impl Settings {
+         let _ = std::fs::create_dir_all(&sys_dir);
+         let default_path = sys_dir.join("default.json");
+         let needs_default = !default_path.is_file()
+-            || std::fs::read(&default_path)
++            || horizon_core::prepared_files::read_file(&default_path)
+                 .ok()
+                 .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
+                 .is_none_or(|s| s.control_style != style || s.preset_id != "default");
+@@ -1011,7 +1136,7 @@ impl Settings {
+                 if target.exists() {
+                     continue;
+                 }
+-                if let Ok(bytes) = std::fs::read(entry.path())
++                if let Ok(bytes) = horizon_core::prepared_files::read_file(entry.path())
+                     && let Ok(mut parsed) = serde_json::from_slice::<Self>(&bytes)
+                 {
+                     if parsed.control_style == style {
 @@ -1038,6 +1163,7 @@ impl Settings {
          let default_desc = match style {
              ControlStyle::Mcpe => default_mcpe_preset_desc(),
@@ -1673,6 +2743,15 @@ index 63a14e3..049630b 100644
          };
          let mut out = vec![PresetMeta {
              id: "default".into(),
+@@ -1060,7 +1186,7 @@ impl Settings {
+             if clean == "default" {
+                 continue;
+             }
+-            if let Ok(bytes) = std::fs::read(entry.path())
++            if let Ok(bytes) = horizon_core::prepared_files::read_file(entry.path())
+                 && let Ok(parsed) = serde_json::from_slice::<Self>(&bytes)
+             {
+                 let name =
 @@ -1174,6 +1300,7 @@ impl Settings {
          match style {
              ControlStyle::Mcpe => duplicated.active_mcpe_preset = new_id.clone(),
@@ -6448,6 +7527,218 @@ index 0000000..577451e
 +    "editorVersion": 12
 +}
 \ No newline at end of file
+diff --git a/crates/horizon-client-render/src/trims.rs b/crates/horizon-client-render/src/trims.rs
+index e53aeed..fbb055d 100644
+--- a/crates/horizon-client-render/src/trims.rs
++++ b/crates/horizon-client-render/src/trims.rs
+@@ -7,7 +7,7 @@
+ //! palette (iron armour with an iron trim uses `trim/iron_darker`).
+ use horizon_assets::palette::apply_palette;
+ use serde_json::Value;
+-use std::{collections::HashMap, fs, path::Path};
++use std::{collections::HashMap, path::Path};
+ 
+ /// An RGBA image: width, height, pixels.
+ pub type Image = (u32, u32, Vec<u8>);
+@@ -77,7 +77,7 @@ impl TrimRegistry {
+     /// Every `data/<namespace>/trim_pattern` and `trim_material` entry.
+     pub fn load(root: &Path) -> Self {
+         let mut out = Self::default();
+-        let Ok(namespaces) = fs::read_dir(root.join("data")) else {
++        let Ok(namespaces) = horizon_core::prepared_files::read_dir(root.join("data")) else {
+             return out;
+         };
+         for ns in namespaces.flatten() {
+@@ -86,7 +86,7 @@ impl TrimRegistry {
+                 ("trim_pattern", "asset_id", &mut out.patterns),
+                 ("trim_material", "palette_id", &mut out.materials),
+             ] {
+-                let Ok(files) = fs::read_dir(ns.path().join(folder)) else {
++                let Ok(files) = horizon_core::prepared_files::read_dir(ns.path().join(folder)) else {
+                     continue;
+                 };
+                 for f in files.flatten() {
+@@ -94,7 +94,7 @@ impl TrimRegistry {
+                     if path.extension().is_none_or(|e| e != "json") {
+                         continue;
+                     }
+-                    let Some(value) = fs::read(&path)
++                    let Some(value) = horizon_core::prepared_files::read_file(&path)
+                         .ok()
+                         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                     else {
+@@ -176,7 +176,7 @@ impl TrimTexture {
+         let Some(palette) = &self.palette else {
+             return Some((w, h, pixels));
+         };
+-        let base = fs::read(path.with_extension("png.mcmeta"))
++        let base = horizon_core::prepared_files::read_file(path.with_extension("png.mcmeta"))
+             .ok()
+             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+             .and_then(|m| {
+@@ -218,15 +218,15 @@ fn argb(rgba: &[u8]) -> Vec<u32> {
+ /// slots), at least vanilla's 64x32.
+ pub fn slot_size(root: &Path) -> (u32, u32) {
+     let mut size = (64, 32);
+-    let Ok(namespaces) = fs::read_dir(root.join("assets")) else {
++    let Ok(namespaces) = horizon_core::prepared_files::read_dir(root.join("assets")) else {
+         return size;
+     };
+     for ns in namespaces.flatten() {
+-        let Ok(layers) = fs::read_dir(ns.path().join("textures/trims/entity")) else {
++        let Ok(layers) = horizon_core::prepared_files::read_dir(ns.path().join("textures/trims/entity")) else {
+             continue;
+         };
+         for layer in layers.flatten() {
+-            for f in fs::read_dir(layer.path()).into_iter().flatten().flatten() {
++            for f in horizon_core::prepared_files::read_dir(layer.path()).into_iter().flatten().flatten() {
+                 let path = f.path();
+                 if path.extension().is_some_and(|e| e == "png")
+                     && let Some((w, h)) = png_size(&path)
+@@ -241,9 +241,10 @@ pub fn slot_size(root: &Path) -> (u32, u32) {
+ 
+ /// The width and height in a PNG's IHDR chunk.
+ fn png_size(path: &Path) -> Option<(u32, u32)> {
+-    use std::io::Read;
+-    let mut head = [0u8; 24];
+-    fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
++    let head = horizon_core::prepared_files::read_head(path, 24).ok()?;
++    if head.len() < 24 {
++        return None;
++    }
+     let be = |i: usize| u32::from_be_bytes(head[i..i + 4].try_into().unwrap());
+     (&head[12..16] == b"IHDR").then(|| (be(16), be(20)))
+ }
+@@ -315,7 +316,7 @@ mod tests {
+     #[test]
+     fn vanilla_trims_are_recoloured() {
+         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3");
+-        if !root.join("assets/minecraft/textures/trims").is_dir() {
++        if !horizon_core::prepared_files::is_dir(&root.join("assets/minecraft/textures/trims")) {
+             return;
+         }
+         let registry = TrimRegistry::load(&root);
+diff --git a/crates/horizon-client-render/src/ui.rs b/crates/horizon-client-render/src/ui.rs
+index 06d14d3..8f8085d 100644
+--- a/crates/horizon-client-render/src/ui.rs
++++ b/crates/horizon-client-render/src/ui.rs
+@@ -54,12 +54,12 @@ pub fn load_metadata(root: &Path) {
+     let base = root.join("assets/minecraft/textures");
+     let mut stack = vec![base.join("gui/sprites")];
+     while let Some(dir) = stack.pop() {
+-        let Ok(entries) = std::fs::read_dir(&dir) else {
++        let Ok(entries) = horizon_core::prepared_files::read_dir(&dir) else {
+             continue;
+         };
+         for e in entries.flatten() {
+             let p = e.path();
+-            if p.is_dir() {
++            if horizon_core::prepared_files::is_dir(&p) {
+                 stack.push(p);
+                 continue;
+             }
+@@ -67,7 +67,7 @@ pub fn load_metadata(root: &Path) {
+             let Some(stripped) = name.strip_suffix(".png.mcmeta") else {
+                 continue;
+             };
+-            let Ok(text) = std::fs::read_to_string(&p) else {
++            let Ok(text) = horizon_core::prepared_files::read_text(&p) else {
+                 continue;
+             };
+             let Some(nine_slice) = serde_json::from_str(&text)
+diff --git a/crates/horizon-client/src/advancements.rs b/crates/horizon-client/src/advancements.rs
+index a706734..295899a 100644
+--- a/crates/horizon-client/src/advancements.rs
++++ b/crates/horizon-client/src/advancements.rs
+@@ -98,7 +98,7 @@ impl Tree {
+     /// own: the top pack's file for each id replaces it.
+     pub fn load_with(data: &Path, overlay: &horizon_world::loot::PackOverlay) -> Tree {
+         let mut tree = Tree::default();
+-        let Ok(namespaces) = std::fs::read_dir(data) else {
++        let Ok(namespaces) = horizon_core::prepared_files::read_dir(data) else {
+             return tree;
+         };
+         let mut files = Vec::new();
+@@ -110,7 +110,7 @@ impl Tree {
+         let mut json: BTreeMap<String, Value> = BTreeMap::new();
+         files.sort();
+         for (id, path) in files {
+-            let Ok(text) = std::fs::read_to_string(&path) else {
++            let Ok(text) = horizon_core::prepared_files::read_text(&path) else {
+                 continue;
+             };
+             let Ok(v) = serde_json::from_str::<Value>(&text) else {
+@@ -245,12 +245,12 @@ impl InventoryIndex {
+     }
+ }
+ fn collect(root: &Path, dir: &Path, ns: &str, out: &mut Vec<(String, std::path::PathBuf)>) {
+-    let Ok(entries) = std::fs::read_dir(dir) else {
++    let Ok(entries) = horizon_core::prepared_files::read_dir(dir) else {
+         return;
+     };
+     for e in entries.flatten() {
+         let p = e.path();
+-        if p.is_dir() {
++        if horizon_core::prepared_files::is_dir(&p) {
+             collect(root, &p, ns, out);
+         } else if p.extension().is_some_and(|x| x == "json") {
+             let rel = p.strip_prefix(root).unwrap_or(&p).with_extension("");
+@@ -1348,13 +1348,13 @@ mod tests {
+         let tree = Tree::load(&data);
+         let load = t.elapsed();
+         let tags = data.join("minecraft/tags/item");
+-        let tag_items: HashMap<String, Vec<String>> = std::fs::read_dir(&tags)
++        let tag_items: HashMap<String, Vec<String>> = horizon_core::prepared_files::read_dir(&tags)
+             .into_iter()
+             .flatten()
+             .flatten()
+             .filter_map(|e| {
+                 let v: Value =
+-                    serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
++                    serde_json::from_str(&horizon_core::prepared_files::read_text(e.path()).ok()?).ok()?;
+                 let name = format!("minecraft:{}", e.path().file_stem()?.to_string_lossy());
+                 let values = v["values"]
+                     .as_array()?
+@@ -1526,7 +1526,7 @@ mod tests {
+         if !path.exists() {
+             return;
+         }
+-        let json = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
++        let json = serde_json::from_slice(&horizon_core::prepared_files::read_file(path).unwrap()).unwrap();
+         let advancement = parse("minecraft:husbandry/uh_oh", &json).unwrap();
+         assert_eq!(advancement.criteria.len(), 2);
+         let player = EntityView {
+diff --git a/crates/horizon-client/src/ambience.rs b/crates/horizon-client/src/ambience.rs
+index f3cbeb0..9daab15 100644
+--- a/crates/horizon-client/src/ambience.rs
++++ b/crates/horizon-client/src/ambience.rs
+@@ -6,7 +6,7 @@
+ use crate::sound_engine::{AMBIENT, InstanceId, PLAYERS, SoundEngine, SoundInstance, Sounds};
+ use horizon_core::random::{LegacyRandom, RandomSource};
+ use serde_json::Value;
+-use std::{collections::HashMap, fs, path::Path};
++use std::{collections::HashMap, path::Path};
+ 
+ /// `AmbientMoodSettings`.
+ #[derive(Clone, Debug, PartialEq)]
+@@ -54,7 +54,7 @@ pub struct AmbientTables {
+ impl AmbientTables {
+     pub fn load(root: &Path) -> Self {
+         let read = |dir: &str| -> HashMap<String, AmbientSounds> {
+-            let Ok(entries) = fs::read_dir(root.join("data/minecraft").join(dir)) else {
++            let Ok(entries) = horizon_core::prepared_files::read_dir(root.join("data/minecraft").join(dir)) else {
+                 return HashMap::new();
+             };
+             entries
+@@ -62,7 +62,7 @@ impl AmbientTables {
+                 .filter_map(|e| {
+                     let path = e.path();
+                     let name = path.file_stem()?.to_str()?.to_owned();
+-                    let json: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
++                    let json: Value = serde_json::from_slice(&horizon_core::prepared_files::read_file(&path).ok()?).ok()?;
+                     let v = &json["attributes"]["minecraft:audio/ambient_sounds"];
+                     (!v.is_null()).then(|| (format!("minecraft:{name}"), AmbientSounds::parse(v)))
+                 })
 diff --git a/crates/horizon-client/src/android.rs b/crates/horizon-client/src/android.rs
 index 29c0861..0d5607f 100644
 --- a/crates/horizon-client/src/android.rs
@@ -8360,8 +9651,197 @@ index ba8b006..bb15fd1 100644
  }
  
  #[cfg(test)]
+diff --git a/crates/horizon-client/src/animate_tick.rs b/crates/horizon-client/src/animate_tick.rs
+index 408af16..9302120 100644
+--- a/crates/horizon-client/src/animate_tick.rs
++++ b/crates/horizon-client/src/animate_tick.rs
+@@ -336,7 +336,7 @@ impl AnimateTables {
+             })
+             .collect();
+         let bundle: BTreeMap<String, String> =
+-            serde_json::from_slice(&std::fs::read(root.join("block-tags.json"))?)?;
++            serde_json::from_slice(&horizon_core::prepared_files::read_file(root.join("block-tags.json"))?)?;
+         let mut definitions = TagDefinitions::default();
+         for (name, text) in bundle {
+             definitions.apply_json(&name, "vanilla", &text)?;
+@@ -354,7 +354,7 @@ impl AnimateTables {
+                 .collect()
+         };
+         let behaviour: serde_json::Value =
+-            serde_json::from_slice(&std::fs::read(root.join("block-behaviours.json"))?)?;
++            serde_json::from_slice(&horizon_core::prepared_files::read_file(root.join("block-behaviours.json"))?)?;
+         let ignite_odds = behaviour["fire"]["igniteOdds"].as_object();
+         let burnable = (0..registry.len() as u32)
+             .map(|id| {
+@@ -374,7 +374,7 @@ impl AnimateTables {
+                 "data/minecraft/worldgen/biome/{}.json",
+                 name.trim_start_matches("minecraft:")
+             ));
+-            let Ok(bytes) = std::fs::read(path) else {
++            let Ok(bytes) = horizon_core::prepared_files::read_file(path) else {
+                 continue;
+             };
+             let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+diff --git a/crates/horizon-client/src/banner.rs b/crates/horizon-client/src/banner.rs
+index e50e213..4c0e26a 100644
+--- a/crates/horizon-client/src/banner.rs
++++ b/crates/horizon-client/src/banner.rs
+@@ -4,7 +4,7 @@
+ //! six-layer limit and the result stack).
+ use crate::{block_entity_render::DYES, items::ItemStack, items::Items};
+ use serde_json::Value;
+-use std::{collections::HashMap, fs, path::Path, sync::Arc};
++use std::{collections::HashMap, path::Path, sync::Arc};
+ 
+ pub use horizon_items::banner_layer::{BannerLayer, layers_from_nbt, layers_to_nbt};
+ 
+@@ -40,7 +40,7 @@ fn read_tag(root: &Path, name: &str, depth: u32) -> Vec<Arc<str>> {
+         "data/minecraft/tags/banner_pattern/{}.json",
+         name.trim_start_matches("minecraft:")
+     ));
+-    let Some(v) = fs::read(path)
++    let Some(v) = horizon_core::prepared_files::read_file(path)
+         .ok()
+         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+     else {
+@@ -62,7 +62,7 @@ fn read_tag(root: &Path, name: &str, depth: u32) -> Vec<Arc<str>> {
+ impl Banners {
+     pub fn load(root: &Path) -> Self {
+         let mut banners = Self::default();
+-        let mut files: Vec<_> = fs::read_dir(root.join("data/minecraft/banner_pattern"))
++        let mut files: Vec<_> = horizon_core::prepared_files::read_dir(root.join("data/minecraft/banner_pattern"))
+             .into_iter()
+             .flatten()
+             .flatten()
+@@ -74,7 +74,7 @@ impl Banners {
+             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                 continue;
+             };
+-            let Some(v) = fs::read(&path)
++            let Some(v) = horizon_core::prepared_files::read_file(&path)
+                 .ok()
+                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+             else {
+diff --git a/crates/horizon-client/src/block_transform.rs b/crates/horizon-client/src/block_transform.rs
+index e93a1b3..e3101a0 100644
+--- a/crates/horizon-client/src/block_transform.rs
++++ b/crates/horizon-client/src/block_transform.rs
+@@ -6,7 +6,7 @@
+ use crate::{Result, items::Items};
+ use horizon_world::{chunk::BlockState, registry::BlockRegistry};
+ use serde_json::Value;
+-use std::{collections::HashMap, fs, path::Path};
++use std::{collections::HashMap, path::Path};
+ 
+ enum Predicate {
+     Blocks(Vec<String>),
+@@ -183,13 +183,13 @@ impl Transformers {
+     pub fn load(root: &Path, registry: &BlockRegistry) -> Result<Self> {
+         let mut transformers = HashMap::new();
+         let dir = root.join("data/minecraft/block_transformer");
+-        if dir.exists() {
+-            for entry in fs::read_dir(&dir)?.flatten() {
++        if horizon_core::prepared_files::exists(&dir) {
++            for entry in horizon_core::prepared_files::read_dir(&dir)?.flatten() {
+                 let path = entry.path();
+                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                     continue;
+                 };
+-                let list: Value = serde_json::from_slice(&fs::read(&path)?)?;
++                let list: Value = serde_json::from_slice(&horizon_core::prepared_files::read_file(&path)?)?;
+                 let mut transforms = Vec::new();
+                 for t in list.as_array().into_iter().flatten() {
+                     let text = |k: &str, d: &str| t[k].as_str().unwrap_or(d).to_owned();
+diff --git a/crates/horizon-client/src/crafting.rs b/crates/horizon-client/src/crafting.rs
+index f3eafc6..f391cbb 100644
+--- a/crates/horizon-client/src/crafting.rs
++++ b/crates/horizon-client/src/crafting.rs
+@@ -1183,7 +1183,7 @@ pub fn recipe_result(v: &Value) -> Option<ItemStack> {
+ /// vanilla's `PathPackResources` keeps what it found.
+ pub(crate) fn recipe_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
+     let mut files = Vec::new();
+-    let mut stack = vec![fs::read_dir(dir)?];
++    let mut stack = vec![horizon_core::prepared_files::read_dir(dir)?];
+     while let Some(entries) = stack.pop() {
+         for entry in entries {
+             let entry = match entry {
+@@ -1194,8 +1194,8 @@ pub(crate) fn recipe_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
+                 }
+             };
+             let path = entry.path();
+-            if path.is_dir() {
+-                match fs::read_dir(&path) {
++            if horizon_core::prepared_files::is_dir(&path) {
++                match horizon_core::prepared_files::read_dir(&path) {
+                     Ok(list) => stack.push(list),
+                     Err(e) => log::warn!("Horizon: failed to list {}: {e}", path.display()),
+                 }
+@@ -1328,13 +1328,13 @@ impl Recipes {
+             mods
+         };
+         for (name, p) in recipe_files(&root.join("data/minecraft/recipe"))? {
+-            sources.push((name, fs::read(&p)?));
++            sources.push((name, horizon_core::prepared_files::read_file(&p)?));
+         }
+         for namespace in crate::mod_content::namespaces(root) {
+             let dir = root.join(format!("data/{namespace}/recipe"));
+-            if dir.is_dir() {
++            if horizon_core::prepared_files::is_dir(&dir) {
+                 for (name, p) in recipe_files(&dir)? {
+-                    sources.push((format!("{namespace}:{name}"), fs::read(&p)?));
++                    sources.push((format!("{namespace}:{name}"), horizon_core::prepared_files::read_file(&p)?));
+                 }
+             }
+         }
+diff --git a/crates/horizon-client/src/creative.rs b/crates/horizon-client/src/creative.rs
+index 3b49713..6e1752b 100644
+--- a/crates/horizon-client/src/creative.rs
++++ b/crates/horizon-client/src/creative.rs
+@@ -108,7 +108,7 @@ pub struct Names {
+ impl Names {
+     pub fn load(root: &Path) -> Self {
+         let read = |namespace: &str| {
+-            fs::read(root.join(format!("assets/{namespace}/lang/en_us.json")))
++            horizon_core::prepared_files::read_file(root.join(format!("assets/{namespace}/lang/en_us.json")))
+                 .ok()
+                 .and_then(|b| serde_json::from_slice::<HashMap<String, String>>(&b).ok())
+                 .unwrap_or_default()
+@@ -233,9 +233,9 @@ impl Creative {
+     pub fn load(root: &Path) -> Result<Self> {
+         let path = root.join("creative-inventory.json");
+         if path.exists() {
+-            Self::from_json(&serde_json::from_slice(&fs::read(path)?)?)
++            Self::from_json(&serde_json::from_slice(&horizon_core::prepared_files::read_file(path)?)?)
+         } else {
+-            Self::from_legacy(&serde_json::from_slice(&fs::read(
++            Self::from_legacy(&serde_json::from_slice(&horizon_core::prepared_files::read_file(
+                 root.join("creative-tabs.json"),
+             )?)?)
+         }
+diff --git a/crates/horizon-client/src/debug_entries.rs b/crates/horizon-client/src/debug_entries.rs
+index 48d01d5..bd230b6 100644
+--- a/crates/horizon-client/src/debug_entries.rs
++++ b/crates/horizon-client/src/debug_entries.rs
+@@ -221,7 +221,7 @@ impl DebugEntries {
+             file: Some(file.clone()),
+             ..Self::default()
+         };
+-        let Ok(text) = std::fs::read_to_string(&file) else {
++        let Ok(text) = horizon_core::prepared_files::read_text(&file) else {
+             return entries;
+         };
+         match Self::parse(&text) {
+@@ -444,7 +444,7 @@ mod tests {
+         assert!(e.is_using_profile(Profile::Default));
+         e.load_profile(Profile::Performance);
+         let saved: serde_json::Value =
+-            serde_json::from_str(&std::fs::read_to_string(dir.join("debug-profile.json")).unwrap())
++            serde_json::from_str(&horizon_core::prepared_files::read_text(dir.join("debug-profile.json")).unwrap())
+                 .unwrap();
+         assert_eq!(saved["profile"], "performance");
+         assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..ef0a885 100644
+index d45b62a..60d58cc 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -2132,6 +2132,9 @@ struct Game<'a> {
@@ -8610,7 +10090,21 @@ index d45b62a..ef0a885 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18501,6 +18622,7 @@ impl<'a> Game<'a> {
+@@ -18379,7 +18500,12 @@ impl Game<'_> {
+             }
+             return;
+         }
+-        if let Err(error) = self.resume_world_entry() {
++        // ZaRust host mode: a failed world entry goes back to the title with its
++        // reason (`world_entry_failed`) instead of closing the game.
++        if let Err(error) = self
++            .resume_world_entry()
++            .or_else(|error| self.world_entry_failed(error))
++        {
+             self.error = Some(error);
+             self.exit_on_error(event_loop);
+             return;
+@@ -18501,6 +18627,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -8618,7 +10112,7 @@ index d45b62a..ef0a885 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -19054,10 +19176,57 @@ impl WorldRestLoader {
+@@ -19054,10 +19181,57 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -8677,7 +10171,7 @@ index d45b62a..ef0a885 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19111,6 +19280,15 @@ impl Game<'_> {
+@@ -19111,6 +19285,15 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -8693,7 +10187,7 @@ index d45b62a..ef0a885 100644
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +19338,31 @@ impl Game<'_> {
+@@ -19160,14 +19343,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -8728,7 +10222,7 @@ index d45b62a..ef0a885 100644
              return;
          }
          if !self
-@@ -19403,6 +19598,16 @@ impl Progress {
+@@ -19403,6 +19603,16 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -8745,7 +10239,7 @@ index d45b62a..ef0a885 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19487,6 +19692,62 @@ struct GameplayTables {
+@@ -19487,6 +19697,62 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -8808,7 +10302,7 @@ index d45b62a..ef0a885 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19496,7 +19757,9 @@ fn load_core(
+@@ -19496,7 +19762,9 @@ fn load_core(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
@@ -8819,7 +10313,7 @@ index d45b62a..ef0a885 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,16 +19771,20 @@ fn load_core(
+@@ -19508,16 +19776,20 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -8849,7 +10343,7 @@ index d45b62a..ef0a885 100644
                  .map_err(|e| e.to_string());
                  Ok((render, item_renderer))
              });
-@@ -19527,18 +19794,22 @@ fn load_core(
+@@ -19527,18 +19799,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -8877,7 +10371,7 @@ index d45b62a..ef0a885 100644
              (
                  render.join(),
                  gameplay,
-@@ -19574,13 +19845,17 @@ fn gameplay_tables(
+@@ -19574,13 +19850,17 @@ fn gameplay_tables(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<GameplayTables, String> {
@@ -8901,7 +10395,7 @@ index d45b62a..ef0a885 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19590,10 +19865,13 @@ fn gameplay_tables(
+@@ -19590,10 +19870,13 @@ fn gameplay_tables(
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
          let light = Step::spawn(scope, parallel, || {
@@ -8918,7 +10412,27 @@ index d45b62a..ef0a885 100644
          (light.join(), motion)
      });
      Ok(GameplayTables {
-@@ -19864,49 +20142,62 @@ fn load_world_rest(
+@@ -19621,6 +19904,19 @@ fn load_resources(
+     publish: &mut dyn FnMut(UiResources, &std::path::Path),
+ ) -> Result<Loaded> {
+     let threads = settings.horizon.worker_threads();
++    // ZaRust host mode: the game data is on shared storage, where each of the
++    // ~22 thousand small files costs a lookup and an open. They are read from
++    // one file beside them (`horizon-data.bin`), written here once when it is
++    // missing or the data changed; the loaders fall back to the loose files
++    // without it.
++    #[cfg(target_os = "android")]
++    if horizon_client::android_runtime::host_mode() && !headless {
++        crate::host::timing("data file check started");
++        horizon_client::official_install::ensure_data_pack(vanilla_root, &|text| {
++            crate::host::log(&format!("Horizon engine: {text}"))
++        });
++        crate::host::timing("data file check ended");
++    }
+     horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
+     horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
+     // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
+@@ -19864,49 +20160,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -8997,7 +10511,7 @@ index d45b62a..ef0a885 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -20583,6 +20874,8 @@ impl Loading {
+@@ -20583,6 +20892,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -9006,7 +10520,7 @@ index d45b62a..ef0a885 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20616,6 +20909,11 @@ impl Loading {
+@@ -20616,6 +20927,11 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -9018,7 +10532,7 @@ index d45b62a..ef0a885 100644
                  self.renderer = Some(r);
              }
              Err(e) => {
-@@ -20787,6 +21085,13 @@ impl Loading {
+@@ -20787,6 +21103,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -9032,7 +10546,7 @@ index d45b62a..ef0a885 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20937,6 +21242,11 @@ impl Loading {
+@@ -20937,6 +21260,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -9044,7 +10558,7 @@ index d45b62a..ef0a885 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21068,6 +21378,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +21396,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -9055,7 +10569,7 @@ index d45b62a..ef0a885 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21171,6 +21485,9 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,6 +21503,9 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -9065,6 +10579,19 @@ index d45b62a..ef0a885 100644
      Behaviours::set_cache_dir(std::env::current_dir()?.join(".horizon-cache"));
      Ok(Box::new(loading_app(
          options,
+diff --git a/crates/horizon-client/src/game/advancements.rs b/crates/horizon-client/src/game/advancements.rs
+index 26a6626..77e0efe 100644
+--- a/crates/horizon-client/src/game/advancements.rs
++++ b/crates/horizon-client/src/game/advancements.rs
+@@ -346,7 +346,7 @@ impl Game<'_> {
+         self.advancement_tree();
+         let progress = self
+             .adv_path()
+-            .and_then(|p| std::fs::read_to_string(p).ok())
++            .and_then(|p| horizon_core::prepared_files::read_text(p).ok())
+             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+             .map(|v| Progress::from_json(&v))
+             .unwrap_or_default();
 diff --git a/crates/horizon-client/src/game/android_input.rs b/crates/horizon-client/src/game/android_input.rs
 index d96d1a5..3fb8bb4 100644
 --- a/crates/horizon-client/src/game/android_input.rs
@@ -9104,6 +10631,19 @@ index d96d1a5..3fb8bb4 100644
              if self.android_preset_typing(&out) {
                  continue;
              }
+diff --git a/crates/horizon-client/src/game/armor_stands.rs b/crates/horizon-client/src/game/armor_stands.rs
+index b06a096..0542fa5 100644
+--- a/crates/horizon-client/src/game/armor_stands.rs
++++ b/crates/horizon-client/src/game/armor_stands.rs
+@@ -89,7 +89,7 @@ impl ArmorStandAssets {
+                     continue;
+                 };
+                 let Ok(v) =
+-                    std::fs::read(&path).map(|b| serde_json::from_slice::<serde_json::Value>(&b))
++                    horizon_core::prepared_files::read_file(&path).map(|b| serde_json::from_slice::<serde_json::Value>(&b))
+                 else {
+                     continue;
+                 };
 diff --git a/crates/horizon-client/src/game/boat_passengers.rs b/crates/horizon-client/src/game/boat_passengers.rs
 index 735a1ed..83e2e7c 100644
 --- a/crates/horizon-client/src/game/boat_passengers.rs
@@ -9355,7 +10895,7 @@ index da78f7a..e6d1a2b 100644
          // ServerPlayer.startRiding.
          self.trigger_player("minecraft:started_riding");
 diff --git a/crates/horizon-client/src/game/integrated.rs b/crates/horizon-client/src/game/integrated.rs
-index 2f976d3..e142715 100644
+index 2f976d3..1f308a1 100644
 --- a/crates/horizon-client/src/game/integrated.rs
 +++ b/crates/horizon-client/src/game/integrated.rs
 @@ -364,6 +364,8 @@ impl Game<'_> {
@@ -9397,7 +10937,53 @@ index 2f976d3..e142715 100644
                  if let Err(e) = result {
                      log::error!("Horizon: integrated server: {e}");
                      *server_flags.failure.lock().unwrap() = Some(e.to_string());
-@@ -451,13 +464,19 @@ impl Game<'_> {
+@@ -437,6 +450,45 @@ impl Game<'_> {
+         Ok(())
+     }
+ 
++    /// ZaRust host mode: a world that failed to open, or an integrated server that
++    /// failed to start, must not close the game: the host would drop to its home
++    /// screen with no word of why. The reason goes to the host's log and to the
++    /// title's error screen instead. Gives the error back (the game then closes,
++    /// as before) outside host mode, or when going back to the title fails too.
++    pub(super) fn world_entry_failed(&mut self, error: Box<dyn std::error::Error>) -> Result<()> {
++        #[cfg(target_os = "android")]
++        {
++            // A failure that comes back at once would otherwise repeat every frame.
++            static LAST: std::sync::Mutex<Option<std::time::Instant>> =
++                std::sync::Mutex::new(None);
++            let repeated = LAST
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .replace(std::time::Instant::now())
++                .is_some_and(|at| at.elapsed() < Duration::from_millis(300));
++            if horizon_client::android_runtime::host_mode()
++                && !repeated
++                && self.window.is_some()
++                && self.rest_loader.is_none()
++            {
++                let message = error.to_string();
++                crate::host::log(&format!(
++                    "Horizon engine: world entry failed, back to the title screen: {message}"
++                ));
++                self.integrated_starting = None;
++                self.pending_entry = None;
++                self.entry_hold = None;
++                self.leave_server(Some(message.clone()))?;
++                if let Some(title) = self.title.as_mut() {
++                    title.mode = horizon_client::title::Mode::Main;
++                    title.failed(message);
++                }
++                return Ok(());
++            }
++        }
++        Err(error)
++    }
++
+     /// The starting server's answer, polled each frame: joined once it is ready.
+     pub(super) fn poll_integrated_start(&mut self) -> Result<()> {
+         if self.integrated_starting.is_none() {
+@@ -451,13 +503,19 @@ impl Game<'_> {
              Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(()),
              Ok(Err(e)) => {
                  self.integrated_starting = None;
@@ -9543,8 +11129,37 @@ index 0271c07..d31de6c 100644
              b.paddling = paddles;
          }
      }
+diff --git a/crates/horizon-client/src/game/paintings.rs b/crates/horizon-client/src/game/paintings.rs
+index f19ff35..a66ac4c 100644
+--- a/crates/horizon-client/src/game/paintings.rs
++++ b/crates/horizon-client/src/game/paintings.rs
+@@ -31,13 +31,13 @@ impl PaintingVariants {
+     pub fn load(root: &std::path::Path) -> Self {
+         let data = root.join("data/minecraft");
+         let mut all = Vec::new();
+-        if let Ok(entries) = std::fs::read_dir(data.join("painting_variant")) {
++        if let Ok(entries) = horizon_core::prepared_files::read_dir(data.join("painting_variant")) {
+             for e in entries.flatten() {
+                 let path = e.path();
+                 let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+                     continue;
+                 };
+-                let Ok(bytes) = std::fs::read(&path) else {
++                let Ok(bytes) = horizon_core::prepared_files::read_file(&path) else {
+                     continue;
+                 };
+                 let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+@@ -57,7 +57,7 @@ impl PaintingVariants {
+                 });
+             }
+         }
+-        let placeable = std::fs::read(data.join("tags/painting_variant/placeable.json"))
++        let placeable = horizon_core::prepared_files::read_file(data.join("tags/painting_variant/placeable.json"))
+             .ok()
+             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+             .and_then(|v| v["values"].as_array().cloned())
 diff --git a/crates/horizon-client/src/game/remote.rs b/crates/horizon-client/src/game/remote.rs
-index ade68e8..db6efb4 100644
+index ade68e8..c067be2 100644
 --- a/crates/horizon-client/src/game/remote.rs
 +++ b/crates/horizon-client/src/game/remote.rs
 @@ -648,6 +648,10 @@ const CHUNK_PACKETS_PER_FRAME: Duration = Duration::from_millis(1);
@@ -9570,7 +11185,27 @@ index ade68e8..db6efb4 100644
          if reason.is_none() && self.integrated.as_ref().is_some_and(|s| !s.stopped()) {
              return self.begin_closing_save(false);
          }
-@@ -1719,12 +1728,17 @@ impl Game<'_> {
+@@ -1101,6 +1110,19 @@ impl Game<'_> {
+         // Single player's server thread saves the world before the title shows.
+         let single_player = match self.integrated.take() {
+             Some(server) => {
++                // ZaRust host mode: a server that failed (its own error, or a world
++                // save that did not write) must not close the game on the way back
++                // to the title; the reason is logged and the title still opens.
++                #[cfg(target_os = "android")]
++                if let Err(error) = server.stop() {
++                    if !horizon_client::android_runtime::host_mode() {
++                        return Err(error);
++                    }
++                    crate::host::log(&format!(
++                        "Horizon engine: the integrated server ended with an error: {error}"
++                    ));
++                }
++                #[cfg(not(target_os = "android"))]
+                 server.stop()?;
+                 true
+             }
+@@ -1719,12 +1741,17 @@ impl Game<'_> {
          let overdue = r
              .backlog_since
              .is_some_and(|since| since.elapsed() >= BACKLOG_LIMIT);
@@ -9589,7 +11224,7 @@ index ade68e8..db6efb4 100644
                  Duration::from_millis(2)
              } else {
                  Duration::from_micros(1200)
-@@ -3034,8 +3048,19 @@ impl Game<'_> {
+@@ -3034,8 +3061,19 @@ impl Game<'_> {
              }
              C::ChunkBatchFinished(_) => {
                  // ChunkBatchSizeCalculator's ceiling; meshing runs on workers.
@@ -9745,6 +11380,19 @@ index f40804f..e302063 100644
      /// Whether this client moves `m`, the mount the player rides: as its
      /// first passenger (`AbstractHorse.getControllingPassenger`), on its
      /// saddle (`isLocalInstanceAuthoritative`).
+diff --git a/crates/horizon-client/src/game/spawner.rs b/crates/horizon-client/src/game/spawner.rs
+index 417fbc1..6b601c9 100644
+--- a/crates/horizon-client/src/game/spawner.rs
++++ b/crates/horizon-client/src/game/spawner.rs
+@@ -52,7 +52,7 @@ impl Game<'_> {
+             return;
+         }
+         let path = self.options.resources.join("entity-types.json");
+-        let types = std::fs::read(path)
++        let types = horizon_core::prepared_files::read_file(path)
+             .ok()
+             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+             .and_then(|v| {
 diff --git a/crates/horizon-client/src/game/startup_menu.rs b/crates/horizon-client/src/game/startup_menu.rs
 index 79d4a50..c6f8041 100644
 --- a/crates/horizon-client/src/game/startup_menu.rs
@@ -9799,11 +11447,424 @@ index 79d4a50..c6f8041 100644
              let logs = horizon_client::logging::recent_lines();
              horizon_client::ui_theme::draw_boot(&self.boot, batch, &logs);
              return;
+diff --git a/crates/horizon-client/src/health.rs b/crates/horizon-client/src/health.rs
+index 2338bf9..baba2e3 100644
+--- a/crates/horizon-client/src/health.rs
++++ b/crates/horizon-client/src/health.rs
+@@ -59,7 +59,7 @@ pub struct HealthResources {
+ impl HealthResources {
+     pub fn load(root: &Path) -> Result<Self> {
+         let read = |name: &str| -> Result<serde_json::Value> {
+-            Ok(serde_json::from_slice(&fs::read(root.join(name))?)?)
++            Ok(serde_json::from_slice(&horizon_core::prepared_files::read_file(root.join(name))?)?)
+         };
+         let ids = read("player-float-ids.json")?;
+         let id = |name: &str| -> Result<u8> {
+diff --git a/crates/horizon-client/src/item_render.rs b/crates/horizon-client/src/item_render.rs
+index 0ee4318..6dd3505 100644
+--- a/crates/horizon-client/src/item_render.rs
++++ b/crates/horizon-client/src/item_render.rs
+@@ -425,7 +425,7 @@ impl FileSprites {
+             cache.insert(sprite.to_owned(), translucent);
+         }
+         let alpha: Vec<u8> = argb.iter().map(|p| (p >> 24) as u8).collect();
+-        let animation = fs::read_to_string(png.with_extension("png.mcmeta"))
++        let animation = horizon_core::prepared_files::read_text(png.with_extension("png.mcmeta"))
+             .ok()
+             .and_then(|m| serde_json::from_str::<Value>(&m).ok())
+             .and_then(|m| m.get("animation").map(Value::to_string))
+@@ -498,7 +498,7 @@ pub struct ItemRenderer {
+ /// Every `items/**/*.json` client item definition, by identifier.
+ fn load_definitions(root: &Path) -> BTreeMap<String, ClientItem> {
+     fn walk(dir: &Path, rel: &str, namespace: &str, out: &mut BTreeMap<String, ClientItem>) {
+-        let Ok(entries) = fs::read_dir(dir) else {
++        let Ok(entries) = horizon_core::prepared_files::read_dir(dir) else {
+             return;
+         };
+         for entry in entries.flatten() {
+@@ -511,10 +511,10 @@ fn load_definitions(root: &Path) -> BTreeMap<String, ClientItem> {
+             } else {
+                 format!("{rel}/{name}")
+             };
+-            if path.is_dir() {
++            if horizon_core::prepared_files::is_dir(&path) {
+                 walk(&path, &rel, namespace, out);
+             } else if let Some(id) = rel.strip_suffix(".json")
+-                && let Some(item) = fs::read_to_string(&path)
++                && let Some(item) = horizon_core::prepared_files::read_text(&path)
+                     .ok()
+                     .and_then(|t| ClientItem::from_json(&t).ok())
+             {
+@@ -523,7 +523,7 @@ fn load_definitions(root: &Path) -> BTreeMap<String, ClientItem> {
+         }
+     }
+     let mut out = BTreeMap::new();
+-    let Ok(namespaces) = fs::read_dir(root.join("assets")) else {
++    let Ok(namespaces) = horizon_core::prepared_files::read_dir(root.join("assets")) else {
+         return out;
+     };
+     for ns in namespaces.flatten() {
+@@ -558,7 +558,7 @@ impl ItemRenderer {
+         };
+         let library = library?;
+         let permutations = PalettedPermutations::from_atlas(
+-            &fs::read_to_string(root.join("assets/minecraft/atlases/items.json"))
++            &horizon_core::prepared_files::read_text(root.join("assets/minecraft/atlases/items.json"))
+                 .unwrap_or_default(),
+         );
+         let parts = special::load_parts(root);
+diff --git a/crates/horizon-client/src/item_render/special.rs b/crates/horizon-client/src/item_render/special.rs
+index 802ab97..cbe89fb 100644
+--- a/crates/horizon-client/src/item_render/special.rs
++++ b/crates/horizon-client/src/item_render/special.rs
+@@ -49,7 +49,7 @@ const COPPER_GOLEM_LAYERS: [(&str, &str); 4] = [
+ ];
+ 
+ pub(super) fn load_parts(root: &Path) -> HashMap<String, ModelPart> {
+-    let Ok(all) = std::fs::read(root.join("entity-models.json"))
++    let Ok(all) = horizon_core::prepared_files::read_file(root.join("entity-models.json"))
+         .map_err(|_| ())
+         .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|_| ()))
+     else {
+diff --git a/crates/horizon-client/src/landing.rs b/crates/horizon-client/src/landing.rs
+index fa4540f..b126a61 100644
+--- a/crates/horizon-client/src/landing.rs
++++ b/crates/horizon-client/src/landing.rs
+@@ -27,7 +27,7 @@ use std::{collections::BTreeMap, fs, path::Path};
+ 
+ pub fn load(root: &Path, properties: &MovementProperties<'_>) -> Result<BlockLandingRegistry> {
+     let raw: BTreeMap<String, serde_json::Value> =
+-        serde_json::from_slice(&fs::read(root.join("landing-definitions.json"))?)?;
++        serde_json::from_slice(&horizon_core::prepared_files::read_file(root.join("landing-definitions.json"))?)?;
+     let mut definitions = BTreeMap::new();
+     for (name, d) in raw {
+         let float = |key: &str| -> Result<f32> {
+diff --git a/crates/horizon-client/src/locator_bar.rs b/crates/horizon-client/src/locator_bar.rs
+index ecead2c..4c96c26 100644
+--- a/crates/horizon-client/src/locator_bar.rs
++++ b/crates/horizon-client/src/locator_bar.rs
+@@ -10,7 +10,7 @@ use horizon_core::geometry::trig;
+ use horizon_protocol::packets::play::{
+     TrackedWaypoint, WaypointId, WaypointTarget, waypoint_operation,
+ };
+-use std::{borrow::Cow, collections::HashMap, fs, path::Path};
++use std::{borrow::Cow, collections::HashMap, path::Path};
+ 
+ /// `WaypointStyle`: the sprites (under `hud/locator_bar_dot/`) from near to far.
+ #[derive(Clone, Debug, PartialEq)]
+@@ -90,13 +90,15 @@ pub struct SpriteFrames {
+ impl SpriteFrames {
+     /// None for a still sprite or invalid metadata.
+     fn load(png: &Path) -> Option<Self> {
+-        let text = fs::read_to_string(png.with_extension("png.mcmeta")).ok()?;
++        let text = horizon_core::prepared_files::read_text(png.with_extension("png.mcmeta")).ok()?;
+         let meta: HashMap<String, Box<serde_json::value::RawValue>> =
+             serde_json::from_str(&text).ok()?;
+         let animation = AnimationMetadata::from_json(meta.get("animation")?.get()).ok()?;
+         // The PNG header: width and height at bytes 16..24 of IHDR.
+-        let mut header = [0u8; 24];
+-        std::io::Read::read_exact(&mut fs::File::open(png).ok()?, &mut header).ok()?;
++        let header = horizon_core::prepared_files::read_head(png, 24).ok()?;
++        if header.len() < 24 {
++            return None;
++        }
+         let dim = |at: usize| i32::from_be_bytes(header[at..at + 4].try_into().unwrap_or_default());
+         let image = [dim(16), dim(20)];
+         let frame = animation.frame_size(image[0], image[1]);
+@@ -131,7 +133,7 @@ impl WaypointStyles {
+     pub fn load(root: &Path) -> Self {
+         let mut frames = HashMap::new();
+         let hud = root.join("assets/minecraft/textures/gui/sprites/hud");
+-        let dots = fs::read_dir(hud.join("locator_bar_dot"))
++        let dots = horizon_core::prepared_files::read_dir(hud.join("locator_bar_dot"))
+             .into_iter()
+             .flatten()
+             .flatten()
+@@ -152,13 +154,13 @@ impl WaypointStyles {
+             frames.insert(name, f);
+         }
+         let mut out = HashMap::new();
+-        for ns in fs::read_dir(root.join("assets"))
++        for ns in horizon_core::prepared_files::read_dir(root.join("assets"))
+             .into_iter()
+             .flatten()
+             .flatten()
+         {
+             let namespace = ns.file_name().to_string_lossy().into_owned();
+-            for f in fs::read_dir(ns.path().join("waypoint_style"))
++            for f in horizon_core::prepared_files::read_dir(ns.path().join("waypoint_style"))
+                 .into_iter()
+                 .flatten()
+                 .flatten()
+@@ -168,7 +170,7 @@ impl WaypointStyles {
+                     continue;
+                 }
+                 let name = path.file_stem().unwrap_or_default().to_string_lossy();
+-                if let Some(style) = fs::read_to_string(&path)
++                if let Some(style) = horizon_core::prepared_files::read_text(&path)
+                     .ok()
+                     .and_then(|t| WaypointStyle::parse(&t))
+                 {
+diff --git a/crates/horizon-client/src/merchant.rs b/crates/horizon-client/src/merchant.rs
+index 0a1cc5e..70881b1 100644
+--- a/crates/horizon-client/src/merchant.rs
++++ b/crates/horizon-client/src/merchant.rs
+@@ -10,7 +10,7 @@ use crate::{
+ use horizon_core::random::{RandomSource, XoroshiroRandom, mix_stafford13, seed_from_hash};
+ use horizon_world::loot::PackOverlay;
+ use serde_json::Value;
+-use std::{collections::HashMap, fs, path::Path, sync::Arc};
++use std::{collections::HashMap, path::Path, sync::Arc};
+ 
+ /// `VillagerData.NEXT_LEVEL_XP_THRESHOLDS`.
+ pub const LEVEL_XP: [i32; 5] = [0, 10, 70, 150, 250];
+@@ -449,16 +449,16 @@ pub struct Trades {
+     pub potion_tags: HashMap<String, Vec<String>>,
+ }
+ fn walk(dir: &Path, base: &Path, out: &mut HashMap<String, Value>) {
+-    let Ok(entries) = fs::read_dir(dir) else {
++    let Ok(entries) = horizon_core::prepared_files::read_dir(dir) else {
+         return;
+     };
+     for e in entries.flatten() {
+         let p = e.path();
+-        if p.is_dir() {
++        if horizon_core::prepared_files::is_dir(&p) {
+             walk(&p, base, out);
+         } else if p.extension().is_some_and(|x| x == "json")
+             && let Ok(rel) = p.strip_prefix(base)
+-            && let Ok(bytes) = fs::read(&p)
++            && let Ok(bytes) = horizon_core::prepared_files::read_file(&p)
+             && let Ok(v) = serde_json::from_slice(&bytes)
+         {
+             out.insert(
+diff --git a/crates/horizon-client/src/mobs.rs b/crates/horizon-client/src/mobs.rs
+index 9950663..1da5072 100644
+--- a/crates/horizon-client/src/mobs.rs
++++ b/crates/horizon-client/src/mobs.rs
+@@ -412,10 +412,10 @@ pub struct MobTypes {
+ }
+ impl MobTypes {
+     pub fn load(root: &Path) -> crate::Result<Self> {
+-        let bytes = fs::read(root.join("entity-types.json"))?;
++        let bytes = horizon_core::prepared_files::read_file(root.join("entity-types.json"))?;
+         let types: Value = serde_json::from_slice(&bytes)?;
+         let exact = exact_attributes(&bytes);
+-        let models: Value = serde_json::from_slice(&fs::read(root.join("entity-models.json"))?)?;
++        let models: Value = serde_json::from_slice(&horizon_core::prepared_files::read_file(root.join("entity-models.json"))?)?;
+         let item_tags =
+             crate::items::load_tags(root, "item", &horizon_world::loot::PackOverlay::NONE)
+                 .unwrap_or_default();
+@@ -3124,7 +3124,7 @@ pub struct EntityModelDocument(Value);
+ 
+ impl EntityModelDocument {
+     pub fn load(root: &Path) -> crate::Result<Self> {
+-        Ok(Self(serde_json::from_slice(&fs::read(
++        Ok(Self(serde_json::from_slice(&horizon_core::prepared_files::read_file(
+             root.join("entity-models.json"),
+         )?)?))
+     }
+diff --git a/crates/horizon-client/src/mobs/data.rs b/crates/horizon-client/src/mobs/data.rs
+index 0f6fff3..5eaff4d 100644
+--- a/crates/horizon-client/src/mobs/data.rs
++++ b/crates/horizon-client/src/mobs/data.rs
+@@ -61,7 +61,7 @@ pub struct MobData {
+ }
+ impl MobData {
+     pub fn load(root: &Path, facts: &BlockFacts) -> Self {
+-        let parsed: Option<Value> = fs::read(root.join("mob-data.json"))
++        let parsed: Option<Value> = horizon_core::prepared_files::read_file(root.join("mob-data.json"))
+             .ok()
+             .and_then(|b| serde_json::from_slice(&b).ok());
+         let mut data = match parsed {
+@@ -88,7 +88,7 @@ impl MobData {
+     }
+     /// Only the keyframe animation definitions of `mob-data.json`.
+     pub fn load_animations(root: &Path) -> HashMap<String, Animation> {
+-        fs::read(root.join("mob-data.json"))
++        horizon_core::prepared_files::read_file(root.join("mob-data.json"))
+             .ok()
+             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+             .map(|v| Self::from_json(&v).animations)
+diff --git a/crates/horizon-client/src/mobs/finalize.rs b/crates/horizon-client/src/mobs/finalize.rs
+index 93da173..508c63e 100644
+--- a/crates/horizon-client/src/mobs/finalize.rs
++++ b/crates/horizon-client/src/mobs/finalize.rs
+@@ -26,7 +26,7 @@ use horizon_core::{
+     random::{LegacyRandom, RandomSource},
+ };
+ use serde_json::Value;
+-use std::{fs, path::Path, sync::Arc};
++use std::{path::Path, sync::Arc};
+ 
+ /// `EntitySpawnReason`.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+@@ -207,7 +207,7 @@ pub struct VariantRegistry {
+ }
+ impl VariantRegistry {
+     fn load(dir: &Path, structure_tags: &dyn Fn(&str) -> Vec<String>) -> Self {
+-        let mut names: Vec<String> = fs::read_dir(dir)
++        let mut names: Vec<String> = horizon_core::prepared_files::read_dir(dir)
+             .into_iter()
+             .flatten()
+             .flatten()
+@@ -221,7 +221,7 @@ impl VariantRegistry {
+         names.sort();
+         let mut selectors = Vec::new();
+         for (i, name) in names.iter().enumerate() {
+-            let Ok(bytes) = fs::read(dir.join(format!("{name}.json"))) else {
++            let Ok(bytes) = horizon_core::prepared_files::read_file(dir.join(format!("{name}.json"))) else {
+                 continue;
+             };
+             let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+@@ -342,7 +342,7 @@ impl SpawnRegistries {
+         let structure_tag = |tag: &str| -> Vec<String> {
+             let path = tag.strip_prefix("minecraft:").unwrap_or(tag);
+             let file = data.join(format!("tags/worldgen/structure/{path}.json"));
+-            let Ok(bytes) = fs::read(file) else {
++            let Ok(bytes) = horizon_core::prepared_files::read_file(file) else {
+                 return Vec::new();
+             };
+             serde_json::from_slice::<Value>(&bytes)
+diff --git a/crates/horizon-client/src/mobs/spawn_selection.rs b/crates/horizon-client/src/mobs/spawn_selection.rs
+index 6691f3f..f66ee8d 100644
+--- a/crates/horizon-client/src/mobs/spawn_selection.rs
++++ b/crates/horizon-client/src/mobs/spawn_selection.rs
+@@ -21,7 +21,7 @@ use horizon_core::{
+     random::RandomSource,
+ };
+ use serde_json::Value;
+-use std::{collections::HashMap, fs, path::Path};
++use std::{collections::HashMap, path::Path};
+ 
+ pub use crate::biome::{SpawnCost, parse_costs, parse_entries};
+ 
+@@ -596,12 +596,12 @@ impl StructureSpawns {
+     pub fn load(root: &Path) -> Self {
+         let mut overrides = FxHashMap::default();
+         let dir = root.join("data/minecraft/worldgen/structure");
+-        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
++        for entry in horizon_core::prepared_files::read_dir(dir).into_iter().flatten().flatten() {
+             let path = entry.path();
+             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                 continue;
+             };
+-            let Some(v) = fs::read(&path)
++            let Some(v) = horizon_core::prepared_files::read_file(&path)
+                 .ok()
+                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+             else {
+diff --git a/crates/horizon-client/src/mobs/trial_spawner.rs b/crates/horizon-client/src/mobs/trial_spawner.rs
+index d210178..cced434 100644
+--- a/crates/horizon-client/src/mobs/trial_spawner.rs
++++ b/crates/horizon-client/src/mobs/trial_spawner.rs
+@@ -174,16 +174,16 @@ static REGISTRY: OnceLock<HashMap<String, TrialConfig>> = OnceLock::new();
+ pub fn load_registry(root: &Path) {
+     REGISTRY.get_or_init(|| {
+         let mut out = HashMap::new();
+-        let Ok(namespaces) = std::fs::read_dir(root.join("data")) else {
++        let Ok(namespaces) = horizon_core::prepared_files::read_dir(root.join("data")) else {
+             return out;
+         };
+         for ns in namespaces.flatten() {
+             let base = ns.path().join("trial_spawner");
+             let mut stack = vec![base.clone()];
+             while let Some(dir) = stack.pop() {
+-                for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
++                for entry in horizon_core::prepared_files::read_dir(&dir).into_iter().flatten().flatten() {
+                     let path = entry.path();
+-                    if path.is_dir() {
++                    if horizon_core::prepared_files::is_dir(&path) {
+                         stack.push(path);
+                         continue;
+                     }
+@@ -195,7 +195,7 @@ pub fn load_registry(root: &Path) {
+                     ) else {
+                         continue;
+                     };
+-                    let config = std::fs::read(&path)
++                    let config = horizon_core::prepared_files::read_file(&path)
+                         .ok()
+                         .and_then(|b| serde_json::from_slice(&b).ok())
+                         .and_then(|v| TrialConfig::decode(&crate::scoreboard::json_to_tag(&v)));
+diff --git a/crates/horizon-client/src/mobs/villager_hats.rs b/crates/horizon-client/src/mobs/villager_hats.rs
+index b81fa35..1284f21 100644
+--- a/crates/horizon-client/src/mobs/villager_hats.rs
++++ b/crates/horizon-client/src/mobs/villager_hats.rs
+@@ -27,7 +27,7 @@ impl VillagerHats {
+                 for name in names {
+                     let texture = format!("entity/{folder}/{group}/{name}");
+                     let path = root.join(format!("assets/minecraft/textures/{texture}.png.mcmeta"));
+-                    let metadata = fs::read(path)
++                    let metadata = horizon_core::prepared_files::read_file(path)
+                         .ok()
+                         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                     let hat = match metadata
+diff --git a/crates/horizon-client/src/motion.rs b/crates/horizon-client/src/motion.rs
+index b4397e8..525b4d2 100644
+--- a/crates/horizon-client/src/motion.rs
++++ b/crates/horizon-client/src/motion.rs
+@@ -38,7 +38,7 @@ use horizon_world::{
+ };
+ use std::{
+     collections::{BTreeMap, BTreeSet},
+-    fs, io,
++    io,
+     path::Path,
+     sync::Arc,
+ };
+@@ -86,13 +86,13 @@ impl MotionResources {
+         assets: &Assets,
+         facts: &crate::blocks::BlockFacts,
+     ) -> Result<Self> {
+-        let attributes = Arc::new(Catalog::from_json(&serde_json::from_slice(&fs::read(
++        let attributes = Arc::new(Catalog::from_json(&serde_json::from_slice(&horizon_core::prepared_files::read_file(
+             root.join("attributes.json"),
+         )?)?)?);
+         let file = BlockTableFile::open(&root.join("movement-properties.nbt"), assets.registry)?;
+         let properties = MovementProperties::from_table(file.table("movement")?)?;
+         let bundle: BTreeMap<String, String> =
+-            serde_json::from_slice(&fs::read(root.join("block-tags.json"))?)?;
++            serde_json::from_slice(&horizon_core::prepared_files::read_file(root.join("block-tags.json"))?)?;
+         let mut definitions = TagDefinitions::default();
+         for (name, text) in bundle {
+             definitions.apply_json(&name, "vanilla", &text)?;
+diff --git a/crates/horizon-client/src/music.rs b/crates/horizon-client/src/music.rs
+index 97b0e76..9227fe7 100644
+--- a/crates/horizon-client/src/music.rs
++++ b/crates/horizon-client/src/music.rs
+@@ -5,7 +5,7 @@
+ use crate::sound_engine::{InstanceId, MUSIC, PlayResult, SoundEngine, SoundInstance, Sounds};
+ use horizon_core::random::{LegacyRandom, RandomSource};
+ use serde_json::Value;
+-use std::{collections::HashMap, fs, path::Path};
++use std::{collections::HashMap, path::Path};
+ 
+ /// `Music`: a sound event and the delay range (ticks) before it starts.
+ #[derive(Clone, Debug, PartialEq)]
+@@ -161,7 +161,7 @@ pub struct MusicTables {
+ impl MusicTables {
+     pub fn load(root: &Path) -> Self {
+         let read = |dir: &str| -> HashMap<String, Layer> {
+-            let Ok(entries) = fs::read_dir(root.join("data/minecraft").join(dir)) else {
++            let Ok(entries) = horizon_core::prepared_files::read_dir(root.join("data/minecraft").join(dir)) else {
+                 return HashMap::new();
+             };
+             entries
+@@ -169,7 +169,7 @@ impl MusicTables {
+                 .filter_map(|e| {
+                     let path = e.path();
+                     let name = path.file_stem()?.to_str()?.to_owned();
+-                    let json: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
++                    let json: Value = serde_json::from_slice(&horizon_core::prepared_files::read_file(&path).ok()?).ok()?;
+                     Some((format!("minecraft:{name}"), Layer::parse(&json)))
+                 })
+                 .collect()
 diff --git a/crates/horizon-client/src/official_install.rs b/crates/horizon-client/src/official_install.rs
-index 69ff64c..4b10264 100644
+index 69ff64c..374f890 100644
 --- a/crates/horizon-client/src/official_install.rs
 +++ b/crates/horizon-client/src/official_install.rs
-@@ -20,6 +20,57 @@ const CATALOG: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v
+@@ -20,6 +20,62 @@ const CATALOG: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v
  const LOCK: &str = include_str!("../../../research-lock.json");
  static INSTALLATION: Mutex<()> = Mutex::new(());
  static DOWNLOAD_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -9814,12 +11875,17 @@ index 69ff64c..4b10264 100644
 +/// Every prepared file with its size, written last by the installer.
 +const DATA_MANIFEST: &str = "data-manifest.json";
 +/// Files that may change after installation and are therefore not listed.
-+const UNLISTED: [&str; 4] = [
++const UNLISTED: [&str; 6] = [
 +    DATA_MANIFEST,
 +    "worldgen/blocks/structure-blocks.json",
 +    ".nomedia",
 +    RECHECK,
++    horizon_core::prepared_files::FILE_NAME,
++    PACK_STAMP,
 +];
++/// Beside the data file (`horizon-data.bin`): the digest of the manifest it was
++/// written from. Another manifest, or none, and the data file is written again.
++const PACK_STAMP: &str = "horizon-data.stamp";
 +const CONTROL_TEXTURES: &str = "minecraft/textures/gui/bedrock/";
 +/// An empty file of this name in the data folder asks for one full check of
 +/// every file at the next launch (the file is removed afterwards).
@@ -9861,7 +11927,7 @@ index 69ff64c..4b10264 100644
  
  /// Android supplies Context.getCacheDir(), keeping temporary downloads out of files/.
  pub fn configure_download_cache_dir(directory: PathBuf) {
-@@ -37,12 +88,7 @@ fn download_cache(home: &Path) -> PathBuf {
+@@ -37,12 +93,7 @@ fn download_cache(home: &Path) -> PathBuf {
  /// Earlier Android packages installed textures only. An audio-capable APK must
  /// upgrade those resources before entering the game, not silently stay mute.
  pub fn ready(home: &Path) -> bool {
@@ -9875,7 +11941,7 @@ index 69ff64c..4b10264 100644
  }
  
  /// Discard redundant installer inputs only after the prepared installation is complete.
-@@ -134,6 +180,11 @@ fn agent() -> ureq::Agent {
+@@ -134,6 +185,11 @@ fn agent() -> ureq::Agent {
          .get_or_init(|| {
              ureq::AgentBuilder::new()
                  .redirects(0)
@@ -9887,7 +11953,7 @@ index 69ff64c..4b10264 100644
                  .timeout_connect(std::time::Duration::from_secs(30))
                  .timeout_read(std::time::Duration::from_secs(120))
                  .build()
-@@ -437,9 +488,17 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
+@@ -437,9 +493,17 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
      if let Some(error) = error.into_inner().unwrap() {
          return Err(error.into());
      }
@@ -9907,7 +11973,7 @@ index 69ff64c..4b10264 100644
      if stage.exists() {
          fs::remove_dir_all(&stage)?;
      }
-@@ -495,8 +554,8 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
+@@ -495,8 +559,8 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
          if cfg!(feature = "audio") {
              fs::write(stage.join("audio-complete.json"), b"{}")?;
          }
@@ -9918,7 +11984,7 @@ index 69ff64c..4b10264 100644
          if backup.exists() && !destination.exists() {
              fs::rename(&backup, &destination)?;
          }
-@@ -534,6 +593,1158 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
+@@ -534,6 +598,1283 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
      result
  }
  
@@ -10407,7 +12473,10 @@ index 69ff64c..4b10264 100644
 +                .strip_prefix(root)?
 +                .to_string_lossy()
 +                .replace('\\', "/");
-+            if UNLISTED.contains(&name.as_str()) || name.ends_with(".partial") {
++            if UNLISTED.contains(&name.as_str())
++                || name.ends_with(".partial")
++                || name.starts_with("horizon-data.")
++            {
 +                continue;
 +            }
 +            let size = name
@@ -10692,6 +12761,119 @@ index 69ff64c..4b10264 100644
 +    })
 +}
 +
++/// Readers of the data file's writer: the shared storage answers several
++/// lookups at once much faster than one after another.
++const PACK_READERS: usize = 8;
++
++/// ZaRust: the resources folder's small files (`data`, `assets` without the
++/// sounds, the structure templates: about 22 thousand) as one file beside them,
++/// `horizon-data.bin`, which the loaders then read through a single open
++/// handle instead of one lookup, open and close per file on shared storage.
++///
++/// Used as it is when it matches the folder (written from this manifest, for
++/// this path). Otherwise written now from the files the manifest lists, which
++/// reads each of them once: the first launch after an installation, an update
++/// of the data, or a copy of the folder from elsewhere. When it cannot be
++/// written the loaders read the loose files as before. `true` when the
++/// loaders have a data file to read from.
++pub fn ensure_data_pack(root: &Path, note: &dyn Fn(&str)) -> bool {
++    use horizon_core::prepared_files;
++    let started = std::time::Instant::now();
++    if !root.join(DATA_MANIFEST).is_file() {
++        note("data file: no data manifest in the resources folder, reading the loose files");
++        return false;
++    }
++    let stamp = root.join(PACK_STAMP);
++    // Of the manifest, only what the data file holds: the names and sizes of
++    // its files. A build with other engine tables changes the manifest, not this.
++    let manifest = read_json(&root.join(DATA_MANIFEST));
++    let mut listed: Vec<(&String, u64)> = manifest
++        .as_ref()
++        .and_then(|manifest| manifest["files"].as_object())
++        .map(|files| {
++            files
++                .iter()
++                .filter(|(name, _)| prepared_files::holds(name))
++                .map(|(name, size)| (name, size.as_u64().unwrap_or(0)))
++                .collect()
++        })
++        .unwrap_or_default();
++    listed.sort();
++    let mut hasher = Sha1::new();
++    for (name, size) in &listed {
++        hasher.update(name.as_bytes());
++        hasher.update([0u8]);
++        hasher.update(size.to_le_bytes());
++    }
++    let wanted = format!("{:x} {} v1", hasher.finalize(), listed.len());
++    let names: Vec<String> = listed.iter().map(|(name, _)| (*name).clone()).collect();
++    let stamped = fs::read_to_string(&stamp).is_ok_and(|text| text.trim() == wanted);
++    if stamped && prepared_files::usable(root) {
++        prepared_files::forget(root);
++        note(&format!(
++            "data file: hit, {} files served from {} (checked in {} ms)",
++            prepared_files::file_count(root).unwrap_or(0),
++            prepared_files::FILE_NAME,
++            started.elapsed().as_millis()
++        ));
++        return true;
++    }
++    note(&format!(
++        "data file: miss ({}), writing {} once from the loose files",
++        if stamped {
++            "the file is missing or was written for another folder"
++        } else {
++            "new or changed data"
++        },
++        prepared_files::FILE_NAME
++    ));
++    let _ = fs::remove_file(&stamp);
++    let last = AtomicU64::new(0);
++    let result = if names.is_empty() {
++        Err(std::io::Error::other("the data manifest lists no file"))
++    } else {
++        prepared_files::write_named(root, names, PACK_READERS, &|done, total| {
++            // A line about every tenth of the way.
++            let step = (done * 10 / total.max(1)) as u64;
++            if last.swap(step, Ordering::Relaxed) != step {
++                note(&format!(
++                    "data file: {done}/{total} files read after {} ms",
++                    started.elapsed().as_millis()
++                ));
++            }
++        })
++    };
++    match result {
++        Ok(count) if prepared_files::usable(root) => {
++            if let Err(error) = fs::write(&stamp, &wanted) {
++                note(&format!(
++                    "data file: its stamp could not be written ({error}); it is written again at the next launch"
++                ));
++            }
++            prepared_files::forget(root);
++            note(&format!(
++                "data file: built, {count} files in {} ms",
++                started.elapsed().as_millis()
++            ));
++            true
++        }
++        Ok(_) => {
++            let _ = fs::remove_file(root.join(prepared_files::FILE_NAME));
++            prepared_files::forget(root);
++            note("data file: fallback to the loose files (the file written does not open)");
++            false
++        }
++        Err(error) => {
++            let _ = fs::remove_file(root.join(prepared_files::FILE_NAME));
++            prepared_files::forget(root);
++            note(&format!(
++                "data file: fallback to the loose files (could not write it: {error})"
++            ));
++            false
++        }
++    }
++}
++
 +fn manifest_digest(root: &Path) -> Option<String> {
 +    fs::read(root.join(DATA_MANIFEST))
 +        .ok()
@@ -10752,6 +12934,15 @@ index 69ff64c..4b10264 100644
 +    let folders = Folders::default();
 +    let engine = home.join("engine-data.zip");
 +    let entries = engine_entries(&engine).ok_or("This APK has no readable engine data")?;
++    // The data file (`horizon-data.bin`) holds copies of the files repaired
++    // here: its stamp goes, so the next start writes it again from them.
++    if !damage.engine_only()
++        || entries
++            .iter()
++            .any(|entry| horizon_core::prepared_files::holds(&entry.name))
++    {
++        let _ = fs::remove_file(root.join(PACK_STAMP));
++    }
 +    let index = read_json(&root.join("asset-index.json")).ok_or("Missing asset index")?;
 +    let listed = index["objects"]
 +        .as_object()
@@ -11077,6 +13268,46 @@ index 69ff64c..4b10264 100644
  #[cfg(test)]
  mod tests {
      use super::*;
+diff --git a/crates/horizon-client/src/patrol.rs b/crates/horizon-client/src/patrol.rs
+index 59c7539..6bea441 100644
+--- a/crates/horizon-client/src/patrol.rs
++++ b/crates/horizon-client/src/patrol.rs
+@@ -191,11 +191,11 @@ impl GameplayAttributes {
+         use serde_json::Value;
+         let data = root.join("data/minecraft");
+         let read = |p: std::path::PathBuf| -> Option<Value> {
+-            serde_json::from_slice(&std::fs::read(p).ok()?).ok()
++            serde_json::from_slice(&horizon_core::prepared_files::read_file(p).ok()?).ok()
+         };
+         let list = |dir: &str| -> Vec<(String, Value)> {
+             let mut out = Vec::new();
+-            if let Ok(entries) = std::fs::read_dir(data.join(dir)) {
++            if let Ok(entries) = horizon_core::prepared_files::read_dir(data.join(dir)) {
+                 for e in entries.flatten() {
+                     let path = e.path();
+                     if let (Some(stem), Some(v)) = (
+@@ -219,7 +219,7 @@ impl GameplayAttributes {
+                 name.trim_start_matches('#')
+                     .trim_start_matches("minecraft:")
+             ));
+-            let Some(v) = std::fs::read(file)
++            let Some(v) = horizon_core::prepared_files::read_file(file)
+                 .ok()
+                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+             else {
+diff --git a/crates/horizon-client/src/recipe_book.rs b/crates/horizon-client/src/recipe_book.rs
+index 33e22d3..b6a4ca9 100644
+--- a/crates/horizon-client/src/recipe_book.rs
++++ b/crates/horizon-client/src/recipe_book.rs
+@@ -721,7 +721,7 @@ impl RecipeIndex {
+             .unwrap_or_default()
+             .into_iter()
+             .filter_map(|(name, path)| {
+-                let v = std::fs::read(&path)
++                let v = horizon_core::prepared_files::read_file(&path)
+                     .ok()
+                     .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())?;
+                 Some((format!("minecraft:{name}"), v))
 diff --git a/crates/horizon-client/src/resource_install.rs b/crates/horizon-client/src/resource_install.rs
 index ea5124f..b29bf66 100644
 --- a/crates/horizon-client/src/resource_install.rs
@@ -11114,6 +13345,46 @@ index c80d8d9..990fab2 100644
          locked.map_err(|_| format!("{} is already open in another instance", world.display()))?;
          file.set_len(0)?;
          file.write_all(&[0x26, 0x03])?;
+diff --git a/crates/horizon-client/src/stations.rs b/crates/horizon-client/src/stations.rs
+index 315478b..74414f1 100644
+--- a/crates/horizon-client/src/stations.rs
++++ b/crates/horizon-client/src/stations.rs
+@@ -11,7 +11,7 @@ use crate::{
+ use horizon_core::random::{LegacyRandom, RandomSource};
+ use horizon_world::loot::PackOverlay;
+ use serde_json::Value;
+-use std::{fs, path::Path, sync::Arc};
++use std::{path::Path, sync::Arc};
+ 
+ /// Everything the workstation menus read, loaded once with the resources.
+ pub struct StationData {
+@@ -512,7 +512,7 @@ impl StationRecipes {
+         let mut sources: Vec<(String, Value)> = files
+             .iter()
+             .filter_map(|(namespace, name, p)| {
+-                let bytes = fs::read(p).ok()?;
++                let bytes = horizon_core::prepared_files::read_file(p).ok()?;
+                 let v = serde_json::from_slice::<Value>(&bytes).ok()?;
+                 Some((format!("{namespace}:{name}"), v))
+             })
+@@ -569,7 +569,7 @@ impl StationRecipes {
+             }
+         }
+         let mut trim_materials = Vec::new();
+-        let mut tm: Vec<_> = fs::read_dir(root.join("data/minecraft/trim_material"))
++        let mut tm: Vec<_> = horizon_core::prepared_files::read_dir(root.join("data/minecraft/trim_material"))
+             .into_iter()
+             .flatten()
+             .flatten()
+@@ -577,7 +577,7 @@ impl StationRecipes {
+             .collect();
+         tm.sort();
+         for p in tm {
+-            if let Ok(bytes) = fs::read(&p)
++            if let Ok(bytes) = horizon_core::prepared_files::read_file(&p)
+                 && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+             {
+                 let id = format!(
 diff --git a/crates/horizon-client/src/title.rs b/crates/horizon-client/src/title.rs
 index 3e65c63..9425b32 100644
 --- a/crates/horizon-client/src/title.rs
@@ -14555,6 +16826,724 @@ index d46a9f1..c62e9eb 100644
  
      let closed = (|| -> bool {
          // 1. Handle ongoing drag / resize / floating-pod move / horizontal keyboard scroll
+diff --git a/crates/horizon-client/src/ui_theme.rs b/crates/horizon-client/src/ui_theme.rs
+index 823c35d..fe50c36 100644
+--- a/crates/horizon-client/src/ui_theme.rs
++++ b/crates/horizon-client/src/ui_theme.rs
+@@ -17,7 +17,7 @@ use std::{cell::RefCell, collections::HashMap, path::Path};
+ /// (`key:value` lines), so vanilla's options file stays exactly as vanilla
+ /// writes it.
+ pub fn preference(dir: &Path, key: &str) -> Option<String> {
+-    let text = std::fs::read_to_string(dir.join("horizon.txt")).ok()?;
++    let text = horizon_core::prepared_files::read_text(dir.join("horizon.txt")).ok()?;
+     text.lines().find_map(|l| {
+         let (k, v) = l.split_once(':')?;
+         (k.trim() == key).then(|| v.trim().to_owned())
+@@ -25,7 +25,7 @@ pub fn preference(dir: &Path, key: &str) -> Option<String> {
+ }
+ /// Set (or with None remove) one preference, keeping the others.
+ pub(crate) fn set_preference(dir: &Path, key: &str, value: Option<&str>) {
+-    let text = std::fs::read_to_string(dir.join("horizon.txt")).unwrap_or_default();
++    let text = horizon_core::prepared_files::read_text(dir.join("horizon.txt")).unwrap_or_default();
+     let mut lines: Vec<String> = text
+         .lines()
+         .filter(|l| l.split_once(':').is_none_or(|(k, _)| k.trim() != key))
+diff --git a/crates/horizon-client/src/vanillagen.rs b/crates/horizon-client/src/vanillagen.rs
+index 85b6dac..73cb3ec 100644
+--- a/crates/horizon-client/src/vanillagen.rs
++++ b/crates/horizon-client/src/vanillagen.rs
+@@ -525,7 +525,7 @@ impl VanillaTerrain {
+     /// start nobody visited has no file for.
+     pub fn set_reference_file(&self, path: std::path::PathBuf) {
+         let mut referenced = self.referenced.lock().unwrap_or_else(|e| e.into_inner());
+-        if let Some(list) = std::fs::read(&path)
++        if let Some(list) = horizon_core::prepared_files::read_file(&path)
+             .ok()
+             .and_then(|b| serde_json::from_slice::<Vec<(String, i32, i32)>>(&b).ok())
+         {
+diff --git a/crates/horizon-client/src/win_screen.rs b/crates/horizon-client/src/win_screen.rs
+index 039faab..44877c5 100644
+--- a/crates/horizon-client/src/win_screen.rs
++++ b/crates/horizon-client/src/win_screen.rs
+@@ -75,7 +75,7 @@ impl WinScreen {
+         };
+         let mut narrated = Vec::new();
+         let texts = root.join("assets/minecraft/texts");
+-        let read = |name: &str| match std::fs::read_to_string(texts.join(name)) {
++        let read = |name: &str| match horizon_core::prepared_files::read_text(texts.join(name)) {
+             Ok(s) => Some(s),
+             Err(e) => {
+                 log::error!("Couldn't load credits from file minecraft:texts/{name}: {e}");
+diff --git a/crates/horizon-core/src/prepared_files.rs b/crates/horizon-core/src/prepared_files.rs
+index cf6eec9..03771a5 100644
+--- a/crates/horizon-core/src/prepared_files.rs
++++ b/crates/horizon-core/src/prepared_files.rs
+@@ -182,10 +182,11 @@ impl PreparedFiles {
+     }
+ }
+ 
++type Opened = Vec<(PathBuf, Option<Arc<PreparedFiles>>)>;
++static OPENED: Mutex<Opened> = Mutex::new(Vec::new());
++
+ /// `root`'s file, opened once per process; `None` when it has no usable one.
+ pub fn open(root: &Path) -> Option<Arc<PreparedFiles>> {
+-    type Opened = Vec<(PathBuf, Option<Arc<PreparedFiles>>)>;
+-    static OPENED: Mutex<Opened> = Mutex::new(Vec::new());
+     let mut opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
+     if let Some((_, files)) = opened.iter().find(|(r, _)| r == root) {
+         return files.clone();
+@@ -266,6 +267,422 @@ pub fn read_to_string(path: &Path) -> io::Result<String> {
+     String::from_utf8(read(path)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+ }
+ 
++/// Whether `name` (`/`-separated, from a prepared root) is a file the data
++/// file holds.
++pub fn holds(name: &str) -> bool {
++    holds_file(name)
++}
++
++/// Whether `root` has a usable data file right now. Unlike [`open`], nothing
++/// is remembered: asked before the file is (re)written.
++pub fn usable(root: &Path) -> bool {
++    matches!(PreparedFiles::open(root), Ok(Some(_)))
++}
++
++/// Drops what [`open`] remembered about `root`, so that the next reader looks
++/// at the folder again: after its data file was written or removed.
++pub fn forget(root: &Path) {
++    OPENED
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .retain(|(r, _)| r != root);
++}
++
++/// How many files `root`'s data file holds; `None` without a usable one.
++pub fn file_count(root: &Path) -> Option<usize> {
++    open(root).map(|files| files.entries.len())
++}
++
++/// A name the data file never holds although it is under its folders: a sound,
++/// or anything in a `sounds` folder. Those are asked of the disk.
++fn left_on_disk(rel: &str) -> bool {
++    rel.ends_with(".ogg") || rel.split('/').any(|part| part == "sounds")
++}
++
++impl PreparedFiles {
++    fn has_file(&self, name: &str) -> bool {
++        self.entries
++            .binary_search_by(|e| self.name(e).cmp(name))
++            .is_ok()
++    }
++    fn has_dir(&self, dir: &str) -> bool {
++        let prefix = format!("{dir}/");
++        let start = self
++            .entries
++            .partition_point(|e| self.name(e) < prefix.as_str());
++        self.entries
++            .get(start)
++            .is_some_and(|e| self.name(e).starts_with(&prefix))
++    }
++    fn len_of(&self, name: &str) -> Option<u64> {
++        let i = self
++            .entries
++            .binary_search_by(|e| self.name(e).cmp(name))
++            .ok()?;
++        Some(self.entries[i].data.1)
++    }
++    /// The entries directly in `dir`: each one's name and whether it is a folder.
++    fn children(&self, dir: &str) -> Vec<(String, bool, u64)> {
++        let prefix = format!("{dir}/");
++        let start = self
++            .entries
++            .partition_point(|e| self.name(e) < prefix.as_str());
++        let mut children: Vec<(String, bool, u64)> = Vec::new();
++        for e in &self.entries[start..] {
++            let name = self.name(e);
++            let Some(rest) = name.strip_prefix(prefix.as_str()) else {
++                break;
++            };
++            let (child, folder) = match rest.split_once('/') {
++                Some((child, _)) => (child, true),
++                None => (rest, false),
++            };
++            if children.last().is_some_and(|(last, _, _)| last == child) {
++                continue;
++            }
++            children.push((child.to_owned(), folder, if folder { 0 } else { e.data.1 }));
++        }
++        children
++    }
++}
++
++/// `std::fs::read` for a path that may be under a prepared root: see [`read`].
++pub fn read_file(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
++    read(path.as_ref())
++}
++
++/// `std::fs::read_to_string` for a path that may be under a prepared root.
++pub fn read_text(path: impl AsRef<Path>) -> io::Result<String> {
++    read_to_string(path.as_ref())
++}
++
++/// `Path::is_file` without asking the disk when a data file answers.
++pub fn is_file(path: impl AsRef<Path>) -> bool {
++    let path = path.as_ref();
++    match find(path) {
++        Some((files, rel)) if !left_on_disk(&rel) => files.has_file(&rel),
++        _ => path.is_file(),
++    }
++}
++
++/// `Path::is_dir` without asking the disk when a data file answers.
++pub fn is_dir(path: impl AsRef<Path>) -> bool {
++    let path = path.as_ref();
++    match find(path) {
++        Some((files, rel)) => {
++            if files.has_dir(&rel) {
++                true
++            } else if files.has_file(&rel) {
++                false
++            } else {
++                // A folder of sounds only, an empty one, or none.
++                left_on_disk(&rel) && path.is_dir()
++            }
++        }
++        None => path.is_dir(),
++    }
++}
++
++/// `Path::exists` without asking the disk when a data file answers.
++pub fn exists(path: impl AsRef<Path>) -> bool {
++    let path = path.as_ref();
++    match find(path) {
++        Some((files, rel)) => {
++            files.has_file(&rel)
++                || files.has_dir(&rel)
++                || (left_on_disk(&rel) && path.exists())
++        }
++        None => path.exists(),
++    }
++}
++
++/// A file's size, as `std::fs::metadata(path)?.len()`.
++pub fn file_len(path: impl AsRef<Path>) -> io::Result<u64> {
++    let path = path.as_ref();
++    match find(path) {
++        Some((files, rel)) if !left_on_disk(&rel) => files
++            .len_of(&rel)
++            .ok_or_else(|| io::ErrorKind::NotFound.into()),
++        _ => fs::metadata(path).map(|m| m.len()),
++    }
++}
++
++/// What an entry of [`read_dir`] is, as `std::fs::FileType` answers.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Kind {
++    dir: bool,
++    symlink: bool,
++}
++impl Kind {
++    pub fn is_dir(&self) -> bool {
++        self.dir
++    }
++    pub fn is_file(&self) -> bool {
++        !self.dir && !self.symlink
++    }
++    pub fn is_symlink(&self) -> bool {
++        self.symlink
++    }
++}
++
++/// What [`DirEntry::metadata`] knows, as `std::fs::Metadata` answers.
++#[derive(Clone, Copy, Debug)]
++pub struct Meta {
++    kind: Kind,
++    len: u64,
++    modified: Option<std::time::SystemTime>,
++}
++impl Meta {
++    pub fn is_dir(&self) -> bool {
++        self.kind.dir
++    }
++    pub fn is_file(&self) -> bool {
++        self.kind.is_file()
++    }
++    pub fn file_type(&self) -> Kind {
++        self.kind
++    }
++    pub fn len(&self) -> u64 {
++        self.len
++    }
++    pub fn is_empty(&self) -> bool {
++        self.len == 0
++    }
++    /// A data file's entry has its data file's time: it changes when that is
++    /// written again.
++    pub fn modified(&self) -> io::Result<std::time::SystemTime> {
++        self.modified
++            .ok_or_else(|| io::Error::other("no modification time"))
++    }
++}
++
++/// An entry of [`read_dir`], with `std::fs::DirEntry`'s questions.
++#[derive(Debug)]
++pub struct DirEntry {
++    path: PathBuf,
++    kind: Kind,
++    /// From a data file: its size there and the data file's own time.
++    held: Option<(u64, Option<std::time::SystemTime>)>,
++}
++impl DirEntry {
++    pub fn path(&self) -> PathBuf {
++        self.path.clone()
++    }
++    pub fn file_name(&self) -> std::ffi::OsString {
++        self.path
++            .file_name()
++            .map(|name| name.to_os_string())
++            .unwrap_or_default()
++    }
++    pub fn file_type(&self) -> io::Result<Kind> {
++        Ok(self.kind)
++    }
++    pub fn metadata(&self) -> io::Result<Meta> {
++        match self.held {
++            Some((len, modified)) => Ok(Meta {
++                kind: self.kind,
++                len,
++                modified,
++            }),
++            None => {
++                let meta = fs::metadata(&self.path)?;
++                Ok(Meta {
++                    kind: Kind {
++                        dir: meta.is_dir(),
++                        symlink: false,
++                    },
++                    len: meta.len(),
++                    modified: meta.modified().ok(),
++                })
++            }
++        }
++    }
++}
++
++/// The entries of [`read_dir`], as `std::fs::ReadDir` gives them.
++#[derive(Debug)]
++pub struct ReadDir(std::vec::IntoIter<io::Result<DirEntry>>);
++impl Iterator for ReadDir {
++    type Item = io::Result<DirEntry>;
++    fn next(&mut self) -> Option<Self::Item> {
++        self.0.next()
++    }
++}
++
++/// `std::fs::read_dir` for a folder that may be under a prepared root: listed
++/// from the root's data file when that holds something there (in name order,
++/// without the sounds), else from the disk.
++pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
++    let path = path.as_ref();
++    if let Some((files, rel)) = find(path) {
++        let children = files.children(&rel);
++        if !children.is_empty() {
++            let modified = files.file.metadata().and_then(|m| m.modified()).ok();
++            let entries: Vec<io::Result<DirEntry>> = children
++                .into_iter()
++                .map(|(name, dir, len)| {
++                    Ok(DirEntry {
++                        path: path.join(name),
++                        kind: Kind {
++                            dir,
++                            symlink: false,
++                        },
++                        held: Some((len, modified)),
++                    })
++                })
++                .collect();
++            return Ok(ReadDir(entries.into_iter()));
++        }
++    }
++    let mut entries: Vec<io::Result<DirEntry>> = Vec::new();
++    for entry in fs::read_dir(path)? {
++        entries.push(entry.and_then(|entry| {
++            let kind = entry.file_type()?;
++            Ok(DirEntry {
++                path: entry.path(),
++                kind: Kind {
++                    dir: kind.is_dir(),
++                    symlink: kind.is_symlink(),
++                },
++                held: None,
++            })
++        }));
++    }
++    Ok(ReadDir(entries.into_iter()))
++}
++
++/// Writes `root`'s file from the files `names` lists (`/`-separated, from the
++/// root; those it doesn't hold are left out), read on `readers` threads,
++/// without listing the folders or asking each file's size first: for a folder
++/// whose every lookup is slow. A listed file that is missing is left out.
++/// `progress` is told how many of the files were read so far, and of how many.
++pub fn write_named(
++    root: &Path,
++    names: impl IntoIterator<Item = String>,
++    readers: usize,
++    progress: &dyn Fn(usize, usize),
++) -> io::Result<usize> {
++    use std::io::{Seek, SeekFrom};
++    let source = fs::read(root.join(SOURCE))?;
++    let canonical = fs::canonicalize(root)?;
++    let root_bytes = canonical.as_os_str().as_encoded_bytes();
++    let mut names: Vec<String> = names.into_iter().filter(|n| holds_file(n)).collect();
++    names.sort();
++    names.dedup();
++    let tmp = root.join(format!("{FILE_NAME}.{}.tmp", std::process::id()));
++    remove_abandoned(root);
++    let result = (|| -> io::Result<usize> {
++        // The data first, into the temporary file past a gap as large as the
++        // index could ever be; the index, which needs the sizes, last.
++        let pool_max: usize = names.iter().map(String::len).sum();
++        let index_at = HEADER as u64 + pad(root_bytes.len() as u64) + pad(source.len() as u64);
++        let data_start = index_at + (names.len() * ENTRY) as u64 + pad(pool_max as u64);
++        let mut file = File::create(&tmp)?;
++        file.seek(SeekFrom::Start(data_start))?;
++        let mut out = BufWriter::with_capacity(1 << 20, file);
++        let mut held: Vec<(usize, u64)> = Vec::with_capacity(names.len());
++        let mut done = 0usize;
++        for (batch_at, batch) in names.chunks(READ_BATCH).enumerate() {
++            for (at, bytes) in read_named(root, batch, readers)?.into_iter().enumerate() {
++                if let Some(bytes) = bytes {
++                    out.write_all(&bytes)?;
++                    held.push((batch_at * READ_BATCH + at, bytes.len() as u64));
++                }
++            }
++            done += batch.len();
++            progress(done, names.len());
++        }
++        let mut file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
++        // The header and the index, in the gap. The entries are in name order
++        // (the names were sorted), the pool holds only the names kept.
++        let pool_len: usize = held.iter().map(|(at, _)| names[*at].len()).sum();
++        let mut head: Vec<u8> = Vec::with_capacity((data_start as usize).min(1 << 26));
++        head.extend_from_slice(&MAGIC);
++        head.extend_from_slice(&VERSION.to_le_bytes());
++        head.extend_from_slice(
++            &u32::try_from(held.len())
++                .map_err(io::Error::other)?
++                .to_le_bytes(),
++        );
++        for len in [root_bytes.len(), source.len(), pool_len] {
++            head.extend_from_slice(&(len as u64).to_le_bytes());
++        }
++        write_padded(&mut head, root_bytes)?;
++        write_padded(&mut head, &source)?;
++        let (mut name_at, mut data_at) = (0u32, data_start);
++        for (at, len) in &held {
++            let name = &names[*at];
++            head.extend_from_slice(&name_at.to_le_bytes());
++            head.extend_from_slice(&(name.len() as u32).to_le_bytes());
++            head.extend_from_slice(&data_at.to_le_bytes());
++            head.extend_from_slice(&len.to_le_bytes());
++            name_at += name.len() as u32;
++            data_at += len;
++        }
++        let pool: Vec<u8> = held
++            .iter()
++            .flat_map(|(at, _)| names[*at].bytes())
++            .collect();
++        write_padded(&mut head, &pool)?;
++        if head.len() as u64 > data_start {
++            return Err(io::Error::other("the index outgrew its place"));
++        }
++        file.seek(SeekFrom::Start(0))?;
++        file.write_all(&head)?;
++        file.sync_all()?;
++        drop(file);
++        fs::rename(&tmp, root.join(FILE_NAME))?;
++        Ok(held.len())
++    })();
++    if result.is_err() {
++        let _ = fs::remove_file(&tmp);
++    }
++    forget(root);
++    result
++}
++
++/// `names`' bytes in their order, read on `readers` threads; `None` for a
++/// file that is not there.
++fn read_named(root: &Path, names: &[String], readers: usize) -> io::Result<Vec<Option<Vec<u8>>>> {
++    let read_one = |name: &String| -> io::Result<Option<Vec<u8>>> {
++        match fs::read(root.join(name)) {
++            Ok(bytes) => Ok(Some(bytes)),
++            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
++            Err(e) => Err(io::Error::new(e.kind(), format!("{name}: {e}"))),
++        }
++    };
++    if readers <= 1 {
++        return names.iter().map(read_one).collect();
++    }
++    let next = AtomicUsize::new(0);
++    std::thread::scope(|scope| {
++        let workers: Vec<_> = (0..readers)
++            .map(|_| {
++                scope.spawn(|| -> io::Result<Vec<(usize, Option<Vec<u8>>)>> {
++                    let mut read = Vec::new();
++                    loop {
++                        let at = next.fetch_add(1, Ordering::Relaxed);
++                        let Some(name) = names.get(at) else {
++                            return Ok(read);
++                        };
++                        read.push((at, read_one(name)?));
++                    }
++                })
++            })
++            .collect();
++        let mut bytes: Vec<Option<Vec<u8>>> = vec![None; names.len()];
++        for worker in workers {
++            let read = worker
++                .join()
++                .map_err(|_| io::Error::other("a reader stopped"))??;
++            for (at, file) in read {
++                bytes[at] = file;
++            }
++        }
++        Ok(bytes)
++    })
++}
++
+ /// Write `root`'s file from its folders: through a temporary file renamed
+ /// into place, so a reader sees the old file or the new one. Nothing is
+ /// written for a root without `horizon-resources.json`.
+@@ -526,6 +943,48 @@ mod tests {
+         fs::remove_dir_all(&root).unwrap();
+     }
+ 
++    /// A write from a list of names (the data manifest's) holds the same file
++    /// as a write from listing the folders: a listed file that is not there,
++    /// and a sound, are left out; and what it holds reads back, listed too.
++    #[test]
++    fn a_write_from_names_holds_what_a_write_from_the_folders_holds() {
++        let root = root("named");
++        let names = [
++            "data/minecraft/recipe/stick.json".to_owned(),
++            "data/minecraft/recipe/brewing/awkward.json".to_owned(),
++            "data/minecraft/tags/item/logs.json".to_owned(),
++            "assets/minecraft/textures/block/stone.png".to_owned(),
++            "assets/minecraft/sounds/ambient/cave1.ogg".to_owned(),
++            "worldgen/structure/minecraft/fossil/spine_1.nbt".to_owned(),
++            "worldgen/biomes.json".to_owned(),
++            "data/minecraft/recipe/not-there.json".to_owned(),
++        ];
++        // Six of the eight names are held: the sound is not, the missing file
++        // is not, and `worldgen/biomes.json` is outside the held folders.
++        assert_eq!(write_named(&root, names, 4, &|_, _| {}).unwrap(), 5);
++        // What it holds reads back; the same files after a write from the
++        // folders read back the same (the two files differ only in the unused
++        // gap the listed-but-missing name left before the data).
++        let stick = read(&root.join("data/minecraft/recipe/stick.json")).unwrap();
++        assert_eq!(stick, b"{\"stick\":1}");
++        write(&root).unwrap();
++        assert_eq!(
++            read(&root.join("data/minecraft/recipe/stick.json")).unwrap(),
++            stick
++        );
++        assert!(read(&root.join("data/minecraft/recipe/not-there.json")).is_err());
++        let children: Vec<String> = read_dir(root.join("data/minecraft/recipe"))
++            .unwrap()
++            .flatten()
++            .map(|e| e.file_name().to_string_lossy().into_owned())
++            .collect();
++        assert_eq!(children, ["brewing", "stick.json"]);
++        assert!(is_dir(root.join("data/minecraft/recipe/brewing")));
++        assert!(is_file(root.join("data/minecraft/recipe/stick.json")));
++        assert!(!exists(root.join("data/minecraft/recipe/not-there.json")));
++        fs::remove_dir_all(&root).unwrap();
++    }
++
+     /// A file that can't be read is an error however many readers there are.
+     #[test]
+     fn a_reader_error_stops_the_write() {
+diff --git a/crates/horizon-items/src/blocks.rs b/crates/horizon-items/src/blocks.rs
+index 33d596b..b142c6a 100644
+--- a/crates/horizon-items/src/blocks.rs
++++ b/crates/horizon-items/src/blocks.rs
+@@ -285,7 +285,7 @@ impl BlockFacts {
+         parallel: bool,
+         callback: impl FnOnce(&[decode::Entry<'_>]) -> Result<T>,
+     ) -> Result<(Self, T)> {
+-        let bytes = fs::read(root.join("gameplay-facts.json"))?;
++        let bytes = horizon_core::prepared_files::read_file(root.join("gameplay-facts.json"))?;
+         let validate = || serde_json::from_slice::<decode::Validate>(&bytes).map(drop);
+         if !parallel {
+             validate()?;
+diff --git a/crates/horizon-items/src/content_namespaces.rs b/crates/horizon-items/src/content_namespaces.rs
+index c4d595e..ec7cbb8 100644
+--- a/crates/horizon-items/src/content_namespaces.rs
++++ b/crates/horizon-items/src/content_namespaces.rs
+@@ -1,6 +1,6 @@
+ //! The namespaces content mods add to a resource root, which loaders read
+ //! besides `minecraft`.
+-use std::{fs, path::Path};
++use std::{path::Path};
+ 
+ /// In a root built here: the namespaces the content mods own (their ids and
+ /// listed namespaces), which loaders read besides `minecraft`.
+@@ -9,7 +9,7 @@ pub const MARKER: &str = "horizon-mod-content.json";
+ /// The content mods' namespaces in a root built by `mod_content::build`; none in any
+ /// other root, so vanilla's loaders read exactly what they did.
+ pub fn namespaces(root: &Path) -> Vec<String> {
+-    fs::read(root.join(MARKER))
++    horizon_core::prepared_files::read_file(root.join(MARKER))
+         .ok()
+         .and_then(|b| serde_json::from_slice(&b).ok())
+         .unwrap_or_default()
+@@ -36,7 +36,7 @@ pub const MOD_IDS_MARKER: &str = "horizon-mod-ids.json";
+ /// The content mods' ids in a root built by `mod_content::build`; none in
+ /// any other root.
+ pub fn mod_ids(root: &Path) -> Vec<String> {
+-    fs::read(root.join(MOD_IDS_MARKER))
++    horizon_core::prepared_files::read_file(root.join(MOD_IDS_MARKER))
+         .ok()
+         .and_then(|b| serde_json::from_slice(&b).ok())
+         .unwrap_or_default()
+diff --git a/crates/horizon-items/src/enchant.rs b/crates/horizon-items/src/enchant.rs
+index 8cb3609..80203e7 100644
+--- a/crates/horizon-items/src/enchant.rs
++++ b/crates/horizon-items/src/enchant.rs
+@@ -8,7 +8,7 @@ use horizon_core::random::{LegacyRandom, RandomSource};
+ use serde_json::Value;
+ use std::{
+     collections::{BTreeMap, HashMap, HashSet},
+-    fs,
++
+     path::Path,
+     sync::Arc,
+ };
+@@ -88,16 +88,16 @@ fn string_list(v: &Value) -> Vec<String> {
+ }
+ fn read_tag_dir(dir: &Path) -> HashMap<String, Vec<String>> {
+     fn walk(dir: &Path, base: &Path, out: &mut HashMap<String, Vec<String>>) {
+-        let Ok(entries) = fs::read_dir(dir) else {
++        let Ok(entries) = horizon_core::prepared_files::read_dir(dir) else {
+             return;
+         };
+         for e in entries.flatten() {
+             let p = e.path();
+-            if p.is_dir() {
++            if horizon_core::prepared_files::is_dir(&p) {
+                 walk(&p, base, out);
+             } else if p.extension().is_some_and(|x| x == "json")
+                 && let Ok(rel) = p.strip_prefix(base)
+-                && let Ok(bytes) = fs::read(&p)
++                && let Ok(bytes) = horizon_core::prepared_files::read_file(&p)
+                 && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+             {
+                 let name = format!(
+@@ -197,18 +197,18 @@ impl Enchantments {
+         let damage_tags = unordered(read_tag_dir(&data.join("tags/damage_type")));
+         // The registry lists entries sorted by id, like the data-pack loader.
+         let mut files: BTreeMap<String, Value> = BTreeMap::new();
+-        if let Ok(entries) = fs::read_dir(data.join("enchantment")) {
++        if let Ok(entries) = horizon_core::prepared_files::read_dir(data.join("enchantment")) {
+             for e in entries.flatten() {
+                 let p = e.path();
+                 if let (Some(stem), Ok(bytes)) =
+-                    (p.file_stem().and_then(|s| s.to_str()), fs::read(&p))
++                    (p.file_stem().and_then(|s| s.to_str()), horizon_core::prepared_files::read_file(&p))
+                     && let Ok(v) = serde_json::from_slice(&bytes)
+                 {
+                     files.insert(format!("minecraft:{stem}"), v);
+                 }
+             }
+         }
+-        let lang: HashMap<String, String> = fs::read(root.join("assets/minecraft/lang/en_us.json"))
++        let lang: HashMap<String, String> = horizon_core::prepared_files::read_file(root.join("assets/minecraft/lang/en_us.json"))
+             .ok()
+             .and_then(|b| serde_json::from_slice::<HashMap<String, String>>(&b).ok())
+             .unwrap_or_default()
+diff --git a/crates/horizon-items/src/items.rs b/crates/horizon-items/src/items.rs
+index 9b5cf46..0becdb6 100644
+--- a/crates/horizon-items/src/items.rs
++++ b/crates/horizon-items/src/items.rs
+@@ -356,7 +356,7 @@ impl Default for ItemStack {
+ /// `order`'s items in the registry's order (`command-registries.json`'s
+ /// `items`, exported from the game); `order` itself when that is missing.
+ fn registry_order(root: &Path, order: &[Arc<str>]) -> Vec<Arc<str>> {
+-    let listed: Vec<String> = fs::read(root.join("command-registries.json"))
++    let listed: Vec<String> = horizon_core::prepared_files::read_file(root.join("command-registries.json"))
+         .ok()
+         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+         .and_then(|v| serde_json::from_value(v["items"].clone()).ok())
+@@ -463,12 +463,12 @@ fn parse_instrument(v: &Value) -> Instrument {
+ }
+ fn load_instruments(root: &Path) -> HashMap<String, Instrument> {
+     let mut instruments = HashMap::new();
+-    let Ok(dir) = fs::read_dir(root.join("data/minecraft/instrument")) else {
++    let Ok(dir) = horizon_core::prepared_files::read_dir(root.join("data/minecraft/instrument")) else {
+         return instruments;
+     };
+     for entry in dir.flatten() {
+         let path = entry.path();
+-        let (Some(stem), Ok(bytes)) = (path.file_stem().and_then(|s| s.to_str()), fs::read(&path))
++        let (Some(stem), Ok(bytes)) = (path.file_stem().and_then(|s| s.to_str()), horizon_core::prepared_files::read_file(&path))
+         else {
+             continue;
+         };
+@@ -481,12 +481,12 @@ fn load_instruments(root: &Path) -> HashMap<String, Instrument> {
+ }
+ fn load_songs(root: &Path) -> HashMap<String, Song> {
+     let mut songs = HashMap::new();
+-    let Ok(dir) = fs::read_dir(root.join("data/minecraft/jukebox_song")) else {
++    let Ok(dir) = horizon_core::prepared_files::read_dir(root.join("data/minecraft/jukebox_song")) else {
+         return songs;
+     };
+     for entry in dir.flatten() {
+         let path = entry.path();
+-        let (Some(stem), Ok(bytes)) = (path.file_stem().and_then(|s| s.to_str()), fs::read(&path))
++        let (Some(stem), Ok(bytes)) = (path.file_stem().and_then(|s| s.to_str()), horizon_core::prepared_files::read_file(&path))
+         else {
+             continue;
+         };
+@@ -534,9 +534,9 @@ pub(crate) fn load_tag_lists(
+         namespace: &str,
+         raw: &mut HashMap<String, Vec<String>>,
+     ) -> Result<()> {
+-        for entry in fs::read_dir(dir)?.flatten() {
++        for entry in horizon_core::prepared_files::read_dir(dir)?.flatten() {
+             let p = entry.path();
+-            if p.is_dir() {
++            if horizon_core::prepared_files::is_dir(&p) {
+                 walk(&p, base, namespace, raw)?;
+             } else if p.extension().is_some_and(|e| e == "json") {
+                 let name = format!(
+@@ -546,7 +546,7 @@ pub(crate) fn load_tag_lists(
+                         .to_string_lossy()
+                         .replace('\\', "/")
+                 );
+-                let v: Value = serde_json::from_slice(&fs::read(&p)?)?;
++                let v: Value = serde_json::from_slice(&horizon_core::prepared_files::read_file(&p)?)?;
+                 let values = v["values"]
+                     .as_array()
+                     .into_iter()
+@@ -561,7 +561,7 @@ pub(crate) fn load_tag_lists(
+     // Vanilla's tags; with content mods also the convention (`c`) tags and the mods' own.
+     for namespace in crate::content_namespaces::tag_namespaces(root) {
+         let dir = root.join(format!("data/{namespace}/tags/{kind}"));
+-        if dir.exists() {
++        if horizon_core::prepared_files::exists(&dir) {
+             walk(&dir, &dir, &namespace, &mut raw)?;
+         }
+     }
+@@ -697,7 +697,7 @@ impl Items {
+         let raw = horizon_world::item_defaults::read(root)?;
+         let entity_tags = load_tags(root, "entity_type", overlay)?;
+         let path = root.join(MOD_CRAFT_REMAINDERS);
+-        let mod_remainders: HashMap<String, String> = match fs::read(&path) {
++        let mod_remainders: HashMap<String, String> = match horizon_core::prepared_files::read_file(&path) {
+             Ok(bytes) => {
+                 serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?
+             }
 diff --git a/crates/horizon-threads/src/lib.rs b/crates/horizon-threads/src/lib.rs
 index 7288222..6c1b790 100644
 --- a/crates/horizon-threads/src/lib.rs
@@ -14617,6 +17606,241 @@ index 7288222..6c1b790 100644
          );
          #[cfg(target_os = "linux")]
          std::thread::spawn(|| {
+diff --git a/crates/horizon-world/src/item_defaults.rs b/crates/horizon-world/src/item_defaults.rs
+index 6233c68..3175ec1 100644
+--- a/crates/horizon-world/src/item_defaults.rs
++++ b/crates/horizon-world/src/item_defaults.rs
+@@ -29,7 +29,7 @@ pub fn native_modify_default_components(item: &str, components: &mut Map<String,
+ /// (`ExtraCodecs.intRange`).
+ pub fn read(root: &Path) -> io::Result<BTreeMap<String, Value>> {
+     let mut items: BTreeMap<String, Value> =
+-        serde_json::from_slice(&fs::read(root.join("items.json"))?)?;
++        serde_json::from_slice(&horizon_core::prepared_files::read_file(root.join("items.json"))?)?;
+     for (item, components) in &mut items {
+         if let Value::Object(components) = components {
+             native_modify_default_components(item, components);
+diff --git a/crates/horizon-world/src/json_folder.rs b/crates/horizon-world/src/json_folder.rs
+index dd21816..b07eea3 100644
+--- a/crates/horizon-world/src/json_folder.rs
++++ b/crates/horizon-world/src/json_folder.rs
+@@ -67,7 +67,7 @@ fn read_uncached(dir: &Path) -> io::Result<Arc<Folder>> {
+         None => list(dir)?
+             .into_iter()
+             .map(|(name, path)| {
+-                let bytes = fs::read(&path)
++                let bytes = horizon_core::prepared_files::read_file(&path)
+                     .map(Vec::into_boxed_slice)
+                     .map_err(|e| (e.kind(), e.to_string()));
+                 File { name, path, bytes }
+diff --git a/crates/horizon-world/src/loot.rs b/crates/horizon-world/src/loot.rs
+index 8bf28fe..a3e5ed6 100644
+--- a/crates/horizon-world/src/loot.rs
++++ b/crates/horizon-world/src/loot.rs
+@@ -359,7 +359,7 @@ pub fn shared_tables(
+         let mut hasher = DefaultHasher::new();
+         root.hash(&mut hasher);
+         let data = root.join("data");
+-        let mut namespaces: Vec<_> = fs::read_dir(&data)
++        let mut namespaces: Vec<_> = horizon_core::prepared_files::read_dir(&data)
+             .into_iter()
+             .flatten()
+             .flatten()
+@@ -430,12 +430,12 @@ pub fn native_loot_condition(kind: &str, data: &Value, ctx: &str, holds: &mut bo
+ }
+ 
+ fn load_kind(data: &Path, kind: &str, out: &mut HashMap<String, Value>) -> io::Result<()> {
+-    let Ok(entries) = fs::read_dir(data) else {
++    let Ok(entries) = horizon_core::prepared_files::read_dir(data) else {
+         return Ok(());
+     };
+     let mut namespaces: Vec<String> = entries
+         .flatten()
+-        .filter(|e| e.path().is_dir())
++        .filter(|e| horizon_core::prepared_files::is_dir(&e.path()))
+         .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+         .collect();
+     namespaces.sort();
+@@ -448,7 +448,7 @@ fn load_kind(data: &Path, kind: &str, out: &mut HashMap<String, Value>) -> io::R
+ /// Every file's path, size and modification time under `dir`, in name order.
+ fn hash_files(dir: &Path, hasher: &mut impl std::hash::Hasher) {
+     use std::hash::Hash;
+-    let Ok(entries) = fs::read_dir(dir) else {
++    let Ok(entries) = horizon_core::prepared_files::read_dir(dir) else {
+         return;
+     };
+     let mut entries: Vec<_> = entries.flatten().collect();
+@@ -474,7 +474,7 @@ fn load_dir(
+     prefix: &str,
+     out: &mut HashMap<String, Value>,
+ ) -> io::Result<()> {
+-    let Ok(entries) = fs::read_dir(dir) else {
++    let Ok(entries) = horizon_core::prepared_files::read_dir(dir) else {
+         return Ok(());
+     };
+     for entry in entries.flatten() {
+@@ -482,10 +482,10 @@ fn load_dir(
+         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+             continue;
+         };
+-        if path.is_dir() {
++        if horizon_core::prepared_files::is_dir(&path) {
+             load_dir(&path, namespace, &format!("{prefix}{stem}/"), out)?;
+         } else if path.extension().is_some_and(|e| e == "json") {
+-            let value = serde_json::from_slice(&fs::read(&path)?)?;
++            let value = serde_json::from_slice(&horizon_core::prepared_files::read_file(&path)?)?;
+             out.insert(format!("{namespace}:{prefix}{stem}"), value);
+         }
+     }
+diff --git a/crates/horizon-world/src/region.rs b/crates/horizon-world/src/region.rs
+index 06208a2..b197d5c 100644
+--- a/crates/horizon-world/src/region.rs
++++ b/crates/horizon-world/src/region.rs
+@@ -520,7 +520,14 @@ impl RegionWriter {
+         }
+         self.file.sync_all()?;
+         // Hard-link publication fails atomically if another writer won the name.
+-        fs::hard_link(&self.temporary, &self.destination)?;
++        if let Err(error) = fs::hard_link(&self.temporary, &self.destination) {
++            // Storage without hard links (Android shared storage refuses them): move
++            // the file into place instead, unless another writer already has the name.
++            if error.kind() == io::ErrorKind::AlreadyExists || self.destination.exists() {
++                return Err(error);
++            }
++            fs::rename(&self.temporary, &self.destination)?;
++        }
+         self.committed = true;
+         Ok(())
+     }
+diff --git a/crates/horizon-world/src/registry.rs b/crates/horizon-world/src/registry.rs
+index f910158..61bc8d0 100644
+--- a/crates/horizon-world/src/registry.rs
++++ b/crates/horizon-world/src/registry.rs
+@@ -265,7 +265,7 @@ pub struct BlockTableFile<'r> {
+ impl<'r> BlockTableFile<'r> {
+     /// [`Self::read`] of the file at `path`.
+     pub fn open(path: &std::path::Path, registry: &'r BlockRegistry) -> io::Result<Self> {
+-        let bytes = std::fs::read(path)?;
++        let bytes = horizon_core::prepared_files::read_file(path)?;
+         Self::read(&bytes, registry).map_err(|e| invalid(format!("{}: {e}", path.display())))
+     }
+     /// Reads `bytes`, checking every `states` list of the root compound and
+diff --git a/crates/horizon-world/src/registry/facts.rs b/crates/horizon-world/src/registry/facts.rs
+index c14e8d2..063f23a 100644
+--- a/crates/horizon-world/src/registry/facts.rs
++++ b/crates/horizon-world/src/registry/facts.rs
+@@ -195,7 +195,7 @@ mod tests {
+     fn matches_the_tree_built_registry() {
+         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+             .join("../../.local/horizon-client/26.3/facts.json");
+-        let Ok(bytes) = std::fs::read(&path) else {
++        let Ok(bytes) = horizon_core::prepared_files::read_file(&path) else {
+             eprintln!("skipped: no prepared facts.json");
+             return;
+         };
+diff --git a/crates/horizon-world/src/worldgen/generator.rs b/crates/horizon-world/src/worldgen/generator.rs
+index a2fbee9..1427662 100644
+--- a/crates/horizon-world/src/worldgen/generator.rs
++++ b/crates/horizon-world/src/worldgen/generator.rs
+@@ -52,7 +52,7 @@ use horizon_core::{
+ use serde_json::Value;
+ use std::{
+     collections::{BTreeMap, BTreeSet, HashMap},
+-    fs, io,
++    io,
+     path::Path,
+     sync::{Arc, Mutex, OnceLock},
+ };
+@@ -228,7 +228,7 @@ fn read_bundle(
+ ) -> Result<Bundle, GeneratorError> {
+     let path = dir.join(format!("{name}.json"));
+     let text =
+-        fs::read_to_string(&path).map_err(|e| resource(format!("{}: {e}", path.display())))?;
++        horizon_core::prepared_files::read_text(&path).map_err(|e| resource(format!("{}: {e}", path.display())))?;
+     Ok(overrides.apply(name, serde_json::from_str(&text)?))
+ }
+ fn read_optional_bundle(
+@@ -236,7 +236,7 @@ fn read_optional_bundle(
+     overrides: &WorldgenOverrides,
+     name: &str,
+ ) -> Result<Option<Bundle>, GeneratorError> {
+-    if dir.join(format!("{name}.json")).exists() {
++    if horizon_core::prepared_files::exists(&dir.join(format!("{name}.json"))) {
+         read_bundle(dir, overrides, name).map(Some)
+     } else {
+         Ok(None)
+@@ -366,7 +366,7 @@ impl GeneratorData {
+     ) -> Result<Arc<Self>, GeneratorError> {
+         let mut warnings = Vec::new();
+         let flags: Vec<(bool, bool)> =
+-            serde_json::from_str(&fs::read_to_string(dir.join("block_flags.json"))?)?;
++            serde_json::from_str(&horizon_core::prepared_files::read_text(dir.join("block_flags.json"))?)?;
+         if flags.len() != registry.len() {
+             return Err(resource("block_flags.json does not match the registry"));
+         }
+@@ -401,7 +401,7 @@ impl GeneratorData {
+         let structures = loading({
+             let (dir, tags, ov) = (dir.to_owned(), block_tags.clone(), ov.clone());
+             move || -> Result<_, GeneratorError> {
+-                let Ok(json) = fs::read_to_string(dir.join("blocks/structure-blocks.json")) else {
++                let Ok(json) = horizon_core::prepared_files::read_text(dir.join("blocks/structure-blocks.json")) else {
+                     return Ok(None);
+                 };
+                 Ok(Some(Arc::new(super::structure::StructureResources::new(
+@@ -474,8 +474,8 @@ impl GeneratorData {
+         )?;
+         let mut presets = read_optional_bundle(dir, ov, "presets")?.unwrap_or_default();
+         let reports = dir.join("biome_parameters");
+-        if reports.is_dir() {
+-            for entry in fs::read_dir(&reports)? {
++        if horizon_core::prepared_files::is_dir(&reports) {
++            for entry in horizon_core::prepared_files::read_dir(&reports)? {
+                 let path = entry?.path();
+                 let Some(stem) = path
+                     .file_stem()
+@@ -486,7 +486,7 @@ impl GeneratorData {
+                 };
+                 presets
+                     .entry(format!("minecraft:{stem}"))
+-                    .or_insert(quantize_parameter_report(&fs::read_to_string(&path)?)?);
++                    .or_insert(quantize_parameter_report(&horizon_core::prepared_files::read_text(&path)?)?);
+             }
+         }
+         let source_catalog =
+diff --git a/crates/horizon-world/src/worldgen/generator_blocks.rs b/crates/horizon-world/src/worldgen/generator_blocks.rs
+index 7498b9e..a44d6da 100644
+--- a/crates/horizon-world/src/worldgen/generator_blocks.rs
++++ b/crates/horizon-world/src/worldgen/generator_blocks.rs
+@@ -13,7 +13,7 @@ use crate::{
+ use serde_json::Value;
+ use std::{
+     collections::{BTreeMap, BTreeSet},
+-    fs,
++
+     path::Path,
+     sync::Arc,
+ };
+@@ -106,7 +106,7 @@ impl BlockBehavior {
+                 .map_err(|e| resource(format!("{name}: {e}")))
+         };
+         let json = |name: &str| -> Result<Value, GeneratorError> {
+-            Ok(serde_json::from_str(&fs::read_to_string(dir.join(name))?)?)
++            Ok(serde_json::from_str(&horizon_core::prepared_files::read_text(dir.join(name))?)?)
+         };
+         // The support table reads on its own thread while the collision and
+         // property tables (which need the collisions) read on this one.
+diff --git a/crates/horizon-world/src/worldgen/structure.rs b/crates/horizon-world/src/worldgen/structure.rs
+index a11c2d8..3bed9ad 100644
+--- a/crates/horizon-world/src/worldgen/structure.rs
++++ b/crates/horizon-world/src/worldgen/structure.rs
+@@ -368,7 +368,7 @@ impl StructureResources {
+         }
+         let (namespace, path) = id.split_once(':').unwrap();
+         let file = self.dir.join(namespace).join(format!("{path}.nbt"));
+-        let loaded = std::fs::read(&file).ok().and_then(|bytes| {
++        let loaded = horizon_core::prepared_files::read_file(&file).ok().and_then(|bytes| {
+             let mut raw = Vec::new();
+             flate2::read::GzDecoder::new(bytes.as_slice())
+                 .read_to_end(&mut raw)
 diff --git a/packaging/android/AndroidManifest.xml b/packaging/android/AndroidManifest.xml
 index 9e2475b..b00f6bb 100644
 --- a/packaging/android/AndroidManifest.xml

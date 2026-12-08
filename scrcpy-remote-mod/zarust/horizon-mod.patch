@@ -1,8 +1,8 @@
 diff --git a/crates/horizon-client-render/src/android_runtime.rs b/crates/horizon-client-render/src/android_runtime.rs
-index 97da450..93ac2f3 100644
+index 97da450..459837d 100644
 --- a/crates/horizon-client-render/src/android_runtime.rs
 +++ b/crates/horizon-client-render/src/android_runtime.rs
-@@ -17,6 +17,123 @@ static INPUT_MODE: std::sync::Mutex<(InputMode, InputMode)> =
+@@ -17,6 +17,131 @@ static INPUT_MODE: std::sync::Mutex<(InputMode, InputMode)> =
      std::sync::Mutex::new((InputMode::Auto, InputMode::Touch));
  static GAMEPADS: std::sync::LazyLock<std::sync::Mutex<Devices>> =
      std::sync::LazyLock::new(|| std::sync::Mutex::new(Devices::default()));
@@ -23,11 +23,19 @@ index 97da450..93ac2f3 100644
 +/// Set when the host changes the scheme, so the running game re-applies it to its
 +/// touch settings on its next frame.
 +static HOST_MCPE_CHANGED: AtomicBool = AtomicBool::new(false);
++/// Set when the host changes the scheme, so the running game drops what the scheme
++/// it leaves still holds (fingers, keys, its pointer) and tells the host its
++/// pointer grab again, once, on its next loop iteration.
++static HOST_MCPE_SWITCHED: AtomicBool = AtomicBool::new(false);
 +pub fn set_host_mcpe(mode: u8) {
 +    let mode = if mode <= 3 { mode } else { 0 };
 +    if HOST_MCPE.swap(mode, Ordering::AcqRel) != mode {
 +        HOST_MCPE_CHANGED.store(true, Ordering::Release);
++        HOST_MCPE_SWITCHED.store(true, Ordering::Release);
 +    }
++}
++pub fn take_host_mcpe_switched() -> bool {
++    HOST_MCPE_SWITCHED.swap(false, Ordering::AcqRel)
 +}
 +pub fn take_host_mcpe_changed() -> bool {
 +    HOST_MCPE_CHANGED.swap(false, Ordering::AcqRel)
@@ -126,6 +134,110 @@ index 97da450..93ac2f3 100644
  pub fn input_mode() -> InputMode {
      INPUT_MODE.lock().unwrap().0
  }
+@@ -190,6 +315,103 @@ pub fn compatibility() -> bool {
+ 
+ pub use crate::clipboard::{ClipboardHooks, clipboard_get, clipboard_set, install_clipboard};
+ 
++/// Host mode: the display's refresh rate in Hz, asked from the host activity at start.
++/// The host shows the game through a `TextureView`; frames above the display's rate are
++/// never shown and only load the GPU that also has to compose the host's view.
++static HOST_DISPLAY_HZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++pub fn set_host_display_hz(hz: u32) {
++    HOST_DISPLAY_HZ.store(hz, Ordering::Release);
++}
++/// 0 outside host mode or when the rate is unknown.
++pub fn host_display_hz() -> u32 {
++    if host_mode() {
++        HOST_DISPLAY_HZ.load(Ordering::Acquire)
++    } else {
++        0
++    }
++}
++
++/// Host mode: how long a finger event takes from Android's event time to the engine,
++/// to the game's input handling and to the presented frame. A few atomics per event and
++/// one log line every ten seconds while touches arrive.
++pub mod touch_latency {
++    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
++    /// Event time (Android uptime, ms) of the oldest touch not yet handled / presented.
++    static WAIT_APPLY: AtomicI64 = AtomicI64::new(0);
++    static WAIT_FRAME: AtomicI64 = AtomicI64::new(0);
++    static LAST_REPORT: AtomicI64 = AtomicI64::new(0);
++    // count, sum (ms), max (ms) for: event -> engine, event -> handled, event -> presented
++    static STATS: [[AtomicU64; 3]; 3] = [
++        [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
++        [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
++        [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
++    ];
++    /// `SystemClock.uptimeMillis()`: the clock Android stamps touch events with.
++    pub fn uptime_ms() -> i64 {
++        #[cfg(unix)]
++        {
++            let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
++            t.tv_sec as i64 * 1000 + t.tv_nsec as i64 / 1_000_000
++        }
++        #[cfg(not(unix))]
++        {
++            0
++        }
++    }
++    fn add(kind: usize, event_ms: i64, now: i64) {
++        let ms = (now - event_ms).clamp(0, 60_000) as u64;
++        STATS[kind][0].fetch_add(1, Ordering::Relaxed);
++        STATS[kind][1].fetch_add(ms, Ordering::Relaxed);
++        STATS[kind][2].fetch_max(ms, Ordering::Relaxed);
++    }
++    /// The host handed a touch with this event time to the engine (host thread).
++    pub fn arrived(event_ms: i64) {
++        if event_ms <= 0 {
++            return;
++        }
++        add(0, event_ms, uptime_ms());
++        let _ = WAIT_APPLY.compare_exchange(0, event_ms, Ordering::AcqRel, Ordering::Relaxed);
++        let _ = WAIT_FRAME.compare_exchange(0, event_ms, Ordering::AcqRel, Ordering::Relaxed);
++    }
++    /// The game handled a touch event (engine thread).
++    pub fn applied() {
++        let event_ms = WAIT_APPLY.swap(0, Ordering::AcqRel);
++        if event_ms > 0 {
++            add(1, event_ms, uptime_ms());
++        }
++    }
++    /// A frame was presented (engine thread). Returns a log line at most every ten
++    /// seconds, and only when touches arrived since the last one.
++    pub fn presented() -> Option<String> {
++        let event_ms = WAIT_FRAME.swap(0, Ordering::AcqRel);
++        if event_ms == 0 {
++            return None;
++        }
++        let now = uptime_ms();
++        add(2, event_ms, now);
++        let last = LAST_REPORT.load(Ordering::Relaxed);
++        if last == 0 {
++            LAST_REPORT.store(now, Ordering::Relaxed);
++            return None;
++        }
++        if now - last < 10_000 {
++            return None;
++        }
++        LAST_REPORT.store(now, Ordering::Relaxed);
++        let mut parts = [(0u64, 0.0f64, 0u64); 3];
++        for (kind, part) in parts.iter_mut().enumerate() {
++            let count = STATS[kind][0].swap(0, Ordering::Relaxed);
++            let sum = STATS[kind][1].swap(0, Ordering::Relaxed);
++            let max = STATS[kind][2].swap(0, Ordering::Relaxed);
++            *part = (count, if count > 0 { sum as f64 / count as f64 } else { 0.0 }, max);
++        }
++        Some(format!(
++            "touch latency (ms, from Android's event time): to engine avg {:.1} max {} ({} events); to game input avg {:.1} max {}; to presented frame avg {:.1} max {} ({} frames)",
++            parts[0].1, parts[0].2, parts[0].0, parts[1].1, parts[1].2, parts[2].1, parts[2].2, parts[2].0
++        ))
++    }
++}
++
+ static RETURN_TO_LAUNCHER: AtomicBool = AtomicBool::new(false);
+ pub fn return_to_launcher() {
+     RETURN_TO_LAUNCHER.store(true, Ordering::Release);
 diff --git a/crates/horizon-client-render/src/atlas_sources.rs b/crates/horizon-client-render/src/atlas_sources.rs
 index c3e9b2a..bf66a08 100644
 --- a/crates/horizon-client-render/src/atlas_sources.rs
@@ -194,7 +306,7 @@ index c3e9b2a..bf66a08 100644
              }
          }
 diff --git a/crates/horizon-client-render/src/audio.rs b/crates/horizon-client-render/src/audio.rs
-index 9948fea..24cf8e4 100644
+index 9948fea..63149fc 100644
 --- a/crates/horizon-client-render/src/audio.rs
 +++ b/crates/horizon-client-render/src/audio.rs
 @@ -774,7 +774,7 @@ fn default_output_name() -> Option<String> {
@@ -206,6 +318,35 @@ index 9948fea..24cf8e4 100644
      }
      #[cfg(target_os = "macos")]
      {
+@@ -875,6 +875,28 @@ impl Audio {
+     pub fn silent(root: &Path) -> Self {
+         Self::with_output(root, false, "")
+     }
++    /// `silent` for a game that is built again and again over the same resources
++    /// (an integrated server's, once per world opened): the sound registry is read
++    /// once per root and copied from then on. Reading it lists the whole sounds
++    /// folder on the disk (thousands of files the data file does not hold) and
++    /// parses every `sounds.json`. What a later resource pack reload changes under
++    /// the same root is not seen by these copies.
++    pub fn silent_shared(root: &Path) -> Self {
++        static REGISTRIES: Mutex<Vec<(std::path::PathBuf, SoundRegistry)>> =
++            Mutex::new(Vec::new());
++        let registry = {
++            let mut cache = REGISTRIES.lock().unwrap_or_else(|e| e.into_inner());
++            match cache.iter().find(|(cached, _)| cached == root) {
++                Some((_, registry)) => registry.clone(),
++                None => {
++                    let registry = SoundRegistry::load(root);
++                    cache.push((root.to_owned(), registry.clone()));
++                    registry
++                }
++            }
++        };
++        Self::with_loaded_registry(root, registry, false, "")
++    }
+     /// The output device asked for (`soundDevice`), empty for the system's default; the
+     /// default plays when that one can't be opened, as in vanilla.
+     pub fn device(&self) -> &str {
 diff --git a/crates/horizon-client-render/src/auth.rs b/crates/horizon-client-render/src/auth.rs
 index ef322c8..b6bb24d 100644
 --- a/crates/horizon-client-render/src/auth.rs
@@ -433,7 +574,7 @@ index cbdd3cf..59e9825 100644
      }
  
 diff --git a/crates/horizon-client-render/src/datapack.rs b/crates/horizon-client-render/src/datapack.rs
-index 7a9cd11..5aa1773 100644
+index 7a9cd11..c1b4a18 100644
 --- a/crates/horizon-client-render/src/datapack.rs
 +++ b/crates/horizon-client-render/src/datapack.rs
 @@ -61,7 +61,7 @@ impl DataPack {
@@ -445,7 +586,28 @@ index 7a9cd11..5aa1773 100644
          }
      }
  
-@@ -212,7 +212,7 @@ pub fn screen_packs(dir: &Path, resources: &Path) -> Vec<crate::pack_screen::Pac
+@@ -151,14 +151,17 @@ pub fn discover(world: &Path) -> Vec<DataPack> {
+ /// `pack.mcmeta`, a feature pack (`PackSource.FEATURE`). Off until a world
+ /// selects them.
+ pub fn feature_packs(resources: &Path) -> Vec<DataPack> {
+-    let Ok(entries) = std::fs::read_dir(resources.join("data").join("minecraft").join("datapacks"))
+-    else {
++    // Through the prepared data file when it holds the folder (`prepared_files`):
++    // asked several times for every world opened.
++    let Ok(entries) = horizon_core::prepared_files::read_dir(
++        resources.join("data").join("minecraft").join("datapacks"),
++    ) else {
+         return Vec::new();
+     };
+     let mut packs = Vec::new();
+     for e in entries.flatten() {
+         let path = e.path();
+-        if path.join("pack.mcmeta").exists() {
++        if horizon_core::prepared_files::exists(path.join("pack.mcmeta")) {
+             packs.push(DataPack {
+                 id: e.file_name().to_string_lossy().into_owned(),
+                 source: Source::Dir(path),
+@@ -212,7 +215,7 @@ pub fn screen_packs(dir: &Path, resources: &Path) -> Vec<crate::pack_screen::Pac
          description_style: Style::default(),
          source: Source::BuiltIn,
          compat: Compat::Compatible,
@@ -454,7 +616,7 @@ index 7a9cd11..5aa1773 100644
              .ok()
              .as_deref()
              .and_then(load_icon),
-@@ -353,7 +353,7 @@ pub fn for_recreate(world: &Path) -> (Option<PathBuf>, Vec<String>) {
+@@ -353,7 +356,7 @@ pub fn for_recreate(world: &Path) -> (Option<PathBuf>, Vec<String>) {
      // it asks for (`for_recreate`'s selection only seeds the new world's
      // `datapacks.json`).
      let mut selected = enabled_ids(world, &packs, &[]);
@@ -463,7 +625,7 @@ index 7a9cd11..5aa1773 100644
          .ok()
          .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
          .and_then(|v| v["disabled"].as_array().cloned())
-@@ -763,7 +763,7 @@ fn features_enabled(pack: &DataPack, enabled_features: &[String]) -> bool {
+@@ -763,7 +766,7 @@ fn features_enabled(pack: &DataPack, enabled_features: &[String]) -> bool {
  /// features the world enables is forced on however the world's selection
  /// feels about it (`MinecraftServer.enableForcedFeaturePacks`).
  pub fn enabled_ids(world: &Path, packs: &[DataPack], enabled_features: &[String]) -> Vec<String> {
@@ -472,7 +634,7 @@ index 7a9cd11..5aa1773 100644
          .ok()
          .and_then(|b| serde_json::from_slice(&b).ok());
      let list = |key: &str| -> Vec<String> {
-@@ -1176,7 +1176,7 @@ mod tests {
+@@ -1176,7 +1179,7 @@ mod tests {
          let ids: Vec<&str> = packs.iter().map(|p| p.id.as_str()).collect();
          assert_eq!(ids, ["file/fns", "file/off", "file/old.zip"]);
          let saved: serde_json::Value =
@@ -7825,10 +7987,10 @@ index 0282883..f6887a3 100644
      }
 diff --git a/crates/horizon-client/src/android/host.rs b/crates/horizon-client/src/android/host.rs
 new file mode 100644
-index 0000000..55942f1
+index 0000000..76a18cc
 --- /dev/null
 +++ b/crates/horizon-client/src/android/host.rs
-@@ -0,0 +1,1365 @@
+@@ -0,0 +1,1441 @@
 +//! Host mode: the engine runs inside another launcher's Activity.
 +//!
 +//! The embedding launcher (a Kotlin/Java app) owns the Activity, the surface, every
@@ -8065,6 +8227,13 @@ index 0000000..55942f1
 +    }
 +}
 +
++/// The host switched its control scheme while the game runs and starts over with
++/// its own pointer state: tell it the grab state again, changed or not.
++pub(crate) fn resend_grab() {
++    *LAST_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
++    notify(EVENT_GRAB, i32::from(GRABBED.load(Ordering::Acquire)), "");
++}
++
 +/// MCPE controls only: the game opened or left a text field (chat, a sign, a
 +/// search box). The host owns the soft keyboard and sends the typed text back
 +/// as ordinary characters and keys. Returns whether the host handles it.
@@ -8079,6 +8248,14 @@ index 0000000..55942f1
 +        notify(EVENT_KEYBOARD, 0, "");
 +    }
 +    true
++}
++
++/// A frame was presented: the "touch latency" line of the host's log, at most every
++/// ten seconds and only while fingers are on the game view.
++pub(crate) fn frame_presented() {
++    if let Some(line) = horizon_client::android_runtime::touch_latency::presented() {
++        log(&format!("Horizon engine: {line}"));
++    }
 +}
 +
 +/// The first presented frame: the host hides its loading log.
@@ -8523,9 +8700,13 @@ index 0000000..55942f1
 +/// error code, so the host shows its crash screen instead of just closing.
 +fn install_panic_report(home: &std::path::Path) {
 +    let engine_thread = std::thread::current().id();
-+    let file = home
-+        .parent()
-+        .map(|root| root.join("logs").join("rust-panic.txt"));
++    // The launcher names the folder of its own logs (`ZARUST_LOGS_DIR`, set before the
++    // engine starts): the engine home is in the app's internal storage, no longer beside them.
++    let file = std::env::var_os("ZARUST_LOGS_DIR")
++        .filter(|dir| !dir.is_empty())
++        .map(std::path::PathBuf::from)
++        .or_else(|| home.parent().map(|root| root.join("logs")))
++        .map(|logs| logs.join("rust-panic.txt"));
 +    let previous = std::panic::take_hook();
 +    std::panic::set_hook(Box::new(move |info| {
 +        let thread = std::thread::current();
@@ -8579,6 +8760,18 @@ index 0000000..55942f1
 +    crate::device_runtime::configure(settings.device);
 +    settings.apply_experimental_to_game(&home);
 +    apply_host_frame_defaults(&config.game_dir);
++    // The pacing really in effect, for the log (the options file may have been changed
++    // since the one-time defaults were written).
++    {
++        let hz = display_refresh_hz().unwrap_or(0);
++        horizon_client::android_runtime::set_host_display_hz(hz);
++        let options =
++            horizon_client::settings::Settings::load(&config.game_dir.join("options.txt"));
++        log(&format!(
++            "Horizon engine: frame pacing: display {hz} Hz, options vsync {}, max fps {}, present mode {:?}; frames are limited to the display rate in the launcher's game view.",
++            options.vsync, options.max_fps, options.horizon.present_mode
++        ));
++    }
 +    // Frames slower than 50 ms are written with their timed spans to the game folder's
 +    // logs/latest.log ("slow frame ..."), so a laggy session names its own cause. Set
 +    // here, before the game reads it and before the engine's worker threads start.
@@ -9170,6 +9363,51 @@ index 0000000..55942f1
 +    editing: jboolean,
 +) {
 +    horizon_client::android_runtime::set_host_mcpe_editing(editing != 0);
++}
++
++/// `HorizonBridge.nativeTouchAt(int id, int phase, float x, float y, long eventTime)`:
++/// `nativeTouch` with the event's own time (`SystemClock.uptimeMillis` base), for the
++/// "touch latency" log line.
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_com_movtery_zalithlauncher_bridge_HorizonBridge_nativeTouchAt<
++    'local,
++>(
++    _env: JNIEnv<'local>,
++    _class: JClass<'local>,
++    id: jint,
++    phase: jint,
++    x: jfloat,
++    y: jfloat,
++    event_time: jni::sys::jlong,
++) {
++    if horizon_client::android_runtime::host_mcpe() == 0 || !(0..=3).contains(&phase) {
++        return;
++    }
++    horizon_client::android_runtime::touch_latency::arrived(event_time);
++    push_host_input(HostInput::Touch {
++        id: u64::from(id.unsigned_abs()),
++        phase: phase as u8,
++        x: f64::from(x),
++        y: f64::from(y),
++    });
++}
++
++/// `HorizonBridge.nativeStop()`: the host's task was removed or the host is closing.
++/// The engine leaves the world (the integrated server saves it), ends its loop and
++/// reports its exit like a normal return to the launcher. Returns at once; the host
++/// waits for the exit event.
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_com_movtery_zalithlauncher_bridge_HorizonBridge_nativeStop<'local>(
++    _env: JNIEnv<'local>,
++    _class: JClass<'local>,
++) {
++    if STOPPED.load(Ordering::Acquire) {
++        return;
++    }
++    log("Horizon engine: the host asked the game to stop (task removed or host closing).");
++    horizon_client::android_runtime::return_to_launcher();
++    // Wakes the engine's event loop so it sees the request without waiting for a frame.
++    push_host_input(HostInput::Wheel(0.0, 0.0));
 +}
 +
 +/// `HorizonBridge.nativeTouch(int id, int phase, float x, float y)`: one finger of the
@@ -9841,7 +10079,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..60d58cc 100644
+index d45b62a..ca262ae 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -2132,6 +2132,9 @@ struct Game<'a> {
@@ -9854,7 +10092,22 @@ index d45b62a..60d58cc 100644
      world_loader: Option<world_loading::WorldLoader>,
      /// `DebugEntryChunkGeneration`'s `lastPos` and `result`: F3's `Density` line is sampled
      /// again only when the feet block (or the dimension) changes.
-@@ -9830,10 +9833,7 @@ impl Game<'_> {
+@@ -8043,8 +8046,12 @@ impl Game<'_> {
+                 (b.height * b.scale).round() as u32,
+             ];
+             self.draw_debug_overlay(b, safe_size);
+-            self.frame_graph
+-                .draw(self.settings.horizon.overlay, b, &self.gui.atlas);
++            // ZaRust host mode: the performance box sits where the F3 screen's right
++            // column is; F3 shows the frame rate itself, so the box waits while F3 is open.
++            if !(self.debug && horizon_client::android_runtime::host_mode()) {
++                self.frame_graph
++                    .draw(self.settings.horizon.overlay, b, &self.gui.atlas);
++            }
+         });
+         self.draw_pad_cursor(&mut batch);
+         self.resolve_inline_profiles(&batch.inline_profiles);
+@@ -9830,10 +9837,7 @@ impl Game<'_> {
              return;
          }
          let (slot, outside) = self.inventory_target();
@@ -9866,7 +10119,7 @@ index d45b62a..60d58cc 100644
          let shift = self.has_shift_down();
          let target = Target::of(slot, outside);
          let input = self.inv_clicks.press(
-@@ -11541,15 +11541,25 @@ impl Game<'_> {
+@@ -11541,15 +11545,25 @@ impl Game<'_> {
                  use horizon_client::clipboard::Clipboard;
                  self.clipboard.set(&text);
              }
@@ -9894,7 +10147,7 @@ index d45b62a..60d58cc 100644
                  self.connect_server_with_options(&address, &self.options.player_name(), None, lan)?
              }
              Action::DataPacks { dir, selected } => {
-@@ -11591,6 +11601,12 @@ impl Game<'_> {
+@@ -11591,6 +11605,12 @@ impl Game<'_> {
              return Ok(());
          }
          self.join_world_rest()?;
@@ -9907,7 +10160,7 @@ index d45b62a..60d58cc 100644
          // Create World's data packs, in the world before it opens.
          if let Some(dir) = create.and_then(|o| o.pack_dir.as_deref()) {
              let world = std::env::current_dir()?.join("saves").join(folder);
-@@ -14813,6 +14829,20 @@ impl Game<'_> {
+@@ -14813,6 +14833,20 @@ impl Game<'_> {
                  );
                  return renderer.render(&loading_frame(&hud));
              }
@@ -9928,7 +10181,7 @@ index d45b62a..60d58cc 100644
              return Ok(false);
          }
          // A pack reload covers the frame with its progress
-@@ -14842,16 +14872,17 @@ impl Game<'_> {
+@@ -14842,16 +14876,17 @@ impl Game<'_> {
          #[cfg(target_os = "android")]
          self.pad.touch.viewport(size[0], size[1]);
          let raw_menu_blur = self.menu_blur();
@@ -9952,7 +10205,7 @@ index d45b62a..60d58cc 100644
          #[cfg(not(target_os = "android"))]
          let in_world_stationary_overlay = false;
          let menu_blur = if in_world_stationary_overlay {
-@@ -14859,7 +14890,10 @@ impl Game<'_> {
+@@ -14859,7 +14894,10 @@ impl Game<'_> {
          } else {
              raw_menu_blur
          };
@@ -9964,7 +10217,7 @@ index d45b62a..60d58cc 100644
              && !self.shows_panorama()
              && menu_blur.is_some())
              || in_world_stationary_overlay;
-@@ -15132,9 +15166,23 @@ impl Game<'_> {
+@@ -15132,9 +15170,23 @@ impl Game<'_> {
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
              self.pad.touch.goy_rendered_by_ui = true;
@@ -9988,7 +10241,7 @@ index d45b62a..60d58cc 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -16606,6 +16654,42 @@ impl Game<'_> {
+@@ -16606,6 +16658,42 @@ impl Game<'_> {
              }
          }
          #[cfg(target_os = "android")]
@@ -10031,7 +10284,15 @@ index d45b62a..60d58cc 100644
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
              && (self
-@@ -16849,6 +16933,11 @@ impl Game<'_> {
+@@ -16649,6 +16737,7 @@ impl Game<'_> {
+         if let WindowEvent::Touch(touch) = &event {
+             use winit::event::TouchPhase;
+             self.last_input = Instant::now();
++            horizon_client::android_runtime::touch_latency::applied();
+             self.pad.menu.keyboard_focus = false;
+             let size = if let Some(r) = self.renderer.as_ref() {
+                 winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
+@@ -16849,6 +16938,11 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -10043,7 +10304,7 @@ index d45b62a..60d58cc 100644
                  if self.pad.touch.chat_requested {
                      self.audio.play_button_click();
                      self.pad.touch.clear();
-@@ -18171,7 +18260,17 @@ impl Game<'_> {
+@@ -18171,7 +18265,17 @@ impl Game<'_> {
                      self.advance_flight();
                      self.tick_world_icon();
                      let ticked = Instant::now();
@@ -10061,7 +10322,17 @@ index d45b62a..60d58cc 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18283,6 +18382,28 @@ impl Game<'_> {
+@@ -18277,12 +18381,38 @@ impl Game<'_> {
+                     if !consumed && let Some(Err(error)) = finished {
+                         log::warn!("Horizon: couldn't save the world icon: {error}");
+                     }
++                    #[cfg(target_os = "android")]
++                    if rendered && horizon_client::android_runtime::host_mode() {
++                        crate::host::frame_presented();
++                    }
+                     if rendered {
+                         self.frame_stats.record(elapsed.as_secs_f32() * 1000.0);
+                         self.debug_charts.frame_times.log(elapsed.as_nanos() as i64);
                          if self.frames == 0 {
                              #[cfg(target_os = "android")]
                              crate::android::first_frame_shown();
@@ -10090,7 +10361,7 @@ index d45b62a..60d58cc 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18379,7 +18500,12 @@ impl Game<'_> {
+@@ -18379,7 +18509,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -10104,7 +10375,17 @@ index d45b62a..60d58cc 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18501,6 +18627,7 @@ impl<'a> Game<'a> {
+@@ -18414,7 +18549,8 @@ impl Game<'_> {
+                 #[cfg(target_os = "android")]
+                 {
+                     let uncapped = (!self.settings.vsync || self.settings.max_fps >= 260)
+-                        && !self.settings.horizon.battery;
++                        && !self.settings.horizon.battery
++                        && horizon_client::android_runtime::host_display_hz() == 0;
+                     if uncapped {
+                         let id = w.id();
+                         self.handle_window_event(event_loop, id, WindowEvent::RedrawRequested);
+@@ -18501,6 +18637,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -10112,7 +10393,7 @@ index d45b62a..60d58cc 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -19054,10 +19181,57 @@ impl WorldRestLoader {
+@@ -19054,10 +19191,57 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -10171,23 +10452,25 @@ index d45b62a..60d58cc 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19111,6 +19285,15 @@ impl Game<'_> {
+@@ -19111,6 +19295,17 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
 +        if self.pending_entry.is_none() {
 +            self.entry_hold = None;
 +        } else if let Some((frames, since)) = self.entry_hold
-+            && frames < 2
-+            && since.elapsed() < std::time::Duration::from_millis(1500)
++            && frames < 1
++            && since.elapsed() < std::time::Duration::from_millis(250)
 +        {
-+            // The loading screen first, then the entry.
++            // The loading screen first, then the entry: one presented frame is
++            // enough (the entry's own work then holds that frame on screen), and a
++            // surface that presents nothing must not hold the entry back.
 +            return Ok(());
 +        }
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +19343,31 @@ impl Game<'_> {
+@@ -19160,14 +19355,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -10222,7 +10505,7 @@ index d45b62a..60d58cc 100644
              return;
          }
          if !self
-@@ -19403,6 +19603,16 @@ impl Progress {
+@@ -19403,6 +19615,16 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -10239,7 +10522,7 @@ index d45b62a..60d58cc 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19487,6 +19697,62 @@ struct GameplayTables {
+@@ -19487,6 +19709,62 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -10302,7 +10585,7 @@ index d45b62a..60d58cc 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19496,7 +19762,9 @@ fn load_core(
+@@ -19496,7 +19774,9 @@ fn load_core(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
@@ -10313,7 +10596,7 @@ index d45b62a..60d58cc 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,16 +19776,20 @@ fn load_core(
+@@ -19508,16 +19788,20 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -10343,7 +10626,7 @@ index d45b62a..60d58cc 100644
                  .map_err(|e| e.to_string());
                  Ok((render, item_renderer))
              });
-@@ -19527,18 +19799,22 @@ fn load_core(
+@@ -19527,18 +19811,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -10371,7 +10654,7 @@ index d45b62a..60d58cc 100644
              (
                  render.join(),
                  gameplay,
-@@ -19574,13 +19850,17 @@ fn gameplay_tables(
+@@ -19574,13 +19862,17 @@ fn gameplay_tables(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<GameplayTables, String> {
@@ -10395,7 +10678,7 @@ index d45b62a..60d58cc 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19590,10 +19870,13 @@ fn gameplay_tables(
+@@ -19590,10 +19882,13 @@ fn gameplay_tables(
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
          let light = Step::spawn(scope, parallel, || {
@@ -10412,7 +10695,7 @@ index d45b62a..60d58cc 100644
          (light.join(), motion)
      });
      Ok(GameplayTables {
-@@ -19621,6 +19904,19 @@ fn load_resources(
+@@ -19621,6 +19916,19 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -10432,7 +10715,7 @@ index d45b62a..60d58cc 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19864,49 +20160,62 @@ fn load_world_rest(
+@@ -19864,49 +20172,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -10511,7 +10794,7 @@ index d45b62a..60d58cc 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -20583,6 +20892,8 @@ impl Loading {
+@@ -20583,6 +20904,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -10520,7 +10803,7 @@ index d45b62a..60d58cc 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20616,6 +20927,11 @@ impl Loading {
+@@ -20616,6 +20939,11 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -10532,7 +10815,7 @@ index d45b62a..60d58cc 100644
                  self.renderer = Some(r);
              }
              Err(e) => {
-@@ -20787,6 +21103,13 @@ impl Loading {
+@@ -20787,6 +21115,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -10546,7 +10829,7 @@ index d45b62a..60d58cc 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20937,6 +21260,11 @@ impl Loading {
+@@ -20937,6 +21272,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -10558,7 +10841,7 @@ index d45b62a..60d58cc 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21068,6 +21396,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +21408,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -10569,7 +10852,7 @@ index d45b62a..60d58cc 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21171,6 +21503,9 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,6 +21515,9 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -10894,8 +11177,66 @@ index da78f7a..e6d1a2b 100644
          self.yaw = self.boats[i].yaw;
          // ServerPlayer.startRiding.
          self.trigger_player("minecraft:started_riding");
+diff --git a/crates/horizon-client/src/game/chat.rs b/crates/horizon-client/src/game/chat.rs
+index f78f2a4..fd03b51 100644
+--- a/crates/horizon-client/src/game/chat.rs
++++ b/crates/horizon-client/src/game/chat.rs
+@@ -288,12 +288,14 @@ fn ids_under(root: &Path, extension: &str) -> Vec<String> {
+ /// The templates of every namespace folder under `root` (vanilla's and the
+ /// content mods'), as `namespace:path`, sorted.
+ fn templates_under(root: &Path) -> Vec<String> {
+-    let Ok(namespaces) = std::fs::read_dir(root) else {
++    // Through the prepared data file when it holds the folder (`prepared_files`):
++    // thousands of entries listed from memory instead of from the disk.
++    let Ok(namespaces) = horizon_core::prepared_files::read_dir(root) else {
+         return Vec::new();
+     };
+     let mut out: Vec<String> = namespaces
+         .flatten()
+-        .filter(|e| e.path().is_dir())
++        .filter(|e| horizon_core::prepared_files::is_dir(e.path()))
+         .flat_map(|e| ids_in(&e.path(), "nbt", &e.file_name().to_string_lossy()))
+         .collect();
+     out.sort();
+@@ -305,7 +307,7 @@ fn ids_in(root: &Path, extension: &str, namespace: &str) -> Vec<String> {
+     let mut out = Vec::new();
+     let mut stack = vec![root.to_owned()];
+     while let Some(dir) = stack.pop() {
+-        let Ok(entries) = std::fs::read_dir(&dir) else {
++        let Ok(entries) = horizon_core::prepared_files::read_dir(&dir) else {
+             continue;
+         };
+         for e in entries.flatten() {
+diff --git a/crates/horizon-client/src/game/debug_keys.rs b/crates/horizon-client/src/game/debug_keys.rs
+index 7ffbede..bfc7287 100644
+--- a/crates/horizon-client/src/game/debug_keys.rs
++++ b/crates/horizon-client/src/game/debug_keys.rs
+@@ -302,10 +302,22 @@ impl Game<'_> {
+         let scale_debug = debug_overlay::touch_scale;
+         #[cfg(not(target_os = "android"))]
+         let scale_debug = debug_overlay::scale;
++        let debug_gui_scale = self.settings.file.int("debugGuiScale");
++        // ZaRust host mode: with the option left at its default the F3 text is drawn at
++        // the GUI scale (one font pixel per GUI pixel, both columns), growing and
++        // shrinking with it, instead of at half the automatic scale. A value chosen in
++        // the debug options still applies.
++        #[cfg(target_os = "android")]
++        let debug_gui_scale =
++            if debug_gui_scale == 0 && horizon_client::android_runtime::host_mode() {
++                -1
++            } else {
++                debug_gui_scale
++            };
+         let (scale, [width, height]) = scale_debug(
+             framebuffer,
+             batch.scale as i32,
+-            self.settings.file.int("debugGuiScale"),
++            debug_gui_scale,
+             self.settings.force_unicode,
+             [batch.width as i32, batch.height as i32],
+         );
 diff --git a/crates/horizon-client/src/game/integrated.rs b/crates/horizon-client/src/game/integrated.rs
-index 2f976d3..1f308a1 100644
+index 2f976d3..9d2049c 100644
 --- a/crates/horizon-client/src/game/integrated.rs
 +++ b/crates/horizon-client/src/game/integrated.rs
 @@ -364,6 +364,8 @@ impl Game<'_> {
@@ -11003,6 +11344,98 @@ index 2f976d3..1f308a1 100644
          let Some(Starting {
              mut handle,
              player,
+@@ -687,7 +745,14 @@ impl Game<'_> {
+         // `load_world`, with the world `serve` started preparing.
+         self.join_world_rest()?;
+         self.perf.world_opening();
+-        self.finish_open_world(opening.world?.finish()?)?;
++        let mut at = Instant::now();
++        let prepared = opening.world?.finish()?;
++        stage(
++            "waiting for the world (level data, generator) to be prepared",
++            &mut at,
++        );
++        self.finish_open_world(prepared)?;
++        stage("opening the prepared world (packs, loot, saved state)", &mut at);
+         if let Some(sync) = opening.sync {
+             sync.adopt(&self.pack_files());
+         }
+@@ -695,6 +760,7 @@ impl Game<'_> {
+         // IntegratedServer runs the server mods; the window the client mods.
+         self.mods.dev = self.options.dev_mods.clone();
+         self.start_mods();
++        stage("starting the server mods", &mut at);
+         // Math.max(2, options.renderDistance): past vanilla's 32 when the
+         // window's render distance is (Horizon's options go to 64).
+         let view_distance = self.settings.render_distance.max(2);
+@@ -752,6 +818,7 @@ impl Game<'_> {
+             force_game_mode: false,
+         };
+         self.lan_host(settings, net, config, None)?;
++        stage("starting the hub (synchronized registries, encoder)", &mut at);
+         let commands = self.allow_commands();
+         let pipe = {
+             let host = self
+@@ -781,7 +848,11 @@ impl Game<'_> {
+         view.start(Stage::LoadInitialChunks, 0);
+         view.finish(Stage::LoadInitialChunks);
+         let _ = ready.send(Ok((pipe, self.level.name.clone())));
+-        self.settle_spawn()
++        let mut at = Instant::now();
++        let settled = self.settle_spawn();
++        // Until here the server answers nothing: the window shows "connecting".
++        stage("finding the spawn (its chunks loaded or generated)", &mut at);
++        settled
+     }
+ 
+     /// `MinecraftServer.stopServer`: the players are saved and sent away,
+@@ -1101,6 +1172,19 @@ impl Game<'_> {
+     }
+ }
+ 
++/// ZaRust host mode: how long a step of the integrated server's start took, for
++/// the host's log (a few lines per world opened), and the clock starts again.
++#[cfg(target_os = "android")]
++fn stage(what: &str, since: &mut Instant) {
++    crate::host::join_event(&format!(
++        "integrated server: {what} took {} ms",
++        since.elapsed().as_millis()
++    ));
++    *since = Instant::now();
++}
++#[cfg(not(target_os = "android"))]
++fn stage(_: &str, _: &mut Instant) {}
++
+ /// The server thread: a game of its own over the shared resources.
+ #[allow(clippy::too_many_arguments)]
+ fn serve(
+@@ -1136,7 +1220,10 @@ fn serve(
+         world,
+         sync: preload_sync_data(&options.resources),
+     };
+-    let mut server = match server_game(res, pack, options, settings) {
++    let mut at = Instant::now();
++    let built = server_game(res, pack, options, settings);
++    stage("building the server's game (font, sounds, models)", &mut at);
++    let mut server = match built {
+         Ok(server) => server,
+         Err(e) => {
+             // The world's session lock is let go before the failure is told.
+@@ -1194,6 +1281,14 @@ fn server_game(
+     settings: Settings,
+ ) -> Result<Game<'_>> {
+     let gui = UiResources::server(&options.resources)?;
++    // ZaRust host mode: the sound registry is read once, not for every world opened.
++    #[cfg(target_os = "android")]
++    let audio = if horizon_client::android_runtime::host_mode() {
++        Audio::silent_shared(&options.resources)
++    } else {
++        Audio::silent(&options.resources)
++    };
++    #[cfg(not(target_os = "android"))]
+     let audio = Audio::silent(&options.resources);
+     Game::new(res, pack, gui, options, settings, audio, None)
+ }
 diff --git a/crates/horizon-client/src/game/lan_entities.rs b/crates/horizon-client/src/game/lan_entities.rs
 index bf5b1b7..a14aa91 100644
 --- a/crates/horizon-client/src/game/lan_entities.rs
@@ -11129,6 +11562,81 @@ index 0271c07..d31de6c 100644
              b.paddling = paddles;
          }
      }
+diff --git a/crates/horizon-client/src/game/options.rs b/crates/horizon-client/src/game/options.rs
+index 25f791d..0e3f04f 100644
+--- a/crates/horizon-client/src/game/options.rs
++++ b/crates/horizon-client/src/game/options.rs
+@@ -623,6 +623,22 @@ impl Game<'_> {
+         };
+         #[cfg(not(target_os = "android"))]
+         let limit = framerate_limit(self.settings.max_fps as i32, context);
++        // ZaRust host mode: the launcher shows the game through a TextureView, which can
++        // show one frame per display refresh at most; anything above only loads the GPU
++        // that also composes the launcher's view. Never above the display rate.
++        #[cfg(target_os = "android")]
++        let host_hz = horizon_client::android_runtime::host_display_hz() as i32;
++        #[cfg(target_os = "android")]
++        if host_hz > 0 {
++            let limit = limit.min(host_hz);
++            if self.settings.horizon.battery {
++                return self
++                    .settings
++                    .horizon
++                    .battery_limit(limit, self.title.is_none(), self.focused);
++            }
++            return limit;
++        }
+         #[cfg(target_os = "android")]
+         if (!self.settings.vsync || self.settings.max_fps >= 260)
+             && !self.settings.horizon.battery
+@@ -643,6 +659,7 @@ impl Game<'_> {
+         #[cfg(target_os = "android")]
+         if (!self.settings.vsync || self.settings.max_fps >= 260)
+             && !self.settings.horizon.battery
++            && horizon_client::android_runtime::host_display_hz() == 0
+         {
+             return;
+         }
+diff --git a/crates/horizon-client/src/game/pad.rs b/crates/horizon-client/src/game/pad.rs
+index 3efebf9..a289b0a 100644
+--- a/crates/horizon-client/src/game/pad.rs
++++ b/crates/horizon-client/src/game/pad.rs
+@@ -266,6 +266,35 @@ impl Game<'_> {
+                 }
+                 horizon_client::android_runtime::clear_keypad();
+             }
++            // Host mode: the host switched between its own controls and the MCPE
++            // controls (or between two MCPE schemes) while the game runs. Nothing of
++            // the scheme it leaves stays held, and the pointer grab the host sees
++            // follows the input host that is active now: the grab is the host's only
++            // while it sends keyboard and mouse input.
++            if horizon_client::android_runtime::host_mode()
++                && horizon_client::android_runtime::take_host_mcpe_switched()
++            {
++                for key in std::mem::take(&mut self.pad.hardware_keys) {
++                    self.android_key_up(key);
++                }
++                self.android_release_touch_keys(true);
++                self.android_sync_pointer();
++                if horizon_client::android_runtime::host_mcpe() == 0 {
++                    // The touch controls no longer drive the game: a menu opened
++                    // next leaves the pointer to the host's mouse.
++                    self.pad.in_use = false;
++                }
++                self.os_mouse_captured = if self.captured && crate::keyboard_mouse_input() {
++                    crate::platform::capture_mouse(true)
++                } else {
++                    let _ = crate::platform::capture_mouse(false);
++                    false
++                };
++                if self.captured {
++                    self.mouse.set_ignore_first_move();
++                }
++                crate::host::resend_grab();
++            }
+             if !self.focused {
+                 self.pad.touch.clear();
+                 horizon_client::android_runtime::clear_keypad();
 diff --git a/crates/horizon-client/src/game/paintings.rs b/crates/horizon-client/src/game/paintings.rs
 index f19ff35..a66ac4c 100644
 --- a/crates/horizon-client/src/game/paintings.rs
@@ -11159,10 +11667,47 @@ index f19ff35..a66ac4c 100644
              .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
              .and_then(|v| v["values"].as_array().cloned())
 diff --git a/crates/horizon-client/src/game/remote.rs b/crates/horizon-client/src/game/remote.rs
-index ade68e8..c067be2 100644
+index ade68e8..cb6149b 100644
 --- a/crates/horizon-client/src/game/remote.rs
 +++ b/crates/horizon-client/src/game/remote.rs
-@@ -648,6 +648,10 @@ const CHUNK_PACKETS_PER_FRAME: Duration = Duration::from_millis(1);
+@@ -638,6 +638,36 @@ pub(super) struct Remote {
+     pub(super) debug_query: super::debug_keys::DebugQuery,
+ }
+ 
++/// ZaRust host mode: the join's first chunk column is still to come, for the
++/// host's log (`host::join_event`).
++#[cfg(target_os = "android")]
++static FIRST_CHUNK_PENDING: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++
++/// A resources root's built-in registries (`registries.json`), parsed once
++/// instead of on the frame of every join, and again only when the file's size
++/// or time changed (content mods write it anew).
++fn builtin_registries(root: &std::path::Path) -> Option<Arc<Builtin>> {
++    type Stamp = (u64, Option<std::time::SystemTime>);
++    static BUILTIN: std::sync::Mutex<Vec<(std::path::PathBuf, Stamp, Arc<Builtin>)>> =
++        std::sync::Mutex::new(Vec::new());
++    let path = Builtin::find(root)?;
++    let stamp = std::fs::metadata(&path)
++        .map(|m| (m.len(), m.modified().ok()))
++        .ok()?;
++    let mut cache = BUILTIN.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some((_, _, builtin)) = cache
++        .iter()
++        .find(|(cached, at, _)| *cached == path && *at == stamp)
++    {
++        return Some(builtin.clone());
++    }
++    let builtin = Arc::new(Builtin::load(&path).ok()?);
++    cache.retain(|(cached, _, _)| *cached != path);
++    cache.push((path, stamp, builtin.clone()));
++    Some(builtin)
++}
++
+ /// The time a frame spends on chunk packets before it leaves the rest of
+ /// the received events for the next frame. A batch of 25 to 60 columns
+ /// (0.1 ms each on an M4 Pro) all in one frame was a 3 to 8 ms frame every
+@@ -648,6 +678,10 @@ const CHUNK_PACKETS_PER_FRAME: Duration = Duration::from_millis(1);
  /// decoding. Android boosts its chunk budget while retaining a frame bound;
  /// the queue continues progressing in order instead of causing a long burst.
  const BACKLOG_LIMIT: Duration = Duration::from_millis(50);
@@ -11173,7 +11718,49 @@ index ade68e8..c067be2 100644
  /// The open menu name of a server's horse inventory, then its chest's
  /// columns (the packet names no `MenuType`).
  const MOUNT_MENU: &str = "horizon:mount";
-@@ -1061,6 +1065,11 @@ impl Game<'_> {
+@@ -780,12 +814,15 @@ impl Game<'_> {
+     ) -> Result<()> {
+         self.reset_tutorial();
+         self.perf.world_opening();
++        #[cfg(target_os = "android")]
++        let join_started = Instant::now();
++        #[cfg(target_os = "android")]
++        FIRST_CHUNK_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
+         // A server's own biomes come over the connection; the last local
+         // world's packed table must not name its ids.
+         self.world_biomes = None;
+         let root = self.options.resources.clone();
+-        let builtin = Builtin::find(&root)
+-            .and_then(|p| Builtin::load(&p).ok())
++        let builtin = builtin_registries(&root)
+             .ok_or("Resources are incomplete: registries.json is missing or invalid. Click \"Prepare again\" in the launcher (or run horizon-prepare), then try again.")?;
+         let lang = Arc::new(horizon_client::net::load_language(&root));
+         // Options.createInformation: what the server learns about this player,
+@@ -946,7 +983,7 @@ impl Game<'_> {
+             brand: "unknown".into(),
+             quiet_commands: false,
+             mod_net: false,
+-            builtin: Arc::new(builtin),
++            builtin,
+             status: lang
+                 .get("connect.connecting")
+                 .cloned()
+@@ -1056,11 +1093,26 @@ impl Game<'_> {
+         // The player's advancements and statistics are the server's.
+         self.adv = Default::default();
+         self.stats = Default::default();
++        #[cfg(target_os = "android")]
++        crate::host::join_event(&format!(
++            "connection to {} started, the window's own setup took {} ms",
++            if self.integrated_starting.is_some() || address == "local" {
++                "the integrated server"
++            } else {
++                "the server"
++            },
++            join_started.elapsed().as_millis()
++        ));
+         Ok(())
+     }
  
      /// Disconnect and return to the multiplayer screen (DisconnectedScreen).
      pub(super) fn leave_server(&mut self, reason: Option<String>) -> Result<()> {
@@ -11185,7 +11772,7 @@ index ade68e8..c067be2 100644
          if reason.is_none() && self.integrated.as_ref().is_some_and(|s| !s.stopped()) {
              return self.begin_closing_save(false);
          }
-@@ -1101,6 +1110,19 @@ impl Game<'_> {
+@@ -1101,6 +1153,19 @@ impl Game<'_> {
          // Single player's server thread saves the world before the title shows.
          let single_player = match self.integrated.take() {
              Some(server) => {
@@ -11205,7 +11792,7 @@ index ade68e8..c067be2 100644
                  server.stop()?;
                  true
              }
-@@ -1719,12 +1741,17 @@ impl Game<'_> {
+@@ -1719,12 +1784,17 @@ impl Game<'_> {
          let overdue = r
              .backlog_since
              .is_some_and(|since| since.elapsed() >= BACKLOG_LIMIT);
@@ -11224,7 +11811,40 @@ index ade68e8..c067be2 100644
                  Duration::from_millis(2)
              } else {
                  Duration::from_micros(1200)
-@@ -3034,8 +3061,19 @@ impl Game<'_> {
+@@ -1760,6 +1830,10 @@ impl Game<'_> {
+                         }
+                     };
+                     if let C::LevelChunkWithLight(p) = *packet {
++                        #[cfg(target_os = "android")]
++                        if FIRST_CHUNK_PENDING.swap(false, std::sync::atomic::Ordering::Relaxed) {
++                            crate::host::join_event("first chunk column received and decoded");
++                        }
+                         self.remote_chunk(&p, Some((&format, column)));
+                     }
+                     chunks += started.map_or(Duration::ZERO, |t| t.elapsed());
+@@ -1768,6 +1842,10 @@ impl Game<'_> {
+             };
+             match event {
+                 Event::Status(s) => {
++                    // The connection's steps (connecting, authorizing, encrypting,
++                    // joining): a handful per join.
++                    #[cfg(target_os = "android")]
++                    crate::host::join_event(&format!("connection status \"{s}\""));
+                     if let Some(r) = self.remote.as_mut() {
+                         r.status = s;
+                     }
+@@ -1777,6 +1855,10 @@ impl Game<'_> {
+                     name,
+                     uuid,
+                 } => {
++                    #[cfg(target_os = "android")]
++                    crate::host::join_event(
++                        "logged in and configured (registries received), waiting for terrain",
++                    );
+                     self.set_registries(registries);
+                     self.extras_joined();
+                     // handleLogin: the level loading screen replaces any dialog.
+@@ -3034,8 +3116,19 @@ impl Game<'_> {
              }
              C::ChunkBatchFinished(_) => {
                  // ChunkBatchSizeCalculator's ceiling; meshing runs on workers.
@@ -11245,6 +11865,15 @@ index ade68e8..c067be2 100644
                  }));
              }
              C::BlockUpdate(p) => self.server_block(p.pos, p.state),
+@@ -5430,6 +5523,8 @@ impl Game<'_> {
+             return;
+         }
+         r.level_load.finish();
++        #[cfg(target_os = "android")]
++        crate::host::join_event("level ready (the player's chunk is lit), world shown");
+         if !r.loaded_sent {
+             r.loaded_sent = true;
+             self.send(S::PlayerLoaded(Empty));
 diff --git a/crates/horizon-client/src/game/remote_objects.rs b/crates/horizon-client/src/game/remote_objects.rs
 index b017434..7c0ad02 100644
 --- a/crates/horizon-client/src/game/remote_objects.rs
@@ -11447,6 +12076,24 @@ index 79d4a50..c6f8041 100644
              let logs = horizon_client::logging::recent_lines();
              horizon_client::ui_theme::draw_boot(&self.boot, batch, &logs);
              return;
+diff --git a/crates/horizon-client/src/game/world_loading.rs b/crates/horizon-client/src/game/world_loading.rs
+index a401f80..0f95cd7 100644
+--- a/crates/horizon-client/src/game/world_loading.rs
++++ b/crates/horizon-client/src/game/world_loading.rs
+@@ -372,6 +372,13 @@ pub(super) fn preload_world_data(
+         Preload::Idle => {}
+         Preload::Started { left, .. } if on_world_screens => *left = None,
+         Preload::Started { thread, left } => {
++            // ZaRust host mode: kept for the whole session. Dropping it makes the
++            // next world opened read the worldgen bundle, the loot tables and the
++            // synchronized registries again while the player waits.
++            #[cfg(target_os = "android")]
++            if horizon_client::android_runtime::host_mode() {
++                return;
++            }
+             let left = *left.get_or_insert_with(std::time::Instant::now);
+             if left.elapsed() >= PRELOAD_KEPT && thread.is_finished() {
+                 horizon_client::vanillagen::forget_shared_data();
 diff --git a/crates/horizon-client/src/health.rs b/crates/horizon-client/src/health.rs
 index 2338bf9..baba2e3 100644
 --- a/crates/horizon-client/src/health.rs
@@ -11526,6 +12173,68 @@ index 802ab97..cbe89fb 100644
          .map_err(|_| ())
          .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|_| ()))
      else {
+diff --git a/crates/horizon-client/src/lan/data.rs b/crates/horizon-client/src/lan/data.rs
+index fe14bee..1a4fe16 100644
+--- a/crates/horizon-client/src/lan/data.rs
++++ b/crates/horizon-client/src/lan/data.rs
+@@ -93,16 +93,17 @@ fn qualified(id: &str) -> String {
+ 
+ /// Every `*.json` under `dir`, as (path without extension relative to dir, value), sorted.
+ fn walk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Value>) {
+-    let Ok(read) = std::fs::read_dir(dir) else {
++    // Through the prepared data file when it holds the folder (`prepared_files`).
++    let Ok(read) = horizon_core::prepared_files::read_dir(dir) else {
+         return;
+     };
+     for entry in read.flatten() {
+         let path = entry.path();
+         let name = entry.file_name().to_string_lossy().into_owned();
+-        if path.is_dir() {
++        if horizon_core::prepared_files::is_dir(&path) {
+             walk(&path, &format!("{prefix}{name}/"), out);
+         } else if let Some(stem) = name.strip_suffix(".json")
+-            && let Ok(text) = std::fs::read_to_string(&path)
++            && let Ok(text) = horizon_core::prepared_files::read_text(&path)
+             && let Ok(value) = serde_json::from_str::<Value>(&text)
+         {
+             out.insert(format!("{prefix}{stem}"), value);
+@@ -464,7 +465,7 @@ impl SyncData {
+         keys.sort();
+         for key in keys {
+             let dir = tag_root.join(key.trim_start_matches("minecraft:"));
+-            if !dir.is_dir() {
++            if !horizon_core::prepared_files::is_dir(&dir) {
+                 continue;
+             }
+             let mut files = BTreeMap::new();
+diff --git a/crates/horizon-client/src/lan/recipes.rs b/crates/horizon-client/src/lan/recipes.rs
+index 4e8b7b4..18dd54f 100644
+--- a/crates/horizon-client/src/lan/recipes.rs
++++ b/crates/horizon-client/src/lan/recipes.rs
+@@ -53,13 +53,20 @@ fn ingredient(v: &Value) -> Option<Ingredient> {
+ 
+ /// Every recipe file, by recipe id (the registry's order).
+ pub(super) fn recipes(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Value>) {
+-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
++    // Through the prepared data file when it holds the folder (`prepared_files`).
++    for entry in horizon_core::prepared_files::read_dir(dir)
++        .into_iter()
++        .flatten()
++        .flatten()
++    {
+         let path = entry.path();
+         let name = entry.file_name().to_string_lossy().into_owned();
+-        if path.is_dir() {
++        if horizon_core::prepared_files::is_dir(&path) {
+             recipes(&path, &format!("{prefix}{name}/"), out);
+         } else if let Some(stem) = name.strip_suffix(".json")
+-            && let Ok(v) = serde_json::from_slice(&std::fs::read(&path).unwrap_or_default())
++            && let Ok(v) = serde_json::from_slice(
++                &horizon_core::prepared_files::read_file(&path).unwrap_or_default(),
++            )
+         {
+             out.insert(format!("minecraft:{prefix}{stem}"), v);
+         }
 diff --git a/crates/horizon-client/src/landing.rs b/crates/horizon-client/src/landing.rs
 index fa4540f..b126a61 100644
 --- a/crates/horizon-client/src/landing.rs
@@ -17916,10 +18625,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..5282e42
+index 0000000..9114af7
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,11963 @@
+@@ -0,0 +1,13597 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/layout/Buttons.kt b/LayerController/src/main/java/com/movtery/layer_controller/layout/Buttons.kt
 +index 831794c..18f2ab7 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/layout/Buttons.kt
@@ -18270,10 +18979,18 @@ index 0000000..5282e42
 ++-keepnames class * implements android.os.Parcelable
 ++-keep class * implements android.os.Parcelable$Creator
 +diff --git a/ZalithLauncher/src/main/AndroidManifest.xml b/ZalithLauncher/src/main/AndroidManifest.xml
-+index c1c75a4..020c3c3 100644
++index c1c75a4..9736ed9 100644
 +--- a/ZalithLauncher/src/main/AndroidManifest.xml
 ++++ b/ZalithLauncher/src/main/AndroidManifest.xml
-+@@ -132,6 +132,7 @@
++@@ -36,7 +36,6 @@
++         android:supportsRtl="true"
++         android:isGame="true"
++         android:allowBackup="true"
++-        android:hasFragileUserData="true"
++         android:resizeableActivity="true"
++         android:usesCleartextTraffic="true"
++         android:preserveLegacyExternalStorage="true"
++@@ -132,6 +131,7 @@
 +             android:screenOrientation="sensorLandscape" />
 +         <activity
 +             android:name=".ui.activities.VMActivity"
@@ -18317,10 +19034,10 @@ index 0000000..5282e42
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
 +new file mode 100644
-+index 0000000..a5797a4
++index 0000000..081e7cb
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
-+@@ -0,0 +1,642 @@
++@@ -0,0 +1,773 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -18355,6 +19072,8 @@ index 0000000..5282e42
 ++import com.movtery.zalithlauncher.game.account.isMicrosoftAccount
 ++import com.movtery.zalithlauncher.game.control.McpeLayoutStore
 ++import com.movtery.zalithlauncher.game.path.getVersionsHome
+++import com.movtery.zalithlauncher.path.PathManager
+++import com.movtery.zalithlauncher.path.ZaRustData
 ++import com.movtery.zalithlauncher.path.ZaRustStorage
 ++import com.movtery.zalithlauncher.setting.ControlSettings
 ++import kotlinx.coroutines.CompletableDeferred
@@ -18473,6 +19192,11 @@ index 0000000..5282e42
 ++    @JvmStatic
 ++    fun setMcpeMode(mode: Int) {
 ++        if (!started || mode == mcpeMode) return
+++        // Nothing the controls of the scheme that is left still hold stays down in the engine.
+++        try {
+++            resetInput()
+++        } catch (_: Throwable) {
+++        }
 ++        try {
 ++            sendMcpeOptions()
 ++            sendMcpeLayout(mode)
@@ -18552,6 +19276,51 @@ index 0000000..5282e42
 ++    @JvmStatic
 ++    fun touch(id: Int, phase: Int, x: Float, y: Float) {
 ++        if (started && mcpeMode != 0) nativeTouch(id, phase, x, y)
+++    }
+++
+++    /**
+++     * [touch] with the event's own time ([android.os.SystemClock.uptimeMillis] base), so
+++     * the engine's "touch latency" log line can tell how long the event took.
+++     */
+++    @JvmStatic
+++    fun touchAt(id: Int, phase: Int, x: Float, y: Float, eventTime: Long) {
+++        if (started && mcpeMode != 0) nativeTouchAt(id, phase, x, y, eventTime)
+++    }
+++
+++    /** The engine accepted its start and has not reported its exit yet. */
+++    @JvmStatic
+++    fun isRunning(): Boolean = started
+++
+++    /** The game task was removed or the game activity is closing: no launcher restart. */
+++    @Volatile
+++    var closing = false
+++        private set
+++
+++    /**
+++     * The game view is gone for good (task swiped away, activity finished): asks the
+++     * engine to leave the world (the world is saved) and to end, and waits for it for
+++     * at most [timeoutMillis]. Returns whether the engine had ended (or never ran).
+++     */
+++    @JvmStatic
+++    fun stopForClose(timeoutMillis: Long = 5000L): Boolean {
+++        if (!started) return true
+++        closing = true
+++        val signal = exitSignal
+++        try {
+++            nativeStop()
+++        } catch (_: Throwable) {
+++            return false
+++        }
+++        val deadline = android.os.SystemClock.uptimeMillis() + timeoutMillis
+++        while (started && signal?.isCompleted != true) {
+++            if (android.os.SystemClock.uptimeMillis() >= deadline) return false
+++            try {
+++                Thread.sleep(20)
+++            } catch (_: InterruptedException) {
+++                return false
+++            }
+++        }
+++        return true
 ++    }
 ++
 ++    private val heldKeys = HashSet<Int>()
@@ -18677,30 +19446,44 @@ index 0000000..5282e42
 ++            log("The MCPE controls are not available in this engine build: $e")
 ++        }
 ++
-++        // Everything the engine keeps lives in the shared ZaRust folder; there is no
-++        // fallback to another location.
-++        val problem = ZaRustStorage.problem()
-++        if (problem != null) {
-++            log("The Rust engine cannot start: $problem.")
-++            log("Allow \"All files access\" for the launcher in the system settings, then start the game again.")
-++            return 1
-++        }
-++        val home = ZaRustStorage.engineHome()
+++        // The engine's own files and the Minecraft resources live in the app's internal
+++        // storage (shared storage is far too slow for their thousands of small files);
+++        // nothing here needs the "All files access" permission.
+++        val home = ZaRustStorage.engineHome(activity)
 ++        if (!home.isDirectory && !home.mkdirs()) {
 ++            log("Cannot create the engine data directory: ${home.absolutePath}")
 ++            return 1
 ++        }
-++        // Downloaded Minecraft resources: one self-contained folder that survives a
-++        // reinstall and can be copied to another device.
-++        val data = ZaRustStorage.gameData(MINECRAFT_VERSION)
+++        val data = ZaRustStorage.gameData(activity, MINECRAFT_VERSION)
 ++        adoptPrivateData(File(activity.filesDir, "horizon-engine"), data)
+++        // Resources in the shared ZaRust folder (an earlier build's, kept over a
+++        // reinstall, or copied from another device) are imported instead of downloaded.
+++        withContext(Dispatchers.IO) { importSharedData(activity) }
 ++        if (!gameDir.isDirectory && !gameDir.mkdirs()) {
 ++            log("Cannot create the game directory: ${gameDir.absolutePath}")
+++            if (ZaRustStorage.keepData(activity)) {
+++                val problem = ZaRustStorage.problem()
+++                if (problem != null) {
+++                    log("The game directory is in the shared ZaRust folder: $problem.")
+++                    log("Allow \"All files access\" for the launcher in the system settings (or switch \"Pertahankan data\" off in the launcher settings), then start the game again.")
+++                }
+++            }
 ++            return 1
 ++        }
 ++        log("Engine data: ${home.absolutePath}")
 ++        log("Minecraft $MINECRAFT_VERSION resources: ${data.absolutePath}")
 ++        log("Game directory: ${gameDir.absolutePath}")
+++        // The engine writes rust-panic.txt next to the launcher's logs (host.rs
+++        // `install_panic_report`); its own home is not beside them any more.
+++        try {
+++            android.system.Os.setenv("ZARUST_LOGS_DIR", PathManager.DIR_LAUNCHER_LOGS.absolutePath, true)
+++        } catch (e: Throwable) {
+++            log("The folder for rust-panic.txt could not be handed to the engine: $e")
+++        }
+++        log(
+++            "Launcher build: " +
+++                if (com.movtery.zalithlauncher.BuildConfig.DEBUG) "debug (unoptimised)" else "release (optimised)"
+++        )
 ++
 ++        // The surface can be recreated while the session is prepared.
 ++        var waited = 0
@@ -18767,6 +19550,63 @@ index 0000000..5282e42
 ++            }
 ++        }
 ++        runCatching { old.deleteRecursively() }
+++    }
+++
+++    /**
+++     * The builds before this one kept the engine home and the Minecraft resources in the
+++     * shared folder (`/storage/emulated/0/ZaRust`). When the internal resources are
+++     * missing and that folder has some, they are copied in here, with the progress on
+++     * the loading screen and in the log; the engine then checks them against its
+++     * manifest and downloads only what is missing or damaged. A failure is not fatal:
+++     * the engine downloads the resources as on a new installation.
+++     */
+++    private fun importSharedData(activity: Activity) {
+++        try {
+++            ZaRustData.adoptSharedEngineHome(activity)
+++        } catch (e: Throwable) {
+++            log("The earlier engine settings in the shared ZaRust folder could not be taken over: $e")
+++        }
+++        val started = System.currentTimeMillis()
+++        val announced = java.util.concurrent.atomic.AtomicBoolean(false)
+++        try {
+++            val imported = ZaRustData.importSharedGameData(
+++                context = activity,
+++                version = MINECRAFT_VERSION,
+++                cancelled = { false },
+++                progress = { done, total ->
+++                    if (announced.compareAndSet(false, true)) {
+++                        log("Importing the Minecraft $MINECRAFT_VERSION resources from ${ZaRustStorage.sharedGameData(MINECRAFT_VERSION).absolutePath} into the app's internal storage (one time, no download): $total files.")
+++                        onDataPreparing()
+++                    }
+++                    if (done == total || done % 128 == 0) {
+++                        bootProgress.floatValue = if (total > 0) done.toFloat() / total.toFloat() else -1f
+++                        bootStage.value = "Mengimpor data Minecraft $MINECRAFT_VERSION: $done/$total file"
+++                    }
+++                    if (done == total || done % 4096 == 0) {
+++                        log("Importing the Minecraft $MINECRAFT_VERSION resources: $done/$total files.")
+++                    }
+++                }
+++            )
+++            if (imported) {
+++                log("The Minecraft $MINECRAFT_VERSION resources were imported in ${System.currentTimeMillis() - started} ms; the engine checks them now.")
+++            }
+++        } catch (e: ZaRustData.NotEnoughSpace) {
+++            log("The Minecraft $MINECRAFT_VERSION resources of the shared ZaRust folder were not imported: not enough free internal storage (${e.needed / 1048576} MiB needed, ${e.free / 1048576} MiB free). The engine will try to download them instead.")
+++        } catch (e: Throwable) {
+++            log("The Minecraft $MINECRAFT_VERSION resources of the shared ZaRust folder could not be imported ($e). The import continues at the next start; the engine will try to download them instead.")
+++        }
+++        bootProgress.floatValue = -1f
+++        bootStage.value = ""
+++        if (!ZaRustStorage.keepData(activity)) {
+++            // "Keep data" is off: no second copy stays in the shared folder
+++            val context = activity.applicationContext
+++            Thread {
+++                try {
+++                    ZaRustData.dropSharedGameData(context, MINECRAFT_VERSION)
+++                } catch (_: Throwable) {
+++                }
+++            }.start()
+++        }
 ++    }
 ++
 ++    /** The game TextureView got a new surface while the session is running. */
@@ -18946,6 +19786,14 @@ index 0000000..5282e42
 ++    /** JNI: (IIFF)V. */
 ++    @JvmStatic
 ++    external fun nativeTouch(id: Int, phase: Int, x: Float, y: Float)
+++
+++    /** JNI: (IIFFJ)V. [nativeTouch] with the event time. */
+++    @JvmStatic
+++    external fun nativeTouchAt(id: Int, phase: Int, x: Float, y: Float, eventTime: Long)
+++
+++    /** JNI: ()V. Asks the engine to save, leave the world and end. */
+++    @JvmStatic
+++    external fun nativeStop()
 ++
 ++    /** One MCPE button's placement from the MCPE layout editor; a NaN x clears it. */
 ++    @JvmStatic
@@ -19227,7 +20075,7 @@ index 0000000..5282e42
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt
 +new file mode 100644
-+index 0000000..202d46c
++index 0000000..3f2dbbd
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt
 +@@ -0,0 +1,286 @@
@@ -19261,7 +20109,7 @@ index 0000000..5282e42
 ++import com.movtery.layer_controller.layout.EmptyControlLayout
 ++import com.movtery.layer_controller.layout.createNewLayer
 ++import com.movtery.layer_controller.utils.saveToFile
-++import com.movtery.zalithlauncher.path.ZaRustStorage
+++import com.movtery.zalithlauncher.path.PathManager
 ++import org.json.JSONArray
 ++import org.json.JSONObject
 ++import java.io.File
@@ -19360,7 +20208,7 @@ index 0000000..5282e42
 ++
 ++    private fun key(mode: Int, control: Int) = mode * 16 + control
 ++
-++    private fun folder(): File = File(ZaRustStorage.root(), "mcpe_controls")
+++    private fun folder(): File = File(PathManager.DIR_FILES_EXTERNAL, "mcpe_controls")
 ++    private fun layoutFile(): File = File(folder(), "layout.json")
 ++
 ++    /** The engine's factory placement of a control in a scheme (touch/layout.rs). */
@@ -19628,10 +20476,42 @@ index 0000000..5282e42
 +         val clientJar = manifest.inheritsFrom?.let { inheritsFrom ->
 +             //FIXME: 依赖的是一个原版ID的版本，但这个版本可能是用户自行安装的，只是版本名称与ID一致，不保证客户端真的是对应版本
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameService.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameService.kt
-+index 77c4bd9..2faa64f 100644
++index 77c4bd9..c06938b 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameService.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameService.kt
-+@@ -53,7 +53,7 @@ class GameService : Service() {
++@@ -26,6 +26,8 @@ import android.os.Build
++ import android.os.IBinder
++ import androidx.core.app.NotificationCompat
++ import com.movtery.zalithlauncher.R
+++import com.movtery.zalithlauncher.bridge.HorizonBridge
+++import com.movtery.zalithlauncher.utils.killProgress
++ import com.movtery.zalithlauncher.notification.NOTIFICATION_ID_GAME_SERVICE
++ import com.movtery.zalithlauncher.notification.NotificationChannelData
++ import com.movtery.zalithlauncher.utils.logging.Logger
++@@ -46,6 +48,22 @@ class GameService : Service() {
++         return START_NOT_STICKY
++     }
++ 
+++    /**
+++     * ZaRust: the app was swiped away from the recent apps. The Rust engine saves, leaves
+++     * the world and ends, and this game process ends with it; otherwise this service
+++     * would keep the old session running behind a freshly opened launcher.
+++     */
+++    override fun onTaskRemoved(rootIntent: Intent?) {
+++        if (HorizonBridge.isRunning()) {
+++            HorizonBridge.stopForClose()
+++            stopSelf()
+++            super.onTaskRemoved(rootIntent)
+++            killProgress()
+++            return
+++        }
+++        super.onTaskRemoved(rootIntent)
+++    }
+++
++     private fun startForegroundNotification() {
++         val data = NotificationChannelData.GAME_SERVICE_CHANNEL
++ 
++@@ -53,7 +71,7 @@ class GameService : Service() {
 +             .setContentTitle(getString(R.string.notification_jvm_running_name))
 +             .setOngoing(true)
 +             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -19921,12 +20801,710 @@ index 0000000..5282e42
 +             DIR_CACHE = context.cacheDir
 +             DIR_NATIVE_LIB = context.applicationInfo.nativeLibraryDir
 +             DIR_RUNTIME_MOD = context.getDir("runtime_mod", 0)
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/ZaRustData.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/ZaRustData.kt
++new file mode 100644
++index 0000000..4536fe4
++--- /dev/null
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/ZaRustData.kt
++@@ -0,0 +1,692 @@
+++/*
+++ * ZaRust (modified version of Zalith Launcher 2)
+++ *
+++ * This file is an addition made for the modified version; it is not part of the
+++ * original Zalith Launcher 2 source.
+++ *
+++ * This program is free software: you can redistribute it and/or modify
+++ * it under the terms of the GNU General Public License as published by
+++ * the Free Software Foundation, either version 3 of the License, or
+++ * (at your option) any later version.
+++ *
+++ * This program is distributed in the hope that it will be useful,
+++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+++ * See the GNU General Public License for more details.
+++ *
+++ * You should have received a copy of the GNU General Public License
+++ * along with this program.  If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
+++ */
+++
+++package com.movtery.zalithlauncher.path
+++
+++import android.content.Context
+++import android.net.Uri
+++import android.os.StatFs
+++import android.util.Log
+++import org.json.JSONObject
+++import java.io.BufferedInputStream
+++import java.io.BufferedOutputStream
+++import java.io.ByteArrayOutputStream
+++import java.io.File
+++import java.io.FileInputStream
+++import java.io.FileOutputStream
+++import java.io.IOException
+++import java.util.concurrent.CancellationException
+++import java.util.concurrent.atomic.AtomicInteger
+++import java.util.concurrent.atomic.AtomicReference
+++import java.util.zip.Deflater
+++import java.util.zip.ZipEntry
+++import java.util.zip.ZipInputStream
+++import java.util.zip.ZipOutputStream
+++import kotlin.concurrent.thread
+++
+++/**
+++ * Moves the ZaRust files between the shared folder (`/storage/emulated/0/ZaRust`) and
+++ * the app's internal storage, and packs or unpacks them for another device.
+++ *
+++ * Every function here blocks and must be called off the main thread. Nothing is ever
+++ * deleted from a source before its copy is complete at the destination.
+++ */
+++object ZaRustData {
+++    private const val TAG = "ZaRustData"
+++
+++    /** Not enough room at the destination; nothing was changed. */
+++    class NotEnoughSpace(val needed: Long, val free: Long) :
+++        IOException("Not enough free space: $needed bytes needed, $free bytes free")
+++
+++    /** The picked file is not a zip made by "share MC folder" for this game version. */
+++    class NotAShareZip : IOException("Not a ZaRust share zip for this game version")
+++
+++    /** There are no complete Minecraft resources to share yet. */
+++    class NoGameData : IOException("The Minecraft resources are not installed yet")
+++
+++    private class Item(val file: File, val rel: String, val size: Long)
+++
+++    private const val BUFFER = 1 shl 16
+++    private const val COPY_THREADS = 4
+++    private const val SPACE_MARGIN = 64L * 1024L * 1024L
+++
+++    /** The engine checks every file of the folder once when this (empty) file is in it. */
+++    private const val RECHECK = "check-all-files"
+++    /** Inside an import's staging folder: every file is there with its size. */
+++    private const val IMPORT_DONE = ".import-complete"
+++    private const val ASSET_INDEX = "asset-index.json"
+++    private const val DATA_MANIFEST = "data-manifest.json"
+++
+++    /** First entry of a share zip. */
+++    private const val SHARE_INFO = "zarust-share.json"
+++    private const val SHARE_FORMAT = 1
+++    /** Folder of the optional worlds and settings inside a share zip. */
+++    private const val USER_PREFIX = "user/"
+++    private const val SHARE_FOLDER = "zarust_share"
+++    /** What "include worlds & settings" packs, from the user data folder. */
+++    private val SHARED_USER_FOLDERS = listOf(".minecraft", "control_layouts", "mcpe_controls")
+++
+++    /**
+++     * Files of a resources folder that are never copied: the engine's one-file copy of
+++     * the small files (`horizon-data.bin`, written for one path and rebuilt by the engine
+++     * where it is missing), unfinished files and markers.
+++     */
+++    private fun skipInData(rel: String): Boolean =
+++        rel.startsWith("horizon-data.") || rel.endsWith(".partial") ||
+++                rel == RECHECK || rel == IMPORT_DONE || rel == ".nomedia"
+++
+++    /** Logs and caches inside the game directory are not shared. */
+++    private fun skipInUser(rel: String): Boolean =
+++        rel.split('/').any { it == "logs" || it == "crash-reports" || it == ".horizon-cache" }
+++
+++    /** Top-level names of a ZaRust folder that "keep data" moves: everything of the user. */
+++    private fun isUserEntry(name: String): Boolean =
+++        name != "engine" && name != ".nomedia" && name != ".data-internal" && name != ".moving" &&
+++                !name.startsWith("minecraft-") && !name.contains(".old-")
+++
+++    /** A resources folder the engine can start from (it repairs what is missing). */
+++    @JvmStatic
+++    fun gameDataPresent(folder: File): Boolean = File(folder, ASSET_INDEX).isFile
+++
+++    private fun freeBytes(folder: File): Long {
+++        var existing: File? = folder
+++        while (existing != null && !existing.exists()) existing = existing.parentFile
+++        val path = (existing ?: folder).absolutePath
+++        return runCatching { StatFs(path).availableBytes }.getOrDefault(Long.MAX_VALUE)
+++    }
+++
+++    private fun requireSpace(folder: File, bytes: Long) {
+++        val free = freeBytes(folder)
+++        if (free < bytes + SPACE_MARGIN) throw NotEnoughSpace(bytes + SPACE_MARGIN, free)
+++    }
+++
+++    private fun ensureFolder(folder: File) {
+++        if (!folder.isDirectory && !folder.mkdirs() && !folder.isDirectory) {
+++            throw IOException("Cannot create ${folder.absolutePath}")
+++        }
+++    }
+++
+++    /** Every file under [root] whose path from it (`/`-separated) is not skipped. */
+++    private fun listTree(root: File, skip: (String) -> Boolean): List<Item> {
+++        val items = ArrayList<Item>()
+++        val prefix = root.absolutePath.length + 1
+++        val pending = java.util.ArrayDeque<File>()
+++        pending.push(root)
+++        while (true) {
+++            val folder = pending.poll() ?: break
+++            val children = folder.listFiles()
+++                ?: throw IOException("Cannot list ${folder.absolutePath}")
+++            for (child in children) {
+++                val rel = child.absolutePath.substring(prefix).replace(File.separatorChar, '/')
+++                if (skip(rel)) continue
+++                if (child.isDirectory) {
+++                    pending.push(child)
+++                } else if (child.isFile) {
+++                    items.add(Item(child, rel, child.length()))
+++                }
+++            }
+++        }
+++        return items
+++    }
+++
+++    private fun copyFile(from: File, to: File, buffer: ByteArray) {
+++        to.parentFile?.let { ensureFolder(it) }
+++        FileInputStream(from).use { input ->
+++            FileOutputStream(to).use { output ->
+++                while (true) {
+++                    val read = input.read(buffer)
+++                    if (read < 0) break
+++                    output.write(buffer, 0, read)
+++                }
+++            }
+++        }
+++    }
+++
+++    private fun hasFiles(file: File): Boolean =
+++        file.isFile || file.walkTopDown().any { it.isFile }
+++
+++    /**
+++     * Copies the files of [from] into [to] on a few threads.
+++     *
+++     * @param resume files already at the destination with the same size are not copied
+++     * again (only for files that never change, such as the Minecraft resources)
+++     * @param strict every copy must have the size its source had when it was listed
+++     * @param progress files done and files in total; called from the copying threads
+++     * @throws NotEnoughSpace before anything is written
+++     */
+++    private fun copyTree(
+++        from: File,
+++        to: File,
+++        resume: Boolean,
+++        strict: Boolean,
+++        skip: (String) -> Boolean,
+++        cancelled: () -> Boolean,
+++        progress: (Int, Int) -> Unit
+++    ) {
+++        val items = listTree(from, skip)
+++        val pending = if (resume) {
+++            items.filter { item ->
+++                val target = File(to, item.rel)
+++                !(target.isFile && target.length() == item.size)
+++            }
+++        } else {
+++            items
+++        }
+++        var bytes = 0L
+++        for (item in pending) bytes += item.size
+++        requireSpace(to, bytes)
+++        ensureFolder(to)
+++
+++        val total = items.size
+++        val done = AtomicInteger(total - pending.size)
+++        progress(done.get(), total)
+++        val next = AtomicInteger(0)
+++        val failure = AtomicReference<Throwable?>(null)
+++        val workers = ArrayList<Thread>()
+++        for (worker in 0 until COPY_THREADS) {
+++            workers.add(
+++                thread(name = "ZaRust copy $worker") {
+++                    val buffer = ByteArray(BUFFER)
+++                    while (failure.get() == null) {
+++                        val index = next.getAndIncrement()
+++                        if (index >= pending.size) break
+++                        try {
+++                            if (cancelled()) throw CancellationException()
+++                            val item = pending[index]
+++                            val target = File(to, item.rel)
+++                            copyFile(item.file, target, buffer)
+++                            if (strict && target.length() != item.size) {
+++                                throw IOException("The copy of ${item.file.absolutePath} is incomplete")
+++                            }
+++                            progress(done.incrementAndGet(), total)
+++                        } catch (e: Throwable) {
+++                            failure.compareAndSet(null, e)
+++                        }
+++                    }
+++                }
+++            )
+++        }
+++        for (worker in workers) worker.join()
+++        failure.get()?.let { throw it }
+++    }
+++
+++    /**
+++     * The builds that kept everything in the shared folder had the engine home there:
+++     * its files (engine settings, diagnostics) are copied to the internal engine home
+++     * once, without replacing anything, then the shared one is removed. The engine
+++     * tables and unfinished downloads are not taken along (the engine recreates them).
+++     */
+++    @JvmStatic
+++    fun adoptSharedEngineHome(context: Context) {
+++        val old = ZaRustStorage.sharedEngineHome()
+++        if (!old.isDirectory || old.listFiles() == null) return
+++        val home = ZaRustStorage.engineHome(context)
+++        ensureFolder(home)
+++        val items = listTree(old) { rel ->
+++            rel.startsWith("engine-data.") || rel.startsWith("minecraft-downloads/")
+++        }
+++        val buffer = ByteArray(BUFFER)
+++        for (item in items) {
+++            val target = File(home, item.rel)
+++            if (!target.exists()) copyFile(item.file, target, buffer)
+++        }
+++        old.deleteRecursively()
+++    }
+++
+++    /**
+++     * Imports the Minecraft resources of the shared folder
+++     * (`/storage/emulated/0/ZaRust/minecraft-<version>-data`: left by an earlier build,
+++     * kept over a reinstall, or copied from another device) into internal storage when
+++     * the internal ones are missing. No download: the engine checks the imported folder
+++     * against its manifest at the next start and fetches only what is missing or damaged.
+++     *
+++     * Safe to interrupt: the files go to a staging folder that only becomes the
+++     * resources folder once every file is there with its size, an interrupted import
+++     * continues where it stopped, and the shared folder is only read.
+++     *
+++     * @return whether resources were imported by this call
+++     */
+++    @JvmStatic
+++    fun importSharedGameData(
+++        context: Context,
+++        version: String,
+++        cancelled: () -> Boolean,
+++        progress: (Int, Int) -> Unit
+++    ): Boolean {
+++        val target = ZaRustStorage.gameData(context, version)
+++        val staging = File(target.parentFile, "${target.name}.importing")
+++        // Left by an import that was interrupted right after it finished
+++        File(target, IMPORT_DONE).delete()
+++        if (gameDataPresent(target)) {
+++            if (staging.exists()) staging.deleteRecursively()
+++            return false
+++        }
+++        val ready = File(staging, IMPORT_DONE)
+++        if (!ready.isFile) {
+++            val source = ZaRustStorage.sharedGameData(version)
+++            if (!gameDataPresent(source)) return false
+++            copyTree(
+++                from = source,
+++                to = staging,
+++                resume = true,
+++                strict = true,
+++                skip = { rel -> skipInData(rel) },
+++                cancelled = cancelled,
+++                progress = progress
+++            )
+++            File(staging, RECHECK).writeText("")
+++            ready.writeText("ok\n")
+++        }
+++        if (target.exists() && !target.deleteRecursively()) {
+++            throw IOException("Cannot replace ${target.absolutePath}")
+++        }
+++        if (!staging.renameTo(target)) {
+++            throw IOException("Cannot activate ${staging.absolutePath}")
+++        }
+++        File(target, IMPORT_DONE).delete()
+++        // The one-file copy in the shared folder was written for that path and is
+++        // never read again: only the loose files are kept there
+++        runCatching {
+++            val source = ZaRustStorage.sharedGameData(version)
+++            source.listFiles()?.forEach { file ->
+++                if (file.isFile && file.name.startsWith("horizon-data.")) file.delete()
+++            }
+++        }
+++        return true
+++    }
+++
+++    /**
+++     * "Keep data" on: the resources in internal storage are copied to the shared folder
+++     * when that has none, so that they survive uninstalling the app.
+++     *
+++     * @return whether a copy was written by this call
+++     */
+++    @JvmStatic
+++    fun backupGameData(
+++        context: Context,
+++        version: String,
+++        cancelled: () -> Boolean,
+++        progress: (Int, Int) -> Unit
+++    ): Boolean {
+++        val source = ZaRustStorage.gameData(context, version)
+++        val target = ZaRustStorage.sharedGameData(version)
+++        if (!gameDataPresent(source) || !File(source, DATA_MANIFEST).isFile) return false
+++        if (gameDataPresent(target)) return false
+++        val staging = File(target.parentFile, "${target.name}.exporting")
+++        copyTree(
+++            from = source,
+++            to = staging,
+++            resume = true,
+++            strict = true,
+++            skip = { rel -> skipInData(rel) },
+++            cancelled = cancelled,
+++            progress = progress
+++        )
+++        if (target.exists() && !target.deleteRecursively()) {
+++            throw IOException("Cannot replace ${target.absolutePath}")
+++        }
+++        if (!staging.renameTo(target)) {
+++            throw IOException("Cannot activate ${staging.absolutePath}")
+++        }
+++        return true
+++    }
+++
+++    /** Whether [backupGameData] has something to do (cheap; touches the shared folder). */
+++    @JvmStatic
+++    fun backupNeeded(context: Context, version: String): Boolean {
+++        if (!ZaRustStorage.keepData(context)) return false
+++        val source = ZaRustStorage.gameData(context, version)
+++        if (!gameDataPresent(source) || !File(source, DATA_MANIFEST).isFile) return false
+++        return ZaRustStorage.problem() == null && !gameDataPresent(ZaRustStorage.sharedGameData(version))
+++    }
+++
+++    /**
+++     * "Keep data" off: removes the copy of the resources in the shared folder, but only
+++     * while complete resources are in internal storage.
+++     */
+++    @JvmStatic
+++    fun dropSharedGameData(context: Context, version: String) {
+++        if (ZaRustStorage.keepData(context)) return
+++        if (!gameDataPresent(ZaRustStorage.gameData(context, version))) return
+++        val shared = ZaRustStorage.sharedGameData(version)
+++        val parent = shared.parentFile ?: return
+++        for (suffix in listOf("", ".exporting", ".partial", ".previous", ".moving")) {
+++            val folder = File(parent, shared.name + suffix)
+++            if (folder.exists()) folder.deleteRecursively()
+++        }
+++    }
+++
+++    /**
+++     * The "keep data" switch: moves the user's files (the game directory with its worlds
+++     * and options, control layouts, MCPE controls, logs and whatever else of the user is
+++     * in the folder) to the shared folder ([keep] = true) or to internal storage, then
+++     * records the choice.
+++     *
+++     * The files are copied to a staging folder first; the choice is only recorded once
+++     * all of them are in place, and the old copies are only deleted after that. A failure
+++     * or a cancel before that point leaves everything as it was. Files that are already
+++     * at the destination are not overwritten: they are kept beside the moved ones as
+++     * `<name>.old-<time>`.
+++     *
+++     * The paths of the running launcher still point to the old place afterwards: the
+++     * caller restarts the app.
+++     */
+++    @JvmStatic
+++    fun moveUserData(
+++        context: Context,
+++        keep: Boolean,
+++        cancelled: () -> Boolean,
+++        progress: (Int, Int) -> Unit
+++    ) {
+++        if (ZaRustStorage.keepData(context) == keep) return
+++        val internal = ZaRustStorage.internalRoot(context)
+++        val shared = ZaRustStorage.root()
+++        val from = if (keep) internal else shared
+++        val to = if (keep) shared else internal
+++        if (keep) {
+++            ZaRustStorage.problem()?.let { throw IOException(it) }
+++        }
+++        ensureFolder(to)
+++        // Without the permission the shared folder cannot be read: nothing to move then
+++        val entries = (from.listFiles() ?: emptyArray<File>()).filter { isUserEntry(it.name) }
+++        val staging = File(to, ".moving")
+++        if (staging.exists() && !staging.deleteRecursively()) {
+++            throw IOException("Cannot clear ${staging.absolutePath}")
+++        }
+++        try {
+++            if (entries.isNotEmpty()) {
+++                copyTree(
+++                    from = from,
+++                    to = staging,
+++                    resume = false,
+++                    strict = false,
+++                    skip = { rel -> !isUserEntry(rel.substringBefore('/')) },
+++                    cancelled = cancelled,
+++                    progress = progress
+++                )
+++            }
+++            if (cancelled()) throw CancellationException()
+++            val stamp = System.currentTimeMillis()
+++            for (moved in staging.listFiles() ?: emptyArray<File>()) {
+++                val target = File(to, moved.name)
+++                if (target.exists()) {
+++                    if (hasFiles(target)) {
+++                        if (!target.renameTo(File(to, "${moved.name}.old-$stamp"))) {
+++                            throw IOException("Cannot set ${target.absolutePath} aside")
+++                        }
+++                    } else if (!target.deleteRecursively()) {
+++                        throw IOException("Cannot replace ${target.absolutePath}")
+++                    }
+++                }
+++                if (!moved.renameTo(target)) {
+++                    throw IOException("Cannot activate ${moved.absolutePath}")
+++                }
+++            }
+++        } catch (e: Throwable) {
+++            runCatching { staging.deleteRecursively() }
+++            throw e
+++        }
+++        runCatching { staging.deleteRecursively() }
+++        ZaRustStorage.setKeepData(context, keep)
+++        // From here on the destination is the one in use: the old copies go
+++        for (entry in entries) {
+++            runCatching { entry.deleteRecursively() }
+++                .onFailure { Log.w(TAG, "Could not delete ${entry.absolutePath}", it) }
+++        }
+++    }
+++
+++    /** The folder of the app cache that holds the zip of "share MC folder". */
+++    @JvmStatic
+++    fun shareFolder(context: Context): File = File(context.cacheDir, SHARE_FOLDER)
+++
+++    /** Removes the share zips an earlier start of the launcher left in the cache. */
+++    @JvmStatic
+++    fun cleanShareFolder(context: Context) {
+++        val folder = shareFolder(context)
+++        if (folder.exists()) folder.deleteRecursively()
+++    }
+++
+++    /**
+++     * Packs what another device needs to play without downloading into one zip in the
+++     * app cache: `zarust-share.json`, then `minecraft-<version>-data/...` (the complete
+++     * resources). With [includeUser] also `user/.minecraft/...`,
+++     * `user/control_layouts/...` and `user/mcpe_controls/...` (worlds and settings).
+++     *
+++     * @param progress bytes read and bytes in total
+++     * @return the zip
+++     */
+++    @JvmStatic
+++    fun packShare(
+++        context: Context,
+++        version: String,
+++        includeUser: Boolean,
+++        cancelled: () -> Boolean,
+++        progress: (Long, Long) -> Unit
+++    ): File {
+++        val data = ZaRustStorage.gameData(context, version)
+++        if (!gameDataPresent(data) || !File(data, DATA_MANIFEST).isFile) throw NoGameData()
+++        val dataPrefix = "${data.name}/"
+++        val entries = ArrayList<Item>()
+++        for (item in listTree(data) { rel -> skipInData(rel) }) {
+++            entries.add(Item(item.file, dataPrefix + item.rel, item.size))
+++        }
+++        val dataFiles = entries.size
+++        if (includeUser) {
+++            val userRoot = ZaRustStorage.userRoot(context)
+++            for (name in SHARED_USER_FOLDERS) {
+++                val folder = File(userRoot, name)
+++                if (!folder.isDirectory) continue
+++                for (item in listTree(folder) { rel -> skipInUser(rel) }) {
+++                    entries.add(Item(item.file, "$USER_PREFIX$name/${item.rel}", item.size))
+++                }
+++            }
+++        }
+++        var total = 0L
+++        for (item in entries) total += item.size
+++
+++        val folder = shareFolder(context)
+++        if (folder.exists()) folder.deleteRecursively()
+++        ensureFolder(folder)
+++        requireSpace(folder, total)
+++        val zip = File(folder, "ZaRust-MC-$version.zip")
+++        val info = JSONObject()
+++            .put("format", SHARE_FORMAT)
+++            .put("minecraft", version)
+++            .put("files", entries.size)
+++            .put("data_files", dataFiles)
+++            .put("bytes", total)
+++            .put("worlds", includeUser)
+++        try {
+++            ZipOutputStream(BufferedOutputStream(FileOutputStream(zip), BUFFER)).use { out ->
+++                // Most of the data is compressed already (png, ogg): the fastest level
+++                out.setLevel(Deflater.BEST_SPEED)
+++                out.putNextEntry(ZipEntry(SHARE_INFO))
+++                out.write(info.toString().toByteArray(Charsets.UTF_8))
+++                out.closeEntry()
+++                val buffer = ByteArray(BUFFER)
+++                var done = 0L
+++                progress(0L, total)
+++                for (item in entries) {
+++                    if (cancelled()) throw CancellationException()
+++                    out.putNextEntry(ZipEntry(item.rel))
+++                    FileInputStream(item.file).use { input ->
+++                        while (true) {
+++                            val read = input.read(buffer)
+++                            if (read < 0) break
+++                            out.write(buffer, 0, read)
+++                        }
+++                    }
+++                    out.closeEntry()
+++                    done += item.size
+++                    progress(done, total)
+++                }
+++            }
+++        } catch (e: Throwable) {
+++            runCatching { zip.delete() }
+++            throw e
+++        }
+++        return zip
+++    }
+++
+++    /** A path of a zip entry inside [base]; anything that would leave it is refused. */
+++    private fun resolveInside(base: File, rel: String): File {
+++        val unsafe = rel.isEmpty() || rel.startsWith("/") || rel.contains('\\') ||
+++                rel.split('/').any { it.isEmpty() || it == "." || it == ".." }
+++        if (unsafe) throw IOException("Unsafe path in the zip: $rel")
+++        val file = File(base, rel)
+++        if (!file.canonicalPath.startsWith(base.canonicalPath + File.separator)) {
+++            throw IOException("Unsafe path in the zip: $rel")
+++        }
+++        return file
+++    }
+++
+++    /**
+++     * Installs a zip made by [packShare] (picked with the system file picker): its
+++     * resources replace the ones in internal storage, without any download. The engine
+++     * checks every file against the manifest and the official hashes at the next start
+++     * and fetches only what is missing or damaged.
+++     *
+++     * The resources are unpacked to a staging folder and only replace the current ones
+++     * once the whole zip was read. Worlds and settings in the zip (`user/...`) are added
+++     * to the user data folder; a file that already exists there is never overwritten.
+++     *
+++     * @param progress files done and files in total
+++     * @throws NotAShareZip nothing was changed
+++     */
+++    @JvmStatic
+++    fun importShareZip(
+++        context: Context,
+++        version: String,
+++        uri: Uri,
+++        cancelled: () -> Boolean,
+++        progress: (Int, Int) -> Unit
+++    ) {
+++        val internal = ZaRustStorage.internalRoot(context)
+++        ensureFolder(internal)
+++        val target = ZaRustStorage.gameData(context, version)
+++        val staging = File(internal, "${target.name}.unzipping")
+++        if (staging.exists() && !staging.deleteRecursively()) {
+++            throw IOException("Cannot clear ${staging.absolutePath}")
+++        }
+++        val userRoot = ZaRustStorage.userRoot(context)
+++        // Worlds and settings of the zip are left out while the shared folder cannot be written
+++        val userWritable = !ZaRustStorage.keepData(context) || ZaRustStorage.problem() == null
+++        val dataPrefix = "${target.name}/"
+++        val buffer = ByteArray(BUFFER)
+++        try {
+++            val raw = context.contentResolver.openInputStream(uri)
+++                ?: throw IOException("Cannot open the picked file")
+++            raw.use { stream ->
+++                ZipInputStream(BufferedInputStream(stream, BUFFER)).use { zip ->
+++                    val first = zip.nextEntry ?: throw NotAShareZip()
+++                    if (first.name != SHARE_INFO) throw NotAShareZip()
+++                    val text = ByteArrayOutputStream()
+++                    while (text.size() <= BUFFER) {
+++                        val read = zip.read(buffer)
+++                        if (read < 0) break
+++                        text.write(buffer, 0, read)
+++                    }
+++                    val info = try {
+++                        JSONObject(String(text.toByteArray(), Charsets.UTF_8))
+++                    } catch (_: Exception) {
+++                        throw NotAShareZip()
+++                    }
+++                    if (info.optInt("format") != SHARE_FORMAT || info.optString("minecraft") != version) {
+++                        throw NotAShareZip()
+++                    }
+++                    val total = info.optInt("files")
+++                    requireSpace(internal, info.optLong("bytes"))
+++                    ensureFolder(staging)
+++                    var done = 0
+++                    progress(0, total)
+++                    while (true) {
+++                        val entry = zip.nextEntry ?: break
+++                        if (cancelled()) throw CancellationException()
+++                        if (entry.isDirectory) continue
+++                        val name = entry.name
+++                        // Where the entry is written, and what that file is renamed to
+++                        // afterwards (worlds and settings only); neither: not installed
+++                        val place: Pair<File, File?>? = when {
+++                            name.startsWith(dataPrefix) -> {
+++                                val rel = name.substring(dataPrefix.length)
+++                                if (skipInData(rel)) null else Pair(resolveInside(staging, rel), null)
+++                            }
+++                            name.startsWith(USER_PREFIX) -> {
+++                                val rel = name.substring(USER_PREFIX.length)
+++                                if (userWritable && rel.substringBefore('/') in SHARED_USER_FOLDERS) {
+++                                    val file = resolveInside(userRoot, rel)
+++                                    if (file.exists()) null else Pair(File(file.path + ".zarust-part"), file)
+++                                } else {
+++                                    null
+++                                }
+++                            }
+++                            else -> null
+++                        }
+++                        if (place != null) {
+++                            val output: File = place.first
+++                            val renamed: File? = place.second
+++                            output.parentFile?.let { ensureFolder(it) }
+++                            try {
+++                                FileOutputStream(output).use { out ->
+++                                    while (true) {
+++                                        val read = zip.read(buffer)
+++                                        if (read < 0) break
+++                                        out.write(buffer, 0, read)
+++                                    }
+++                                }
+++                            } catch (e: Throwable) {
+++                                if (renamed != null) runCatching { output.delete() }
+++                                throw e
+++                            }
+++                            if (renamed != null && !output.renameTo(renamed)) {
+++                                output.delete()
+++                                throw IOException("Cannot write ${renamed.absolutePath}")
+++                            }
+++                        }
+++                        done++
+++                        progress(done, total)
+++                    }
+++                }
+++            }
+++            if (!File(staging, ASSET_INDEX).isFile || !File(staging, DATA_MANIFEST).isFile) {
+++                throw NotAShareZip()
+++            }
+++            // The engine checks every file once, with the official hashes
+++            File(staging, RECHECK).writeText("")
+++            runCatching { File(context.cacheDir, "minecraft-$version-data.verified").delete() }
+++            val aside = File(internal, "${target.name}.replaced")
+++            if (aside.exists() && !aside.deleteRecursively()) {
+++                throw IOException("Cannot clear ${aside.absolutePath}")
+++            }
+++            if (target.exists() && !target.renameTo(aside)) {
+++                throw IOException("Cannot replace ${target.absolutePath}")
+++            }
+++            if (!staging.renameTo(target)) {
+++                if (aside.exists()) aside.renameTo(target)
+++                throw IOException("Cannot activate ${staging.absolutePath}")
+++            }
+++            runCatching { aside.deleteRecursively() }
+++            runCatching { File(internal, "${target.name}.importing").deleteRecursively() }
+++        } catch (e: Throwable) {
+++            runCatching { staging.deleteRecursively() }
+++            throw e
+++        }
+++    }
+++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/ZaRustStorage.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/ZaRustStorage.kt
 +new file mode 100644
-+index 0000000..7763e80
++index 0000000..0bcf72c
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/ZaRustStorage.kt
-+@@ -0,0 +1,169 @@
++@@ -0,0 +1,228 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -19961,20 +21539,26 @@ index 0000000..5282e42
 ++import com.movtery.zalithlauncher.utils.checkStoragePermissions
 ++import com.movtery.zalithlauncher.utils.hasStoragePermission
 ++import java.io.File
+++import java.io.IOException
 ++
 ++/**
-++ * Everything the launcher and the Rust engine keep on shared storage lives in one
-++ * folder, `/storage/emulated/0/ZaRust`, instead of `Android/data/<package>/files`.
+++ * Everything the launcher keeps on shared storage lives in one folder,
+++ * `/storage/emulated/0/ZaRust`, instead of `Android/data/<package>/files`.
 ++ * It survives uninstalling the app and is reachable with any file manager.
 ++ *
-++ * The folder needs the "all files access" permission the launcher already declares.
-++ * There is no fallback to another location: until the permission is granted the folder
-++ * is simply not usable, and the launcher's own permission dialog asks for it.
+++ * The folder needs the "all files access" permission the launcher already declares;
+++ * until the permission is granted the folder is simply not usable, and the launcher's
+++ * own permission dialog asks for it.
+++ *
+++ * The Rust engine's home and the Minecraft resources are in the app's internal storage
+++ * ([internalRoot]): shared storage is far too slow for their thousands of small files.
+++ * With "Keep data" switched off the user data is there as well ([userRoot]).
 ++ */
 ++object ZaRustStorage {
 ++    private const val TAG = "ZaRustStorage"
 ++    private const val FOLDER = "ZaRust"
 ++    private const val ENGINE_HOME = "engine"
+++    private const val INTERNAL_MARK = ".data-internal"
 ++
 ++    /** The folder exists and can be written. */
 ++    @Volatile
@@ -19986,16 +21570,61 @@ index 0000000..5282e42
 ++    @JvmStatic
 ++    fun root(): File = File(Environment.getExternalStorageDirectory(), FOLDER)
 ++
-++    /** The Rust engine's own working files (settings, logs, its unpacked tables). */
-++    @JvmStatic
-++    fun engineHome(): File = File(root(), ENGINE_HOME)
-++
 ++    /**
-++     * The downloaded and prepared Minecraft resources of one game version.
-++     * Self-contained: it can be copied into another device's ZaRust folder.
+++     * The launcher's own copy of the ZaRust folder in the app's internal storage
+++     * (`<filesDir>/ZaRust`): fast, never needs a permission, removed by Android together
+++     * with the app. The documents provider shows it in the system Files app.
 ++     */
 ++    @JvmStatic
-++    fun gameData(minecraftVersion: String): File = File(root(), "minecraft-$minecraftVersion-data")
+++    fun internalRoot(context: Context): File = File(context.filesDir, FOLDER)
+++
+++    /**
+++     * "Keep data" of the launcher settings. On (the default): the game directory, the
+++     * control layouts and the logs live in the shared folder and survive uninstalling
+++     * the app. Off: they live in [internalRoot]. The choice is a marker file there, so
+++     * it is the same in the launcher and the game process and is gone after a reinstall.
+++     */
+++    @JvmStatic
+++    fun keepData(context: Context): Boolean = !File(internalRoot(context), INTERNAL_MARK).exists()
+++
+++    /** Records the "Keep data" choice; the caller has moved the files already. */
+++    @JvmStatic
+++    fun setKeepData(context: Context, keep: Boolean) {
+++        val mark = File(internalRoot(context), INTERNAL_MARK)
+++        if (keep) {
+++            if (mark.exists() && !mark.delete()) throw IOException("Cannot delete ${mark.absolutePath}")
+++        } else {
+++            mark.parentFile?.mkdirs()
+++            mark.writeText("user data in internal storage\n")
+++        }
+++    }
+++
+++    /** Where the game directory, control layouts and logs live right now. */
+++    @JvmStatic
+++    fun userRoot(context: Context): File = if (keepData(context)) root() else internalRoot(context)
+++
+++    /** The Rust engine's own working files (settings, logs, its unpacked tables): internal. */
+++    @JvmStatic
+++    fun engineHome(context: Context): File = File(internalRoot(context), ENGINE_HOME)
+++
+++    /** The engine home of the builds that kept everything in the shared folder. */
+++    @JvmStatic
+++    fun sharedEngineHome(): File = File(root(), ENGINE_HOME)
+++
+++    /**
+++     * The downloaded and prepared Minecraft resources of one game version, as the
+++     * engine reads them: in internal storage.
+++     */
+++    @JvmStatic
+++    fun gameData(context: Context, minecraftVersion: String): File =
+++        File(internalRoot(context), "minecraft-$minecraftVersion-data")
+++
+++    /**
+++     * The copy of those resources in the shared folder: imported into [gameData] when
+++     * that is missing. Self-contained: it can be copied into another device's ZaRust folder.
+++     */
+++    @JvmStatic
+++    fun sharedGameData(minecraftVersion: String): File = File(root(), "minecraft-$minecraftVersion-data")
 ++
 ++    @JvmStatic
 ++    fun isUsable(): Boolean = usable
@@ -20030,6 +21659,12 @@ index 0000000..5282e42
 ++     */
 ++    @JvmStatic
 ++    fun prepare(context: Context): File {
+++        if (!keepData(context)) {
+++            // "Keep data" is off: the user data lives in the app's internal storage
+++            val internal = internalRoot(context)
+++            if (!internal.isDirectory) internal.mkdirs()
+++            return internal
+++        }
 ++        val root = root()
 ++        // Already set up in this process: no write probe on every path refresh
 ++        if (usable && root.isDirectory) return root
@@ -20078,6 +21713,8 @@ index 0000000..5282e42
 ++     */
 ++    @JvmStatic
 ++    fun onLauncherResumed(activity: Activity) {
+++        // "Keep data" is off: nothing the launcher needs is in the shared folder
+++        if (!keepData(activity)) return
 ++        if (hasStoragePermission) {
 ++            if (!usable) {
 ++                // Creates the folders now that they can exist
@@ -20097,10 +21734,20 @@ index 0000000..5282e42
 ++    }
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/provider/FolderProvider.java b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/provider/FolderProvider.java
-+index 951f9bd..4ca28dc 100644
++index 951f9bd..aa50bba 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/provider/FolderProvider.java
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/provider/FolderProvider.java
-+@@ -77,7 +77,10 @@ public class FolderProvider extends DocumentsProvider {
++@@ -69,6 +69,9 @@ public class FolderProvider extends DocumentsProvider {
++ 
++     private String packageName;
++     private File androidDataDir;
+++    // Unofficial modified version: the launcher's own ZaRust folder in internal storage
+++    // (engine home, Minecraft resources, and the user data when "keep data" is off)
+++    private File zarustDir;
++ 
++     /**
++      * @noinspection ALL
++@@ -77,10 +80,14 @@ public class FolderProvider extends DocumentsProvider {
 +     public void attachInfo(Context context, ProviderInfo info) {
 +         super.attachInfo(context, info);
 +         packageName = context.getPackageName();
@@ -20112,6 +21759,29 @@ index 0000000..5282e42
 +         if (externalFilesDir != null) {
 +             androidDataDir = externalFilesDir.getParentFile();
 +         }
+++        zarustDir = new File(context.getFilesDir(), "ZaRust");
++     }
++ 
++     /**
++@@ -119,6 +126,8 @@ public class FolderProvider extends DocumentsProvider {
++         File f = null;
++         if (type.equalsIgnoreCase("android_data") && androidDataDir != null) {
++             f = new File(androidDataDir, subPath);
+++        } else if (type.equals("ZaRust") && zarustDir != null) {
+++            f = new File(zarustDir, subPath);
++         }
++         if (f == null) {
++             throw new FileNotFoundException(docId + " not found");
++@@ -164,6 +173,9 @@ public class FolderProvider extends DocumentsProvider {
++         final MatrixCursor result = new MatrixCursor(projection != null ? projection : DEFAULT_DOCUMENT_PROJECTION);
++         final File parent = getFileForDocId(parentDocumentId);
++         if (parent == null) {
+++            if (zarustDir != null && zarustDir.exists()) {
+++                includeFile(result, parentDocumentId + "/ZaRust", zarustDir);
+++            }
++             if (androidDataDir != null && androidDataDir.exists()) {
++                 includeFile(result, parentDocumentId + "/android_data", androidDataDir);
++             }
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/setting/ControlSettings.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/setting/ControlSettings.kt
 +index 4c3feea..1706a78 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/setting/ControlSettings.kt
@@ -20235,7 +21905,7 @@ index 0000000..5282e42
 +                                 //已保存控制布局后进行的退出
 +                                 finish()
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt
-+index c851f2d..ccd8ba6 100644
++index c851f2d..5851245 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt
 +@@ -55,6 +55,7 @@ import com.movtery.zalithlauncher.game.version.installed.Version
@@ -20254,7 +21924,7 @@ index 0000000..5282e42
 + import kotlinx.coroutines.launch
 + import kotlinx.coroutines.withContext
 + import java.io.File
-+@@ -216,10 +218,13 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -216,10 +218,16 @@ class MainActivity : BaseAppCompatActivity() {
 +         //处理外部导入
 +         val isImporting = handleImportIfNeeded(intent)
 + 
@@ -20267,10 +21937,13 @@ index 0000000..5282e42
 ++        // inspected) runs on a background thread instead of holding up the first frame.
 ++        // The loader is synchronized, so anything that needs the result waits for it.
 ++        loadPluginsInBackground(force = false)
+++        // ZaRust: stale "share MC folder" zips leave the cache; with "keep data" on, the
+++        // copy of the Minecraft resources in the shared folder is written if it is missing
+++        com.movtery.zalithlauncher.ui.screens.content.settings.zaRustDataHousekeeping(this)
 +         refreshData()
 + 
 +         //注册文件管理器事件监听
-+@@ -228,19 +233,11 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -228,19 +236,11 @@ class MainActivity : BaseAppCompatActivity() {
 +         //初始化通知管理（创建渠道）
 +         NotificationManager.initManager(this)
 + 
@@ -20294,7 +21967,7 @@ index 0000000..5282e42
 + 
 +         //错误信息展示
 +         lifecycleScope.launch {
-+@@ -335,6 +332,8 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -335,6 +335,8 @@ class MainActivity : BaseAppCompatActivity() {
 +             containsChinese = isChinese(this@MainActivity)
 +         )
 + 
@@ -20303,7 +21976,7 @@ index 0000000..5282e42
 +         setContent {
 +             ZalithLauncherTheme(
 +                 backgroundViewModel = backgroundViewModel,
-+@@ -417,23 +416,7 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -417,23 +419,7 @@ class MainActivity : BaseAppCompatActivity() {
 +                     }
 +                 }
 + 
@@ -20328,7 +22001,7 @@ index 0000000..5282e42
 + 
 +                 ModpackImportOperation(
 +                     operation = modpackImportViewModel.importOperation,
-+@@ -563,10 +546,48 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -563,10 +549,48 @@ class MainActivity : BaseAppCompatActivity() {
 +     override fun onNewIntent(intent: Intent) {
 +         super.onNewIntent(intent)
 +         handleImportIfNeeded(intent)
@@ -20381,7 +22054,7 @@ index 0000000..5282e42
 +     }
 + 
 +     override fun onDestroy() {
-+@@ -804,6 +825,8 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -804,6 +828,8 @@ class MainActivity : BaseAppCompatActivity() {
 + 
 +     override fun onResume() {
 +         super.onResume()
@@ -20460,7 +22133,7 @@ index 0000000..5282e42
 + 
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
-+index f97b65f..8882e88 100644
++index f97b65f..67f3aee 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
 +@@ -95,6 +95,7 @@ import com.movtery.zalithlauncher.BuildKeys
@@ -20471,16 +22144,18 @@ index 0000000..5282e42
 + import com.movtery.zalithlauncher.bridge.LoggerBridge
 + import com.movtery.zalithlauncher.bridge.ZLBridge
 + import com.movtery.zalithlauncher.bridge.ZLBridgeStates
-+@@ -143,6 +144,8 @@ import com.movtery.zalithlauncher.utils.device.PhysicalMouseChecker
++@@ -142,7 +143,10 @@ import com.movtery.zalithlauncher.utils.computeGameRenderSize
++ import com.movtery.zalithlauncher.utils.device.PhysicalMouseChecker
 + import com.movtery.zalithlauncher.utils.getDisplayFriendlyRes
 + import com.movtery.zalithlauncher.utils.getParcelableSafely
+++import com.movtery.zalithlauncher.utils.killProgress
 + import com.movtery.zalithlauncher.utils.rememberGameRenderSize
 ++import com.movtery.zalithlauncher.ui.screens.game.MojangBootScreen
 ++import com.movtery.zalithlauncher.ui.screens.game.MojangBootState
 + import com.movtery.zalithlauncher.viewmodel.ErrorViewModel
 + import com.movtery.zalithlauncher.viewmodel.EventViewModel
 + import com.movtery.zalithlauncher.viewmodel.GamepadViewModel
-+@@ -173,6 +176,11 @@ import android.view.WindowInsets as AndroidWindowInsets
++@@ -173,6 +177,11 @@ import android.view.WindowInsets as AndroidWindowInsets
 + private const val INTENT_RUN_GAME = "BUNDLE_RUN_GAME"
 + private const val INTENT_RUN_JAR = "INTENT_RUN_JAR"
 + private const val INTENT_GAME_CONFIG = "INTENT_GAME_CONFIG"
@@ -20492,7 +22167,7 @@ index 0000000..5282e42
 + private const val INTENT_JAR_INFO = "INTENT_JAR_INFO"
 + 
 + data class LaunchSession(
-+@@ -199,6 +207,15 @@ private val vmInitializationMutex = Mutex()
++@@ -199,6 +208,15 @@ private val vmInitializationMutex = Mutex()
 + class VMViewModel : ViewModel() {
 +     var isRunning = false
 + 
@@ -20508,7 +22183,7 @@ index 0000000..5282e42
 +     /**
 +      * 是否允许VMActivity处理按键
 +      */
-+@@ -279,8 +296,13 @@ class VMViewModel : ViewModel() {
++@@ -279,8 +297,13 @@ class VMViewModel : ViewModel() {
 +                         }
 +                     }
 +                 )
@@ -20524,7 +22199,15 @@ index 0000000..5282e42
 + 
 +                 sender = LWJGLCharSender
 + 
-+@@ -502,8 +524,12 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -496,14 +519,20 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++         //初始化物理鼠标连接检查器
++         PhysicalMouseChecker.initChecker(this)
++ 
+++        requestUnbufferedTouch()
+++
++         //启动前台服务，防止后台网络中断
++         runCatching {
++             //应用处于后台等受限状态时系统会拒绝启动，此时无需保活，忽略即可
 +             startService(Intent(this, GameService::class.java))
 +         }
 + 
@@ -20538,7 +22221,7 @@ index 0000000..5282e42
 +             if (RendererSettings.sustainedPerformance.getValue()) {
 +                 setSustainedPerformanceMode(true)
 +             }
-+@@ -631,6 +657,26 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -631,6 +660,26 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         startInitialization()
 +     }
 + 
@@ -20565,7 +22248,7 @@ index 0000000..5282e42
 +     private fun startInitialization() {
 +         vmViewModel.currentLayout?.let { layout ->
 +             // 已有操作状态即表示初始化均已完成
-+@@ -648,7 +694,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -648,7 +697,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +                     // 加载渲染器
 +                     Renderers.init()
 +                     // 加载插件
@@ -20578,7 +22261,7 @@ index 0000000..5282e42
 +                     refreshData()
 + 
 +                     val session = vmViewModel.createSession(
-+@@ -677,6 +727,18 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -677,6 +730,18 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +             // LoggerBridge 的初始化必须保持在主线程
 +             withContext(Dispatchers.Main) {
 +                 LoggerBridge.start(logFile.absolutePath)
@@ -20597,7 +22280,7 @@ index 0000000..5282e42
 +             }
 + 
 +             val layout = vmViewModel.publishSession(session)
-+@@ -686,6 +748,15 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -686,6 +751,15 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 + 
 +     private fun configureSessionCallbacks(session: LaunchSession) {
 +         CallbackBridge.setGraphicOutputListener {
@@ -20613,15 +22296,66 @@ index 0000000..5282e42
 +             session.handler.onGraphicOutput()
 +         }
 +         CallbackBridge.setDirectGamepadEnableHandler {
-+@@ -709,6 +780,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -709,10 +783,29 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         if (vmViewModel.currentLayout == null) return
 +         CallbackBridge.nativeSetWindowAttrib(LwjglGlfwKeycode.GLFW_FOCUSED, nativeWindowFocused)
 +         CallbackBridge.nativeSetWindowAttrib(LwjglGlfwKeycode.GLFW_HOVERED, nativeWindowHovered)
 ++        HorizonBridge.focus(nativeWindowFocused == 1)
+++    }
+++
+++    /**
+++     * ZaRust: touch events reach the game view as they happen instead of being held
+++     * back and delivered once per display frame (Android's default batching), which
+++     * costs up to one frame before the game even sees a finger move.
+++     */
+++    private fun requestUnbufferedTouch() {
+++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+++            runCatching {
+++                window.decorView.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER)
+++            }
+++        }
 +     }
 + 
 +     private fun onLauncherExit(exitCode: Int, isSignal: Boolean) {
-+@@ -1072,7 +1144,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++         stopAllService()
+++        //ZaRust: the game was closed with its task (swiped away): end here, no restart
+++        if (HorizonBridge.closing) {
+++            killProgress()
+++            return
+++        }
++         if (exitCode != 0) {
++             val session = vmViewModel.currentLayout?.session
++                 ?: error("LaunchSession not initialized")
++@@ -767,6 +860,8 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++ 
++     override fun onWindowFocusChanged(hasFocus: Boolean) {
++         super.onWindowFocusChanged(hasFocus)
+++        //ZaRust: before Android 12 the request only counts once the window is attached
+++        if (hasFocus) requestUnbufferedTouch()
++         nativeWindowFocused = if (hasFocus) 1 else 0
++         if (!hasFocus && vmViewModel.currentLayout != null) {
++             CallbackBridge.resetInputState()
++@@ -906,6 +1001,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++     }
++ 
++     override fun onDestroy() {
+++        //ZaRust: the game activity is closed for good (its task was swiped away) while the
+++        //Rust engine still runs: the engine saves, leaves the world and ends, then this
+++        //game process ends too, so nothing keeps running behind the launcher
+++        val closeEngine = isFinishing && HorizonBridge.isRunning()
+++        if (closeEngine) HorizonBridge.stopForClose()
++         cancelPendingSurfaceLaunch()
++         availableSurfaceTexture = null
++         surfaceGeneration++
++@@ -915,6 +1015,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++         SdlBridge.reset()
++         FliteTts.shutdown()
++         super.onDestroy()
+++        if (closeEngine) killProgress()
++     }
++ 
++     private fun stopAllService() {
++@@ -1072,7 +1173,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         val layout = vmViewModel.currentLayout
 +         if (vmViewModel.isRunning) {
 +             val runningLayout = layout ?: error("Running game without a launch session")
@@ -20634,7 +22368,7 @@ index 0000000..5282e42
 +             // surface 重建后新 SurfaceTexture 的渲染 buffer 回落视图尺寸，须重新恢复渲染状态；
 +             // 复用分支若不重置销毁标记，后续尺寸回调会被持续阻塞，错位状态将无法自愈
 +             runningLayout.session.handler.mIsSurfaceDestroyed = false
-+@@ -1103,6 +1179,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1103,6 +1208,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +             SdlBridge.unregisterSurface(nativeSurface)
 +         }
 +         vmViewModel.currentLayout?.session?.handler?.mIsSurfaceDestroyed = true
@@ -20642,7 +22376,7 @@ index 0000000..5282e42
 +         return true
 +     }
 + 
-+@@ -1179,11 +1256,25 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1179,11 +1285,25 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +                 }
 +             )
 + 
@@ -20671,7 +22405,7 @@ index 0000000..5282e42
 +                 }
 +                 is VMOperation.Layout -> {
 +                     content(operation)
-+@@ -1302,6 +1393,7 @@ fun runGame(
++@@ -1302,6 +1422,7 @@ fun runGame(
 +     val intent = Intent(context, VMActivity::class.java).apply {
 +         putExtra(INTENT_RUN_GAME, true)
 +         putExtra(INTENT_GAME_CONFIG, LaunchConfig(version, account))
@@ -21059,6 +22793,518 @@ index 0000000..5282e42
 + 
 +     /**
 +      * debug版本关不掉的警告，防止有人把测试版当正式版用 XD
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/LauncherSettingsScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/LauncherSettingsScreen.kt
++index 4c10fac..9aa0e29 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/LauncherSettingsScreen.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/LauncherSettingsScreen.kt
++@@ -426,6 +426,16 @@ fun LauncherSettingsScreen(
++                     )
++                 }
++             }
+++
+++            // ZaRust: where the data lives ("keep data"), and sharing or importing the MC folder
+++            AnimatedItem { ctx ->
+++                ZaRustDataSettings(
+++                    submitError = submitError,
+++                    modifier = Modifier
+++                        .fillMaxWidth()
+++                        .animated(ctx)
+++                )
+++            }
++         }
++     }
++ }
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/ZaRustDataSettings.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/ZaRustDataSettings.kt
++new file mode 100644
++index 0000000..079fb26
++--- /dev/null
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/ZaRustDataSettings.kt
++@@ -0,0 +1,485 @@
+++/*
+++ * ZaRust (modified version of Zalith Launcher 2)
+++ *
+++ * This file is an addition made for the modified version; it is not part of the
+++ * original Zalith Launcher 2 source.
+++ *
+++ * This program is free software: you can redistribute it and/or modify
+++ * it under the terms of the GNU General Public License as published by
+++ * the Free Software Foundation, either version 3 of the License, or
+++ * (at your option) any later version.
+++ *
+++ * This program is distributed in the hope that it will be useful,
+++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+++ * See the GNU General Public License for more details.
+++ *
+++ * You should have received a copy of the GNU General Public License
+++ * along with this program.  If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
+++ */
+++
+++package com.movtery.zalithlauncher.ui.screens.content.settings
+++
+++import android.app.Activity
+++import android.content.ActivityNotFoundException
+++import android.content.Context
+++import android.content.Intent
+++import android.net.Uri
+++import androidx.activity.compose.rememberLauncherForActivityResult
+++import androidx.activity.result.contract.ActivityResultContracts
+++import androidx.compose.foundation.layout.Arrangement
+++import androidx.compose.foundation.layout.Column
+++import androidx.compose.foundation.layout.fillMaxWidth
+++import androidx.compose.material3.Button
+++import androidx.compose.material3.LinearProgressIndicator
+++import androidx.compose.material3.MaterialTheme
+++import androidx.compose.material3.Text
+++import androidx.compose.runtime.Composable
+++import androidx.compose.runtime.getValue
+++import androidx.compose.runtime.mutableFloatStateOf
+++import androidx.compose.runtime.mutableStateOf
+++import androidx.compose.runtime.remember
+++import androidx.compose.runtime.setValue
+++import androidx.compose.ui.Modifier
+++import androidx.compose.ui.platform.LocalContext
+++import androidx.compose.ui.res.stringResource
+++import androidx.compose.ui.unit.dp
+++import androidx.compose.ui.window.DialogProperties
+++import androidx.core.content.FileProvider
+++import com.movtery.zalithlauncher.R
+++import com.movtery.zalithlauncher.bridge.HorizonBridge
+++import com.movtery.zalithlauncher.coroutine.Task
+++import com.movtery.zalithlauncher.coroutine.TaskSystem
+++import com.movtery.zalithlauncher.path.ZaRustData
+++import com.movtery.zalithlauncher.path.ZaRustStorage
+++import com.movtery.zalithlauncher.ui.androidText
+++import com.movtery.zalithlauncher.ui.components.AppAlertDialog
+++import com.movtery.zalithlauncher.ui.components.ContentCheckBox
+++import com.movtery.zalithlauncher.ui.components.MarqueeText
+++import com.movtery.zalithlauncher.ui.components.SimpleAlertDialog
+++import com.movtery.zalithlauncher.ui.screens.content.settings.layouts.CardPosition
+++import com.movtery.zalithlauncher.ui.screens.content.settings.layouts.SettingsCard
+++import com.movtery.zalithlauncher.ui.screens.content.settings.layouts.SettingsCardColumn
+++import com.movtery.zalithlauncher.ui.screens.content.settings.layouts.SwitchSettingsCard
+++import com.movtery.zalithlauncher.utils.checkStoragePermissions
+++import com.movtery.zalithlauncher.utils.killProgress
+++import com.movtery.zalithlauncher.utils.logging.Logger
+++import com.movtery.zalithlauncher.utils.string.getMessageOrToString
+++import com.movtery.zalithlauncher.viewmodel.ErrorViewModel
+++import kotlinx.coroutines.Dispatchers
+++import kotlinx.coroutines.isActive
+++import java.io.File
+++import java.util.concurrent.atomic.AtomicBoolean
+++
+++private const val TAG = "ZaRustDataSettings"
+++
+++/** One task at a time works on the ZaRust folders. */
+++private const val TASK_ID = "ZARUST_DATA"
+++
+++/**
+++ * What the running task shows in the progress dialog. Kept outside the composition:
+++ * the task goes on when the settings screen is left.
+++ */
+++private object ZaRustDataWork {
+++    /** Title of the progress dialog, or null when nothing runs. */
+++    var title by mutableStateOf<String?>(null)
+++    /** 0..1, or negative while the amount of work is not known. */
+++    var progress by mutableFloatStateOf(-1f)
+++    /** "Keep data" was changed: the launcher's paths are stale until it is restarted. */
+++    var restart by mutableStateOf(false)
+++    /** A text to show once the task is over. */
+++    var notice by mutableStateOf<String?>(null)
+++    /** From [begin] until the task has really stopped (a cancel only clears [title]). */
+++    @Volatile
+++    var running = false
+++
+++    fun begin(text: String) {
+++        running = true
+++        progress = -1f
+++        title = text
+++    }
+++
+++    fun end() {
+++        title = null
+++        progress = -1f
+++        running = false
+++    }
+++}
+++
+++private val housekeepingDone = AtomicBoolean(false)
+++
+++/**
+++ * Once per start of the launcher: removes the zips "share MC folder" left in the cache,
+++ * and with "keep data" on, writes the copy of the Minecraft resources that survives
+++ * uninstalling the app when the shared folder has none (resources that were downloaded
+++ * by this build, or a copy that was interrupted). The copy is an ordinary launcher task:
+++ * it shows in the task menu and can be cancelled there.
+++ */
+++fun zaRustDataHousekeeping(context: Context) {
+++    if (!housekeepingDone.compareAndSet(false, true)) return
+++    val appContext = context.applicationContext
+++    Thread {
+++        try {
+++            ZaRustData.cleanShareFolder(appContext)
+++            if (!ZaRustData.backupNeeded(appContext, HorizonBridge.MINECRAFT_VERSION)) return@Thread
+++            android.os.Handler(android.os.Looper.getMainLooper()).post {
+++                if (ZaRustDataWork.running) return@post
+++                TaskSystem.submitTask(
+++                    Task.runTask(
+++                        id = TASK_ID,
+++                        dispatcher = Dispatchers.IO,
+++                        task = { task ->
+++                            task.updateProgress(-1f)
+++                            task.updateMessage(androidText(R.string.zarust_data_copying_game_data))
+++                            ZaRustData.backupGameData(
+++                                context = appContext,
+++                                version = HorizonBridge.MINECRAFT_VERSION,
+++                                cancelled = { !isActive || ZaRustDataWork.running },
+++                                progress = { done, total -> task.updateProgress(fraction(done, total)) }
+++                            )
+++                        },
+++                        onError = { e ->
+++                            Logger.warning(TAG, "The copy of the Minecraft resources to the shared ZaRust folder failed.", e)
+++                        }
+++                    )
+++                )
+++            }
+++        } catch (e: Throwable) {
+++            Logger.warning(TAG, "The start-up work on the ZaRust folders failed.", e)
+++        }
+++    }.start()
+++}
+++
+++/** The text of a failure, in the launcher's language where it is a known one. */
+++private fun failureText(context: Context, th: Throwable): String = when (th) {
+++    is ZaRustData.NotEnoughSpace -> context.getString(
+++        R.string.zarust_data_no_space,
+++        (th.needed / 1048576L).toString(),
+++        (th.free / 1048576L).toString()
+++    )
+++    is ZaRustData.NotAShareZip -> context.getString(R.string.zarust_data_import_invalid)
+++    is ZaRustData.NoGameData -> context.getString(R.string.zarust_data_share_none)
+++    else -> th.getMessageOrToString()
+++}
+++
+++/** Hands the zip to the system share sheet (LocalSend, SHAREit, ...). */
+++private fun shareZip(context: Context, zip: File) {
+++    val uri = FileProvider.getUriForFile(context, "${context.packageName}.provider", zip)
+++    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+++        type = "application/zip"
+++        putExtra(Intent.EXTRA_STREAM, uri)
+++        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+++    }
+++    val chooserIntent = Intent.createChooser(shareIntent, zip.name)
+++    chooserIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+++    chooserIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+++    try {
+++        context.startActivity(chooserIntent)
+++    } catch (_: ActivityNotFoundException) {
+++        ZaRustDataWork.notice = context.getString(R.string.zarust_data_share_no_app)
+++    }
+++}
+++
+++/**
+++ * Starts [work] as a launcher task with the progress dialog.
+++ * @param work gets a "was it cancelled" check and a progress setter (0..1, negative: unknown)
+++ */
+++private fun runDataTask(
+++    context: Context,
+++    title: String,
+++    submitError: (ErrorViewModel.ThrowableMessage) -> Unit,
+++    work: (cancelled: () -> Boolean, progress: (Float) -> Unit) -> Unit
+++) {
+++    if (ZaRustDataWork.running) return
+++    // The start-up copy (if it still runs) gives way; it continues at the next start
+++    TaskSystem.cancelTask(TASK_ID)
+++    ZaRustDataWork.begin(title)
+++    val errorTitle = context.getString(R.string.generic_error)
+++    TaskSystem.submitTask(
+++        Task.runTask(
+++            dispatcher = Dispatchers.IO,
+++            task = { task ->
+++                try {
+++                    task.updateMessage(androidText(title))
+++                    work({ !isActive || ZaRustDataWork.title == null }) { value ->
+++                        ZaRustDataWork.progress = value
+++                        task.updateProgress(value)
+++                    }
+++                } finally {
+++                    ZaRustDataWork.end()
+++                }
+++            },
+++            onError = { th ->
+++                Logger.warning(TAG, "Work on the ZaRust folders failed.", th)
+++                submitError(
+++                    ErrorViewModel.ThrowableMessage(
+++                        title = androidText(errorTitle),
+++                        message = androidText(failureText(context, th))
+++                    )
+++                )
+++            }
+++        )
+++    )
+++}
+++
+++private fun fraction(done: Int, total: Int): Float =
+++    if (total > 0) done.toFloat() / total.toFloat() else -1f
+++
+++/**
+++ * The ZaRust cards of the launcher settings: "keep data", "share MC folder" and
+++ * "import MC folder".
+++ */
+++@Composable
+++fun ZaRustDataSettings(
+++    submitError: (ErrorViewModel.ThrowableMessage) -> Unit,
+++    modifier: Modifier = Modifier
+++) {
+++    val context = LocalContext.current
+++    val appContext = context.applicationContext
+++    val version = HorizonBridge.MINECRAFT_VERSION
+++
+++    var keepData by remember { mutableStateOf(ZaRustStorage.keepData(appContext)) }
+++    /** The value the switch was moved to, while the confirmation is open. */
+++    var askKeep by remember { mutableStateOf<Boolean?>(null) }
+++    var askShare by remember { mutableStateOf(false) }
+++    var includeUser by remember { mutableStateOf(false) }
+++
+++    val movingText = stringResource(R.string.zarust_data_moving)
+++    val packingText = stringResource(R.string.zarust_data_share_packing)
+++    val importingText = stringResource(R.string.zarust_data_importing)
+++    val importDoneText = stringResource(R.string.zarust_data_import_done)
+++    val permissionText = stringResource(R.string.zarust_data_keep_need_permission)
+++
+++    val zipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+++        if (uri != null) {
+++            runDataTask(context = appContext, title = importingText, submitError = submitError) { cancelled, progress ->
+++                ZaRustData.importShareZip(
+++                    context = appContext,
+++                    version = version,
+++                    uri = uri,
+++                    cancelled = cancelled,
+++                    progress = { done, total -> progress(fraction(done, total)) }
+++                )
+++                ZaRustDataWork.notice = importDoneText
+++            }
+++        }
+++    }
+++
+++    SettingsCardColumn(modifier = modifier) {
+++        SwitchSettingsCard(
+++            checked = keepData,
+++            onCheckedChange = { value ->
+++                if (ZaRustDataWork.title == null && value != keepData) {
+++                    if (value && ZaRustStorage.problem() != null) {
+++                        // The shared folder needs the "all files access" permission first
+++                        val activity = context as? Activity
+++                        if (activity != null) {
+++                            checkStoragePermissions(
+++                                activity = activity,
+++                                message = permissionText,
+++                                messageSdk30 = permissionText
+++                            )
+++                        } else {
+++                            ZaRustDataWork.notice = permissionText
+++                        }
+++                    } else {
+++                        askKeep = value
+++                    }
+++                }
+++            },
+++            title = stringResource(R.string.zarust_data_keep_title),
+++            position = CardPosition.Top,
+++            modifier = Modifier.fillMaxWidth(),
+++            summary = stringResource(R.string.zarust_data_keep_summary)
+++        )
+++
+++        SettingsCard(
+++            position = CardPosition.Middle,
+++            title = stringResource(R.string.zarust_data_share_title),
+++            modifier = Modifier.fillMaxWidth(),
+++            summary = stringResource(R.string.zarust_data_share_summary),
+++            onClick = {
+++                if (ZaRustDataWork.title == null) {
+++                    includeUser = false
+++                    askShare = true
+++                }
+++            }
+++        )
+++
+++        SettingsCard(
+++            position = CardPosition.Bottom,
+++            title = stringResource(R.string.zarust_data_import_title),
+++            modifier = Modifier.fillMaxWidth(),
+++            summary = stringResource(R.string.zarust_data_import_summary),
+++            onClick = {
+++                if (ZaRustDataWork.title == null) {
+++                    zipPicker.launch(
+++                        arrayOf(
+++                            "application/zip",
+++                            "application/x-zip-compressed",
+++                            "application/x-zip",
+++                            "application/octet-stream"
+++                        )
+++                    )
+++                }
+++            }
+++        )
+++    }
+++
+++    // "Keep data": what will happen, before anything is moved
+++    askKeep?.let { target ->
+++        SimpleAlertDialog(
+++            title = stringResource(R.string.zarust_data_keep_title),
+++            text = stringResource(
+++                if (target) R.string.zarust_data_keep_on_message else R.string.zarust_data_keep_off_message
+++            ),
+++            dismissByDialog = true,
+++            onConfirm = {
+++                askKeep = null
+++                runDataTask(context = appContext, title = movingText, submitError = submitError) { cancelled, progress ->
+++                    try {
+++                        ZaRustData.moveUserData(
+++                            context = appContext,
+++                            keep = target,
+++                            cancelled = cancelled,
+++                            progress = { done, total -> progress(fraction(done, total)) }
+++                        )
+++                        progress(-1f)
+++                        if (target) {
+++                            // The copy of the resources that survives uninstalling the app
+++                            ZaRustData.backupGameData(
+++                                context = appContext,
+++                                version = version,
+++                                cancelled = cancelled,
+++                                progress = { done, total -> progress(fraction(done, total)) }
+++                            )
+++                        } else {
+++                            // Resources that are only in the shared folder come in first,
+++                            // then the shared copy goes
+++                            ZaRustData.importSharedGameData(
+++                                context = appContext,
+++                                version = version,
+++                                cancelled = cancelled,
+++                                progress = { done, total -> progress(fraction(done, total)) }
+++                            )
+++                            ZaRustData.dropSharedGameData(appContext, version)
+++                        }
+++                    } finally {
+++                        if (ZaRustStorage.keepData(appContext) == target) {
+++                            // Recorded: the launcher still works with the old paths
+++                            ZaRustDataWork.restart = true
+++                        }
+++                    }
+++                }
+++            },
+++            onDismiss = { askKeep = null }
+++        )
+++    }
+++
+++    // "Share MC folder": one choice, then the zip is written
+++    if (askShare) {
+++        SimpleAlertDialog(
+++            title = stringResource(R.string.zarust_data_share_title),
+++            text = {
+++                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+++                    Text(
+++                        text = stringResource(R.string.zarust_data_share_message),
+++                        style = MaterialTheme.typography.bodyMedium
+++                    )
+++                    ContentCheckBox(
+++                        checked = includeUser,
+++                        onCheckedChange = { includeUser = it }
+++                    ) {
+++                        Text(
+++                            text = stringResource(R.string.zarust_data_share_include_user),
+++                            style = MaterialTheme.typography.bodyMedium
+++                        )
+++                    }
+++                }
+++            },
+++            confirmText = stringResource(R.string.generic_share),
+++            onConfirm = {
+++                askShare = false
+++                val withUser = includeUser
+++                runDataTask(context = appContext, title = packingText, submitError = submitError) { cancelled, progress ->
+++                    val zip = ZaRustData.packShare(
+++                        context = appContext,
+++                        version = version,
+++                        includeUser = withUser,
+++                        cancelled = cancelled,
+++                        progress = { done, total ->
+++                            progress(if (total > 0L) done.toFloat() / total.toFloat() else -1f)
+++                        }
+++                    )
+++                    shareZip(appContext, zip)
+++                }
+++            },
+++            onCancel = { askShare = false },
+++            onDismissRequest = { askShare = false }
+++        )
+++    }
+++
+++    // The running task: progress and cancel
+++    ZaRustDataWork.title?.let { title ->
+++        val progress = ZaRustDataWork.progress
+++        AppAlertDialog(
+++            onDismissRequest = {},
+++            confirmButton = {
+++                Button(
+++                    onClick = {
+++                        // The task sees the cleared title and stops at its next file
+++                        ZaRustDataWork.title = null
+++                    }
+++                ) {
+++                    MarqueeText(text = stringResource(R.string.generic_cancel))
+++                }
+++            },
+++            title = {
+++                Text(
+++                    text = title,
+++                    style = MaterialTheme.typography.titleLarge
+++                )
+++            },
+++            text = {
+++                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+++                    if (progress < 0f) {
+++                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+++                    } else {
+++                        LinearProgressIndicator(
+++                            progress = { progress },
+++                            modifier = Modifier.fillMaxWidth()
+++                        )
+++                        Text(
+++                            text = "${(progress * 100f).toInt()}%",
+++                            style = MaterialTheme.typography.labelMedium
+++                        )
+++                    }
+++                }
+++            },
+++            properties = DialogProperties(
+++                dismissOnBackPress = false,
+++                dismissOnClickOutside = false
+++            )
+++        )
+++    }
+++
+++    if (ZaRustDataWork.title == null) {
+++        if (ZaRustDataWork.restart) {
+++            // "Keep data" was changed: every path of the running launcher is stale
+++            SimpleAlertDialog(
+++                title = stringResource(R.string.zarust_data_keep_title),
+++                text = stringResource(R.string.zarust_data_restart_message),
+++                dismissByDialog = false,
+++                onDismiss = { killProgress() }
+++            )
+++        } else {
+++            ZaRustDataWork.notice?.let { notice ->
+++                SimpleAlertDialog(
+++                    title = stringResource(R.string.generic_tip),
+++                    text = notice,
+++                    onDismiss = { ZaRustDataWork.notice = null }
+++                )
+++            }
+++        }
+++    }
+++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/versions/ModsManagerScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/versions/ModsManagerScreen.kt
 +index 2a96a11..b846139 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/versions/ModsManagerScreen.kt
@@ -21184,7 +23430,7 @@ index 0000000..5282e42
 + 
 +             Row(
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
-+index 3d0dcf1..570aa6a 100644
++index 3d0dcf1..d270791 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
 +@@ -18,6 +18,9 @@
@@ -21205,15 +23451,17 @@ index 0000000..5282e42
 + import com.movtery.zalithlauncher.bridge.ZLBridgeStates
 + import com.movtery.zalithlauncher.bridge.ZLNativeInvoker
 + import com.movtery.zalithlauncher.game.input.LWJGLCharSender
-+@@ -125,6 +129,7 @@ import com.movtery.zalithlauncher.viewmodel.EditorViewModel
++@@ -125,6 +129,9 @@ import com.movtery.zalithlauncher.viewmodel.EditorViewModel
 + import com.movtery.zalithlauncher.viewmodel.EventViewModel
 + import com.movtery.zalithlauncher.viewmodel.GamepadViewModel
 + import com.movtery.zalithlauncher.viewmodel.sendToast
 ++import com.movtery.zalithlauncher.game.control.McpeLayoutStore
+++import com.movtery.zalithlauncher.game.control.StyleCabinetState
+++import com.movtery.zalithlauncher.ui.screens.main.control_editor.style_cabinet.StyleCabinetDialog
 + import kotlinx.coroutines.CancellationException
 + import kotlinx.coroutines.CoroutineScope
 + import kotlinx.coroutines.Dispatchers
-+@@ -329,12 +334,60 @@ private class GameViewModel(
++@@ -329,12 +336,65 @@ private class GameViewModel(
 +         }
 +     }
 + 
@@ -21245,6 +23493,11 @@ index 0000000..5282e42
 ++    fun useControlSide(mcpe: Boolean, editorVM: EditorViewModel) {
 ++        if (mcpeSideWanted == mcpe) return
 ++        mcpeSideWanted = mcpe
+++        //ZaRust: the other side's touch layers are gone, nothing of their fingers carries over
+++        mouseScrollUpEvent.cancel()
+++        mouseScrollDownEvent.cancel()
+++        moveOnlyPointers.clear()
+++        occupiedPointers.clear()
 ++        viewModelScope.launch(Dispatchers.Main) {
 ++            val wasEditing = isEditingLayout
 ++            val editedFile = currentControlFile
@@ -21274,7 +23527,7 @@ index 0000000..5282e42
 +     private val layoutMutex = Mutex()
 +     suspend fun loadControlLayout(layoutFile: File? = version.getControlPath()) {
 +         layoutMutex.withLock {
-+@@ -345,6 +398,8 @@ private class GameViewModel(
++@@ -345,6 +405,8 @@ private class GameViewModel(
 +                     currentControlFile = layoutFile
 +                     getLayout(layoutFile)
 +                 }
@@ -21283,7 +23536,23 @@ index 0000000..5282e42
 +                 //将控制布局加载为可供Compose加载的形式
 +                 observableLayout = ObservableControlLayout(layout)
 +             }
-+@@ -675,11 +730,60 @@ fun GameScreen(
++@@ -600,6 +662,15 @@ fun GameScreen(
++         getUserName = getAccountName
++     )
++ 
+++    //ZaRust: the style collection dialog of the game menu ("Koleksi Gaya Kontrol")
+++    var showStyleCabinet by remember { mutableStateOf(false) }
+++    val closeStyleCabinet: () -> Unit = { showStyleCabinet = false }
+++    val styleCabinet = remember { StyleCabinetState() }
+++    val styleCabinetItems by styleCabinet.items.collectAsStateWithLifecycle()
+++    LaunchedEffect(showStyleCabinet) {
+++        if (showStyleCabinet) styleCabinet.load()
+++    }
+++
++     LaunchedEffect(viewModel.isEditingLayout, viewModel.gameMenuState) {
++         //向VMActivity同步状态，编辑控制布局或打开游戏菜单时，不会继续处理按键事件
++         val allowKeyHandle = !viewModel.isEditingLayout && viewModel.gameMenuState != MenuState.SHOW
++@@ -675,11 +746,60 @@ fun GameScreen(
 +                 )
 +             }
 + 
@@ -21345,7 +23614,7 @@ index 0000000..5282e42
 +                 eventHandler = viewModel.eventHandler,
 +                 checkOccupiedPointers = { viewModel.occupiedPointers.contains(it) },
 +                 opacity = { (controlsOpacity.toFloat() / 100f).coerceIn(0f, 1f) },
-+@@ -725,6 +829,7 @@ fun GameScreen(
++@@ -725,6 +845,7 @@ fun GameScreen(
 +                 onOccupiedPointer = { viewModel.occupiedPointers.add(it) },
 +                 onReleasePointer = { viewModel.occupiedPointers.remove(it) }
 +             )
@@ -21353,17 +23622,18 @@ index 0000000..5282e42
 +         }
 + 
 +         //陀螺仪控制
-+@@ -792,7 +897,8 @@ fun GameScreen(
++@@ -792,7 +913,9 @@ fun GameScreen(
 +             },
 +             onShowToast = { text, duration ->
 +                 eventViewModel.sendToast(text, duration)
 +-            }
 ++            },
-++            mcpeAvailable = remember { HorizonBridge.isEngine(version.getVersionPath()) }
+++            mcpeAvailable = remember { HorizonBridge.isEngine(version.getVersionPath()) },
+++            onStyleCabinet = { showStyleCabinet = true }
 +         )
 + 
 +         if (ControlSettings.gamepadControl.state) {
-+@@ -815,6 +921,7 @@ fun GameScreen(
++@@ -815,6 +938,7 @@ fun GameScreen(
 +                 ControlEditor(
 +                     viewModel = editorViewModel,
 +                     targetFile = it,
@@ -21371,6 +23641,38 @@ index 0000000..5282e42
 +                     exit = {
 +                         viewModel.exitControlEditor()
 +                     },
++@@ -861,6 +985,19 @@ fun GameScreen(
++                 )
++             }
++         }
+++
+++        //ZaRust: the launcher's own style collection dialog, above everything of the game
+++        //screen. A tab or tile switches the running game at once; the saved styles of the
+++        //Default tab can be deleted here, editing them or adding one to a layout belongs
+++        //to the layout editor and does nothing in the game
+++        StyleCabinetDialog(
+++            visible = showStyleCabinet && !viewModel.isEditingLayout,
+++            items = styleCabinetItems,
+++            onClose = closeStyleCabinet,
+++            onEditItem = {},
+++            onAddToLayout = {},
+++            onDeleteItem = { item -> styleCabinet.delete(item) }
+++        )
++     }
++ 
++     LaunchedEffect(Unit) {
++@@ -869,7 +1006,10 @@ fun GameScreen(
++             .collect { event ->
++                 when (event) {
++                     is EventViewModel.Event.Game.OnBack -> {
++-                        if (viewModel.isEditingLayout) {
+++                        if (showStyleCabinet) {
+++                            //ZaRust: Back closes the style collection dialog first
+++                            closeStyleCabinet()
+++                        } else if (viewModel.isEditingLayout) {
++                             //处于控制布局编辑模式
++                             editorViewModel.onBackPressed(
++                                 context = context,
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeSkin.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeSkin.kt
 +new file mode 100644
 +index 0000000..345b4fc
@@ -21421,10 +23723,10 @@ index 0000000..5282e42
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeTouchLayer.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeTouchLayer.kt
 +new file mode 100644
-+index 0000000..df37a47
++index 0000000..b6075b9
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeTouchLayer.kt
-+@@ -0,0 +1,104 @@
++@@ -0,0 +1,106 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -21498,6 +23800,8 @@ index 0000000..5282e42
 ++                            val id = change.id.value
 ++                            val position = currentMapToGame(change.position)
 ++                            val number = (id and 0x7fffffffL).toInt()
+++                            // The event's own time, for the engine's latency line
+++                            val time = change.uptimeMillis
 ++                            if (foreign.contains(id)) {
 ++                                if (!change.pressed) foreign.remove(id)
 ++                                continue
@@ -21508,12 +23812,12 @@ index 0000000..5282e42
 ++                            }
 ++                            if (change.pressed) {
 ++                                if (down.add(id)) {
-++                                    HorizonBridge.touch(number, PHASE_DOWN, position.x, position.y)
+++                                    HorizonBridge.touchAt(number, PHASE_DOWN, position.x, position.y, time)
 ++                                } else if (change.position != change.previousPosition) {
-++                                    HorizonBridge.touch(number, PHASE_MOVE, position.x, position.y)
+++                                    HorizonBridge.touchAt(number, PHASE_MOVE, position.x, position.y, time)
 ++                                }
 ++                            } else if (down.remove(id)) {
-++                                HorizonBridge.touch(number, PHASE_UP, position.x, position.y)
+++                                HorizonBridge.touchAt(number, PHASE_UP, position.x, position.y, time)
 ++                            }
 ++                            change.consume()
 ++                        }
@@ -21772,7 +24076,7 @@ index 0000000..5282e42
 ++    }
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/GameMenuSubscreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/GameMenuSubscreen.kt
-+index bfbe355..f11b8b3 100644
++index bfbe355..f1be9ff 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/GameMenuSubscreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/GameMenuSubscreen.kt
 +@@ -56,6 +56,8 @@ import androidx.compose.ui.res.stringResource
@@ -21792,33 +24096,36 @@ index 0000000..5282e42
 + 
 + private data class IconTab(val iconRes: Int, val iconSize: Dp = 18.dp)
 + 
-+@@ -121,7 +124,8 @@ fun GameMenuSubscreen(
++@@ -121,7 +124,9 @@ fun GameMenuSubscreen(
 +     onSendKeycode: () -> Unit,
 +     onReplacementControl: () -> Unit,
 +     onEditLayout: () -> Unit,
 +-    onShowToast: (AndroidStringText, Int) -> Unit
 ++    onShowToast: (AndroidStringText, Int) -> Unit,
-++    mcpeAvailable: Boolean = false
+++    mcpeAvailable: Boolean = false,
+++    onStyleCabinet: () -> Unit = {}
 + ) {
 +     DualMenuSubscreen(
 +         state = state,
-+@@ -173,7 +177,8 @@ fun GameMenuSubscreen(
++@@ -173,7 +178,9 @@ fun GameMenuSubscreen(
 +                                 onInputMethod = onInputMethod,
 +                                 onSendKeycode = onSendKeycode,
 +                                 onReplacementControl = onReplacementControl,
 +-                                onEditLayout = onEditLayout
 ++                                onEditLayout = onEditLayout,
-++                                mcpeAvailable = mcpeAvailable
+++                                mcpeAvailable = mcpeAvailable,
+++                                onStyleCabinet = onStyleCabinet
 +                             )
 +                         }
 +                         1 -> ControlMouse(modifier = Modifier.fillMaxSize())
-+@@ -519,10 +524,18 @@ private fun ControlOverview(
++@@ -519,10 +526,19 @@ private fun ControlOverview(
 +     onInputMethod: () -> Unit,
 +     onSendKeycode: () -> Unit,
 +     onReplacementControl: () -> Unit,
 +-    onEditLayout: () -> Unit
 ++    onEditLayout: () -> Unit,
-++    mcpeAvailable: Boolean = false
+++    mcpeAvailable: Boolean = false,
+++    onStyleCabinet: () -> Unit = {}
 + ) {
 +     val listState = rememberLazyListState()
 +     val sdlEnabled by SdlBridge.enabled.collectAsState()
@@ -21832,26 +24139,20 @@ index 0000000..5282e42
 + 
 +     LazyColumn(
 +         modifier = modifier.lazyScrollWithBar(listState),
-+@@ -530,6 +543,91 @@ private fun ControlOverview(
++@@ -530,6 +546,85 @@ private fun ControlOverview(
 +         contentPadding = PaddingValues(all = 8.dp),
 +         verticalArrangement = Arrangement.spacedBy(8.dp)
 +     ) {
-++        //ZaRust: "Koleksi Gaya Kontrol" - picks the style at once, without opening the editor
+++        //ZaRust: "Koleksi Gaya Kontrol" - opens the style collection dialog over the game,
+++        //which picks the style at once, without opening the editor
 ++        if (mcpeAvailable) {
 ++            item {
-++                MenuListLayout(
+++                MenuTextButton(
 ++                    modifier = Modifier.fillMaxWidth(),
-++                    title = stringResource(R.string.control_editor_style_cabinet),
-++                    items = listOf(0, 1, 2, 3),
-++                    currentItem = mcpeMode,
-++                    onItemChange = { mode -> ControlSettings.mcpeControlMode.save(mode) },
-++                    getItemText = { mode ->
-++                        when (mode) {
-++                            1 -> "MCPE: Joystick + Crosshair"
-++                            2 -> "MCPE: D-Pad"
-++                            3 -> "MCPE: Joystick + Tap"
-++                            else -> "Default"
-++                        }
+++                    text = stringResource(R.string.control_editor_style_cabinet),
+++                    onClick = {
+++                        onStyleCabinet()
+++                        closeScreen()
 ++                    },
 ++                    color = color,
 ++                    contentColor = contentColor,
@@ -29647,7 +31948,7 @@ index 0000000..5282e42
 +     <string name="settings_game_auto_pick_java_runtime_summary">Cuando se requiera Java, el launcher seleccionará automáticamente el entorno apropiado. Si no puede determinarlo, utilizará el entorno Java predeterminado</string>
 +     <string name="settings_game_java_runtime_title">Java Runtime</string>
 +diff --git a/ZalithLauncher/src/main/res/values-in/strings.xml b/ZalithLauncher/src/main/res/values-in/strings.xml
-+index 62258a0..edff5b2 100644
++index 62258a0..7f7ab1c 100644
 +--- a/ZalithLauncher/src/main/res/values-in/strings.xml
 ++++ b/ZalithLauncher/src/main/res/values-in/strings.xml
 +@@ -317,6 +317,7 @@
@@ -29689,11 +31990,32 @@ index 0000000..5282e42
 +     <string name="control_editor_style_cabinet_conflict_overwrite">Timpa yang Ada</string>
 +     <string name="control_editor_style_cabinet_conflict_independent">Simpan sebagai Salinan Terpisah</string>
 +     <string name="control_editor_style_cabinet_delete">Yakin ingin menghapus gaya yang dikoleksi %s?</string>
-+@@ -1632,4 +1633,5 @@
++@@ -1632,4 +1633,26 @@
 +     <string name="sponsors_empty">Tidak ada data yang tersedia</string>
 +     <string name="sponsors_last_month_title">Sponsor Bulan Lalu</string>
 +     <string name="sponsors_last_month_summary">Berikut adalah para sponsor yang mendukung %s bulan lalu. Terima kasih atas semua dukungannya!</string>
 ++    <string name="zarust_shader_classic_experimental">Shader pack Java (eksperimental)</string>
+++    <string name="zarust_data_keep_title">Pertahankan data</string>
+++    <string name="zarust_data_keep_summary">ON: dunia, pengaturan, kontrol &amp; log disimpan di /storage/emulated/0/ZaRust, jadi nggak ikut kehapus pas app di-uninstall. Salinan data 26.3 juga disimpan di sana (makan ±1 GB lagi) biar nggak usah download ulang. OFF: semuanya di penyimpanan internal app dan ikut kehapus bareng app.</string>
+++    <string name="zarust_data_keep_on_message">Dunia, pengaturan, kontrol &amp; log bakal dipindah ke /storage/emulated/0/ZaRust, dan data 26.3 disalin ke sana juga (makan ±1 GB lagi), jadi tetap ada walau app di-uninstall. Kalau udah beres ZaRust nutup sendiri, tinggal buka lagi.</string>
+++    <string name="zarust_data_keep_off_message">Dunia, pengaturan, kontrol &amp; log bakal dipindah ke penyimpanan internal app, dan salinan data 26.3 di /storage/emulated/0/ZaRust dihapus (lega ±1 GB). Kalau app di-uninstall, semuanya ikut kehapus. Kalau udah beres ZaRust nutup sendiri, tinggal buka lagi.</string>
+++    <string name="zarust_data_keep_need_permission">Folder /storage/emulated/0/ZaRust butuh izin \"Akses semua file\". Kasih izinnya dulu, terus nyalain lagi.</string>
+++    <string name="zarust_data_restart_message">Udah beres. ZaRust ditutup dulu, tinggal buka lagi.</string>
+++    <string name="zarust_data_moving">Mindahin data…</string>
+++    <string name="zarust_data_copying_game_data">Nyalin data 26.3 ke folder ZaRust…</string>
+++    <string name="zarust_data_share_title">Bagikan folder MC</string>
+++    <string name="zarust_data_share_summary">Bungkus data 26.3 jadi satu zip buat dikirim (LocalSend, SHAREit, apa aja), jadi yang nerima nggak perlu download lagi</string>
+++    <string name="zarust_data_share_message">Data Minecraft 26.3 (±1 GB) dibungkus jadi satu file zip, habis itu tinggal pilih mau dikirim lewat apa.</string>
+++    <string name="zarust_data_share_include_user">Sertakan dunia &amp; pengaturan</string>
+++    <string name="zarust_data_share_packing">Ngebungkus folder MC…</string>
+++    <string name="zarust_data_share_none">Data 26.3 belum ada. Buka game-nya sekali dulu sampai download-nya kelar.</string>
+++    <string name="zarust_data_share_no_app">Nggak ada app yang bisa ngirim file-nya.</string>
+++    <string name="zarust_data_import_title">Impor folder MC</string>
+++    <string name="zarust_data_import_summary">Pilih zip hasil \"Bagikan folder MC\" buat masang data 26.3 tanpa download</string>
+++    <string name="zarust_data_importing">Ngimpor folder MC…</string>
+++    <string name="zarust_data_import_done">Folder MC udah keimpor. Datanya dicek pas game dibuka berikutnya.</string>
+++    <string name="zarust_data_import_invalid">Ini bukan zip hasil \"Bagikan folder MC\" (atau beda versi).</string>
+++    <string name="zarust_data_no_space">Penyimpanan nggak cukup: butuh %1$s MB, sisa %2$s MB.</string>
 + </resources>
 +diff --git a/ZalithLauncher/src/main/res/values-ja/strings.xml b/ZalithLauncher/src/main/res/values-ja/strings.xml
 +index bbbd6bb..fa3865a 100644
@@ -29821,7 +32143,7 @@ index 0000000..5282e42
 +     <string name="settings_game_auto_pick_java_runtime_summary">在需要使用 Java 時，啟動器將自動選擇合適的環境。若無法判斷，將使用預設 Java 環境</string>
 +     <string name="settings_game_java_runtime_title">遊戲 Java 環境</string>
 +diff --git a/ZalithLauncher/src/main/res/values/strings.xml b/ZalithLauncher/src/main/res/values/strings.xml
-+index c8e9537..e4af6d2 100644
++index c8e9537..7b62e8b 100644
 +--- a/ZalithLauncher/src/main/res/values/strings.xml
 ++++ b/ZalithLauncher/src/main/res/values/strings.xml
 +@@ -1000,6 +1000,9 @@
@@ -29845,11 +32167,32 @@ index 0000000..5282e42
 +     <!-- Switch title in the Game settings tab to let the launcher pick a matching Java runtime -->
 +     <string name="settings_game_auto_pick_java_runtime_title">Auto-Select Java</string>
 +     <!-- Summary of the auto-select Java switch in the Game settings tab -->
-+@@ -3242,4 +3245,5 @@
++@@ -3242,4 +3245,26 @@
 +     <string name="note_weaver_room_size">Room size</string>
 +     <!-- Parameter slider in the NoteWeaver reverb effect -->
 +     <string name="note_weaver_damping">Damping</string>
 ++    <string name="zarust_shader_classic_experimental">Java shader pack (experimental)</string>
+++    <string name="zarust_data_keep_title">Keep data</string>
+++    <string name="zarust_data_keep_summary">ON: worlds, settings, controls and logs are kept in /storage/emulated/0/ZaRust, so they stay when the app is uninstalled. A copy of the 26.3 data is kept there too (about 1 GB extra) so it never has to be downloaded again. OFF: everything is in the app\'s internal storage and is deleted with the app.</string>
+++    <string name="zarust_data_keep_on_message">Worlds, settings, controls and logs will be moved to /storage/emulated/0/ZaRust, and the 26.3 data is copied there too (about 1 GB extra), so they stay when the app is uninstalled. ZaRust closes when it is done; just open it again.</string>
+++    <string name="zarust_data_keep_off_message">Worlds, settings, controls and logs will be moved to the app\'s internal storage, and the copy of the 26.3 data in /storage/emulated/0/ZaRust is deleted (frees about 1 GB). Uninstalling the app then deletes all of it. ZaRust closes when it is done; just open it again.</string>
+++    <string name="zarust_data_keep_need_permission">The folder /storage/emulated/0/ZaRust needs the \"All files access\" permission. Allow it first, then switch this on again.</string>
+++    <string name="zarust_data_restart_message">Done. ZaRust closes now; just open it again.</string>
+++    <string name="zarust_data_moving">Moving data…</string>
+++    <string name="zarust_data_copying_game_data">Copying the 26.3 data to the ZaRust folder…</string>
+++    <string name="zarust_data_share_title">Share MC folder</string>
+++    <string name="zarust_data_share_summary">Packs the 26.3 data into one zip to send (LocalSend, SHAREit, anything), so the receiver downloads nothing</string>
+++    <string name="zarust_data_share_message">The Minecraft 26.3 data (about 1 GB) is packed into one zip file, then you pick what to send it with.</string>
+++    <string name="zarust_data_share_include_user">Include worlds &amp; settings</string>
+++    <string name="zarust_data_share_packing">Packing the MC folder…</string>
+++    <string name="zarust_data_share_none">The 26.3 data is not there yet. Open the game once and let it finish downloading first.</string>
+++    <string name="zarust_data_share_no_app">No app found that can send the file.</string>
+++    <string name="zarust_data_import_title">Import MC folder</string>
+++    <string name="zarust_data_import_summary">Pick a zip made with \"Share MC folder\" to install the 26.3 data without downloading</string>
+++    <string name="zarust_data_importing">Importing the MC folder…</string>
+++    <string name="zarust_data_import_done">The MC folder is imported. The data is checked the next time the game starts.</string>
+++    <string name="zarust_data_import_invalid">This is not a zip made with \"Share MC folder\" (or it is for another version).</string>
+++    <string name="zarust_data_no_space">Not enough storage: %1$s MB needed, %2$s MB free.</string>
 + </resources>
 +diff --git a/ZalithLauncher/src/main/res/values/themes.xml b/ZalithLauncher/src/main/res/values/themes.xml
 +index 6cb5829..9bf116f 100644

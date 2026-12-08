@@ -11802,7 +11802,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..370f029 100644
+index d45b62a..811ec6e 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -2132,6 +2132,9 @@ struct Game<'a> {
@@ -12231,7 +12231,20 @@ index d45b62a..370f029 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19111,6 +19326,17 @@ impl Game<'_> {
+@@ -19103,6 +19318,12 @@ impl Game<'_> {
+                 horizon_client::title::Mode::Main | horizon_client::title::Mode::Multiplayer(_)
+             )
+         });
++        // ZaRust host mode: the staged start no longer reads the world data before
++        // the title (`load_resources`), so it is read here, behind the title, as soon
++        // as the world resources are in; it is kept for the session (see there).
++        #[cfg(target_os = "android")]
++        let on_world_screens =
++            on_world_screens || horizon_client::android_runtime::host_mode();
+         world_loading::preload_world_data(
+             on_world_screens,
+             &self.options.resources,
+@@ -19111,6 +19332,17 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -12249,7 +12262,7 @@ index d45b62a..370f029 100644
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +19386,31 @@ impl Game<'_> {
+@@ -19160,14 +19392,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -12284,7 +12297,7 @@ index d45b62a..370f029 100644
              return;
          }
          if !self
-@@ -19403,6 +19646,16 @@ impl Progress {
+@@ -19403,6 +19652,16 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -12301,7 +12314,7 @@ index d45b62a..370f029 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19487,6 +19740,62 @@ struct GameplayTables {
+@@ -19487,6 +19746,62 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -12364,7 +12377,7 @@ index d45b62a..370f029 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19496,7 +19805,9 @@ fn load_core(
+@@ -19496,7 +19811,9 @@ fn load_core(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
@@ -12375,7 +12388,7 @@ index d45b62a..370f029 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,16 +19819,20 @@ fn load_core(
+@@ -19508,16 +19825,20 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -12405,7 +12418,7 @@ index d45b62a..370f029 100644
                  .map_err(|e| e.to_string());
                  Ok((render, item_renderer))
              });
-@@ -19527,18 +19842,22 @@ fn load_core(
+@@ -19527,18 +19848,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -12433,7 +12446,7 @@ index d45b62a..370f029 100644
              (
                  render.join(),
                  gameplay,
-@@ -19574,13 +19893,17 @@ fn gameplay_tables(
+@@ -19574,13 +19899,17 @@ fn gameplay_tables(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<GameplayTables, String> {
@@ -12457,7 +12470,7 @@ index d45b62a..370f029 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19590,10 +19913,13 @@ fn gameplay_tables(
+@@ -19590,10 +19919,13 @@ fn gameplay_tables(
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
          let light = Step::spawn(scope, parallel, || {
@@ -12474,7 +12487,7 @@ index d45b62a..370f029 100644
          (light.join(), motion)
      });
      Ok(GameplayTables {
-@@ -19621,6 +19947,19 @@ fn load_resources(
+@@ -19621,6 +19953,19 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -12494,7 +12507,23 @@ index d45b62a..370f029 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19864,49 +20203,62 @@ fn load_world_rest(
+@@ -19767,7 +20112,14 @@ fn load_resources(
+     let visibility = pack.context.tables.visibility.clone();
+     // On Android, complete all rest resources and worldgen preload on the loading worker
+     // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
+-    let rest_loader = if menu && !cfg!(target_os = "android") {
++    // ZaRust host mode: staged like the desktop and like Horizon Android 0.7.6 (the
++    // title as soon as the core is ready, the rest on `world-rest-loader`; a world or
++    // server entered meanwhile waits under the loading screen, `defer_world_entry`).
++    #[cfg(target_os = "android")]
++    let staged = horizon_client::android_runtime::host_mode();
++    #[cfg(not(target_os = "android"))]
++    let staged = true;
++    let rest_loader = if menu && staged {
+         let resources = resources.clone();
+         let root = root.clone();
+         let rest_progress = progress.clone();
+@@ -19864,49 +20216,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -12573,7 +12602,7 @@ index d45b62a..370f029 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -20583,6 +20935,8 @@ impl Loading {
+@@ -20583,6 +20948,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -12582,7 +12611,7 @@ index d45b62a..370f029 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20616,6 +20970,11 @@ impl Loading {
+@@ -20616,6 +20983,11 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -12594,7 +12623,7 @@ index d45b62a..370f029 100644
                  self.renderer = Some(r);
              }
              Err(e) => {
-@@ -20787,6 +21146,13 @@ impl Loading {
+@@ -20787,6 +21159,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -12608,7 +12637,7 @@ index d45b62a..370f029 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20937,6 +21303,11 @@ impl Loading {
+@@ -20937,6 +21316,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -12620,7 +12649,7 @@ index d45b62a..370f029 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21068,6 +21439,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +21452,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -12631,7 +12660,7 @@ index d45b62a..370f029 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21171,6 +21546,9 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,6 +21559,9 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();

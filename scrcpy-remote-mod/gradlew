@@ -12,7 +12,8 @@
 # is the sign of success.
 #
 # 2026-12-08: two runs stopped because the Gradle plugin site did not serve one plugin to
-# the runner; the host build now retries and, failing that, builds without that plugin.
+# the runner; the host build (tools/zalith_host_build.py, part of the patch) retries and,
+# failing that, builds without that plugin.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -61,78 +62,6 @@ git remote add origin "$HORIZON_REPOSITORY"
 git fetch -q --depth 1 origin "$HORIZON_COMMIT"
 git checkout -q FETCH_HEAD
 git apply "$HERE/zarust/horizon-mod.patch"
-python3 - <<'PLUGINFIX'
-"""Applied by the CI entry script after the patch: make the host build survive a plugin-site failure."""
-from pathlib import Path
-p = Path('tools/zalith_host_build.py')
-s = p.read_text()
-old = ("    return run_logged(['./gradlew', '--no-daemon', '--console=plain', '--continue', *tasks, '-Darch=' + GRADLE_ARCH[abi]],\n"
-       "                      label, cwd=HOST_SOURCE, env=environment, check=check)\n")
-new = ("    settle_plugins(environment)\n" + old)
-helper = '''
-_PLUGINS_SETTLED = False
-
-
-def settle_plugins(environment: dict[str, str]) -> None:
-    """Resolve the build's plugins before the real tasks, retrying a flaky plugin site.
-
-    If the JDK-download helper plugin still cannot be fetched, it is taken out of the
-    settings file: the runner already has the JDKs installed, so nothing needs downloading.
-    """
-    global _PLUGINS_SETTLED
-    if _PLUGINS_SETTLED:
-        return
-    _PLUGINS_SETTLED = True
-    import time
-    import urllib.request
-    marker = ('https://plugins.gradle.org/m2/org/gradle/toolchains/foojay-resolver-convention/'
-              'org.gradle.toolchains.foojay-resolver-convention.gradle.plugin/1.0.0/'
-              'org.gradle.toolchains.foojay-resolver-convention.gradle.plugin-1.0.0.pom')
-    text = ''
-    for attempt in range(1, 5):
-        try:
-            with urllib.request.urlopen(marker, timeout=30) as reply:
-                probe = str(reply.status)
-        except Exception as error:  # noqa: BLE001 - only reported
-            probe = f'failed ({error})'
-        done = subprocess.run(['./gradlew', '--no-daemon', '--console=plain', 'help', '-q'], cwd=HOST_SOURCE,
-                              env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, errors='replace')
-        text = done.stdout or ''
-        print(f'Plugin warm-up {attempt}/4: gradle exit {done.returncode}, plugin site probe {probe}', flush=True)
-        if done.returncode == 0:
-            return
-        print(text[-3000:], flush=True)
-        if 'foojay' not in text and 'plugin' not in text.lower():
-            return
-        time.sleep(45)
-    if 'foojay' not in text:
-        return
-    settings = HOST_SOURCE / 'settings.gradle.kts'
-    body = settings.read_text()
-    trimmed = re.sub(r'plugins\\s*\\{\\s*id\\("org\\.gradle\\.toolchains\\.foojay-resolver-convention"\\)[^\\n]*\\s*\\}\\n', '', body)
-    if trimmed == body:
-        return
-    settings.write_text(trimmed)
-    names = [name for name in os.environ if name.startswith('JAVA_HOME_') and name.endswith('_X64')]
-    properties = HOST_SOURCE / 'gradle.properties'
-    with properties.open('a') as out:
-        out.write('\\norg.gradle.java.installations.auto-detect=true\\n')
-        if names:
-            out.write('org.gradle.java.installations.fromEnv=' + ','.join(sorted(names)) + '\\n')
-    print('::warning title=Plugin site unreachable::The JDK-download helper plugin could not be fetched after 4 tries; '
-          'building without it, using the JDKs installed on the runner.', flush=True)
-
-
-'''
-assert s.count(old) == 1
-s = s.replace(old, new)
-anchor = "def gradle(environment: dict[str, str], abi: str, tasks: list[str], label: str, check: bool = True) -> bool:\n"
-assert s.count(anchor) == 1
-s = s.replace(anchor, helper.lstrip('\n') + anchor)
-p.write_text(s)
-print('host build script: plugin warm-up added')
-PLUGINFIX
 echo "::endgroup::"
 
 echo "::group::Java 25"

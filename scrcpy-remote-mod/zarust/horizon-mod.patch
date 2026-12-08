@@ -1,8 +1,8 @@
 diff --git a/crates/horizon-client-render/src/android_runtime.rs b/crates/horizon-client-render/src/android_runtime.rs
-index 97da450..807a565 100644
+index 97da450..7f34cb0 100644
 --- a/crates/horizon-client-render/src/android_runtime.rs
 +++ b/crates/horizon-client-render/src/android_runtime.rs
-@@ -17,6 +17,152 @@ static INPUT_MODE: std::sync::Mutex<(InputMode, InputMode)> =
+@@ -17,6 +17,173 @@ static INPUT_MODE: std::sync::Mutex<(InputMode, InputMode)> =
      std::sync::Mutex::new((InputMode::Auto, InputMode::Touch));
  static GAMEPADS: std::sync::LazyLock<std::sync::Mutex<Devices>> =
      std::sync::LazyLock::new(|| std::sync::Mutex::new(Devices::default()));
@@ -29,6 +29,8 @@ index 97da450..807a565 100644
 +static HOST_MCPE_SWITCHED: AtomicBool = AtomicBool::new(false);
 +pub fn set_host_mcpe(mode: u8) {
 +    let mode = if mode <= 3 { mode } else { 0 };
++    // The host starts over with "hidden"; the next frame reports the real state.
++    HOST_MCPE_VISIBLE.store(false, Ordering::Release);
 +    if HOST_MCPE.swap(mode, Ordering::AcqRel) != mode {
 +        HOST_MCPE_CHANGED.store(true, Ordering::Release);
 +        HOST_MCPE_SWITCHED.store(true, Ordering::Release);
@@ -111,6 +113,25 @@ index 97da450..807a565 100644
 +    HOST_MCPE_RING.store(ring.round() as u32, Ordering::Release);
 +    HOST_MCPE_CHANGED.store(true, Ordering::Release);
 +}
++/// The joystick stays where the layout puts it instead of appearing under the
++/// finger that starts moving. Off = the engine's own behaviour.
++static HOST_MCPE_JOYSTICK_LOCK: AtomicBool = AtomicBool::new(false);
++pub fn set_host_mcpe_joystick_lock(lock: bool) {
++    HOST_MCPE_JOYSTICK_LOCK.store(lock, Ordering::Release);
++}
++pub fn host_mcpe_joystick_lock() -> bool {
++    host_mcpe() != 0 && HOST_MCPE_JOYSTICK_LOCK.load(Ordering::Acquire)
++}
++/// Whether the engine's MCPE touch controls are on screen right now (in the world,
++/// no screen open). The host hides its own buttons of the MCPE side with them.
++static HOST_MCPE_VISIBLE: AtomicBool = AtomicBool::new(false);
++/// Returns whether the value changed.
++pub fn set_host_mcpe_visible(visible: bool) -> bool {
++    HOST_MCPE_VISIBLE.swap(visible, Ordering::AcqRel) != visible
++}
++pub fn host_mcpe_visible() -> bool {
++    HOST_MCPE_VISIBLE.load(Ordering::Acquire)
++}
 +pub fn host_mcpe_easy_sprint() -> bool {
 +    HOST_MCPE_EASY_SPRINT.load(Ordering::Acquire)
 +}
@@ -155,7 +176,7 @@ index 97da450..807a565 100644
  pub fn input_mode() -> InputMode {
      INPUT_MODE.lock().unwrap().0
  }
-@@ -190,6 +336,103 @@ pub fn compatibility() -> bool {
+@@ -190,6 +357,103 @@ pub fn compatibility() -> bool {
  
  pub use crate::clipboard::{ClipboardHooks, clipboard_get, clipboard_set, install_clipboard};
  
@@ -1578,10 +1599,10 @@ index afd2dbc..fb57b41 100644
              .and_then(|t| {
                  t.lines()
 diff --git a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-render/src/touch.rs
-index 9a49d22..9df2c5a 100644
+index 9a49d22..6fea99c 100644
 --- a/crates/horizon-client-render/src/touch.rs
 +++ b/crates/horizon-client-render/src/touch.rs
-@@ -32,7 +32,32 @@ pub mod custom;
+@@ -32,7 +32,42 @@ pub mod custom;
  pub mod editor;
  pub use custom::CustomButton;
  pub use editor::{Editor, EditorDragKind, PickerStep};
@@ -1589,6 +1610,16 @@ index 9a49d22..9df2c5a 100644
  pub mod layout;
 +mod host_mcpe;
 +
++/// The joystick knob's width as a share of its frame. Host MCPE controls: 0.5, as
++/// in Bedrock (its textures are a 64 px frame and a 32 px knob, and a phone
++/// screenshot measures the same).
++fn joystick_knob_scale() -> f32 {
++    if crate::android_runtime::host_mcpe() != 0 {
++        0.5
++    } else {
++        0.34
++    }
++}
 +/// Host mode with the MCPE controls: the player's own control textures take the
 +/// place of the atlas sprites of the same name (nothing is read from disk or the
 +/// network for them). The four top buttons use the themed-button sprite names, so
@@ -1614,7 +1645,18 @@ index 9a49d22..9df2c5a 100644
  pub use layout::{
      Control, ControlStyle, JoystickMoveArea, JoystickStyle, Mode, Placement, PresetMeta, Settings,
  };
-@@ -205,6 +230,25 @@ pub struct TouchControls {
+@@ -162,6 +197,10 @@ pub fn screen_direction(
+     ray.map(|v| v / length)
+ }
+ 
++/// GUI units between the bottom of the screen and the bottom of the contextual
++/// interact button: the hotbar (22), the experience bar and the health and armour
++/// rows of this HUD end at 49.
++const INTERACT_BOTTOM: f32 = 51.0;
+ pub fn hotbar_slot(width: f32, height: f32, point: [f32; 2]) -> Option<usize> {
+     let x = point[0] - (width / 2.0 - 90.0);
+     (point[1] >= height - 22.0 && point[1] < height && (0.0..180.0).contains(&x))
+@@ -205,6 +244,25 @@ pub struct TouchControls {
      custom_fingers: BTreeMap<u64, Vec<String>>,
      custom_last_pos: BTreeMap<u64, [f32; 2]>,
      custom_swipe_btn: BTreeMap<u64, usize>,
@@ -1640,7 +1682,22 @@ index 9a49d22..9df2c5a 100644
      builtin_swipe_ctrl: BTreeMap<u64, Control>,
      latched_custom: BTreeSet<String>,
      latched_controls: u16,
-@@ -254,6 +298,16 @@ impl Default for TouchControls {
+@@ -232,6 +290,14 @@ pub struct TouchControls {
+     last_marker: Option<([f32; 2], Instant)>,
+     last_sneak_tap: Option<Instant>,
+     sprint_latched: bool,
++    /// Host MCPE controls: the contextual interact button shown now (its sprite
++    /// under `gui/bedrock/interact/`, and whether it leaves the vehicle instead of
++    /// using), set by the game every frame.
++    interact: Option<(&'static str, bool)>,
++    /// Its rectangle in surface fractions `[x, y, w, h]`.
++    interact_rect: Option<[f32; 4]>,
++    /// The finger holding it.
++    interact_finger: Option<u64>,
+ }
+ 
+ impl Default for TouchControls {
+@@ -254,6 +320,16 @@ impl Default for TouchControls {
              custom_fingers: BTreeMap::new(),
              custom_last_pos: BTreeMap::new(),
              custom_swipe_btn: BTreeMap::new(),
@@ -1657,13 +1714,81 @@ index 9a49d22..9df2c5a 100644
              builtin_swipe_ctrl: BTreeMap::new(),
              latched_custom: BTreeSet::new(),
              latched_controls: 0,
-@@ -398,12 +452,19 @@ impl TouchControls {
+@@ -279,6 +355,9 @@ impl Default for TouchControls {
+             break_progress: 0.0,
+             last_marker: None,
+             last_sneak_tap: None,
++            interact: None,
++            interact_rect: None,
++            interact_finger: None,
+             sprint_latched: false,
+         }
+     }
+@@ -390,20 +469,76 @@ impl TouchControls {
+             layout::contains(self.placement(*c).rect(self.aspect()), point)
+         })
+     }
++    /// Where a finger may start the joystick. Host MCPE controls with the joystick
++    /// lock on: only on the joystick itself, which stays where the layout puts it.
++    fn move_area(&self) -> JoystickMoveArea {
++        if crate::android_runtime::host_mcpe_joystick_lock() {
++            JoystickMoveArea::AbsoluteFixed
++        } else {
++            self.settings.joystick_style.move_area
++        }
++    }
+     fn dynamic_joystick(&self) -> bool {
+         self.settings.dynamic_joystick
+             && self.settings.mode != Mode::Dpad
+-            && self.settings.joystick_style.move_area != JoystickMoveArea::AbsoluteFixed
++            && self.move_area() != JoystickMoveArea::AbsoluteFixed
+     }
      pub fn control_at_point(&self, point: [f32; 2]) -> bool {
          self.custom_at(point).is_some() || self.control_at(point).is_some()
      }
 +    /// Host MCPE controls: the sprint switch is off (easy sprint took the button away).
++    /// Host MCPE controls: the contextual interact button for this frame (`None`
++    /// hides it). `hud` is the HUD size in GUI units. The button is one GUI unit
++    /// per texture pixel, centred above the hotbar and the status rows over it.
++    pub fn set_interact(&mut self, label: Option<(&'static str, bool)>, hud: [f32; 2]) {
++        self.interact = None;
++        self.interact_rect = None;
++        let Some((name, leave)) = label else {
++            return;
++        };
++        let Some(&(_, w, h)) = host_mcpe::INTERACT.iter().find(|i| i.0 == name) else {
++            return;
++        };
++        if hud[0] <= 0.0 || hud[1] <= 0.0 {
++            return;
++        }
++        let (w, h) = (w as f32, h as f32);
++        let x = ((hud[0] - w) / 2.0).round();
++        let y = hud[1] - INTERACT_BOTTOM - h;
++        self.interact = Some((name, leave));
++        self.interact_rect = Some([x / hud[0], y / hud[1], w / hud[0], h / hud[1]]);
++    }
++    fn interact_at(&self, point: [f32; 2]) -> Option<bool> {
++        if crate::android_runtime::host_mcpe() == 0 || self.in_menu || self.editor.is_some() {
++            return None;
++        }
++        let (_, leave) = self.interact?;
++        let [x, y, w, h] = self.interact_rect?;
++        (point[0] >= x && point[0] < x + w && point[1] >= y && point[1] < y + h).then_some(leave)
++    }
 +    pub fn drop_sprint_latch(&mut self) {
 +        self.sprint_latched = false;
++    }
++    /// Host MCPE controls with the sprint button shown (the two joystick schemes,
++    /// easy sprint off): whether the button's switch wants the sprint key down right
++    /// now. `None` when the sprint button is not what decides sprinting.
++    pub fn host_sprint_switch(&self) -> Option<bool> {
++        (crate::android_runtime::host_mcpe() != 0
++            && self.settings.sprint_toggle
++            && self.settings.sprint_button
++            && self.settings.mode != Mode::Dpad
++            && self.settings.button_visibility[Control::Sprint as usize] != 2)
++            .then_some(self.sprint_latched && !self.in_menu)
 +    }
      /// Inventory overlays retain custom key holds, but never apply world gestures.
      pub fn clear_world_gesture(&mut self) {
@@ -1678,7 +1803,7 @@ index 9a49d22..9df2c5a 100644
          self.pending = PadState::default();
          self.aim = None;
          self.tap_aim = None;
-@@ -571,6 +632,14 @@ impl TouchControls {
+@@ -571,6 +706,14 @@ impl TouchControls {
          })
      }
      pub fn draw(&self, b: &mut HudBatch, a: &HudAtlas) {
@@ -1693,7 +1818,7 @@ index 9a49d22..9df2c5a 100644
          set_current_hud_opacity_scale(if self.editor.is_some() {
              1.0
          } else {
-@@ -583,6 +652,11 @@ impl TouchControls {
+@@ -583,6 +726,11 @@ impl TouchControls {
          if self.editor.is_some() {
              self.draw_editor_toolbar(b, a);
          }
@@ -1705,7 +1830,7 @@ index 9a49d22..9df2c5a 100644
          let state = self.state();
          for control in Control::ALL {
              if !self.visible_for_state(control, self.in_menu) {
-@@ -690,12 +764,19 @@ impl TouchControls {
+@@ -690,12 +838,19 @@ impl TouchControls {
                          } else {
                              (2, "down")
                          };
@@ -1725,7 +1850,30 @@ index 9a49d22..9df2c5a 100644
                              sprite(
                                  b,
                                  a,
-@@ -729,6 +810,16 @@ impl TouchControls {
+@@ -714,12 +869,16 @@ impl TouchControls {
+                         b,
+                         a,
+                         "ui/joystick_knob",
+-                        [
+-                            x + size * (0.33 + state.left[0] * 0.25),
+-                            y + size * (0.33 - state.left[1] * 0.25),
+-                            size * 0.34,
+-                            size * 0.34,
+-                        ],
++                        {
++                            let knob = joystick_knob_scale();
++                            let rest = (1.0 - knob) / 2.0;
++                            [
++                                x + size * (rest + state.left[0] * 0.25),
++                                y + size * (rest - state.left[1] * 0.25),
++                                size * knob,
++                                size * knob,
++                            ]
++                        },
+                         color,
+                     );
+                 }
+@@ -729,6 +888,16 @@ impl TouchControls {
                          .fingers
                          .values()
                          .any(|(_, point)| layout::contains(p.rect(self.aspect()), *point));
@@ -1742,7 +1890,7 @@ index 9a49d22..9df2c5a 100644
                  let themed = match control {
                      Control::Chat => Some("chat"),
                      Control::Pause => Some("pause"),
-@@ -798,7 +889,7 @@ impl TouchControls {
+@@ -798,7 +967,7 @@ impl TouchControls {
                              color,
                          );
                      }
@@ -1751,7 +1899,44 @@ index 9a49d22..9df2c5a 100644
                          b,
                          a,
                          &format!("{name}{}", if held { "_pressed" } else { "" }),
-@@ -831,7 +922,14 @@ impl TouchControls {
+@@ -821,6 +990,36 @@ impl TouchControls {
+                 }
+             }
+         }
++        if crate::android_runtime::host_mcpe() != 0
++            && !self.in_menu
++            && self.editor.is_none()
++            && let Some((name, _)) = self.interact
++            && let Some([x, y, rw, rh]) = self.interact_rect
++        {
++            // The contextual interact button: nearest-filtered, a whole number of
++            // screen pixels per texture pixel.
++            let sprite = if self.interact_finger.is_some() {
++                format!("gui/bedrock/interact/{name}_pressed")
++            } else {
++                format!("gui/bedrock/interact/{name}")
++            };
++            if let Some(rect) = a.sprites.get(&sprite).copied() {
++                let step = b.scale.round().max(1.0) / b.scale;
++                let (width, height) = (rect.w as f32 * step, rect.h as f32 * step);
++                let (cx, bottom) = ((x + rw / 2.0) * w, (y + rh) * h);
++                let alpha = (255.0 * self.hud_opacity_scale.clamp(0.0, 1.0)) as u8;
++                control_quad(
++                    b,
++                    a,
++                    cx - width / 2.0,
++                    bottom - height,
++                    width,
++                    height,
++                    rect,
++                    rgba(255, 255, 255, alpha),
++                );
++            }
++        }
+         self.draw_custom(b, a);
+         if self.editor.is_some() {
+             self.draw_editor(b, a);
+@@ -831,7 +1030,14 @@ impl TouchControls {
              ring(b, a, center, radius, rgba(255, 255, 255, 210));
              // A complete inner circle expands towards the stationary outer rim.
              // Progress changes its radius, never its angular coverage.
@@ -1767,7 +1952,7 @@ index 9a49d22..9df2c5a 100644
              if inner > 0.0
                  && let Some(white) = a.sprites.get("horizon/white")
              {
-@@ -877,6 +975,11 @@ impl TouchControls {
+@@ -877,9 +1083,37 @@ impl TouchControls {
      }
      /// Coordinates are fractions of the drawable surface. Returns a look delta.
      pub fn update(&mut self, id: u64, point: [f32; 2], started: bool, ended: bool) -> [f32; 2] {
@@ -1779,7 +1964,52 @@ index 9a49d22..9df2c5a 100644
          if self.custom_update(id, point, started, ended) {
              return [0.0; 2];
          }
-@@ -977,6 +1080,15 @@ impl TouchControls {
++        if ended && self.interact_finger == Some(id) {
++            self.interact_finger = None;
++        }
++        if started
++            && self.settings.control_style != ControlStyle::Zalith
++            && let Some(leave) = self.interact_at(point)
++        {
++            // Host MCPE controls: the contextual interact button. It is the use
++            // key (the crouch key for "Leave Boat") for as long as it is held.
++            let button = if leave {
++                Button::RightStick
++            } else {
++                Button::LeftTrigger
++            };
++            self.clicked = true;
++            self.interact_finger = Some(id);
++            self.fingers.insert(id, (Role::Button(button), point));
++            match button {
++                Button::LeftTrigger => self.pending.triggers[0] = 1.0,
++                _ => self.pending.set(button, true),
++            }
++            return [0.0; 2];
++        }
+         if ended {
+             self.passthrough_fingers.remove(&id);
+             self.builtin_swipe_ctrl.remove(&id);
+@@ -920,7 +1154,7 @@ impl TouchControls {
+                 && joy_zone_supported
+                 && self.visible_for_state(Control::Move, self.in_menu)
+             {
+-                match self.settings.joystick_style.move_area {
++                match self.move_area() {
+                     JoystickMoveArea::MidBottomLeft if point[0] < 0.45 && point[1] > 0.35 => {
+                         control = Some(Control::Move);
+                     }
+@@ -948,8 +1182,7 @@ impl TouchControls {
+                     let anchor = if self.settings.mode != Mode::Dpad
+                         && (self.dynamic_joystick()
+                             || (joy_zone_supported
+-                                && self.settings.joystick_style.move_area
+-                                    != JoystickMoveArea::AbsoluteFixed))
++                                && self.move_area() != JoystickMoveArea::AbsoluteFixed))
+                     {
+                         [point[0].clamp(0.02, 0.98), point[1].clamp(0.02, 0.98)]
+                     } else {
+@@ -977,6 +1210,15 @@ impl TouchControls {
                      self.chat_requested = true;
                      Role::Ignore
                  }
@@ -1795,22 +2025,23 @@ index 9a49d22..9df2c5a 100644
                  Some(Control::Settings) => {
                      self.settings_requested = true;
                      Role::Ignore
-@@ -991,6 +1103,9 @@ impl TouchControls {
+@@ -991,6 +1233,9 @@ impl TouchControls {
                  }
                  Some(Control::Sneak)
                      if self.settings.mode == Mode::Dpad
-+                        // Host MCPE controls, crouch set to "hold": the button holds.
-+                        && (crate::android_runtime::host_mcpe() == 0
-+                            || crate::android_runtime::host_mcpe_sneak_toggle())
++                        // Host MCPE controls: the centre key is an ordinary crouch
++                        // button (hold, or tap-latch / hold per the crouch switch).
++                        && crate::android_runtime::host_mcpe() == 0
                          && !self.vertical_movement
                          && !self.swimming
                          && !self.mounted =>
-@@ -1179,12 +1294,16 @@ impl TouchControls {
+@@ -1179,12 +1424,17 @@ impl TouchControls {
      pub fn clear(&mut self) {
          self.inventory_shift = false;
          self.clear_custom();
 +        self.clear_zalith();
          self.fingers.clear();
++        self.interact_finger = None;
          self.passthrough_fingers.clear();
          self.builtin_swipe_ctrl.clear();
          self.latched_controls = 0;
@@ -1823,17 +2054,21 @@ index 9a49d22..9df2c5a 100644
          self.pending = PadState::default();
          self.aim = None;
          self.tap_aim = None;
-@@ -1262,6 +1381,9 @@ impl TouchControls {
+@@ -1262,6 +1512,13 @@ impl TouchControls {
          if (self.settings.sprint_toggle || self.placement(Control::Sprint).toggleable)
              && self.settings.sprint_button
              && self.sprint_latched
++            // Host MCPE controls: a scheme without the sprint button (D-pad, easy
++            // sprint) has no switch to hold the key.
++            && (crate::android_runtime::host_mcpe() == 0
++                || self.settings.button_visibility[Control::Sprint as usize] != 2)
 +            // Host MCPE controls: the switch outlives a screen, but the key is not
 +            // held behind one (it would act as Ctrl there).
 +            && !(crate::android_runtime::host_mcpe() != 0 && self.in_menu)
          {
              state.set(Button::LeftStick, true);
          }
-@@ -1592,6 +1714,38 @@ fn nine(
+@@ -1592,6 +1849,38 @@ fn nine(
  fn sprite(b: &mut HudBatch, a: &HudAtlas, name: &str, [x, y, w, h]: [f32; 4], color: u32) {
      fitted_sprite(b, a, name, [x, y, w, h], color);
  }
@@ -1872,6 +2107,19 @@ index 9a49d22..9df2c5a 100644
  fn mining_radius(radius: f32, progress: f32) -> f32 {
      if progress.is_finite() {
          (radius - 1.5).max(0.0) * progress.clamp(0.0, 1.0)
+@@ -1672,7 +1961,11 @@ pub fn draw_single_mcpe_control(
+                 b,
+                 a,
+                 "ui/joystick_knob",
+-                [cx + size * 0.33, cy + size * 0.33, size * 0.34, size * 0.34],
++                {
++                    let knob = joystick_knob_scale();
++                    let rest = (1.0 - knob) / 2.0;
++                    [cx + size * rest, cy + size * rest, size * knob, size * knob]
++                },
+                 color,
+             );
+         } else {
 diff --git a/crates/horizon-client-render/src/touch/custom.rs b/crates/horizon-client-render/src/touch/custom.rs
 index 7e79161..5974d37 100644
 --- a/crates/horizon-client-render/src/touch/custom.rs
@@ -2411,12 +2659,1226 @@ N002ovPDHLkV1hAvZw~+f
 literal 0
 HcmV?d00001
 
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_attach_chest.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_attach_chest.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..0fe3575e99aeea7404fb1895e53b9d18e8c2abf6
+GIT binary patch
+literal 327
+zcmV-N0l5B&P)<h;3K|Lk000e1NJLTq002z@000&U1^@s6g+LL60003FNkl<Zc-rlm
+z%?*Sg5QPUr5te8fmO%~fVQs}^i@?L$f_vCtB4J<#R<noq5)(m?=g06D4Slr}B$Y7%
+z*f0#hQIK<vh=@7>lPhqt@q@naK_`;;{*>+jtgM(z2PAp{+7-~oaXhX#KbO`>Q#a+O
+zrR^FoR$`D#->rY~V{6EVytvon`_wyf5t6E_@z&aQ>N}dDm0;xza%DK++6dzONPLv0
+zA~m!t=Z0U-OI-aNoZ7bSU2~75Tx&bEFtt8xt6^?PT+zeY`rN9YTlpnJ)DY1g&Qv%N
+zl#f!*Ic#p5H@ES@6iRckr2-HWY2L3OA<#5E&XKk(FHq4$+B`o&LZEGXA6pJ0{8-V*
+Zd;oH;)8~3_ap?d6002ovPDHLkV1kx?kY4}*
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_attach_chest_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_attach_chest_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e8b5f50c25d8eb7da203633caeac41c32086e95
+GIT binary patch
+literal 340
+zcmV-a0jvIrP)<h;3K|Lk000e1NJLTq002z@000&U1^@s6g+LL60003SNkl<Zc-rlm
+z-3@~v6on6#VSI1_lMccRb_vIEkR~o*6F2e2#=aDjQs8o-nm*i<7zII&AO8x7*i!HF
+zCMeRGDGO{E2Ejqd7y|&P1X#K(C+*&t=UM1Ds_XhATnR8*E|*G>@I^xF`+h&%_*j@D
+zPF|m%lCpEW=oEvY@Y(toKRSoJjdN?=z4kpL)<S%FIo?Xk_Ps|jGzwPCU?@!pIJX6b
+z{G|Axh9Wk!Bgckcj!U8ZF*vzp>$Aq5lys%#<ih0o(4~e$UE+uu=H?I0`mvcmrHd*6
+zo82DB;+EbO7-M8{d&uHeL_l*lrXoKVO(hV0>jI!(*C(dwfu?DMNJL$C!?G;czudO%
+mRj3de$NRqI0OTJ5N9qMqSk<;0(2yAb0000<MNUMnLSTZ2k(KWN
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_barter.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_barter.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..e67240846d53a7e42b981fdc6946e6ce388c46e4
+GIT binary patch
+literal 265
+zcmV+k0rvihP)<h;3K|Lk000e1NJLTq001ul000&U1^@s6P*TOo0002cNkl<Zc-q~U
+z!41P83;+#c2u5TKkKq~8N3%+#4&gqU71BpVMGzr@kP6o?jIne!28@D_EFe#m^5D)n
+zG1No^003GVc*tvFgSEC>Xl7pNS_*iIPlI3)4R3NrM9k_Xf{3U5i{WG7D*%29pBww&
+zLOo?K^>3c}+<XdVYt0e=YWSn)VQ+U@`&YxKGS@2j%WJ;o;BJ-BnP3zEEWTIh{e=x%
+z1S0yQ7dCEudT-3k-h%Ek&-@fsF2itJXMUO<GHZSu@1mgR`Sraj#eTrw8oP+;*UshF
+P00000NkvXXu0mjfYZP(Z
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_barter_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_barter_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..7aa114b8ac26c50d51a2f7eba65c976b66aced61
+GIT binary patch
+literal 277
+zcmV+w0qXvVP)<h;3K|Lk000e1NJLTq001ul000&U1^@s6P*TOo0002oNkl<Zc-q~U
+z%MHUI42FLw!*Iv~kva%7q)T|53{oizq*6A?B~^MURf-4+gjBe`fH9Unn}-2lEaKhH
+z9NC2hZ`+m)wJ`<&Ai04rd6jDzhM`z!t@W2Kxq$olB<I^kg^WZL)MJE*4*5sJyTE4v
+z{1iUax4|uSpFP$;d*(yqKA5#Rd;F8(_nwEX)yeIj4DZWauHaAK^C<^+Z3`U<MgW*?
+zxh=g&Evu|ChIf(rA9(lSQ~JY9ZA~ayE&ynnp6L4rs;XiE-846h<A~2ss;;kWGTwD}
+b{(smP972k?pQG3d00000NkvXXu0mjfA#ZlP
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_board.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_board.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..f33a89d0022242d1162d2bd99e3d758a42ace994
+GIT binary patch
+literal 262
+zcmV+h0r~!kP)<h;3K|Lk000e1NJLTq001ih000&U1^@s6S-EAi0002ZNkl<Zc-qyM
+z!41P83`IYPAsCS{JcegT56vo(Is`p5D<p@AiXch@qN?!;2Mb=z2ZO?48|0f(0n|As
+zmXetP09ra|%xBULYpoba@BPWwQbBV(8Uxu-u%^^WL`A>15m9jtb7g?5gZ(wLIoOtV
+z_{rGM#dL>FCr&e7`ksUD3frQ)niZ;%nEB-f>8<Z3&3=Na-GH_63cwa>ue1slmt1BZ
+zxPqk@2Wb}>^DRJJX1#xkUjAvioin>Ek1;em&v(&~>-u^hUBf&WcRX=+>5h8lA^-pY
+M07*qoM6N<$f&%Yq^8f$<
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_board_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_board_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..e161e0fc175748bf5d19a6a67d5b33d9d6689035
+GIT binary patch
+literal 273
+zcmV+s0q*{ZP)<h;3K|Lk000e1NJLTq001ih000&U1^@s6S-EAi0002kNkl<Zc-qyM
+z!41P83`Kt^!{opMkva%7q)T`l2C0+<Qi)A+NtIrjiXut_qN?o+7%X@gg8>jE-Lu>z
+zuy#ABbB-;gwH5%NxPyj#I_~h^vw`gU{!Le0K~p?R(rut~okWz?TMH3o=g>z6I6By0
+zJ)459sqc#n^^{F>*m&aD<GJ<}d{fw(xGUMAk`U9sJRq&(yDDZsL6siBQu_|Twx=_0
+zNg>Q))>>IfK`w0kaNzck(ccU>$q4|h>mBoagE59B<TzfiEDK&gg<&|e_2@KR<^91P
+XWSn@oH>oNi00000NkvXXu0mjfRVH(M
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_boost.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_boost.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..85defcc31036f60cb442bbe01a581db96fa60488
+GIT binary patch
+literal 263
+zcmV+i0r>ujP)<h;3K|Lk000e1NJLTq001cf000&U1^@s6T}-u(0002aNkl<Zc-qyM
+z!3~2j3`KvU43QBthR5&>^iWno>JaXstUwP{suD#>1C%;GB^X&RpN|a&uUMcrjER6D
+z1a)-G3;?iN0YAB1n(*HL9Zp16d#epF$6?VybOGr~Ng^ulj|d{F)^*<$X(@QRk~zpD
+z*6D$3hu@@RTD0|gF2763U-+)oGVUy2?eVq&u*C6`Hqp}C-LkHAi5zsCI?P;#)G!*E
+zxx<N*4t6ac7_N4M8YM;UDj)MOT-HiX(@nQ0$MLEXZk`|SKB@jk><MUJd1cpyX_f#0
+N002ovPDHLkV1h4SY|Q`w
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_boost_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_boost_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe4b5831107c222c5e7b523810a3f628d8c95ec4
+GIT binary patch
+literal 274
+zcmV+t0qy>YP)<h;3K|Lk000e1NJLTq001cf000&U1^@s6T}-u(0002lNkl<Zc-qyM
+z%?-mK422(*VRFa<kvfQHNSE+93{oizq!OEONtIrjsznGwlcvTOevGUS%RB(6z|^yy
+zB{Ql8&{`{wj)(vNS}Nc>mkAxtxxd3TP4h9<(g0%|x`xwjQch-0j`uKT&c-!sf|LY2
+zJd-iVJ^JB>bDRGvlVQ-(`IvuGCVx?Pr6psIs;e!vtpLo6vWNPVI^8AxoJz!?7eObY
+zG^B)EhluJB^ZFpei(SeC!{io7uoD2DraQ**hPG`*!S($G-g~@W=3RFdm%(AU*7L`C
+Y08{#VH1qy|FaQ7m07*qoM6N<$f_l()LjV8(
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_brush.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_brush.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..b76036dd132bee83d7cccbcd3d7bafbe6490516f
+GIT binary patch
+literal 261
+zcmV+g0s8)lP)<h;3K|Lk000e1NJLTq001ih000&U1^@s6S-EAi0002YNkl<Zc-qyM
+z%MHXJ3`7UyA}EnET!w4N9yYB+N)hC+X(4-9Wkn+LAwL<Put1}i!C+$Wivjw>m=V-_
+zua;6o0034yXv|0R3Fn*|$PmILw^~6{JQf8-QLwZ&$;_+y*<j`@P1+-PRQyqAQ?M~~
+zoTok}wPs8A7H5~nx!awiLucx3Z!M=BKXMM}sd~Gj_UTRsufA0bfMM*t+B#U=az&)z
+z4mN){XnV-e)&h0ThR~_r{;GOSoo$-7jGC?Mw`$0~|NO76VtyFEF;#HsW_~)z00000
+LNkvXXu0mjfA=z<j
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_brush_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_brush_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..4591206068e8f43cdbb7b5a1d354e06f3a4dc275
+GIT binary patch
+literal 273
+zcmV+s0q*{ZP)<h;3K|Lk000e1NJLTq001ih000&U1^@s6S-EAi0002kNkl<Zc-qyM
+z%?*Pv4255)hsl8jkUEHGpi6k13{r^&sKh2*sOY6sDGEQ~PmV8OC3^buFmVDT6z2Qv
+zQ(!d%sB=y&B{Ks6GVP!~AB_i^rcncFt^Lb0t)L;EET!Fm<_1M%Hs2c}5~WFN1h<M`
+z>TC$shxYT(VnTD4bWd@1>OJ;z$LP?WdRtq|A;-7;2Xs}v9Z~yqrh`ZCDh5D5v@>l@
+z!S7<soK{mv7j}Gb&~}iar3sqi20*&*jk<mz&vTWKW%)qcw)ou?isG);(W-i;cL)0b
+XS%7l52V7Tc00000NkvXXu0mjfwia`h
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_create_map.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_create_map.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..b4baeb9beaada93fba71b5c02088d6c00fe30c68
+GIT binary patch
+literal 321
+zcmV-H0lxl;P)<h;3K|Lk000e1NJLTq002b*000&U1^@s6mX}d*00039Nkl<Zc-rll
+z(G7$k42FLQLolLaI0iF#59cZ-Hv~SMD|inVJoMBS#3$OsL?hVtYYRn%ugnk$qErCV
+zG)?t1oO1vGEkJ$}IGF7VYi)Hfy!WeTT|1CHzqJ(2zX+5ZC~ey=*Bz4c-R+#xwrMVq
+zJHcFm$+0OO%NcKS4T%-Ric;?Pj6Iq|1&pJU3&&iE)E=ZWL#PZqo6jvhj{c&Va;BV$
+zF4w55CCbrH=`gw3ks7^}vM7<gsUX-;Qk*%0MlI6RVxHnmsm(wEm_yHBYeyTm`p!9N
+z-pD>>doZf?Kxn7|)n<zKqtpz5u6wLAWf)#UCC-$-e+mfz)AU}pWI%pguiBIkkPf<K
+TwL-6;00000NkvXXu0mjfSTcrA
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_create_map_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_create_map_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..28f692edf49535e7e85b1b748f03be47639d5730
+GIT binary patch
+literal 334
+zcmV-U0kQsxP)<h;3K|Lk000e1NJLTq002b*000&U1^@s6mX}d*0003MNkl<Zc-rll
+z%MF7t42FMbhT*^hNF5|I&?PbsgH&PxDzOO{Dtajpo_0bwIhGJ066}1o6DL5FjU@m3
+z5K+ubk`YK%RpM!AtpNaO1TxFWL9IWuZ7U8&mSv0gR63Boai=k9wn9QN#!S~8;`85i
+zpU}3YTp)LXxdM}8liilnUilhgE3g&0JntEM)Q55yM<*AKy5gxlNN0vn5qQ?0n|d7m
+zK_lf%IptlhQCCxxqo2~De51qFdoF1aB6?jxu%WmN<_H=!NmG-#%V0t+1_^*+EN`V2
+zZ+2CywT{J`SMequ%6elYbwjAA1`_1~!1VnWP4hvX=b~Yh<qKWcVLEv$il_Jpsq6Q&
+gBm?n`c2TDM0KEXbGz_53xBvhE07*qoM6N<$g2Qu&Q~&?~
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_cure.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_cure.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..00e3bfd751234032a98bd70e2e2dd8a2806dc446
+GIT binary patch
+literal 254
+zcmV<a00IArP)<h;3K|Lk000e1NJLTq001Qb000&U1^@s6M{rdD0002RNkl<Zc-qyM
+z%MHUI42FLYLogy^cnr^w9-37mbqIQBR!9yN6`@3Fo_2lWVacD3<zE=QZGav#CIN*I
+z#A%or0ARHM<s7cO@ZMhz6Jwn0tu#<Au7yHV3FVd?h^V?2gCe3Ys4Ku$JzoMU!OHU*
+zd^-CjDR*?1dEgvmO~p@v+S`wAYZdmu9^U9%;O2U4R*?Y=NpqwodM-80{09@g6h<jQ
+zc1sRom5TAH;@O(!Hmy|GJ#_U{+ul{c^!@8I64ZShMrdzd=fTvv_W%F@07*qoM6N<$
+Ef+s{~BLDyZ
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_cure_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_cure_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..516389e6cddeb35c180e300fa74e00c30e55f307
+GIT binary patch
+literal 263
+zcmV+i0r>ujP)<h;3K|Lk000e1NJLTq001Qb000&U1^@s6M{rdD0002aNkl<Zc-qa@
+z-3@~v5C`zTmSK2c0h12G40eedhe4XSfKAwh7aRLh8cMO&k9x<8iX{BN^A12@tDe_U
+zlBtRy=N!AnS_=TErGQe0%3pZz565V&-=1r3P-)&;;@_v{1`tv4o()ArAE+Z>i#}fj
+z<*>ZJgpYl{EK2RY%5>rsvSi2qg4!C7YV9s;!R{XDYj9IB_N^d~F}-so&orxBYh@-+
+z`KY`wausAXH-Mv^0MIbp(f2nPV^}e5dqD^RuajrfoY{A%>#lOo=nu+}V7AD%>C6BC
+N002ovPDHLkV1j?Ca<~8h
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_cut.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_cut.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..7fe768af135d79e46e9289c54af2de1c20939851
+GIT binary patch
+literal 232
+zcmV<E02lv>P)<h;3K|Lk000e1NJLTq0012T000&U1^@s6JXDv=00025Nkl<Zc-qaD
+z%?*Sg5QQIvA}EnEC}V1H4{IwX7BL>Q1w9yylHGvO8GQ){e!>Sc!wUwhX6VV71PmdF
+z(})NFV6}jIj>{*!_qW5C`Ovr0z+d}XJfL?%V~ks?QO!D61N_%l32y@C;C#Gvuv>Hb
+z2vjt@S9Q9ON(EI@?FPV{JW<M#_EtzlFUV<b%u<H$N(;np$~>rqwP`-bn|58Vo71-a
+is=%gc+@6g3$7}&&_)A|bzu8d$0000<MNUMnLSTYvCSNoF
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_cut_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_cut_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b5e5c8c63d6c9002ceafd675739b58d57871172
+GIT binary patch
+literal 245
+zcmV<R01E$!P)<h;3K|Lk000e1NJLTq0012T000&U1^@s6JXDv=0002INkl<Zc-qyL
+z(FwyK5QcwKhw;G$0v+ULNSAON2PtHM6x_s@l=P(usU&D={zwl*P7gm%kDmi7n0n9C
+znM^eUz4vsQhyVbZvw&-kPB%gbhr^69AAZ9IZk^lIsNO8pIk$`wD~Z!3z&)Rq=~fmg
+zI9<<O?9e~00;N9hul98z<qE2#+7*ClmM4}ttW`-w{@_n3&{UXNg0FJ{47&hu<M_ld
+vJYcP*!n*E;7$cU>p>4194Ez3GuSa?T5^zl}p6+xN00000NkvXXu0mjfbF^dt
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_dye.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_dye.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..58a883a27fb2c62101fda2cfd659ea2f5bfe7143
+GIT binary patch
+literal 242
+zcmV<O01f|%P)<h;3K|Lk000e1NJLTq0018V000&U1^@s6IH5=J0002FNkl<Zc-qaD
+z!41P83`IYYhhRj;@ED#UJv6IC>Ja46tdJh6RDdXvDr0Ji0|N2B4SaBT#{v6r?gWPr
+z%%~y)0GO=7DUZql?|nCDj4|s^R^ZzD69&dmIJE|ux!LcYIWuQXQxs{JG8J+qinPHc
+zyd{7%Air(_X_r?OUR(IvfvZ)dCB^|bPOt6laH++L$R9aeY5ct(7P^|yJ@Xhh({j)A
+sEzf*iA7l1>S?;FLeSdzg+OQAg3uY`&=h!j}&;S4c07*qoM6N<$f|40ykN^Mx
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_dye_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_dye_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9426dd6d3c5c72003d437edd8f660bb72d41a92
+GIT binary patch
+literal 254
+zcmV<a00IArP)<h;3K|Lk000e1NJLTq0018V000&U1^@s6IH5=J0002RNkl<Zc-qaD
+z-3h}W6orrW4&#Fh1UiT_q)Xg!9Hfv1Qg9PrQqq^EBw`d=e|kYg6u;wDju+?{;@z)3
+z*kS`)YnxGxF#rJB8ocLGIN_YD231NO#<CSSw!iH8+9@^3%*pYukv%yxA6iLKR63P=
+zAvsZ08XUq?0;mM!+bf{b=`9M6ZG86NVi`$^5dhZB?rNLN-sOxjeNE<n;Gyx?{#Yot
+zpk`bE@UlEH&kty=n?T3$2JbySmCP_)o1J)??)_`H7XngIwj%Y+xc~qF07*qoM6N<$
+Ef_3t0aR2}S
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_edit.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_edit.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..dca2157c3dc913e2c69b19db2aef044f066bdffa
+GIT binary patch
+literal 247
+zcmV<T00{qyP)<h;3K|Lk000e1NJLTq0018V000&U1^@s6IH5=J0002KNkl<Zc-qaD
+zT@HgF5QGQ9Avhw(;23)b`%tf9(nG8d^$PZ(u|X;YZCKdE_``(H9dT6QT`S~EsSWI$
+z6QdFl06<HFL!OBTthLpk%)C3-QsATcH5yjGaPR%smePg$_&8N2Cn%ZZinhr1RL4ix
+zV+V3KbE)$X{A)Z1|9iomwYr<te%kg@OG|VLz`A8^?Su;>mWVnEnK<}se^^XTP`z{J
+xS=8=fxa~WirbnA+K8|-$=(0RNuUfMo$QOw7S7E$>edYiF002ovPDHLkV1juvY-#`i
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_edit_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_edit_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a1f175aced4b85deb711849e80cb066341319fb
+GIT binary patch
+literal 259
+zcmV+e0sQ`nP)<h;3K|Lk000e1NJLTq0018V000&U1^@s6IH5=J0002WNkl<Zc-qaD
+z(G7zj5Qcv!!|=cYCLM$s>=KN_AWdArCTzlsjeV&Nr6Op<;Uxx<KYZMu%L&jh*n6B?
+zu-O8(){;@R)&Kxb4GwuCUU1G;gGwpC=9~(=wm)xK?VE68%+Hh3g=74l3Xv0(Y;r_f
+zWP2*(wePV5xx*aFJOpp8=iq-A++M3sQ|-HLFSWEp#{kSryQ|$~!Y-$^K5>&Fg~yG*
+z_K!v61U2IVz)aH<<M@D5iUivCH+b*yxyf|hl`P|7xVOK<y#OT{SukOyl3@S<002ov
+JPDHLkV1m=(aYFzA
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_equip.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_equip.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..59659709847d1123bcea02fb9a4006af2bb6b852
+GIT binary patch
+literal 263
+zcmV+i0r>ujP)<h;3K|Lk000e1NJLTq001Wd000&U1^@s6LxqJs0002aNkl<Zc-qyM
+z%MHUI42BJ22u5TKkKq~8L$gYx4&fY{71BdRMG%jKQsMd*+u$$8;ui|uwu3xV%7Z!Q
+z#843t003xdU?Go*1J>GMP|SSz)>6Py^)(1K(Qu{|M8s3RnjvD-I&)^@lHV6D70>0?
+zfOX4Xheg6zDlhiu)^>yY=9sVKo0dUsouO10yTe^A^0Ut6=BRf^lgbYOyVtVO3K2>e
+z5&e-u#KJpT_)RTgc;}c`QO7w=w`1p)<sozC=J_rPYTKTlt3>Pr=LJPQW@Q0YZMOgb
+N002ovPDHLkV1lW9aOnU5
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_equip_harness.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_equip_harness.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..632147f77d4e591ec8d9c13f562d79a16bd72e76
+GIT binary patch
+literal 334
+zcmV-U0kQsxP)<h;3K|Lk000e1NJLTq00310000&U1^@s6u{qF~0003MNkl<Zc-rlm
+z%?*Pv422z(AsCS{7$Y;#Ls_L#he!`)1$wAbm6Sl@JX%$HPeK9{jPltyKNxvx778U}
+z0?@AOh@(=@IS~<Q2o$Hl(Z)C0wk4fHdG8n34T07x=GG7iUWEE>sD0mm92%8A7q{2G
+z_gAu7Ai<skJk|E!V8Nlj14x01;jU$Q>bx|VIl<b>_?+`xU$9I~fkc&pTmXB)+6(fQ
+zUE4>iNpDnr)%YmM;8H(pu(#|`s5NkE>S$@_5W&eQbJd^!-hg!E;DhqN<|k#-%tnle
+z%wf&S6;=IG)j7w>|KXGWcw>OlZK&A229z>Wy}ywJK*MlaX6of~B^6|*j^mjm0Gg)z
+gYf2@;AAd-h2a)j4XZ-SS@c;k-07*qoM6N<$f}(Gjod5s;
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_equip_harness_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_equip_harness_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..b7ca89c38b1a09e21ea081510c002de02533f2f1
+GIT binary patch
+literal 347
+zcmV-h0i^zkP)<h;3K|Lk000e1NJLTq00310000&U1^@s6u{qF~0003ZNkl<Zc-rlm
+z-wlE=5XQe^hv9(*NF1ay;1Z0(ASNt;37hbu!52%k(!Y0VOzukvrIaK6-O*kPAYzw#
+zoL51?$5dIM!!QUAqKq*BfJ%V!$#T^0jd`AhPNwR*ez~p$C|xeMN|5j?2(|C~x1&V4
+z&$;bO-}@`+QXsZI1-P&6zrkXM`V7Da#)Z2V<-T&RGgF)uiujarsx7ui^?~FX3Q_^Y
+zoE39&sJ^t1x+J{0#@7-XIT4&|XAgF$o)szu4rLt8?Hq@5QieJ5=O3GpJ~{bt+26C{
+zt1HPy6oAz(uO#`Wud0kOlKg)?`4=%jbvFh?Wg99w)<Bf61AzW|y<wUzXqrZd5Y%-i
+tEX#sz=f7=_LWQVtJZ~u#ApfX1rS2qB(KZOJyz2k}002ovPDHLkV1lt(ndtxk
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_equip_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_equip_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..9567cd02beecd4edaa7cbc46e950c2818a443895
+GIT binary patch
+literal 274
+zcmV+t0qy>YP)<h;3K|Lk000e1NJLTq001Wd000&U1^@s6LxqJs0002lNkl<Zc-qyM
+z%?*Pv422(QhT)I}kUB_api6ih2C2jXAZ3$WsOY6sDasF|sp9&AupRtiOdbG?t$7_+
+zj%>{aHVgwBDy=mDKyU+ddE`D|jHw3Iw(ZBc-~#5WFF3!gG8QDFL%x&|QPw(n<iauk
+zRybBXl$!z;Id|<Aabv!`y+5?J7~D6H`Aojd8Pwbv@^!H|+}R>O>s)A#N_R9Q{Ocwc
+zwKri`CA8MOH{t(*+Y4`P;g_j|nsxy|%ksc9%}`3Qfa?1jthIQ533uI<O~=OZ&i^0c
+Y36u<IG#x1;^Z)<=07*qoM6N<$f{d$kO#lD@
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_feed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_feed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f3ce1061fcfdb2ee4b629bc6a71cce70d3ddb3d
+GIT binary patch
+literal 255
+zcmV<b0094qP)<h;3K|Lk000e1NJLTq001Qb000&U1^@s6M{rdD0002SNkl<Zc-qyM
+z%?-mK422(vAsCS{JcegT56vo(Is`p5E2M{tilB&}D5_nbViUoKZTSg<k8RLn#w4H+
+zf;bH`0|2ZRpq#^%3*P&m!^9YOzLf?#I@dy>sf2R1MI!2ojT#YE_i;TNsLE6hRl?=|
+z$al{rPi3l1fAV|cmq3k{wRLE#pG2T8>8ak^9+j^auPQQtEoqL_M9-y$ng3v-m%=C|
+z$gcH+Sf*lpswmqu-S(MUmWQsMn&-O;n00-9M}oSC!yEptVd*|qZ_NMz002ovPDHLk
+FV1g;_Y*7FJ
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_feed_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_feed_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..fbeadf9602c863082931e1da7fd60ccf1f660afa
+GIT binary patch
+literal 263
+zcmV+i0r>ujP)<h;3K|Lk000e1NJLTq001Qb000&U1^@s6M{rdD0002aNkl<Zc-qaD
+z%MHUI42J(uhT*^hkva%7q)T|53{oizq!OEONtIqoMN!0~ifa1;HpqM!umJ?h@NRcW
+zOhW{k=b4?xIR^kxQh-tpoey~L{|;k}`O+0P(9ya|;_K6;K_Y6h^$HOc{pc14q9T<-
+z<#4Iq({I`2Pm#*QAN3adDNwz~T3fVspID$yxl^sXJvzRUy;hL-nBKXPXPVWWb25{s
+ze5kxIausA<o4_F#0JLpStm^~TT2`28x*>#s&(Culuj~<8mb=_P`U_y*W4JpJCTsuz
+N002ovPDHLkV1ku}Zv6lN
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_fish.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_fish.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..d510fa89e0433da41d40ce2480999a7277b0bed4
+GIT binary patch
+literal 256
+zcmV+b0ssDqP)<h;3K|Lk000e1NJLTq001EX000&U1^@s6PMh_50002TNkl<Zc-qaD
+z(G7zj5QcvULogy^FviVbAL=S59fCg873@PpgBMGs+B+^WQ4je)f6haLS1iyAV=_Pp
+zL0p}P0034Cpwx9d;l2O6cuHw?ZKVOWbSyfEE+AYj8DreMmyg<WwR{sq4Mfa|Qm_;*
+z-;@LKaeJVDa$=9|9JDr%J7OcB{L}g2<!EuLwIEM(;*5ed0G8atr8;KWx{0X6j>$I`
+zsSV718zAOHN_UlI7>3K*iD|m&*2FkoRmA7{@%}{Be{`SGC|7A<XeRIg0000<MNUMn
+GLSTZAFlp@o
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_fish_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_fish_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..079668cb0caea7b6cf9abd392174fc4a1cba6beb
+GIT binary patch
+literal 266
+zcmV+l0rmcgP)<h;3K|Lk000e1NJLTq001EX000&U1^@s6PMh_50002dNkl<Zc-qaD
+z(G7zj6h$wTVfbJHlMeD`uuCuwgEVmgo3IH#Huk49lvpa&J|QtG54ndcJOCOf;(4Es
+zWDpU+ImfO}L;wJJ6hNx0@__gL@8VkPw|B`6u%shfSRJYqwAL=x#jEsPDP9Fp0%3C^
+z6-<TGk>)^oyEV{1IkCp}9JJJr+G1ng`KRa2zoW*f+6lRv6MIZp0bq{llPg)JS(Av`
+zNLKAZ<Qogu2By9>;3y{mcAD-O#~X|>tm1utK?nh_lU3K9*&P^$YddGm2U+}CI7nYi
+QYXATM07*qoM6N<$g3Ls0O#lD@
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_give_block.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_give_block.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..00278e6f1fbec3a0d1ade8dbb5a971762b77d273
+GIT binary patch
+literal 305
+zcmV-10nYx3P)<h;3K|Lk000e1NJLTq002J#000&U1^@s6cl<;l0002^Nkl<Zc-rll
+z!3~2j3`KvU48e$u!5E%_9?B|69U>gc3iME=0_xNuKvl)H#KGX$d9f1=22YuwPmBrR
+zbzQ5WCL#cU)doK2b?XOJRTT^Ey<g~73pmGTp;%PIJISDFnm0XMdxi5okCE#$b*#&A
+zbObo(>!?LNEc3Cfa1}7u*Y{K5x7bKyrNwk-l+&k0*_!#7FDXXKeBD_k_096l-9C12
+zz}O)b%g`^u8vs*i_qZm9+gB+iCh3w*%K0J9jhk2K@`y-=FSW%bqJM`MZTw6BuyK+>
+z@tOC2P*v`2ds$|_?{7NyeAiu7L6778^_~Zm{=j?yoVBuJ7U+0R00000NkvXXu0mjf
+D(lCn2
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_give_block_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_give_block_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5b2501b65a99825f12b5913f3ef33561d40ba12
+GIT binary patch
+literal 318
+zcmV-E0m1%>P)<h;3K|Lk000e1NJLTq002J#000&U1^@s6cl<;l00036Nkl<Zc-rll
+zT@HgF49EX64&#FtFxf$R26qXL<3W~q0hf3aUR>PEFwVh>U&}&AVobFZezZUV5L~k7
+zdyvSUIq<r!#ZVIw06<9tpYrPYkFM*Ih0gQ*MOIS4eSAvtYOgs3W6YcEo~^}ad)mfY
+zo3VBE8bf=4`)utssJnSS<P~28Oy&9aSokG6TwQK3^%3FpX;7AWK4gn)Bc{LlsF3<*
+z_^zEkYHNd`MJnW>UxLp73@+pG?eo5Q6%%5d%<06eA6(yj{c?#85%KV;W_d&;JIVRO
+zhZ6tP4>p=pNV%K<n7+TGZEq-wLIiYGU0|)nc#~6>XE7dcn(MgF148fc9=po4GU+Kr
+Q%m4rY07*qoM6N<$f&fa8d;kCd
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_ignite.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_ignite.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3ba47e39d2984fb468504fa1272836308f375e1
+GIT binary patch
+literal 264
+zcmV+j0r&oiP)<h;3K|Lk000e1NJLTq001cf000&U1^@s6T}-u(0002bNkl<Zc-qyM
+zQ4WJ342BEg5FC+XaEzY8J<O|^>=5i>Uco&q8f;)HYqFmvBsOCEwG@hmKC%$57_$O~
+z5a8&TnTUuiDqzm#<O}cp-{De9JKdrImN+bRApJwe7`M?P`FE{0iW}z$QabzQ{1>p(
+zkTqxtQ3IDj%ICAeIIX&oPD^?Twxp|OQY$Fc<<{H`YLK<sYH^g?xN6G~(X#ePl#Y|P
+zMrQ8tFqe%T<$~dkCctDer6=Sv55sMr$!U6E*W@_fA>rovwH-n5KVol^cXDSdTFQq2
+O0000<MNUMnLSTXcsB`uJ
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_ignite_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_ignite_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..8826872784ab8f70e2b07a7889b47aa15e00dabb
+GIT binary patch
+literal 278
+zcmV+x0qOpUP)<h;3K|Lk000e1NJLTq001cf000&U1^@s6T}-u(0002pNkl<Zc-q~U
+zT@HgF49EXE55t2OFxf#kgS!OB;UG)AfJ?XuFD~w78rFaxtjWrn7-)p{S1c5P0;GDk
+zvt-6<0kqbNqtjXg0BWg#Ay-3RIOl#2r<D58YiWQnj=F^1y$NZIS)UvU=jGan=HwnE
+zb++aF8?eKWDQF6j0;fUJ{?T9>uDqd6V|olWrn9ajS5T~<n{zX;L8fvm$5CkGtgQ;b
+zyp$g)hk00awAO!cn2Us@g<Z-8quCoEK`sEyG(9nn543G73a;;O@ZMv+nRne)+zJlE
+cy_|oX7tQo^Hct1}pa1{>07*qoM6N<$f`R0BFaQ7m
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_leash.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_leash.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..35d69bbaf99b88e3b996af2d132d77c68d407efd
+GIT binary patch
+literal 261
+zcmV+g0s8)lP)<h;3K|Lk000e1NJLTq001ih000&U1^@s6S-EAi0002YNkl<Zc-q~U
+z!41P83`IYPAsCS{7{fE9hh~*X9l|*@E2M{tDnSGaqLQgk0WAFTv9M8i+Yb4rQ~-6(
+ziKQeW0DzVbdgL?lg0)r*Br~7JS}JIYM`IxSA6W1GPlMO)Ka{ejhbpz-S8FAuO)F>|
+zEEO=!$NpD)<@~xSTbfV(Tua_|h5Z()q+l~_D%VoMa>t#^*Q!niz#eL^v<h}CxkNN@
+zQHUD{X^o62Ifzr1c@=&9({wv4yDX0}a(15Yq9M2K`MJ7=c`&{J47Y0KA$}^^00000
+LNkvXXu0mjfyJKqI
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_leash_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_leash_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..984c3cb9179d09b77f2834c0557f02eae3cc8589
+GIT binary patch
+literal 272
+zcmV+r0q_2aP)<h;3K|Lk000e1NJLTq001ih000&U1^@s6S-EAi0002jNkl<Zc-q~U
+z(FwyK5QhI)hw;G$0v*H|(j^?nK?+$Q1vl{}C4H$S6{Arsob|=1hxhq=<W8WYHoW_-
+z2iC!Z8e_;(Dy0Abj5_F^kB1A^S~8GAh_5lD3L4{KJ^c-muv+V%IxpS7D`j~LRZ72)
+z)^bYoTF}s0%%PtT?T_|K*)>x(Hy=A(P24txJqwjnuo^ZNYcXf3>rTaMX(6-ubVe;H
+z?6a6s>W`8FY1puEpjOE6oB^eF0if6QiDh{}N=XuOnr?8;;qy`$$17Py=lR~>8|(!%
+W;%u}(jX<aX0000<MNUMnLSTZ2A#-&A
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_leave_boat.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_leave_boat.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..95beedeb8e718bf67a6891a1270b5ab7ae84121a
+GIT binary patch
+literal 315
+zcmV-B0mS}^P)<h;3K|Lk000e1NJLTq002b*000&U1^@s6mX}d*00033Nkl<Zc-rll
+z(G7zj5QcvYLpUO1FviVbAL=S59fCg873@Pp3lu#JnzZ3AF#$oi`?yPfRCw6}F>gwF
+zAjX*HX%G<rpc5b;^Bi<K(D!|FFr0HyziS;xF78f>=Gz3yUMSYupK#Jz8$Gpaai;&}
+z^ul0{fO86z)XA-O8bsJ%`?hAkEk8=2>Y8*e36cx6bbfB$UO!4pP#;~Jd(--?GN@Vi
+zP$;>R<4)=fD7AYi0E?Hmsfbw%JU7O@Un>u;U$Q3GF7d;wS|Zwp(xTKSA`x$_cuOxv
+ztzHN<H=)@~aqccP17H{~ai&buO{j#KGLBav0brgVZ=C|jkLyUgJpm>;u;X*c0f_(r
+N002ovPDHLkV1h2te+&Qs
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_leave_boat_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_leave_boat_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d4874551d2a665ebdccbf3207fba372fa88d91a
+GIT binary patch
+literal 327
+zcmV-N0l5B&P)<h;3K|Lk000e1NJLTq002b*000&U1^@s6mX}d*0003FNkl<Zc-rll
+z?G1w<5QbkZ!}!AmOghNTV3%MV2WjF0HgOaG*w{bC4@5qKCT)&OjGzd24_tf!NVc==
+zd!G`Dg-ND>G)=>v1`z=O@&sft#X;yV`o3oeqbQ0^J?9R@6nCDIW^Yy~Qp%rjQcAhG
+zV*7HL_?OvR2Xh9TOQ7gZ+RAzm>-y2RG2_|%@PR5~ma|Wgu0Va;o7#o?;hTcu?A#1p
+z)>oxLOuwf>G0mK7rmlbzJ4OazQc6z$Umpc-dgpq6lpe0SPoJ)`j~`0F5s@7VM^#Hi
+zNxTJ%w*<woG2*%*6s`sw?FK-O;~QP~LRprqVbt{l!!Tezd8?{B`xVl*&snDc>5O)x
+Z-9A%Tva-o;e0Tr=002ovPDHLkV1iW^jMM-C
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_milk.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_milk.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f5d69b6362252d68d87cd58b64000e9dadef0a8
+GIT binary patch
+literal 232
+zcmV<E02lv>P)<h;3K|Lk000e1NJLTq0012T000&U1^@s6JXDv=00025Nkl<Zc-qyL
+z(Fw#L42FNDLpY*iI7VjZJzQ52Ziw8&b%pk!c(fwuU7NHGh=c?`WAsOZ#U|*PF$w6s
+z7pD;s0KjSi*PJd7IOh(BG4sZ^(!kQX7AM&Cpdo~!pU<V-U6t+y{0&W`6<Uio_4Jp@
+z@(qe#q!!>kp(RKQ*Z`Q4CQ2#NS_+Bi0^*Phvy|X>wFI$BncphM+V_ubr7^yAdpZnH
+i71%g_zE4K|V>Scty-Qmgd+8DY0000<MNUMnLSTYGonSQp
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_milk_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_milk_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1a8907600962b1a00efbf7112e0c12b2287c0e0
+GIT binary patch
+literal 240
+zcmV<M01y9(P)<h;3K|Lk000e1NJLTq0012T000&U1^@s6JXDv=0002DNkl<Zc-qz0
+z(FwyK6a~<$%`kqrK%j%X8PX*j$3Y5NAO$z^Cnf!<B^7C`__P&7MDZxfMW90w&vt8R
+ziU3+`*)<{p0LWJ0-WlQn=UjD6DfQNu++b>5+2i$oM2#`Ye%z+!7Na$QVl>oT^k_Wm
+zPQN)>yuo6$CitId3dw;5fGxxmS2*lbiHLqM9GakUFmna|a5RCVoB)`0y<=H!&|0%%
+q({zFN9<QInIG)*0IM3I9f20SWHBBlpS$6~g0000<MNUMnLSTY(d}1j8
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_milk_stew.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_milk_stew.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..eed3eef103340bce14515fe9e41e610f66f3d691
+GIT binary patch
+literal 287
+zcmV+)0pR|LP)<h;3K|Lk000e1NJLTq001`t000&U1^@s6WGe*K0002yNkl<Zc-rNd
+z(G7zj5QcvULogy^Fa|T&hq{VMhoBF21^dw0AmIcors2HA7zB>{xSw!Q;A0E;nGh?O
+zF@_D5a}EF?xq*c|D(=u)cMIjc-?SwcuvGjKjP1H`*4kt{ey7In`3#@h`8B3$g84O&
+z*w5c(c?6E?&t)zCmRmO$hbrCiR@tEd!g(pEBN<mMWzbS~xeY2==M=b{EL*GP6gcW!
+zP!M}(h>|Gfw*+1QSk_vs_X;H}!JKm!y2Rtcv-iST<py-0Iq#pW<TwnsZRV!w!Sl?G
+l<DC`MJioqI0l@SJ(HrI-mSu>3-qrvB002ovPDHLkV1im*e;EJ(
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_milk_stew_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_milk_stew_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..5c5adc43e219a0b98282377ff8d1ada3889ce8d9
+GIT binary patch
+literal 299
+zcmV+`0o4A9P)<h;3K|Lk000e1NJLTq001`t000&U1^@s6WGe*K0002;Nkl<Zc-rNd
+z(G7zj5Qcv!!}!1gCLM$s>=KOQAWd9A6E@++#=g{s5)ibQhU+DUAaLBr9dHT|7WOI^
+zifn8J>-(Mzl~M`-z^Q?`Ji>1<##9T{G|fkyQvnOv&ncgln{Zm|VBIf6eYbSF&))HS
+zMC>u<TSI(3KlR*ExLAA2YyP{`yeT_G?uwW4P7J^u7lJzCaZxf1N`_r(fpX?K1uhkq
+zrK9B(xY)jkL2T`zSct~-=D;%m%bKp#eu=wTic;#2FL6?Ee&Shs;w(}fYL*KCJ<kt}
+x;{+)s38=2S!CH&=mw4M=$#`rS?)3kmJOP?rm^2W6EKUFb002ovPDHLkV1ij)fAatU
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_mount.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_mount.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..461c951266250857be94cf82e806aebe97a04150
+GIT binary patch
+literal 255
+zcmV<b0094qP)<h;3K|Lk000e1NJLTq001cf000&U1^@s6T}-u(0002SNkl<Zc-q~U
+z!3~2j3`KvU43QBthR5&>^iWno>JaIntUwPHD4?XFh^jyR5{H15Jbl|33|^YRD`RHB
+z5CR>YssaEkD`3jywhz4bKZlDkuGW?fFvnrhfZB%?k+<tJv}aGdcav`bo|bMAS+3gs
+zlJjY7F1}`fJCc&zVYP#D@g)QPuW?x9j&@|JwmxmJJt;Q;rg=uPOq_Hys%nEZxgG2*
+z9~iC{K;vYLcgi$(-DU0MFx<FnvhS~yaO3z`UP1IfVozijU|;kt@ihPd002ovPDHLk
+FV1j?dYYqSa
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_mount_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_mount_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0d1f2ed3ce37a9e8e5c84b017e7be1377bce862
+GIT binary patch
+literal 268
+zcmV+n0rUQeP)<h;3K|Lk000e1NJLTq001cf000&U1^@s6T}-u(0002fNkl<Zc-rlk
+z(FwyK5QcxP!}#C=fezvf=@O3PAcZWDf}8k~lD^bpgGLh)dO{CG)I&dhJx_rKjJ@lb
+zG9wFs)>?9OT5A9RrwSNziRFNE?&ok)%C9!32AJaDEkyS!q%mf-eT3D_$!jM$1Mm<f
+z16(Mj{+#l$Z_2+UfY`Gosl`eQrTlXOY*vzd;7~EKHzIRqYioejY&iokhx9|`GLN&4
+z*7|=Y&w*Sfb}A1HQF5SQ7XW6Oo*2gmlv1SN`u+y*Jw7k<uDg;`a2W3G{Bd5NlwvMw
+S9D@A-0000<MNUMnLSTZh0&su;
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_open.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_open.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..34df8d13f1470725e034ffd9cd13d4647c71fc54
+GIT binary patch
+literal 250
+zcmV<W00sYvP)<h;3K|Lk000e1NJLTq001Qb000&U1^@s6M{rdD0002NNkl<Zc-qyM
+zUkbw@48}jjLwH1wkz?cx-NSm7!Vcjc)+@9RrNcU@tP_(31pfs5`6VQ1u-O7VX3P#0
+zLJ+56W&nWI0+e#N{J?wP9VW(jSX*hJ(!CZ6O(m48IS^5CE~XR_eT)<?-Rr7U4Y)MV
+zmCeCx5BUk|473J&2G#_sb>1~qstZ&p9N+j~g){(`z2`_(^t9D5^B+|7yfI2OWLI+#
+zQ!2)%im(mC?Woi=J#^*NINnvj%=7DA64ZShR{ED-=aLjQd;kCd07*qoM6N<$g3*{|
+Ak^lez
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_open_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_open_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..c913ccdbd88ce230a493c5c2280e338192275077
+GIT binary patch
+literal 259
+zcmV+e0sQ`nP)<h;3K|Lk000e1NJLTq001Qb000&U1^@s6M{rdD0002WNkl<Zc-qa@
+z(G7zj5C-5M$}l{*fJp~o2D=2~Fh~;@unC*+Vq;%wLkaQHmU4HA5%m&3PdxwxhI;Nd
+zNhY;}LI~^{=Nte)O9AB$Q(lNMcE?z2-;OmmsCHj1@$WNKg7>~U{%2?kRBkygKi9QV
+z6u34nD_g>;2l)wg1f{S?uqLS1-(Ay6bwSl$$0zyUA{BsbZ|_{qGw<roIhoB<KB}A;
+zxh7;oC2+(EfM3@;mgR<F7+5jWbU{i9ua)OGp4lrj&sVu?^aotWV76!5T2lZ3002ov
+JPDHLkV1nQ1WncgR
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_pose.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_pose.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..787f0bd58756fa6c7fac52113f09cf247ed145b6
+GIT binary patch
+literal 253
+zcmV<Z00RGsP)<h;3K|Lk000e1NJLTq001Qb000&U1^@s6M{rdD0002QNkl<Zc-qyM
+z!41P83`IYPAsCS{JcegT56vo(Is`p5E2M{til9J6(#Eb&ShnP+kFkZp%NFP{V-ipZ
+zL7aw}0RUDDP|o4XfcO4%m>A>Ax6(jcbuAQ{N+{O~5>e9^fhs|W=oGMSsGf7~w{i|a
+z)f7v9P03pRZm1sHD!!*5-M9OprpV8sYKpY_splmd0883AQWHI2HO%}66TMuFQVZFA
+zN)S^j#=DAZ8-~kTscE|D>Zx(Os(_j2$9p8G`#3xS<oRQ18Xw-D00000NkvXXu0mjf
+DDWzz(
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_pose_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_pose_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2c830e6b06050a5389e746c142279d2e9a8abad
+GIT binary patch
+literal 262
+zcmV+h0r~!kP)<h;3K|Lk000e1NJLTq001Qb000&U1^@s6M{rdD0002ZNkl<Zc-qaD
+z%?ZOW427Rv50irz2y_t5kS?KdJV+r6q>xQ~Nl7nFNlonHw2h>TEhO;ALq7%-nt7hH
+zCML50g%HGPhzI~+wE(R-TpAe1@o<=?Y2JJ*4Yc*H)!2Qm6lCV2F9MZ<F!Lc`)lfC}
+zwO`8l3M!}A;^&mi<?n{7v8~7V)T8@#J>(SmJ5)}QQa#mlvH>tJ<6UZauBSQ?=^UQ=
+zq0+@DwUFJX1PMC<;Ay&J7;f<1i^6o>1u;gvex7Z67FVe6uX_LJ4@W6wIJKI@xBvhE
+M07*qoM6N<$f}p~0VgLXD
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_read.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_read.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..79221b21e1a3901077055674071ba6e946728abc
+GIT binary patch
+literal 256
+zcmV+b0ssDqP)<h;3K|Lk000e1NJLTq001Qb000&U1^@s6M{rdD0002TNkl<Zc-qyM
+z!41P83`IYPAsCS{JcegT56vo(Is`p5E2M`i6+wttBn_@lu|Uq_^J6OppID$Lj9Gy~
+z2;FIz8316l0Hqu*U+~^v4ijVC<hD0Z>Ae;TLnV}}EfP^RZw(@<)^d^p(qfk=Rf0PD
+zEICw@Qn_MjzPJArD5>A1zLQwsRH%}IKk=0Gw54lp{Xh(WWt};_I(j;4nE4MndOjF?
+z4P>{sp_@`MK2==XFx<9EP18e{r^fNF0%o3H-<F{6$Kefa!e{A(vYoI10000<MNUMn
+GLSTaLxn*?#
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_read_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_read_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..411561190b3263e965a622f06bb1a2c886ae574f
+GIT binary patch
+literal 265
+zcmV+k0rvihP)<h;3K|Lk000e1NJLTq001Qb000&U1^@s6M{rdD0002cNkl<Zc-qaD
+z!41P83`IYbVRB%BNF9V3(j`1j2C0+<Qi)A+NtIrjDn*D`G>z>GSRnKG7z3ct%)4DQ
+zF_{&p?|X5Y5CQ<eY604ExO5=KcsfkeG+(}z2Fk5#HQqi~8YH5kUu#5EjO921xWP_Q
+zDhKszpR=hdrBcPV{@(mUpt$+Q%{xvC914|F@Gm*V-EHnzYcGfau&m`>s(5azdI&*h
+z@zf8MK8#WivfG;=VHW^2&rgiw1KxX4n6A5FnkIaHo^5*-S7;dSdjIGz&*N#hq!z)a
+P00000NkvXXu0mjfxZrDm
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_remove_block.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_remove_block.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..9435689cc7441e02cb08b2b2277e5375134bb90e
+GIT binary patch
+literal 324
+zcmV-K0lWT*P)<h;3K|Lk000e1NJLTq002(_000&U1^@s6fwjT80003CNkl<Zc-rlm
+z%MF7t42B()AsCS{GDc>ghq4M%hX{wV0zFhzB5L9XkM{8Y5)x5Du)jD~436Gf2-3>A
+z6<pVKz#&wOk%)*IfYWQ`<@1iVZ9%7?l+vc%0GwPop9V<m0=ymawaySiwf$?A><b~7
+zZPh&MH3sf6>I#5Y+oy(CyU$l%GQQ+|=~=0LRv$D`Xo@_}>Cz=NN;94tSDK4^ha`&q
+zQTgWVeD;sq{}gyq$GPad8eT2!90sqnJv7_!8$iqawOm?T6mGF3038u6YpsR~LtdiA
+z7;#8Gtis3(U#R|Jz;gp2Ch}66KtiFuzilIL93P-!iM(OBgM>o!{QMkMi0}i*BKHC#
+W$J6PN8$Xf&0000<MNUMnLSTYBw~UAY
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_remove_block_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_remove_block_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..720e6cd4afb12e552bc6dd204f07a54fd549646f
+GIT binary patch
+literal 336
+zcmV-W0k8gvP)<h;3K|Lk000e1NJLTq002(_000&U1^@s6fwjT80003ONkl<Zc-rlm
+z-wlHx5XL_&!}#C=CLM$s>=KOQAWdArCT`-3jeV&mB|W&qKkdVPiBaN#cR%0)2&l4U
+z-uGEi$k~|%T-&yagDK}60H9ECaxJ`U_+l6ar9-GJ%a3xQ;P?vp6pAEYHulncA1(h{
+zlz-m)Y+ogHt;E4CPMrbpZ2!dYV$WgEbL^?$sk&VMa$}H;!mN>(3YxmOPD$)jc2rxb
+zZ*WGj-7DW5ozMPp`X2(18+dATo((USc6NhDO%KU5{01<m{a7xIbxNwUH~<ZRdD(90
+zBALI-aL(x>d5aX@Uhu+=uPS~pU{eMvS{DF*nx5$U2db)4A`CUn4dXasJxQ+Xt5RXA
+i>+b7P1<-#OIWjNs5Y@ObYYP$p0000<MNUMnLSTXd|CI#*
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_remove_harness.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_remove_harness.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..86ad302ca6ab5174ee06e6ff35578605ea5dc391
+GIT binary patch
+literal 350
+zcmV-k0iphhP)<h;3K|Lk000e1NJLTq003VA000&U1^@s6rW-&}0003cNkl<Zc-rlm
+zO%8%E5QSd}hv0}DgJbjzxR9%mc!;`?E8xOlq+!|)l%Xc`5+X({uiyMgtHDPzRMIkL
+z0pGT*;t-Ox764EwczG?nYyX3$X_U@Ma?Y*ZR|;NEKHo}_TqlKJD*UeNR!3>_J(cJ&
+zq?$9qQiJfXV#5!e|GxTxqOPZcOMN$%{VDg`^1FA=6oVA+yD~opjXF{*h;w}^sI7p9
+zf*tZr`QdhkdT+^`-F}Xa&kYu59IC2A)h-4<6<n-3j(E#C7U#E+Q{i=v$)yA%))Hc-
+zIRJA#7*IZP^m_m>0On<{L07nPTMX7(U1Sxr$nrOSROe(p+4D63!kO>fQ%MM_?{DkO
+wAIFDMxgzt2;jSbEHBGPYqb8t#pkE>L2C!Z0=hp20SO5S307*qoM6N<$g7}%7jQ{`u
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_remove_harness_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_remove_harness_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..2501b4bc4a298824bfb9de8c1124f7e50ba71734
+GIT binary patch
+literal 364
+zcmV-y0h9iTP)<h;3K|Lk000e1NJLTq003VA000&U1^@s6rW-&}0003qNkl<Zc-rlm
+z%?*Pv422(*VK}e=QU}QlbP2{`kV-5-B{tzgMGq~gjc^k4W2odOA&P+X<uf)I0M%iN
+zKI=hI$g__|@KseQ4j~z1006Oqm)FQUv3Im>t8{i!nx;S7v4WSA%{Nvg$H@u5EX$we
+zY_dI_(W6TVXM$%9!oP|Q-}U=@Z3l`vo(e8?uJ7s(`M){8OXo~62=Tt?%J)H|me361
+z93Kj5F5s?UyL?lAxRoJUnlgKrpS9z2gT)z#%4%1(i@^^C=gW>Y-nJZzb1&p%c(TRh
+zLW1Ed2|m*tfLlEnP(HS(_rUwb+Ay}e+GNRfxyBf6vQFD%sRZHMFMd?}lpOMgs{xSH
+z1wh&NPc+Q~S(Ygg0Tsm!UDsjyl9lIIr6Q!dzE6*ufPTY0LeUH27VWl`-0SxM0000<
+KMNUMnLSTZruA)W&
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_remove_saddle.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_remove_saddle.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e0c4a0ddb0dcc59ffa26505d3f16b727d38f4d8
+GIT binary patch
+literal 338
+zcmV-Y0j>UtP)<h;3K|Lk000e1NJLTq00341000&U1^@s6S`KTQ0003QNkl<Zc-rlm
+zO%8(~5QPWBAv~hT;2502F6vcGdI-9xSFnqQrV@bxhQ`HviBWzXK1Os<(MLN$l2Xb;
+zou&ym1Z1rxBBB9MW#w7wuwWcV(5aAf?vNe;RYoDZ0Z94?U^_{t3XL(z^cB=%qcP^R
+zzR!=9H-ilgZMjh|s8^iqDzK^R-*Y(VSpC?<#oDI8*4UcM=dcj-*c_19!S%F~`rL^L
+z?clVlwTT6mySDXSJEhy_*4I{>x`5>xkn`%+myfg)bO(DjpwdVC3~p)vv3^Uvk^6N}
+zGG;|YyN_=XdC7#e)>;Gze~G-pjRdHE6GrDMKn))2+!G{(G|#uA$FA!GRHQw2S?(Yq
+kq-}eBKeveRGf`UV4X-8T>2O|9+W-In07*qoM6N<$g3h^_H~;_u
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_remove_saddle_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_remove_saddle_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a6a70d96431e0d6cc6fd3206a71e1c4481529ec
+GIT binary patch
+literal 351
+zcmV-l0igbgP)<h;3K|Lk000e1NJLTq00341000&U1^@s6S`KTQ0003dNkl<Zc-rlm
+zOAdn|5QcxOhjHNrOnMN`U@yUOJV+BSU=wfR#>Q@H(-MIJhQ`JGiBX;oA0zSrL`9_D
+z_f1gna#cIjVHgAlgS6HFfJ&h9YG+y73G+M)odh*a^AoNFDvxY-l^`jj+LvgI@rKW!
+z92<=>hxzw-S9&&B+t8dBm4bT4&Q1dBd;Y%LjdtaCb)2iL4{VC9p?C@lHjfPfaa~kT
+zi^)&z7~2j?xm24-V5wtU>9Lc$d}w^lwW$bLssSOd&i(mtJ3(=<M-7Vow2$D%*6*q}
+z)*Gp_gP1le0NcI{lLZ3L>Pu@a3xrY<u>SySZzPD)H(}~f22q+W0L;2RF-;G&Z7W1F
+x)%Q0n%Yx4dLf2h|3WLV+{+Vt8a^}S?^#V8E=eRY03F80&002ovPDHLkV1la<mAU``
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_ride.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_ride.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce33efa78b5b92ffdd4d35a15b1aa095a70822f8
+GIT binary patch
+literal 284
+zcmV+%0ptFOP)<h;3K|Lk000e1NJLTq001)p000&U1^@s6ZNQ|j0002vNkl<Zc-q~V
+z(G7$k42BC~2u5TK#^?;*!?}vd4S^5m3f{v-1B62)*rPV_0a4Pg{cHXx;2SIO4<R-X
+zV+>mgL<9f;$sNScU&R|*Yc>$hxnM21f~4}5Ee^HTb^)haf%riGf|C>-vDOCH(fhT<
+zP*hcmA!4vDWL8?yR7ZTElw8lsS5Xalsxzr|>2uXElmlHlS5+`q>H7*rs54cf>PGH<
+zE*}8^>*j584&c{-9_>+C8boa40D1|TGj80BW*{@pvCGW4nKj5TJi@QpG`;RIGvoMV
+i4Y4fmeP(X+L*oPHxOuIh;OQ{{0000<MNUMnLSTZ5S9hWS
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_ride_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_ride_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..702f0fb59cada1ef45b442bae5699419cb1b0cc1
+GIT binary patch
+literal 298
+zcmV+_0oDGAP)<h;3K|Lk000e1NJLTq001)p000&U1^@s6ZNQ|j0002-Nkl<Zc-q~V
+z!3~2j3`IXQ!*E~$qz>X4=n@%+K`OBTNNmD|ie8#3q!1vGP{$HNAp!Z>-^2h!WXb0|
+z#=w#&kgBTKQV<aUAmt9C`!CFiuIt!9WLY*Dr)PjjDKCLB{S`+as6cd}tKiZzK(?&Y
+zkG1<<gCRmi&4e()&M@K2;WZc?YDunp<tsuJ`CMk^##`4p!-Op8t##!D<4fN@6e0FR
+zDO5IW*KPhJ07lgg*f!0j0$rO6)ddjIv3=&>EGn3Z%s4liMD+UtFgsCBb^{=X;f1DY
+wk>@!}h_Za3?|Xc|G>hWSHY0WYjPD=78!DlIMkO_QU;qFB07*qoM6N<$f`Su#wEzGB
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_saddle.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_saddle.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..f4548fdb29189df88d5764dab40f0e2b8e6386fc
+GIT binary patch
+literal 276
+zcmV+v0qg#WP)<h;3K|Lk000e1NJLTq001rk000&U1^@s6zmTr?0002nNkl<Zc-q~U
+z!3~5U5Jf+RA}EnEC}V1H4{IwXTLgPpTW}8>Hb6ia<AL!fCW_<m9KQ}K{Io-slnT(+
+zS`oxV1OS*MLC35*KVgg+64-m698VIUOKcN_>b~I4xn$$079YmB`C{oF=n=&N=j`V<
+z+*9RRPBwTcSqY$Ir=IItMLL4lXCGCoBDIN+fH=0)S4@7@d%($~0PLZSmKsoxug`cp
+z9&g3u-IIvg;3KwuBDzTf$`>*tFS2wiVCaf_{}yABd48l7U)PsBk1xwp4Dhyn{@-zt
+aKg(aae28NT?U%Ly0000<MNUMnLSTaI)N^|P
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_saddle_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_saddle_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..25998d4dd946657acebb76f6de533d8bd44eff79
+GIT binary patch
+literal 289
+zcmV++0p9+JP)<h;3K|Lk000e1NJLTq001rk000&U1^@s6zmTr?0002!Nkl<Zc-q~U
+z(G7zj5Qcv#!|>n&CLQEvuuCuwgEVmgo4AQDHuj}9NI*E_1J^$>DxSyZd2j#-Rr5Ws
+z(zu%q+BqkJn1}!XN)oiss>27<G*t;~jM?2Q3D7Y%C3RNGf?I2M2S+LUt)1)7mo9;>
+zQ7mxIb@;(0QBL_}gU6i30AlG>@?I`TNAUXWugXOv)$tJ!CoT0AonJK$IDQ%c>sF0o
+z^LR;KpUG{%J!caZAtK6y*H}G?=#LAK2=H(rQ}ZHA=L~Aq4S-#iH^%XWwr#5i?)wMk
+ndB$%C)OB|eksgMp>^<iPu*!-u>3O=K00000NkvXXu0mjfkf3>@
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_shear.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_shear.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..520c23a9d491400f9adec953272f5c6d4d70c9de
+GIT binary patch
+literal 259
+zcmV+e0sQ`nP)<h;3K|Lk000e1NJLTq001ih000&U1^@s6S-EAi0002WNkl<Zc-qyM
+zQ4WJ35JU&UAvhw(;23)b`%$lA(nH`!y@LH{Xq1wImbAkrB!U}!3=<X=p0R>Il!~Cv
+zIa*2)0RU)r&@G=yUs!8tAVUbdzGel@@o01uUBQ}Cg7^Nd9~%|yzo44H=2T9{k36Tl
+zR1)Tp4bq8oAN`bHJI`s@S}(U4|4P|2p3UW#?DP}Q)-0~&>7f9uvG%f6ux-f|k&Y`^
+zdU0U8$e2<Bow6a!)Z0G{m%XynbnC;j<9MZpT$cOm=<4Q&@d0~Ldug%Xbv*z8002ov
+JPDHLkV1n-za^wI2
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_shear_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_shear_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..0bd7de97eb99ebbe167d93d81e44446330d23e9c
+GIT binary patch
+literal 269
+zcmV+o0rLKdP)<h;3K|Lk000e1NJLTq001ih000&U1^@s6S-EAi0002gNkl<Zc-qyM
+z-wDGY5XL{P!}#C=fezvf=@O3PAcZWDLN@UwC4H$SwGvG#?VTY0JM`!I;VHl<iD$WR
+zU=<P6dry|qS_=S>)IryLDjk@ni43IH`mHUgg64Q6r`tf444iWx?U+fy{tK!JY|hJR
+z|DJk!N+rkal0iCgZqY6K+IbGc)@r#$|5u(pqS>5%Nlrh}Y|Z9c-W~$L62lp_ps<c&
+z)>>XcfiG<OaG>^(Q6&RP=>)*d^Bv=OgE59AWZz#9Lcr^%&~<0B9vy}&zdzUmqkMfh
+TTy2zW00000NkvXXu0mjf_~>=M
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_sit.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_sit.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..480c199eab0c8d3bd337045e47e0ee5f55e17dd3
+GIT binary patch
+literal 234
+zcmV<G02Tj<P)<h;3K|Lk000e1NJLTq000>P000&U1^@s6HNQ8u00027Nkl<Zc-qZY
+zK@Nl<3>*lL;E6ngXY>v3LBC?+Bf5w63wqdKz(CY&yV`^Uh0J8yGQr>*3-rR6L=Zv{
+zM<*fxfYl<%aozsFd;c>yGZ%X+O;E$J_(ME{B*s{*l*`YL!kr<g<;9fLROBQzWn$%O
+zkv+HZS8FfQ_|_1#24r(c088>1sTZGH3lZJWlfAJ?8KgV9Af|-*tx~40dzDJYankL{
+kF!U<m^ZeOHSp6fh0+Q}h-yLW1^Z)<=07*qoM6N<$f@wKr(*OVf
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_sit_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_sit_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2ec33df9f920fd07368a90cd47dc2a8d1553013
+GIT binary patch
+literal 246
+zcmeAS@N?(olHy`uVBq!ia0vp^l0YoR!3HEv_nU76QhPmJ978H@B_}LkPH4IGKQohE
+z`An0jc38mOFC85mY#^W(71@xZ$Gz)Fue7;_S&XwYbL)ART<#4s54-eValJ69t&L5D
+zN7#9qI!i>yMuyoIS8JNiil3O4@LBR|6ZiDglxU~V9qOiURtkOGA;h?jr76bYUwdkO
+zR;t^R7<oZKLk}b6tGbT*H&%o?Y!V1^;5~5Wz<~=No}Z6z(+*!}^y0;ffU6(YtjTG6
+te}BL6fowN#Z|POPAN=^J{AKlH#!Rk|b@Hb>G=Lsq@O1TaS?83{1OSfZV5$HB
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_spawn_baby.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_spawn_baby.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..43f06cb07c9d9c884643d9334ba32a49792040f6
+GIT binary patch
+literal 321
+zcmV-H0lxl;P)<h;3K|Lk000e1NJLTq002h-000&U1^@s6l45~P00039Nkl<Zc-rk)
+z%@xBS2*x~y$cP!kF`OYiG^^yj4q*??3hAM>&scwu+Fazj8A!knM2LbHb`XS6$`Lb7
+zlhE;oF$Mqt1|jAfjt>k4<2ZIpinaEz9)y_m{s%ckX$UzPU`au1on4=SS|7C5P5eZT
+z5%=85&LGUU!QFiLUg<kn`>~iTMN~{4BbSm9IX_An#tj~FBbG8)8)2$G#gAOTI0Rv<
+zG^a+t^%10y$+eH%!bUOv?^?vMSEG+Djh71eFN9HQ8AZS5)>8nmyIG?54%r_ej4{##
+zk~`#Z@alc=#F9eynPcr;nD8*qmt*Fv>rGgRWzMo(g$WPa_V`@o0P=%9+U7g~bey+o
+T$&)4n00000NkvXXu0mjfc4CSx
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_spawn_baby_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_spawn_baby_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..bdf1ac7f8031c8426c30f22633e76484b570da89
+GIT binary patch
+literal 334
+zcmV-U0kQsxP)<h;3K|Lk000e1NJLTq002h-000&U1^@s6l45~P0003MNkl<Zc-rll
+z%?*Pv422)m!*E~$qz;l9=n@%+K`OBTmDq#}6}=Edfe<H6xy0{+ASO;e=f?>kvMQUO
+zlc3nM$qbmLX#~eCr4#@l7chGn9<(j!`#xDHMNxdc=K{vw|6C@KUF0&*TA#jOA>TG=
+zt)sM)LY$cIrtAt}YagMV-~Q*ShkPqLDzkw)DnEkD84+jgaE-9g;8AGAYz}=R%(dsV
+z<1AnyfGE~5=SDyF6y(4R^-rM-8^`&-*P;-AKK2yTxoZLc1sG>7<JkM`dKrMpq|2!%
+zf$J<;DJ4nZnFJ0O&i3Gy`oWW21}W<XK#$`aUH3v+mO=zTT|Y1k1D2b>s=5o6S#A4V
+gwsJu3kPp+G4~{&!I4ZHEVgLXD07*qoM6N<$f~Jj)ng9R*
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_stand.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_stand.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e7affcf2f7995c4431bf391f5e442fe1d8fa60c
+GIT binary patch
+literal 259
+zcmV+e0sQ`nP)<h;3K|Lk000e1NJLTq001cf000&U1^@s6T}-u(0002WNkl<Zc-q~U
+zQ4WJ35JU&UAvhw(;23)b`%$lA(nHXXdIkH@&;Y@zk%Y067!_B1ncc9c@X-QZDHQ>o
+zb98hf0szpgfGL+LA6RR<!-WvCd(8$|<IuQ({sYo`pB?FVD{akX_5k+QA;@^0p3AXX
+zT+Okyn8T2@iT9-c7kv3{6UbI|b*7|rix024+qEXQQs2V8Y=;40i9M2~<D{)oL@v0P
+zmyMlegJHG;Xq*h;NtxzhxaCex(}TMv$MH@HH_xx{5=8$a_6F@$cIC}NG=KmA002ov
+JPDHLkV1k6ia>M`t
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_stand_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_stand_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..510044c720c9c4a4bfb6d3416dffb8a7d4043c44
+GIT binary patch
+literal 270
+zcmV+p0rCEcP)<h;3K|Lk000e1NJLTq001cf000&U1^@s6T}-u(0002hNkl<Zc-q~U
+z(FwyK5QhI)hw&i`1UksgkS^gk4pPVhDY%I*Dd|fsModkp;Ms$qF{k-B&$|<7K)QFk
+za%Sv2pfQFW9T5Ql1XsY2OU56pwbkL2Qk!?d4KT$aS~%TVNUine3CBxGZY_BPu(q6n
+z^!>1n$5MJJi|y&0hD<GdWc$Ct$8(E7mh!7#TuPMq@t$?7`ebhFOIR;1Fjk*_xCHYs
+z>k!eO1ao$fabo9EV91;T2e|;y%ksoLKhXC*E4XpI!8wOdWj+j7b{3qbdpmcW7bxL)
+Uv|(e|yZ`_I07*qoM6N<$f@uhJ4gdfE
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_take_picture.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_take_picture.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ce7c76236906dede3267ca65abd29b9ed43c00f
+GIT binary patch
+literal 322
+zcmV-I0lof-P)<h;3K|Lk000e1NJLTq002w?000&U1^@s6YJz&Y0003ANkl<Zc-rlm
+z!41P83`I@E5E(IJWDI6V56vo(Is`p5E2M{tiqO>90do5PMvRPkwh<_XKH3P9$d~|Y
+z7zW^A<eVcSq7JZR3XE)O==&aYB6;t3;|{QRrA#^?(FwqmvYc@oN71*~#@RJ%g|WnE
+z$+}H|T@_HgMp*MI5Y1aMx1lqekLSh7;{2rZxJvz(d`)s}&1yIrbGDLpPvJ^7dlZ)@
+zzG}d7=ShpUI^*-GGPS;JNjpm0uNAObelG`>JBw;moHR*VklOeR5pCg}gquG9JaW$A
+z;#zdANFSQeFB6-a03B4A_fL?>Xqs;O3R{*3s7Nbpp6?)$(Yn6A*9s#11d+<T0o%XB
+UXP-utUH||907*qoM6N<$f&@E^U;qFB
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_take_picture_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_take_picture_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..152a7c03846aea8ab04727cac8ba9a24d368af91
+GIT binary patch
+literal 336
+zcmV-W0k8gvP)<h;3K|Lk000e1NJLTq002w?000&U1^@s6YJz&Y0003ONkl<Zc-rll
+z!3~2j3`KuvhT*^hNF5|I&?Oj$K`OBTmDq#}6}>blrNKBP<m7)r!I7OjJIDkO1xbCM
+zi=g1~QWjR%b%KMCF$Mro2rQl~BfT|@<0y0-m1X%eE(8{>Et5i!gh^AzwryGOTpMK%
+ziDkzepD}SS0hVh)ZVVeU7YMG3n9WfeI<t9qo|`Pn&vqVFse8!}Nsdlg4ZbmDi#hIF
+zxSY-U))lh8WWbKTCs!P+Gd_Kl8R|>N97pc)y9!t;zuAEueT!0595+d!AVb%u04%oc
+zm&TRu_Kh*pxMpiB1eoVXQ}oY7A59Sb>IR^l=QoDog{rEA$c~!kfoYns-niEFU8oT1
+i`{&wL0CK0#mHGh162&%L9GtcQ0000<MNUMnLSTY4kc_qf
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_talk.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_talk.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..01694fb7ae290b8a648b43d7cbc9a3a11708221d
+GIT binary patch
+literal 246
+zcmV<S015wzP)<h;3K|Lk000e1NJLTq001EX000&U1^@s6PMh_50002JNkl<Zc-qaD
+z!3~2j3`KvU43QBtM#k_A^iWno>JaXstUwP{DuW_ORj}g|!BPH`zj1K*!~(l;t^lNz
+z)YXXy0N||vq;A+IVvLuIGxKWgwE=269vws%5MeKwb8dPkb0sgIPl5R5Kvg>mSPR_I
+zp70Mu&4xXTE`@06k<;yvR<t&%8bnRB1;hbZ$_&?<m~wOzQHK+Ad$DL;VBu(kS|ymD
+wCN>PiZC#0Jdf4{FINnXf=lS*hM9qJ6-+j?r<D$HGkpKVy07*qoM6N<$f@=3>*8l(j
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_talk_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_talk_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..e034f7bc5bd85935b3c97f7116902a08d666c173
+GIT binary patch
+literal 259
+zcmV+e0sQ`nP)<h;3K|Lk000e1NJLTq001EX000&U1^@s6PMh_50002WNkl<Zc-qaD
+z(G7zj5Qcv!!|=cYCJu5l*d-W;L7KRLCTzlsjeRK%HAJb^lY3D-!vBRI?*J+Y@qW%%
+zGKdJ^oMTrfA^?EA3Lw>0%Y^s-baAcq*I04`<aA^We}`I2T5F5GrMZ|--w%QKWx+kM
+z+l~lU0=G3s{R5G+Va=jbAxh53;dZ1}lpa(zh@5B%hyXCh^2t@K(yB>Bbrh@mAeN1V
+ztAVMl2^?_)V5jMcVHjbIVHNMXJ3<Kf+^m|WW#56mf7Elwd;tcfU9vyKqfY<;002ov
+JPDHLkV1i6MY;XVo
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_trade.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_trade.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa3407b38220a32e6cbe41e07abdcc990efa8ddf
+GIT binary patch
+literal 257
+zcmV+c0sj7pP)<h;3K|Lk000e1NJLTq001ih000&U1^@s6S-EAi0002UNkl<Zc-qyM
+z!41P83`GrM2u5TKkKq~8L$gYx4&fe}71BeMiXaLpqSePIFvxoTAZ!f1Y$JR#W(N%+
+zz*33`5fNE*(3sDq3*LJeNL4+|Eh=b^$I?JH6s#*PGV>|lx5ms(aZbUu2LG$FHD%&t
+za?0n%Y0{tecY{sUE`iq)E6uyYwy2W>{OL952?7J#;xEA)BHH%ai&nwnk}DzuSFp5k
+zKx<@NZ3CRLs(0w)pQg)E*=4znacAfG3JtlgkN49x%!ly_Iec$vV;tqJ00000NkvXX
+Hu0mjfQS)q?
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_trade_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_trade_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..22c77f68315c56ae25b78da760af74cbbea35416
+GIT binary patch
+literal 268
+zcmV+n0rUQeP)<h;3K|Lk000e1NJLTq001ih000&U1^@s6S-EAi0002fNkl<Zc-qyM
+z%?-mK422(*VK}frqz=Li=@K4?K`Lc|RALh@snSbRrHDd`Xk~oi$H@BpgfIp=GVvVO
+z9$3W&>YQUsX{`kSNbaC}J{3E>_iP}w)^BUc6*R>odwLC2&Phav_P#YDs)}<6wl?@*
+zl`Sc=PbQ^&Y91&3>3lQTSnV8mDY4wTDQt~8DZrmzgO(s{U~Bes@B+ZPl{0QdVPD0p
+zwS5(ZeqrN}1GkTiDjnctCjhi8cg*t*#u%26<9I;`0k2MB7|v`Jou+GlJ=g<br*SxW
+S{5g660000<MNUMnLSTZ(u520r
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_unleash.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_unleash.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..c518a8eed3325cec6286f88be42b6e4e114b5afa
+GIT binary patch
+literal 276
+zcmV+v0qg#WP)<h;3K|Lk000e1NJLTq001-q000&U1^@s6j~u_&0002nNkl<Zc-rMy
+z!41P83^a%#7?Cj;!!x9hW|c@Cf;^fP(npnwMA(FgR<i3?00(?N11Ai;Z3P`>%myZe
+zAQ}lG0sw&304B%ajsxC%Q9x2kyS9}KrWCUUW%gfyVvKCN=HJ6w=Tyg#>yb4oi+O+R
+zH#Jsc%=IXR7-KOQ%BR#{nuGe61LeL+{~6}E1YFriKL>O+@EQ}B0C9_R{!|HZrPX?(
+zlIj!y)=dXVR0_HLK}6*j>rv=Q6sNA{Ad;b!X7Qyq47WW))AZ1@hsN<P9>}shKgYJJ
+aN0JvzNPA`TAIY%*0000<MNUMnLSTYg%Wy^j
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_unleash_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_unleash_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ab62a974b8b14bb9d142cb745a2a6b176f07d7e
+GIT binary patch
+literal 289
+zcmV++0p9+JP)<h;3K|Lk000e1NJLTq001-q000&U1^@s6j~u_&0002!Nkl<Zc-rNd
+zQ4WJ342FLhhv9(>nCu{&!Cj)q@gPgQfF|6;7Z>+37iXZTVN1&TqCmxdZGkFKm{hOp
+zTnbOMz_e{En#4H=08k~stQqunz<VzW#2E9@R+3>tHmlNhITnbB*mg=kha8==xCrSS
+zUW<8g-GB5xHkOK*&XEd46f`EL6Y3Am5qp+{(%%gKp2%?yIJ1s^4z$<sR3uITaWCie
+zV=2U?*3li6D^BO7Y>;@cuB!#-+@Bq+;(@k>p2Xr*rxc{g1prOc1ARZhS}PW$X>J(D
+n5$`Y7y1t5zOxNAZ{HO2)9fEx{r`MIk00000NkvXXu0mjft-O9&
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_use_item.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_use_item.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..7416c0e42702f1b9deb0b7fd2a76416d369c991d
+GIT binary patch
+literal 285
+zcmV+&0pk9NP)<h;3K|Lk000e1NJLTq001`t000&U1^@s6WGe*K0002wNkl<Zc-rNd
+z(G7$k42FLULogy^Fh*za9?n%vZV2w-T)}&|V2~&fgj}did_e1OKif*9z|U6jGa($9
+z)|w3!5di=OZeTu-3@<39x`ndV?$!eru%q|~Ft+=`8DpaBQZvSEM{VuDXU>7N0P;;<
+z4KNmPZt(uSF`dvar7y3PRqA|B07t>bbbQ~GeigVDy;DP{N?D$jQ!BXKXULKa#riGh
+z3wzdMv2rVUX#&9NX0hHU6n_LGq8n}E;o#Z(;4D)P-Dl3)H>+|S$HzW%^Zer3bJO%>
+j1+^@nZ7Tqn{vi4SwWy2b?anc600000NkvXXu0mjfS@wG;
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_use_item_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_use_item_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f3478e68836bdf81efabdf93615b57aa7ee3b9b
+GIT binary patch
+literal 296
+zcmV+@0oVSCP)<h;3K|Lk000e1NJLTq001`t000&U1^@s6WGe*K0002*Nkl<Zc-rNd
+zQ3``F42J)@9>xbRAnYJLgS$kI<3R>qK*5{z#o=D2bfRggmC-C9QcYt%leAGlu&B>@
+zmdK_Su(oZ*P#I$Y0EIL#mq%}JjN_OsR9Ti^<3bA9p8tj9)slrHB6b`rM6@2MZT~!S
+z3&<5fuIRH4at?<&@6P4yZ1sHh^_jHtT@P_!&solntLw9$1n!F3Nns~RS{|j-RdAut
+z&@mC>>Mdl2J*qJ--C|yv0x&P_O75Gu+oc#|{&*7?1-ETHb8norPa$Wy0ibDmq3;J&
+uRV4zdX&$iFV*L`Y>${kUb=_0`Ka@9V=Z&;BA+a(50000<MNUMnLSTaa1%My`
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_wake_villager.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_wake_villager.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..701db2b7065cc4ca0187afa8b25fa2f70efe4a59
+GIT binary patch
+literal 328
+zcmV-O0k{5%P)<h;3K|Lk000e1NJLTq002$^000&U1^@s6Zg;AO0003GNkl<Zc-rk*
+zQ4WJ33@wI3ctnrEF*t+!m{(b{L$Hr|1^2PAOaio3$oBDGViYMAUmwy&LvL&ZXkbhv
+zZJH*~A%ORuh=>M|rbFb)rXAxrf}IRP2)p(G(qu@v89>P~fVdvSIp?Zv&R&Dkv(od~
+z=d^<T_sI4L#!rdk6yTg|qLyzznz^Loxa(-2n{!v<O6^)-4^?vhrE}%{*rQP|In~(a
+z#-))zx}0l1B==7%F83nbGN|?U_y%g0WUKjDX*4x5=G4QfwWgrbq1mNdY#N4$wpf3m
+za*&l>-g_j#O%mX=kOj)zSk3^bC@zEtm=I!~FMGw^Zg;SvRot>%!GsX&`uwCLMEF^w
+aPUBwK7|dt<Z@?e`0000<MNUMnLSTZ8qL~i>
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_wake_villager_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_wake_villager_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..56fec2372f6155978ad0e3f62610c9600c773a30
+GIT binary patch
+literal 343
+zcmV-d0jU0oP)<h;3K|Lk000e1NJLTq002$^000&U1^@s6Zg;AO0003VNkl<Zc-rlm
+z(G7zj5Qcv(!}#C=CLM$s>=KOQAWdArCT`-3jeV)6CBShAX&>%Sj3RL2cZVJdh>}#j
+z_nV;LajSM{!!QVr2x+YW0JT8lX=kPEig})ejzdk;e3ff~7AKocElAQ71ZRv1mZ|m}
+z`L1Q}&t4~&)W3VSgfo5$j*0+dOqOW*w8I&T-H$rn+q=eG6r8Udsw)wdl>OMTQg&3T
+z*L_AgZC(9r&!<l3kd2u0rz6gFBh)kq)t7h%a;9Xi@u*mDa>AI39x7Tx5#-xAZ|NK_
+zjS9fFFC!!Yj$1uwttA02k^qY$!PyI0k)MsC8i?Gw05I$N#56t7wyh8$)b}?m%Yx$z
+paMxXhN`%JoexxIS{BvNZaWAeJ&Nc?z=ym`A002ovPDHLkV1g=0m7o9s
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_write.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_write.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2761bb38ddf39e71736cab803adb9aaf631148b
+GIT binary patch
+literal 255
+zcmV<b0094qP)<h;3K|Lk000e1NJLTq001Qb000&U1^@s6M{rdD0002SNkl<Zc-qyM
+z!41P83`IYPAsCS{JcegT56vo(Is`p5E2M{tiXci#kihW;A-?3NZ_5@6pV%NLlnOx3
+zx#2X-3;@tlfMO1lK3HqJ!+7s^cRd;?msdkzTn~zfiuaQKNZZY+7LaDBkerCJ?xbg|
+z{RdpPxbiDe4z8q6!_)w@^iNG`O^qYH`c2pL&zbU`DW3wcg`G2MqQ|R-nJ+Lr)5SPy
+zA)6z?FsHnKiYVJO-S$o`%R^RA&GTIZ%(}k5BSGB9;SGe=XWx*s>0AH+002ovPDHLk
+FV1oN;Yt{e&
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_write_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_write_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..f223b0f5b77712c7cba86678efadf1ec9d4a6664
+GIT binary patch
+literal 268
+zcmV+n0rUQeP)<h;3K|Lk000e1NJLTq001Qb000&U1^@s6M{rdD0002fNkl<Zc-qyL
+z!41P83`IYbVRFa<kva%7q)T`l2C0+<Qi)Btq)IQPN)aIiq?r0*A-?1%+t>gNnt1!Q
+zB_`p4j4|vqT5AA+Yz1h`p~4Gm?ddRG*L|HOH&86DZ1MFap@=AXPU(-d#Zb9c15yp;
+zgA-9SJE7lde*u>@S=kE|gG=c{Q#k-N{gYE#m6MUP`c3BaPf2-8$|nG<e!O!H&+Sy#
+zTL0njYyv7=j9d#@9SJz>0)Up~iFtmY?|W95alFAfhtJP*7_RIYnx=cZfAkmT_i3(k
+S+%Izg0000<MNUMnLSTYWt!^Oz
+
+literal 0
+HcmV?d00001
+
 diff --git a/crates/horizon-client-render/src/touch/host_mcpe/mod.rs b/crates/horizon-client-render/src/touch/host_mcpe/mod.rs
 new file mode 100644
-index 0000000..5d7d41e
+index 0000000..755d622
 --- /dev/null
 +++ b/crates/horizon-client-render/src/touch/host_mcpe/mod.rs
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,187 @@
 +//! ZaRust host mode, MCPE controls: the player's own control textures.
 +//!
 +//! The PNGs beside this file are the pixel-exact originals of the textures the
@@ -2478,6 +3940,131 @@ index 0000000..5d7d41e
 +    ("gui/horizon/touch/debug_normal", include_bytes!("top_debug_normal.png")),
 +    ("gui/horizon/touch/chat_normal", include_bytes!("top_chat_normal.png")),
 +    ("gui/horizon/touch/pause_normal", include_bytes!("top_pause_normal.png")),
++    ("gui/bedrock/interact/attach_chest", include_bytes!("interact_attach_chest.png")),
++    ("gui/bedrock/interact/attach_chest_pressed", include_bytes!("interact_attach_chest_pressed.png")),
++    ("gui/bedrock/interact/barter", include_bytes!("interact_barter.png")),
++    ("gui/bedrock/interact/barter_pressed", include_bytes!("interact_barter_pressed.png")),
++    ("gui/bedrock/interact/board", include_bytes!("interact_board.png")),
++    ("gui/bedrock/interact/board_pressed", include_bytes!("interact_board_pressed.png")),
++    ("gui/bedrock/interact/boost", include_bytes!("interact_boost.png")),
++    ("gui/bedrock/interact/boost_pressed", include_bytes!("interact_boost_pressed.png")),
++    ("gui/bedrock/interact/brush", include_bytes!("interact_brush.png")),
++    ("gui/bedrock/interact/brush_pressed", include_bytes!("interact_brush_pressed.png")),
++    ("gui/bedrock/interact/create_map", include_bytes!("interact_create_map.png")),
++    ("gui/bedrock/interact/create_map_pressed", include_bytes!("interact_create_map_pressed.png")),
++    ("gui/bedrock/interact/cure", include_bytes!("interact_cure.png")),
++    ("gui/bedrock/interact/cure_pressed", include_bytes!("interact_cure_pressed.png")),
++    ("gui/bedrock/interact/cut", include_bytes!("interact_cut.png")),
++    ("gui/bedrock/interact/cut_pressed", include_bytes!("interact_cut_pressed.png")),
++    ("gui/bedrock/interact/dye", include_bytes!("interact_dye.png")),
++    ("gui/bedrock/interact/dye_pressed", include_bytes!("interact_dye_pressed.png")),
++    ("gui/bedrock/interact/edit", include_bytes!("interact_edit.png")),
++    ("gui/bedrock/interact/edit_pressed", include_bytes!("interact_edit_pressed.png")),
++    ("gui/bedrock/interact/equip", include_bytes!("interact_equip.png")),
++    ("gui/bedrock/interact/equip_harness", include_bytes!("interact_equip_harness.png")),
++    ("gui/bedrock/interact/equip_harness_pressed", include_bytes!("interact_equip_harness_pressed.png")),
++    ("gui/bedrock/interact/equip_pressed", include_bytes!("interact_equip_pressed.png")),
++    ("gui/bedrock/interact/feed", include_bytes!("interact_feed.png")),
++    ("gui/bedrock/interact/feed_pressed", include_bytes!("interact_feed_pressed.png")),
++    ("gui/bedrock/interact/fish", include_bytes!("interact_fish.png")),
++    ("gui/bedrock/interact/fish_pressed", include_bytes!("interact_fish_pressed.png")),
++    ("gui/bedrock/interact/give_block", include_bytes!("interact_give_block.png")),
++    ("gui/bedrock/interact/give_block_pressed", include_bytes!("interact_give_block_pressed.png")),
++    ("gui/bedrock/interact/ignite", include_bytes!("interact_ignite.png")),
++    ("gui/bedrock/interact/ignite_pressed", include_bytes!("interact_ignite_pressed.png")),
++    ("gui/bedrock/interact/leash", include_bytes!("interact_leash.png")),
++    ("gui/bedrock/interact/leash_pressed", include_bytes!("interact_leash_pressed.png")),
++    ("gui/bedrock/interact/leave_boat", include_bytes!("interact_leave_boat.png")),
++    ("gui/bedrock/interact/leave_boat_pressed", include_bytes!("interact_leave_boat_pressed.png")),
++    ("gui/bedrock/interact/milk", include_bytes!("interact_milk.png")),
++    ("gui/bedrock/interact/milk_pressed", include_bytes!("interact_milk_pressed.png")),
++    ("gui/bedrock/interact/milk_stew", include_bytes!("interact_milk_stew.png")),
++    ("gui/bedrock/interact/milk_stew_pressed", include_bytes!("interact_milk_stew_pressed.png")),
++    ("gui/bedrock/interact/mount", include_bytes!("interact_mount.png")),
++    ("gui/bedrock/interact/mount_pressed", include_bytes!("interact_mount_pressed.png")),
++    ("gui/bedrock/interact/open", include_bytes!("interact_open.png")),
++    ("gui/bedrock/interact/open_pressed", include_bytes!("interact_open_pressed.png")),
++    ("gui/bedrock/interact/pose", include_bytes!("interact_pose.png")),
++    ("gui/bedrock/interact/pose_pressed", include_bytes!("interact_pose_pressed.png")),
++    ("gui/bedrock/interact/read", include_bytes!("interact_read.png")),
++    ("gui/bedrock/interact/read_pressed", include_bytes!("interact_read_pressed.png")),
++    ("gui/bedrock/interact/remove_block", include_bytes!("interact_remove_block.png")),
++    ("gui/bedrock/interact/remove_block_pressed", include_bytes!("interact_remove_block_pressed.png")),
++    ("gui/bedrock/interact/remove_harness", include_bytes!("interact_remove_harness.png")),
++    ("gui/bedrock/interact/remove_harness_pressed", include_bytes!("interact_remove_harness_pressed.png")),
++    ("gui/bedrock/interact/remove_saddle", include_bytes!("interact_remove_saddle.png")),
++    ("gui/bedrock/interact/remove_saddle_pressed", include_bytes!("interact_remove_saddle_pressed.png")),
++    ("gui/bedrock/interact/ride", include_bytes!("interact_ride.png")),
++    ("gui/bedrock/interact/ride_pressed", include_bytes!("interact_ride_pressed.png")),
++    ("gui/bedrock/interact/saddle", include_bytes!("interact_saddle.png")),
++    ("gui/bedrock/interact/saddle_pressed", include_bytes!("interact_saddle_pressed.png")),
++    ("gui/bedrock/interact/shear", include_bytes!("interact_shear.png")),
++    ("gui/bedrock/interact/shear_pressed", include_bytes!("interact_shear_pressed.png")),
++    ("gui/bedrock/interact/sit", include_bytes!("interact_sit.png")),
++    ("gui/bedrock/interact/sit_pressed", include_bytes!("interact_sit_pressed.png")),
++    ("gui/bedrock/interact/spawn_baby", include_bytes!("interact_spawn_baby.png")),
++    ("gui/bedrock/interact/spawn_baby_pressed", include_bytes!("interact_spawn_baby_pressed.png")),
++    ("gui/bedrock/interact/stand", include_bytes!("interact_stand.png")),
++    ("gui/bedrock/interact/stand_pressed", include_bytes!("interact_stand_pressed.png")),
++    ("gui/bedrock/interact/take_picture", include_bytes!("interact_take_picture.png")),
++    ("gui/bedrock/interact/take_picture_pressed", include_bytes!("interact_take_picture_pressed.png")),
++    ("gui/bedrock/interact/talk", include_bytes!("interact_talk.png")),
++    ("gui/bedrock/interact/talk_pressed", include_bytes!("interact_talk_pressed.png")),
++    ("gui/bedrock/interact/trade", include_bytes!("interact_trade.png")),
++    ("gui/bedrock/interact/trade_pressed", include_bytes!("interact_trade_pressed.png")),
++    ("gui/bedrock/interact/unleash", include_bytes!("interact_unleash.png")),
++    ("gui/bedrock/interact/unleash_pressed", include_bytes!("interact_unleash_pressed.png")),
++    ("gui/bedrock/interact/use_item", include_bytes!("interact_use_item.png")),
++    ("gui/bedrock/interact/use_item_pressed", include_bytes!("interact_use_item_pressed.png")),
++    ("gui/bedrock/interact/wake_villager", include_bytes!("interact_wake_villager.png")),
++    ("gui/bedrock/interact/wake_villager_pressed", include_bytes!("interact_wake_villager_pressed.png")),
++    ("gui/bedrock/interact/write", include_bytes!("interact_write.png")),
++    ("gui/bedrock/interact/write_pressed", include_bytes!("interact_write_pressed.png")),
++];
++
++/// The contextual interact buttons (`gui/bedrock/interact/<name>` and
++/// `<name>_pressed`): name, width and height in texture pixels.
++pub const INTERACT: &[(&str, u32, u32)] = &[
++    ("attach_chest", 77, 22),
++    ("barter", 47, 22),
++    ("board", 43, 22),
++    ("boost", 41, 22),
++    ("brush", 43, 22),
++    ("create_map", 69, 22),
++    ("cure", 37, 22),
++    ("cut", 29, 22),
++    ("dye", 31, 22),
++    ("edit", 31, 22),
++    ("equip", 39, 22),
++    ("equip_harness", 85, 22),
++    ("feed", 37, 22),
++    ("fish", 33, 22),
++    ("give_block", 63, 22),
++    ("ignite", 41, 22),
++    ("leash", 43, 22),
++    ("leave_boat", 69, 22),
++    ("milk", 29, 22),
++    ("milk_stew", 55, 22),
++    ("mount", 41, 22),
++    ("open", 37, 22),
++    ("pose", 37, 22),
++    ("read", 37, 22),
++    ("remove_block", 79, 22),
++    ("remove_harness", 95, 22),
++    ("remove_saddle", 86, 22),
++    ("ride", 51, 22),
++    ("saddle", 46, 22),
++    ("shear", 43, 22),
++    ("sit", 25, 22),
++    ("spawn_baby", 71, 22),
++    ("stand", 41, 22),
++    ("take_picture", 76, 22),
++    ("talk", 33, 22),
++    ("trade", 43, 22),
++    ("unleash", 52, 22),
++    ("use_item", 55, 22),
++    ("wake_villager", 78, 22),
++    ("write", 37, 22),
 +];
 diff --git a/crates/horizon-client-render/src/touch/host_mcpe/top_chat_normal.png b/crates/horizon-client-render/src/touch/host_mcpe/top_chat_normal.png
 new file mode 100644
@@ -8081,10 +9668,10 @@ index 0282883..f6887a3 100644
      }
 diff --git a/crates/horizon-client/src/android/host.rs b/crates/horizon-client/src/android/host.rs
 new file mode 100644
-index 0000000..a7cbcfb
+index 0000000..f15efa7
 --- /dev/null
 +++ b/crates/horizon-client/src/android/host.rs
-@@ -0,0 +1,1448 @@
+@@ -0,0 +1,1483 @@
 +//! Host mode: the engine runs inside another launcher's Activity.
 +//!
 +//! The embedding launcher (a Kotlin/Java app) owns the Activity, the surface, every
@@ -8269,6 +9856,8 @@ index 0000000..a7cbcfb
 +const EVENT_FIRST_FRAME: i32 = 3;
 +/// MCPE controls: a text field wants the host's soft keyboard (1) or is done with it (0).
 +const EVENT_KEYBOARD: i32 = 5;
++/// MCPE controls: the engine's touch controls are on screen (1) or hidden (0).
++const EVENT_MCPE_VISIBLE: i32 = 6;
 +static KEYBOARD_SHOWN: AtomicBool = AtomicBool::new(false);
 +
 +/// The host's data directory, when the engine is embedded.
@@ -8326,6 +9915,24 @@ index 0000000..a7cbcfb
 +pub(crate) fn resend_grab() {
 +    *LAST_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
 +    notify(EVENT_GRAB, i32::from(GRABBED.load(Ordering::Acquire)), "");
++}
++
++/// MCPE controls: the engine's own touch controls are drawn this frame or not. The
++/// host shows and hides its buttons of the MCPE side with them. Sent on a change.
++pub(crate) fn mcpe_visible(visible: bool) {
++    if horizon_client::android_runtime::set_host_mcpe_visible(visible) {
++        notify(EVENT_MCPE_VISIBLE, i32::from(visible), "");
++    }
++}
++
++/// The host starts over with its own state (a scheme switch): the visibility of the
++/// MCPE controls again, changed or not.
++pub(crate) fn resend_mcpe_visible() {
++    notify(
++        EVENT_MCPE_VISIBLE,
++        i32::from(horizon_client::android_runtime::host_mcpe_visible()),
++        "",
++    );
 +}
 +
 +/// MCPE controls only: the game opened or left a text field (chat, a sign, a
@@ -9437,6 +11044,21 @@ index 0000000..a7cbcfb
 +    );
 +}
 +
++/// `HorizonBridge.nativeMcpeJoystickLock(boolean lock)`: the MCPE joystick stays in
++/// its place of the layout (true) or appears under the finger that starts moving
++/// (false, the engine's own behaviour). May be called before `nativeStart` and
++/// while the game runs.
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_com_movtery_zalithlauncher_bridge_HorizonBridge_nativeMcpeJoystickLock<
++    'local,
++>(
++    _env: JNIEnv<'local>,
++    _class: JClass<'local>,
++    lock: jboolean,
++) {
++    horizon_client::android_runtime::set_host_mcpe_joystick_lock(lock != 0);
++}
++
 +/// `HorizonBridge.nativeMcpeDrag(int control, boolean drag)`: whether a finger that
 +/// holds this MCPE button may drag to turn the camera.
 +#[unsafe(no_mangle)]
@@ -10180,7 +11802,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..68a91c6 100644
+index d45b62a..370f029 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -2132,6 +2132,9 @@ struct Game<'a> {
@@ -10193,6 +11815,15 @@ index d45b62a..68a91c6 100644
      world_loader: Option<world_loading::WorldLoader>,
      /// `DebugEntryChunkGeneration`'s `lastPos` and `result`: F3's `Density` line is sampled
      /// again only when the feet block (or the dimension) changes.
+@@ -6952,7 +6955,7 @@ impl Game<'_> {
+         let riding = self.riding.is_some();
+         let entity_collisions = self.player_entity_collisions();
+         let spin_targets = self.spin_targets();
+-        let sprint_window = self.settings.sprint_window;
++        let sprint_window = self.sprint_window();
+         self.sync_player_body();
+         // Read before `player` borrows `self` mutably.
+         let dialog = self.dialog_open();
 @@ -8043,8 +8046,12 @@ impl Game<'_> {
                  (b.height * b.scale).round() as u32,
              ];
@@ -10261,7 +11892,21 @@ index d45b62a..68a91c6 100644
          // Create World's data packs, in the world before it opens.
          if let Some(dir) = create.and_then(|o| o.pack_dir.as_deref()) {
              let world = std::env::current_dir()?.join("saves").join(folder);
-@@ -14813,6 +14833,20 @@ impl Game<'_> {
+@@ -13589,7 +13609,12 @@ impl Game<'_> {
+                 self.settings.touch.auto_jump = self.settings.auto_jump;
+                 let _ = self.settings.touch.save();
+             }
+-            if self.settings.touch.sprint_toggle != self.settings.toggle_sprint {
++            if horizon_client::android_runtime::host_mcpe() != 0 {
++                // Host MCPE controls: the sprint button is the only switch. With the
++                // engine's own toggle-sprint option on as well, every press of the
++                // held key flipped sprinting a second time.
++                self.settings.toggle_sprint = false;
++            } else if self.settings.touch.sprint_toggle != self.settings.toggle_sprint {
+                 let s = self.settings.toggle_sprint || self.settings.touch.sprint_toggle;
+                 self.settings.touch.sprint_toggle = s;
+                 self.settings.touch.toggle_sprint = s;
+@@ -14813,6 +14838,20 @@ impl Game<'_> {
                  );
                  return renderer.render(&loading_frame(&hud));
              }
@@ -10282,7 +11927,7 @@ index d45b62a..68a91c6 100644
              return Ok(false);
          }
          // A pack reload covers the frame with its progress
-@@ -14842,16 +14876,17 @@ impl Game<'_> {
+@@ -14842,16 +14881,17 @@ impl Game<'_> {
          #[cfg(target_os = "android")]
          self.pad.touch.viewport(size[0], size[1]);
          let raw_menu_blur = self.menu_blur();
@@ -10306,7 +11951,7 @@ index d45b62a..68a91c6 100644
          #[cfg(not(target_os = "android"))]
          let in_world_stationary_overlay = false;
          let menu_blur = if in_world_stationary_overlay {
-@@ -14859,7 +14894,10 @@ impl Game<'_> {
+@@ -14859,7 +14899,10 @@ impl Game<'_> {
          } else {
              raw_menu_blur
          };
@@ -10318,18 +11963,35 @@ index d45b62a..68a91c6 100644
              && !self.shows_panorama()
              && menu_blur.is_some())
              || in_world_stationary_overlay;
-@@ -15132,9 +15170,26 @@ impl Game<'_> {
+@@ -15132,9 +15175,43 @@ impl Game<'_> {
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
              self.pad.touch.goy_rendered_by_ui = true;
++            // Host MCPE controls: the host's own buttons of the MCPE side are shown
++            // exactly while the engine's MCPE buttons are (in the world, no screen).
++            #[cfg(target_os = "android")]
++            if horizon_client::android_runtime::host_mcpe() != 0 {
++                crate::host::mcpe_visible(
++                    self.player.is_some()
++                        && self.title.is_none()
++                        && !hud_in_menu
++                        && !self.ui.hide_gui
++                        && crate::touch_visible(),
++                );
++            }
 +            // Host mode: the host switched the MCPE control scheme while the game runs.
 +            if horizon_client::android_runtime::take_host_mcpe_changed() {
 +                self.settings.touch.apply_host_mcpe();
 +                self.pad.touch.settings.apply_host_mcpe();
-+                if !self.pad.touch.settings.sprint_toggle {
++                if !self.pad.touch.settings.sprint_toggle
++                    || self.pad.touch.settings.button_visibility
++                        [horizon_client::touch::Control::Sprint as usize]
++                        == 2
++                {
 +                    self.pad.touch.drop_sprint_latch();
 +                }
 +            }
++            self.host_mcpe_sync_sprint();
 +            // Zalith layers hide themselves while a physical mouse or
 +            // gamepad is the active input host.
 +            self.pad.touch.zalith_mouse_active = horizon_client::android_runtime::active_input()
@@ -10345,7 +12007,20 @@ index d45b62a..68a91c6 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -16606,6 +16661,42 @@ impl Game<'_> {
+@@ -15151,6 +15228,12 @@ impl Game<'_> {
+                 self.pad.touch.shield_available = self.touch_shield_available();
+                 self.pad.touch.sneaking = self.keys.contains(&KeyCode::ShiftLeft);
+                 self.pad.touch.break_progress = self.touch_mining_progress();
++                let interact = if in_menu || self.ui.hide_gui {
++                    None
++                } else {
++                    self.host_mcpe_interact()
++                };
++                self.pad.touch.set_interact(interact, [hud.width, hud.height]);
+                 self.pad.touch.draw(&mut hud, &self.gui.atlas);
+             }
+             if !self.settings.keypad.enabled && (in_menu || !self.ui.hide_gui) {
+@@ -16606,6 +16689,42 @@ impl Game<'_> {
              }
          }
          #[cfg(target_os = "android")]
@@ -10388,7 +12063,7 @@ index d45b62a..68a91c6 100644
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
              && (self
-@@ -16649,6 +16740,7 @@ impl Game<'_> {
+@@ -16649,6 +16768,7 @@ impl Game<'_> {
          if let WindowEvent::Touch(touch) = &event {
              use winit::event::TouchPhase;
              self.last_input = Instant::now();
@@ -10396,7 +12071,7 @@ index d45b62a..68a91c6 100644
              self.pad.menu.keyboard_focus = false;
              let size = if let Some(r) = self.renderer.as_ref() {
                  winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
-@@ -16849,6 +16941,11 @@ impl Game<'_> {
+@@ -16849,6 +16969,11 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -10408,7 +12083,7 @@ index d45b62a..68a91c6 100644
                  if self.pad.touch.chat_requested {
                      self.audio.play_button_click();
                      self.pad.touch.clear();
-@@ -18171,7 +18268,17 @@ impl Game<'_> {
+@@ -18171,7 +18296,17 @@ impl Game<'_> {
                      self.advance_flight();
                      self.tick_world_icon();
                      let ticked = Instant::now();
@@ -10426,7 +12101,7 @@ index d45b62a..68a91c6 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18277,12 +18384,38 @@ impl Game<'_> {
+@@ -18277,12 +18412,38 @@ impl Game<'_> {
                      if !consumed && let Some(Err(error)) = finished {
                          log::warn!("Horizon: couldn't save the world icon: {error}");
                      }
@@ -10465,7 +12140,7 @@ index d45b62a..68a91c6 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18379,7 +18512,12 @@ impl Game<'_> {
+@@ -18379,7 +18540,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -10479,7 +12154,7 @@ index d45b62a..68a91c6 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18414,7 +18552,8 @@ impl Game<'_> {
+@@ -18414,7 +18580,8 @@ impl Game<'_> {
                  #[cfg(target_os = "android")]
                  {
                      let uncapped = (!self.settings.vsync || self.settings.max_fps >= 260)
@@ -10489,7 +12164,7 @@ index d45b62a..68a91c6 100644
                      if uncapped {
                          let id = w.id();
                          self.handle_window_event(event_loop, id, WindowEvent::RedrawRequested);
-@@ -18501,6 +18640,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +18668,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -10497,7 +12172,7 @@ index d45b62a..68a91c6 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -19054,10 +19194,57 @@ impl WorldRestLoader {
+@@ -19054,10 +19222,57 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -10556,7 +12231,7 @@ index d45b62a..68a91c6 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19111,6 +19298,17 @@ impl Game<'_> {
+@@ -19111,6 +19326,17 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -10574,7 +12249,7 @@ index d45b62a..68a91c6 100644
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +19358,31 @@ impl Game<'_> {
+@@ -19160,14 +19386,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -10609,7 +12284,7 @@ index d45b62a..68a91c6 100644
              return;
          }
          if !self
-@@ -19403,6 +19618,16 @@ impl Progress {
+@@ -19403,6 +19646,16 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -10626,7 +12301,7 @@ index d45b62a..68a91c6 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19487,6 +19712,62 @@ struct GameplayTables {
+@@ -19487,6 +19740,62 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -10689,7 +12364,7 @@ index d45b62a..68a91c6 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19496,7 +19777,9 @@ fn load_core(
+@@ -19496,7 +19805,9 @@ fn load_core(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
@@ -10700,7 +12375,7 @@ index d45b62a..68a91c6 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,16 +19791,20 @@ fn load_core(
+@@ -19508,16 +19819,20 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -10730,7 +12405,7 @@ index d45b62a..68a91c6 100644
                  .map_err(|e| e.to_string());
                  Ok((render, item_renderer))
              });
-@@ -19527,18 +19814,22 @@ fn load_core(
+@@ -19527,18 +19842,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -10758,7 +12433,7 @@ index d45b62a..68a91c6 100644
              (
                  render.join(),
                  gameplay,
-@@ -19574,13 +19865,17 @@ fn gameplay_tables(
+@@ -19574,13 +19893,17 @@ fn gameplay_tables(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<GameplayTables, String> {
@@ -10782,7 +12457,7 @@ index d45b62a..68a91c6 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19590,10 +19885,13 @@ fn gameplay_tables(
+@@ -19590,10 +19913,13 @@ fn gameplay_tables(
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
          let light = Step::spawn(scope, parallel, || {
@@ -10799,7 +12474,7 @@ index d45b62a..68a91c6 100644
          (light.join(), motion)
      });
      Ok(GameplayTables {
-@@ -19621,6 +19919,19 @@ fn load_resources(
+@@ -19621,6 +19947,19 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -10819,7 +12494,7 @@ index d45b62a..68a91c6 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19864,49 +20175,62 @@ fn load_world_rest(
+@@ -19864,49 +20203,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -10898,7 +12573,7 @@ index d45b62a..68a91c6 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -20583,6 +20907,8 @@ impl Loading {
+@@ -20583,6 +20935,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -10907,7 +12582,7 @@ index d45b62a..68a91c6 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20616,6 +20942,11 @@ impl Loading {
+@@ -20616,6 +20970,11 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -10919,7 +12594,7 @@ index d45b62a..68a91c6 100644
                  self.renderer = Some(r);
              }
              Err(e) => {
-@@ -20787,6 +21118,13 @@ impl Loading {
+@@ -20787,6 +21146,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -10933,7 +12608,7 @@ index d45b62a..68a91c6 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20937,6 +21275,11 @@ impl Loading {
+@@ -20937,6 +21303,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -10945,7 +12620,7 @@ index d45b62a..68a91c6 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21068,6 +21411,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +21439,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -10956,7 +12631,7 @@ index d45b62a..68a91c6 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21171,6 +21518,9 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,6 +21546,9 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -11702,10 +13377,35 @@ index 25f791d..0e3f04f 100644
              return;
          }
 diff --git a/crates/horizon-client/src/game/pad.rs b/crates/horizon-client/src/game/pad.rs
-index 3efebf9..83eaa5d 100644
+index 3efebf9..2694e63 100644
 --- a/crates/horizon-client/src/game/pad.rs
 +++ b/crates/horizon-client/src/game/pad.rs
-@@ -266,6 +266,35 @@ impl Game<'_> {
+@@ -23,6 +23,11 @@ pub(super) const HELP: &[&str] = &[
+     "pad status                     connected controllers, the active one and its state",
+ ];
+ 
++/// Host MCPE controls: the longest press of the crouch button that still counts as
++/// a tap (latches); a longer one is a hold.
++#[cfg(target_os = "android")]
++const MCPE_SNEAK_TAP: std::time::Duration = std::time::Duration::from_millis(250);
++
+ /// The controllers and the state the game last acted on.
+ #[derive(Default)]
+ pub(super) struct Pads {
+@@ -34,6 +39,12 @@ pub(super) struct Pads {
+     pub(super) late_custom_releases: Vec<String>,
+     #[cfg(target_os = "android")]
+     pub(super) hardware_keys: std::collections::HashSet<KeyCode>,
++    /// Host MCPE controls, crouch switch on: when the crouch button went down for
++    /// the press that started crouching. A release soon after keeps crouching (a
++    /// tap latches); a later one stands up (a hold). `None` for the press that
++    /// ended a latched crouch.
++    #[cfg(target_os = "android")]
++    mcpe_sneak_press: Option<Instant>,
+     #[cfg(target_os = "android")]
+     last_input_mode: Option<horizon_client::android_gamepad::InputMode>,
+     #[cfg(target_os = "android")]
+@@ -266,6 +277,36 @@ impl Game<'_> {
                  }
                  horizon_client::android_runtime::clear_keypad();
              }
@@ -11737,14 +13437,235 @@ index 3efebf9..83eaa5d 100644
 +                    self.mouse.set_ignore_first_move();
 +                }
 +                crate::host::resend_grab();
++                crate::host::resend_mcpe_visible();
 +            }
              if !self.focused {
                  self.pad.touch.clear();
                  horizon_client::android_runtime::clear_keypad();
-@@ -599,6 +628,19 @@ impl Game<'_> {
+@@ -505,6 +546,177 @@ impl Game<'_> {
+             })
+     }
+ 
++    /// Host MCPE controls: the label of Bedrock's contextual interact button for
++    /// what the view points at and the held item, and whether pressing it leaves
++    /// the vehicle. Only the cases Mojang's own data or text confirm and this
++    /// engine can tell apart (see mcpe-study/INTERACT-BUTTONS-BEDROCK.md).
++    #[cfg(target_os = "android")]
++    pub(super) fn host_mcpe_interact(&self) -> Option<(&'static str, bool)> {
++        let mcpe = horizon_client::android_runtime::host_mcpe();
++        if mcpe == 0 || self.player.is_none() {
++            return None;
++        }
++        if let Some(id) = self.riding {
++            // "Tap Leave Boat to get out" is Mojang's text for the D-pad scheme;
++            // the joystick schemes have the round dismount button.
++            return (mcpe == 2 && self.boats.iter().any(|b| b.id == id))
++                .then_some(("leave_boat", true));
++        }
++        let held = self.held().map(|s| &*s.item).unwrap_or("");
++        let held = held.strip_prefix("minecraft:").unwrap_or(held);
++        let sneaking = self.keys.contains(&KeyCode::ShiftLeft);
++        // The nearest entity the view hits before a block.
++        enum Hit {
++            Mob(usize),
++            Boat,
++            Cart(usize),
++            Stand,
++        }
++        let mut best: Option<(f64, Hit)> = None;
++        let mut offer = |d: Option<f64>, hit: Hit| {
++            if let Some(d) = d
++                && self.before_block(d)
++                && best.as_ref().is_none_or(|b| d < b.0)
++            {
++                best = Some((d, hit));
++            }
++        };
++        if let Some((i, d)) = self.mob_hit() {
++            offer(Some(d), Hit::Mob(i));
++        }
++        offer(self.boat_hit().map(|h| h.1), Hit::Boat);
++        if let Some((i, d)) = self.cart_hit() {
++            offer(Some(d), Hit::Cart(i));
++        }
++        offer(self.armor_stand_hit().map(|h| h.1), Hit::Stand);
++        // Anything else in front (a frame, a painting, another player) has no label.
++        for other in [
++            self.frame_hit().map(|h| h.1),
++            self.painting_hit().map(|h| h.1),
++            self.guest_hit().map(|h| h.1),
++        ] {
++            if let Some(d) = other
++                && self.before_block(d)
++                && best.as_ref().is_some_and(|b| d < b.0)
++            {
++                return None;
++            }
++        }
++        let label = match best.map(|b| b.1) {
++            Some(Hit::Boat) => Some("board"),
++            Some(Hit::Cart(i)) => {
++                let kind = self.carts[i].kind.id();
++                match kind.strip_prefix("minecraft:").unwrap_or(kind) {
++                    "minecart" => Some("ride"),
++                    "chest_minecart" | "hopper_minecart" => Some("open"),
++                    _ => None,
++                }
++            }
++            Some(Hit::Stand) => {
++                if sneaking {
++                    Some("pose")
++                } else if ["_helmet", "_chestplate", "_leggings", "_boots"]
++                    .iter()
++                    .any(|s| held.ends_with(s))
++                {
++                    Some("equip")
++                } else {
++                    None
++                }
++            }
++            Some(Hit::Mob(i)) => {
++                let m = &self.mobs[i];
++                let kind = &*m.kind.id;
++                let kind = kind.strip_prefix("minecraft:").unwrap_or(kind);
++                let baby = m.is_baby();
++                let e = &m.extra;
++                match kind {
++                    "villager" | "wandering_trader" => (!baby).then_some("trade"),
++                    "horse" | "donkey" | "mule" | "zombie_horse" => {
++                        if sneaking || baby {
++                            None
++                        } else if !e.tame {
++                            Some("mount")
++                        } else if held == "saddle" && !e.saddled {
++                            Some("saddle")
++                        } else if held == "shears" && e.saddled {
++                            Some("remove_saddle")
++                        } else if held == "chest" && !e.chested && kind != "horse" && kind != "zombie_horse" {
++                            Some("attach_chest")
++                        } else {
++                            Some("ride")
++                        }
++                    }
++                    "llama" | "trader_llama" => {
++                        if sneaking || baby {
++                            None
++                        } else if !e.tame {
++                            Some("mount")
++                        } else if held == "chest" && !e.chested {
++                            Some("attach_chest")
++                        } else {
++                            Some("ride")
++                        }
++                    }
++                    "skeleton_horse" | "camel" => (!sneaking && !baby).then_some("ride"),
++                    "pig" | "strider" => {
++                        if held == "saddle" && !e.saddled {
++                            Some("saddle")
++                        } else if held == "shears" && e.saddled && !sneaking {
++                            Some("remove_saddle")
++                        } else if e.saddled && !(kind == "strider" && sneaking) {
++                            Some("ride")
++                        } else {
++                            None
++                        }
++                    }
++                    "cow" | "goat" => (!baby && held == "bucket").then_some("milk"),
++                    "mooshroom" if !baby => match held {
++                        "bucket" => Some("milk"),
++                        "bowl" => Some("milk_stew"),
++                        "shears" => Some("shear"),
++                        _ => None,
++                    },
++                    "sheep" => {
++                        if baby || e.sheared {
++                            None
++                        } else if held == "shears" {
++                            Some("shear")
++                        } else if held.ends_with("_dye") {
++                            Some("dye")
++                        } else {
++                            None
++                        }
++                    }
++                    "snow_golem" | "bogged" => {
++                        (held == "shears" && !e.sheared).then_some("shear")
++                    }
++                    "armadillo" => (!baby && held == "brush").then_some("brush"),
++                    "piglin" => (!baby && held == "gold_ingot").then_some("barter"),
++                    "creeper" => (held == "flint_and_steel").then_some("ignite"),
++                    "wolf" | "cat" | "parrot" if e.tame => {
++                        if held.ends_with("_dye") && kind != "parrot" {
++                            Some("dye")
++                        } else if e.sitting {
++                            Some("stand")
++                        } else {
++                            Some("sit")
++                        }
++                    }
++                    _ => None,
++                }
++            }
++            None => match held {
++                "fishing_rod" => Some("fish"),
++                "map" => Some("create_map"),
++                "writable_book" => Some("write"),
++                "written_book" => Some("read"),
++                _ => None,
++            },
++        };
++        label.map(|l| (l, false))
++    }
++
+     #[cfg(target_os = "android")]
+     pub(super) fn touch_context_use(&self) -> bool {
+         if self.touch_entity_accepts_use()
+@@ -599,6 +811,61 @@ impl Game<'_> {
          }
      }
  
++    /// The double-tap-forward sprint window, in ticks. Host MCPE controls with the
++    /// sprint button shown: none, the button alone decides.
++    pub(super) fn sprint_window(&self) -> i32 {
++        #[cfg(target_os = "android")]
++        if crate::touch_visible() && self.pad.touch.host_sprint_switch().is_some() {
++            return 0;
++        }
++        self.settings.sprint_window
++    }
++
++    /// Host MCPE controls with the sprint button shown: the sprint key is down
++    /// exactly while the switch is on, and the player never sprints while it is off.
++    /// Checked every frame, so a release that reached the key from elsewhere (a
++    /// screen, a focus change, the modifier check) cannot leave the two apart.
++    #[cfg(target_os = "android")]
++    pub(super) fn host_mcpe_sync_sprint(&mut self) {
++        if horizon_client::android_runtime::host_mcpe() == 0 {
++            return;
++        }
++        self.settings.toggle_sprint = false;
++        if !crate::touch_visible() {
++            return;
++        }
++        let Some(want) = self.pad.touch.host_sprint_switch() else {
++            return;
++        };
++        // A keyboard's Ctrl or a host button bound to sprint holds the key itself.
++        if self.modifiers.control_key()
++            || self.pad.custom_keys.contains(&KeyCode::ControlLeft)
++            || self.pad.custom_keys.contains(&KeyCode::ControlRight)
++        {
++            return;
++        }
++        if self.toggles.is_down(horizon_client::keymapping::SPRINT) != want {
++            self.toggles.0[horizon_client::keymapping::SPRINT].set_down(want, false);
++            self.sync_toggle(horizon_client::keymapping::SPRINT);
++        }
++        if !want && let Some(player) = &mut self.player {
++            player.sprinting = false;
++        }
++    }
++
 +    /// Host MCPE controls with the crouch switch on "toggle".
 +    fn host_mcpe_sneak_toggle() -> bool {
 +        #[cfg(target_os = "android")]
@@ -11761,7 +13682,28 @@ index 3efebf9..83eaa5d 100644
      /// A bound action: a vanilla mapping acts as its default key or mouse
      /// button, like a rebound keyboard key.
      fn pad_action(&mut self, action: &str, down: bool) -> Result<()> {
-@@ -623,9 +665,30 @@ impl Game<'_> {
+@@ -610,6 +877,20 @@ impl Game<'_> {
+                 }
+                 Ok(())
+             }
++            // Host MCPE controls: the sprint key is exactly what the sprint switch (or
++            // easy sprint's joystick) holds; it never toggles on its own.
++            #[cfg(target_os = "android")]
++            "key.sprint" if horizon_client::android_runtime::host_mcpe() != 0 => {
++                self.toggles.0[horizon_client::keymapping::SPRINT].set_down(down, false);
++                self.sync_toggle(horizon_client::keymapping::SPRINT);
++                if !down
++                    && self.settings.touch.sprint_toggle
++                    && let Some(player) = &mut self.player
++                {
++                    player.sprinting = false;
++                }
++                Ok(())
++            }
+             #[cfg(target_os = "android")]
+             "key.sprint" => {
+                 // The touch button must always land, screen or not.
+@@ -623,11 +904,59 @@ impl Game<'_> {
                  }
                  Ok(())
              }
@@ -11793,7 +13735,36 @@ index 3efebf9..83eaa5d 100644
 +                    || Self::host_mcpe_sneak_toggle())
                      && !self.android_touch_descending() =>
              {
++                // Host MCPE controls, crouch switch on: a short tap latches the
++                // crouch and the next tap stands up; a press kept down longer than a
++                // tap crouches only while it is held.
++                #[cfg(target_os = "android")]
++                if Self::host_mcpe_sneak_toggle() {
++                    if down {
++                        let was_down = self.toggles.is_down(SNEAK);
++                        let screen_open = self.screen != Screen::Playing || self.title.is_some();
++                        self.toggles.pad_toggle(SNEAK, screen_open);
++                        self.sync_toggle(SNEAK);
++                        let now_down = self.toggles.is_down(SNEAK);
++                        self.pad.mcpe_sneak_press =
++                            (!was_down && now_down).then(Instant::now);
++                        if now_down {
++                            return self.key_pressed(KeyCode::ShiftLeft);
++                        }
++                    } else if self
++                        .pad
++                        .mcpe_sneak_press
++                        .take()
++                        .is_some_and(|at| at.elapsed() >= MCPE_SNEAK_TAP)
++                        && self.toggles.drop_pad_toggle(SNEAK)
++                    {
++                        self.sync_toggle(SNEAK);
++                    }
++                    return Ok(());
++                }
                  // A stick click flips sneaking instead of holding it, as
+                 // vanilla's toggle crouch does: a screen opening releases it
+                 // and closing restores it (ToggleKeyMapping).
 diff --git a/crates/horizon-client/src/game/paintings.rs b/crates/horizon-client/src/game/paintings.rs
 index f19ff35..a66ac4c 100644
 --- a/crates/horizon-client/src/game/paintings.rs
@@ -11824,7 +13795,7 @@ index f19ff35..a66ac4c 100644
              .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
              .and_then(|v| v["values"].as_array().cloned())
 diff --git a/crates/horizon-client/src/game/remote.rs b/crates/horizon-client/src/game/remote.rs
-index ade68e8..cb6149b 100644
+index ade68e8..b6030ec 100644
 --- a/crates/horizon-client/src/game/remote.rs
 +++ b/crates/horizon-client/src/game/remote.rs
 @@ -638,6 +638,36 @@ pub(super) struct Remote {
@@ -12031,6 +14002,15 @@ index ade68e8..cb6149b 100644
          if !r.loaded_sent {
              r.loaded_sent = true;
              self.send(S::PlayerLoaded(Empty));
+@@ -5547,7 +5642,7 @@ impl Game<'_> {
+         self.tick_client_load();
+         let entity_collisions = self.player_entity_collisions();
+         let pushed = self.remote_pushes();
+-        let sprint_window = self.settings.sprint_window;
++        let sprint_window = self.sprint_window();
+         let Some(player) = self.player.as_mut() else {
+             return Ok(());
+         };
 diff --git a/crates/horizon-client/src/game/remote_objects.rs b/crates/horizon-client/src/game/remote_objects.rs
 index b017434..7c0ad02 100644
 --- a/crates/horizon-client/src/game/remote_objects.rs
@@ -12180,10 +14160,19 @@ index 417fbc1..6b601c9 100644
              .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
              .and_then(|v| {
 diff --git a/crates/horizon-client/src/game/startup_menu.rs b/crates/horizon-client/src/game/startup_menu.rs
-index 79d4a50..c6f8041 100644
+index 79d4a50..5c1cda7 100644
 --- a/crates/horizon-client/src/game/startup_menu.rs
 +++ b/crates/horizon-client/src/game/startup_menu.rs
-@@ -811,7 +811,9 @@ impl Loading {
+@@ -105,6 +105,8 @@ impl StartupMenu {
+                 menu.controls.settings.disable_game_animations,
+             );
+             menu.controls.in_menu = true;
++            // The title menu: no MCPE touch controls are on screen.
++            crate::host::mcpe_visible(false);
+             menu.controls.goy_rendered_by_ui = true;
+         }
+         menu.root = options.resources.clone();
+@@ -811,7 +813,9 @@ impl Loading {
          if let Some(ed) = self.menu.controls.editor.as_mut()
              && std::mem::take(&mut ed.keyboard_request)
          {
@@ -12194,7 +14183,7 @@ index 79d4a50..c6f8041 100644
                  ed.save_desc_input.clone()
              } else {
                  ed.save_name_input.clone()
-@@ -864,6 +866,13 @@ impl Loading {
+@@ -864,6 +868,13 @@ impl Loading {
                      continue;
                  }
              }
@@ -12208,7 +14197,7 @@ index 79d4a50..c6f8041 100644
              if horizon_client::touch_ui::apply_editor_or_preset_output(
                  self.menu.controls.editor.as_mut(),
                  self.menu.touch.preset_dialog.as_mut(),
-@@ -2348,6 +2357,24 @@ impl Loading {
+@@ -2348,6 +2359,24 @@ impl Loading {
          let Some(gui) = &self.gui else {
              // The pack's screens do not exist yet: the boot screen holds the
              // window, the wordmark and the console's lines while they load.
@@ -18782,10 +20771,88 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..6518d17
+index 0000000..d461a51
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,14533 @@
+@@ -0,0 +1,14831 @@
++diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
++index 8d067e6..7d9c325 100644
++--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
+++++ b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
++@@ -68,6 +68,7 @@ import com.movtery.layer_controller.utils.getWidgetPosition
++  * @param opacity 控制布局画布整体不透明度 0f~1f
++  * @param markPointerAsMoveOnly 标记指针为仅接受滑动处理
++  * @param hideLayerWhen 根据情况决定是否隐藏指定控件层
+++ * @param hideAll ZaRust: every widget is hidden and takes no new touch (the content stays)
++  */
++ @Composable
++ fun ControlBoxLayout(
++@@ -82,6 +83,7 @@ fun ControlBoxLayout(
++     onReleasePointer: (PointerId) -> Unit = {},
++     hideLayerWhen: HideLayerWhen = HideLayerWhen.None,
++     isDark: Boolean = isSystemInDarkTheme(),
+++    hideAll: Boolean = false,
++     content: @Composable BoxScope.() -> Unit
++ ) {
++     when {
++@@ -113,6 +115,7 @@ fun ControlBoxLayout(
++                             isCursorGrabbing = isCursorGrabbing,
++                             hideLayerWhen = hideLayerWhen,
++                             isDark = isDark,
+++                            hideAll = hideAll,
++                             content = content
++                         )
++                     }
++@@ -138,6 +141,7 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
++     isCursorGrabbing: Boolean,
++     hideLayerWhen: HideLayerWhen,
++     isDark: Boolean,
+++    hideAll: Boolean,
++     content: @Composable BoxScope.() -> Unit
++ ) {
++     val layers by observedLayout.layers.collectAsStateWithLifecycle()
++@@ -148,6 +152,7 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
++     val currentCheckOccupiedPointers by rememberUpdatedState(checkOccupiedPointers)
++     val currentIsCursorGrabbing by rememberUpdatedState(isCursorGrabbing)
++     val currentHideLayerWhen by rememberUpdatedState(hideLayerWhen)
+++    val currentHideAll by rememberUpdatedState(hideAll)
++ 
++     val density = LocalDensity.current
++     val screenSize = remember(maxWidth, maxHeight) {
++@@ -196,7 +201,7 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
++                             }
++ 
++                             //收集可见控件
++-                            val visibleWidgets = collectVisibleWidgets(
+++                            val visibleWidgets = if (currentHideAll) emptyList() else collectVisibleWidgets(
++                                 layers = layers,
++                                 hideLayerWhen = currentHideLayerWhen,
++                                 isCursorGrabbing = currentIsCursorGrabbing,
++@@ -228,6 +233,7 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
++             eventHandler = eventHandler,
++             isCursorGrabbing = currentIsCursorGrabbing,
++             hideLayerWhen = currentHideLayerWhen,
+++            hideAll = currentHideAll,
++             onOccupiedPointer = onOccupiedPointer,
++             onReleasePointer = onReleasePointer
++         )
++@@ -246,6 +252,7 @@ private fun ControlsRendererLayer(
++     eventHandler: EventHandler,
++     isCursorGrabbing: Boolean,
++     hideLayerWhen: HideLayerWhen,
+++    hideAll: Boolean,
++     onOccupiedPointer: (PointerId) -> Unit,
++     onReleasePointer: (PointerId) -> Unit
++ ) {
++@@ -254,7 +261,7 @@ private fun ControlsRendererLayer(
++         content = {
++             //按图层顺序渲染所有可见的控件
++             layers.forEach { layer ->
++-                val layerVisibility = checkLayerVisibility(
+++                val layerVisibility = !hideAll && checkLayerVisibility(
++                     layer = layer,
++                     hideLayerWhen = hideLayerWhen,
++                     isCursorGrabbing = isCursorGrabbing,
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/data/NormalData.kt b/LayerController/src/main/java/com/movtery/layer_controller/data/NormalData.kt
 +index a6d2bcb..1e21b0d 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/data/NormalData.kt
@@ -18831,10 +20898,10 @@ index 0000000..6518d17
 + )
 +\ No newline at end of file
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/layout/Buttons.kt b/LayerController/src/main/java/com/movtery/layer_controller/layout/Buttons.kt
-+index 831794c..fe08bc7 100644
++index 831794c..6682e8a 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/layout/Buttons.kt
 ++++ b/LayerController/src/main/java/com/movtery/layer_controller/layout/Buttons.kt
-+@@ -23,10 +23,12 @@ import androidx.compose.foundation.layout.Box
++@@ -23,10 +23,13 @@ import androidx.compose.foundation.layout.Box
 + import androidx.compose.foundation.layout.Spacer
 + import androidx.compose.material3.LocalTextStyle
 + import androidx.compose.runtime.Composable
@@ -18843,11 +20910,12 @@ index 0000000..6518d17
 + import androidx.compose.runtime.getValue
 + import androidx.compose.ui.Alignment
 + import androidx.compose.ui.Modifier
+++import androidx.compose.ui.draw.alpha
 ++import androidx.compose.ui.graphics.Color
 + import androidx.compose.ui.platform.LocalConfiguration
 + import androidx.compose.ui.text.font.FontStyle
 + import androidx.compose.ui.text.font.FontWeight
-+@@ -43,6 +45,7 @@ import com.movtery.layer_controller.observable.ObservableNormalData
++@@ -43,6 +46,7 @@ import com.movtery.layer_controller.observable.ObservableNormalData
 + import com.movtery.layer_controller.observable.ObservableTextData
 + import com.movtery.layer_controller.observable.ObservableTranslatableString
 + import com.movtery.layer_controller.observable.ObservableWidget
@@ -18855,13 +20923,23 @@ index 0000000..6518d17
 + import com.movtery.layer_controller.utils.buttonContentColorAsState
 + import com.movtery.layer_controller.utils.buttonFontSizeAsState
 + import com.movtery.layer_controller.utils.buttonSize
-+@@ -103,14 +106,26 @@ internal fun TextButton(
++@@ -103,14 +107,36 @@ internal fun TextButton(
 + 
 +         val locale = LocalConfiguration.current.locales[0]
 + 
 ++        //ZaRust: MCPE controls - buttons take the blank Bedrock texture, every text the Mojangles font
 ++        val mcpeSkin = LocalMcpeButtonSkin.current
-++        val styleModifier = if (mcpeSkin != null && data is ObservableNormalData) {
+++        //ZaRust: MCPE side - a button with "Pakai icon" shows its MCPE icon, not its text
+++        val mcpeIcon = if (mcpeSkin != null && data is ObservableNormalData) {
+++            data.mcpeIcon?.let { mcpeSkin.icons[it] }
+++        } else {
+++            null
+++        }
+++        val styleModifier = if (mcpeIcon != null) {
+++            //The icon texture is a whole Bedrock button (frame and glyph): it is drawn
+++            //alone. The blank button behind it gave a frame inside a frame
+++            Modifier.alpha(buttonAlpha(style = style, isDark = isDark, isPressed = isPressed))
+++        } else if (mcpeSkin != null && data is ObservableNormalData) {
 ++            Modifier.mcpeBlankButton(
 ++                skin = mcpeSkin,
 ++                alpha = buttonAlpha(style = style, isDark = isDark, isPressed = isPressed),
@@ -18887,20 +20965,14 @@ index 0000000..6518d17
 +                 .editMode(
 +                     isEditMode = isEditMode,
 +                     data = data,
-+@@ -153,10 +168,22 @@ internal fun TextButton(
++@@ -153,10 +179,16 @@ internal fun TextButton(
 +                 )
 +                 else -> error("Unknown widget type")
 +             }
 +-            RtLText(
-++            //ZaRust: MCPE side - a button with "Pakai icon" shows its MCPE icon, not its text
-++            val mcpeIcon = if (mcpeSkin != null && data is ObservableNormalData) {
-++                data.mcpeIcon?.let { mcpeSkin.icons[it] }
-++            } else {
-++                null
-++            }
 ++            if (mcpeIcon != null) {
 ++                Canvas(modifier = Modifier.matchParentSize()) {
-++                    drawMcpeIcon(mcpeIcon)
+++                    drawMcpeIcon(mcpeIcon, isPressed)
 ++                }
 ++            } else RtLText(
 +                 text = buttonTextStyle.text.translate(locale),
@@ -18914,10 +20986,10 @@ index 0000000..6518d17
 +                 fontStyle = if (buttonTextStyle.textItalic) FontStyle.Italic else null,
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/layout/McpeSkin.kt b/LayerController/src/main/java/com/movtery/layer_controller/layout/McpeSkin.kt
 +new file mode 100644
-+index 0000000..4c63697
++index 0000000..256e43c
 +--- /dev/null
 ++++ b/LayerController/src/main/java/com/movtery/layer_controller/layout/McpeSkin.kt
-+@@ -0,0 +1,129 @@
++@@ -0,0 +1,131 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -18987,7 +21059,7 @@ index 0000000..6518d17
 ++ * Draws an MCPE icon in the middle of the button, nearest filtered: every texture
 ++ * pixel takes the same whole number of screen pixels, the largest that fits.
 ++ */
-++internal fun DrawScope.drawMcpeIcon(image: ImageBitmap) {
+++internal fun DrawScope.drawMcpeIcon(image: ImageBitmap, isPressed: Boolean = false) {
 ++    val width = size.width.roundToInt()
 ++    val height = size.height.roundToInt()
 ++    if (width <= 0 || height <= 0 || image.width <= 0 || image.height <= 0) return
@@ -19000,6 +21072,8 @@ index 0000000..6518d17
 ++        srcSize = IntSize(image.width, image.height),
 ++        dstOffset = IntOffset((width - drawnWidth) / 2, (height - drawnHeight) / 2),
 ++        dstSize = IntSize(drawnWidth, drawnHeight),
+++        //Pressed: the same darkening the blank button gets
+++        colorFilter = if (isPressed) ColorFilter.tint(Color(0x40000000), BlendMode.SrcAtop) else null,
 ++        filterQuality = FilterQuality.None
 ++    )
 ++}
@@ -19299,10 +21373,10 @@ index 0000000..6518d17
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
 +new file mode 100644
-+index 0000000..35956db
++index 0000000..7f8cb48
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
-+@@ -0,0 +1,785 @@
++@@ -0,0 +1,799 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -19376,6 +21450,8 @@ index 0000000..6518d17
 ++    private const val EVENT_DATA_PREPARING = 4
 ++    /** MCPE controls: a text field of the game wants the soft keyboard (1) or is done (0). */
 ++    private const val EVENT_KEYBOARD = 5
+++    /** The engine's MCPE touch controls are on screen (value 1) or hidden (value 0). */
+++    private const val EVENT_MCPE_VISIBLE = 6
 ++
 ++    /**
 ++     * Parts of the engine's log lines that are only written when Minecraft resources
@@ -19419,6 +21495,11 @@ index 0000000..6518d17
 ++     */
 ++    @Volatile
 ++    private var mcpeMode = 0
+++    /**
+++     * Whether the engine draws its MCPE touch controls right now (in the world, no
+++     * screen open). The launcher-type buttons of the MCPE side are shown only then.
+++     */
+++    val mcpeControlsVisible = mutableStateOf(false)
 ++    /** Told when a text field of the game opens or closes while the MCPE controls run. */
 ++    @Volatile
 ++    private var keyboardListener: ((Boolean) -> Unit)? = null
@@ -19498,6 +21579,7 @@ index 0000000..6518d17
 ++            McpeLayoutStore.sneakToggle,
 ++            McpeLayoutStore.breakIndicator
 ++        )
+++        nativeMcpeJoystickLock(McpeLayoutStore.joystickLock)
 ++    }
 ++
 ++    /**
@@ -19683,6 +21765,7 @@ index 0000000..6518d17
 ++        val accountUuid = if (signedIn) account.profileId else ""
 ++        val accessToken = if (signedIn) account.accessToken else ""
 ++        mcpeMode = ControlSettings.mcpeControlMode.getValue()
+++        mcpeControlsVisible.value = false
 ++        engaged = true
 ++        dataPreparingSeen = false
 ++        bootDone = false
@@ -19966,6 +22049,7 @@ index 0000000..6518d17
 ++                keyboardListener?.invoke(value != 0)
 ++            } catch (_: Throwable) {
 ++            }
+++            EVENT_MCPE_VISIBLE -> mcpeControlsVisible.value = value != 0
 ++            EVENT_FIRST_FRAME -> {
 ++                bootDone = true
 ++                CallbackBridge.horizonGraphicOutput()
@@ -20079,6 +22163,10 @@ index 0000000..6518d17
 ++        sneakToggle: Boolean,
 ++        breakIndicator: Boolean
 ++    )
+++
+++    /** JNI: (Z)V. The MCPE joystick stays in its place (true) or appears under the finger (false). */
+++    @JvmStatic
+++    external fun nativeMcpeJoystickLock(lock: Boolean)
 ++
 ++    /** JNI: (IZ)V. Whether a finger holding this MCPE button may drag to turn the camera. */
 ++    @JvmStatic
@@ -20352,10 +22440,10 @@ index 0000000..6518d17
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt
 +new file mode 100644
-+index 0000000..379ad9e
++index 0000000..7dfc267
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt
-+@@ -0,0 +1,308 @@
++@@ -0,0 +1,319 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -20437,6 +22525,12 @@ index 0000000..6518d17
 ++    /** Crouch button: true = a tap keeps crouching until the next tap, false = only while held. */
 ++    var sneakToggle by mutableStateOf(true)
 ++        private set
+++    /**
+++     * Joystick lock: on = the joystick stays where the layout puts it; off = it
+++     * appears under the finger that starts moving (the engine's own behaviour).
+++     */
+++    var joystickLock by mutableStateOf(false)
+++        private set
 ++    /** The break progress (growing inner circle) is drawn inside the touch ring. */
 ++    var breakIndicator by mutableStateOf(true)
 ++        private set
@@ -20464,6 +22558,7 @@ index 0000000..6518d17
 ++
 ++    fun changeEasySprint(value: Boolean) { ensureLoaded(); easySprint = value }
 ++    fun changeSneakToggle(value: Boolean) { ensureLoaded(); sneakToggle = value }
+++    fun changeJoystickLock(value: Boolean) { ensureLoaded(); joystickLock = value }
 ++    fun changeBreakIndicator(value: Boolean) { ensureLoaded(); breakIndicator = value }
 ++    fun changeSplitControls(value: Boolean) { ensureLoaded(); splitControls = value }
 ++    fun changePickBlock(value: Boolean) { ensureLoaded(); pickBlock = value }
@@ -20574,6 +22669,7 @@ index 0000000..6518d17
 ++        var readEasySprint = false
 ++        var readSneakToggle = true
 ++        var readBreakIndicator = true
+++        var readJoystickLock = false
 ++        var readSplit = false
 ++        var readPick = true
 ++        var readRing = DEFAULT_RING
@@ -20587,6 +22683,7 @@ index 0000000..6518d17
 ++                    readEasySprint = options.optBoolean("easySprint", false)
 ++                    readSneakToggle = options.optBoolean("sneakToggle", true)
 ++                    readBreakIndicator = options.optBoolean("breakIndicator", true)
+++                    readJoystickLock = options.optBoolean("joystickLock", false)
 ++                    readSplit = options.optBoolean("splitControls", false)
 ++                    readPick = options.optBoolean("pickBlock", true)
 ++                    readRing = options.optDouble("ringSize", DEFAULT_RING.toDouble()).toFloat()
@@ -20619,6 +22716,7 @@ index 0000000..6518d17
 ++        easySprint = readEasySprint
 ++        sneakToggle = readSneakToggle
 ++        breakIndicator = readBreakIndicator
+++        joystickLock = readJoystickLock
 ++        splitControls = readSplit
 ++        pickBlock = readPick
 ++        ringSize = readRing
@@ -20652,6 +22750,7 @@ index 0000000..6518d17
 ++                .put("easySprint", easySprint)
 ++                .put("sneakToggle", sneakToggle)
 ++                .put("breakIndicator", breakIndicator)
+++                .put("joystickLock", joystickLock)
 ++                .put("splitControls", splitControls)
 ++                .put("pickBlock", pickBlock)
 ++                .put("ringSize", ringSize.toDouble())
@@ -23115,10 +25214,10 @@ index 0000000..6518d17
 + }
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/ZaRustDataSettings.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/ZaRustDataSettings.kt
 +new file mode 100644
-+index 0000000..079fb26
++index 0000000..49fd787
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/ZaRustDataSettings.kt
-+@@ -0,0 +1,485 @@
++@@ -0,0 +1,534 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -23150,8 +25249,11 @@ index 0000000..6518d17
 ++import androidx.activity.result.contract.ActivityResultContracts
 ++import androidx.compose.foundation.layout.Arrangement
 ++import androidx.compose.foundation.layout.Column
+++import androidx.compose.foundation.layout.Row
 ++import androidx.compose.foundation.layout.fillMaxWidth
 ++import androidx.compose.material3.Button
+++import androidx.compose.material3.Icon
+++import androidx.compose.material3.IconButton
 ++import androidx.compose.material3.LinearProgressIndicator
 ++import androidx.compose.material3.MaterialTheme
 ++import androidx.compose.material3.Text
@@ -23161,8 +25263,11 @@ index 0000000..6518d17
 ++import androidx.compose.runtime.mutableStateOf
 ++import androidx.compose.runtime.remember
 ++import androidx.compose.runtime.setValue
+++import androidx.compose.ui.Alignment
 ++import androidx.compose.ui.Modifier
+++import androidx.compose.ui.draw.scale
 ++import androidx.compose.ui.platform.LocalContext
+++import androidx.compose.ui.res.painterResource
 ++import androidx.compose.ui.res.stringResource
 ++import androidx.compose.ui.unit.dp
 ++import androidx.compose.ui.window.DialogProperties
@@ -23176,12 +25281,12 @@ index 0000000..6518d17
 ++import com.movtery.zalithlauncher.ui.androidText
 ++import com.movtery.zalithlauncher.ui.components.AppAlertDialog
 ++import com.movtery.zalithlauncher.ui.components.ContentCheckBox
+++import com.movtery.zalithlauncher.ui.components.DefaultSwitch
 ++import com.movtery.zalithlauncher.ui.components.MarqueeText
 ++import com.movtery.zalithlauncher.ui.components.SimpleAlertDialog
 ++import com.movtery.zalithlauncher.ui.screens.content.settings.layouts.CardPosition
 ++import com.movtery.zalithlauncher.ui.screens.content.settings.layouts.SettingsCard
 ++import com.movtery.zalithlauncher.ui.screens.content.settings.layouts.SettingsCardColumn
-++import com.movtery.zalithlauncher.ui.screens.content.settings.layouts.SwitchSettingsCard
 ++import com.movtery.zalithlauncher.utils.checkStoragePermissions
 ++import com.movtery.zalithlauncher.utils.killProgress
 ++import com.movtery.zalithlauncher.utils.logging.Logger
@@ -23211,6 +25316,10 @@ index 0000000..6518d17
 ++    /** A text to show once the task is over. */
 ++    var notice by mutableStateOf<String?>(null)
 ++    /** From [begin] until the task has really stopped (a cancel only clears [title]). */
+++    /** The value the "keep data" switch was moved to, while the confirmation is open. */
+++    var askKeep by mutableStateOf<Boolean?>(null)
+++    /** The "share MC folder" confirmation is open. */
+++    var askShare by mutableStateOf(false)
 ++    @Volatile
 ++    var running = false
 ++
@@ -23347,8 +25456,74 @@ index 0000000..6518d17
 ++    if (total > 0) done.toFloat() / total.toFloat() else -1f
 ++
 ++/**
-++ * The ZaRust cards of the launcher settings: "keep data", "share MC folder" and
-++ * "import MC folder".
+++ * The switch of "keep data" was moved to [value]: asks for the storage permission when
+++ * the shared folder needs it, else opens the confirmation ([ZaRustDataDialogs]).
+++ */
+++private fun requestKeepData(context: Context, value: Boolean, permissionText: String) {
+++    val appContext = context.applicationContext
+++    val current = ZaRustStorage.keepData(appContext)
+++    if (ZaRustDataWork.title != null || value == current) return
+++    if (value && ZaRustStorage.problem() != null) {
+++        // The shared folder needs the "all files access" permission first
+++        val activity = context as? Activity
+++        if (activity != null) {
+++            checkStoragePermissions(
+++                activity = activity,
+++                message = permissionText,
+++                messageSdk30 = permissionText
+++            )
+++        } else {
+++            ZaRustDataWork.notice = permissionText
+++        }
+++    } else {
+++        ZaRustDataWork.askKeep = value
+++    }
+++}
+++
+++/**
+++ * The ZaRust part of the home screen's top bar: the label and switch of "keep data",
+++ * then the "share MC folder" button. Both only open the confirmations of
+++ * [ZaRustDataDialogs]; the work is the same as before.
+++ */
+++@Composable
+++fun ZaRustDataTopBarItems() {
+++    val context = LocalContext.current
+++    val appContext = context.applicationContext
+++    val permissionText = stringResource(R.string.zarust_data_keep_need_permission)
+++    // The choice only changes together with a restart of the launcher
+++    val keepData = remember { ZaRustStorage.keepData(appContext) }
+++
+++    Row(
+++        verticalAlignment = Alignment.CenterVertically,
+++        horizontalArrangement = Arrangement.spacedBy(4.dp)
+++    ) {
+++        Text(
+++            text = stringResource(R.string.zarust_data_keep_bar),
+++            style = MaterialTheme.typography.labelLarge,
+++            maxLines = 1,
+++            softWrap = false
+++        )
+++        DefaultSwitch(
+++            checked = keepData,
+++            onCheckedChange = { value -> requestKeepData(context, value, permissionText) },
+++            modifier = Modifier.scale(0.7f)
+++        )
+++        IconButton(
+++            onClick = {
+++                if (ZaRustDataWork.title == null) ZaRustDataWork.askShare = true
+++            }
+++        ) {
+++            Icon(
+++                painter = painterResource(R.drawable.ic_share_filled),
+++                contentDescription = stringResource(R.string.zarust_data_share_title)
+++            )
+++        }
+++    }
+++}
+++
+++/**
+++ * The ZaRust card of the launcher settings: "import MC folder". "Keep data" and
+++ * "share MC folder" are in the home screen's top bar ([ZaRustDataTopBarItems]).
 ++ */
 ++@Composable
 ++fun ZaRustDataSettings(
@@ -23359,17 +25534,8 @@ index 0000000..6518d17
 ++    val appContext = context.applicationContext
 ++    val version = HorizonBridge.MINECRAFT_VERSION
 ++
-++    var keepData by remember { mutableStateOf(ZaRustStorage.keepData(appContext)) }
-++    /** The value the switch was moved to, while the confirmation is open. */
-++    var askKeep by remember { mutableStateOf<Boolean?>(null) }
-++    var askShare by remember { mutableStateOf(false) }
-++    var includeUser by remember { mutableStateOf(false) }
-++
-++    val movingText = stringResource(R.string.zarust_data_moving)
-++    val packingText = stringResource(R.string.zarust_data_share_packing)
 ++    val importingText = stringResource(R.string.zarust_data_importing)
 ++    val importDoneText = stringResource(R.string.zarust_data_import_done)
-++    val permissionText = stringResource(R.string.zarust_data_keep_need_permission)
 ++
 ++    val zipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
 ++        if (uri != null) {
@@ -23387,48 +25553,8 @@ index 0000000..6518d17
 ++    }
 ++
 ++    SettingsCardColumn(modifier = modifier) {
-++        SwitchSettingsCard(
-++            checked = keepData,
-++            onCheckedChange = { value ->
-++                if (ZaRustDataWork.title == null && value != keepData) {
-++                    if (value && ZaRustStorage.problem() != null) {
-++                        // The shared folder needs the "all files access" permission first
-++                        val activity = context as? Activity
-++                        if (activity != null) {
-++                            checkStoragePermissions(
-++                                activity = activity,
-++                                message = permissionText,
-++                                messageSdk30 = permissionText
-++                            )
-++                        } else {
-++                            ZaRustDataWork.notice = permissionText
-++                        }
-++                    } else {
-++                        askKeep = value
-++                    }
-++                }
-++            },
-++            title = stringResource(R.string.zarust_data_keep_title),
-++            position = CardPosition.Top,
-++            modifier = Modifier.fillMaxWidth(),
-++            summary = stringResource(R.string.zarust_data_keep_summary)
-++        )
-++
 ++        SettingsCard(
-++            position = CardPosition.Middle,
-++            title = stringResource(R.string.zarust_data_share_title),
-++            modifier = Modifier.fillMaxWidth(),
-++            summary = stringResource(R.string.zarust_data_share_summary),
-++            onClick = {
-++                if (ZaRustDataWork.title == null) {
-++                    includeUser = false
-++                    askShare = true
-++                }
-++            }
-++        )
-++
-++        SettingsCard(
-++            position = CardPosition.Bottom,
+++            position = CardPosition.Single,
 ++            title = stringResource(R.string.zarust_data_import_title),
 ++            modifier = Modifier.fillMaxWidth(),
 ++            summary = stringResource(R.string.zarust_data_import_summary),
@@ -23446,6 +25572,27 @@ index 0000000..6518d17
 ++            }
 ++        )
 ++    }
+++}
+++
+++/**
+++ * The dialogs of the ZaRust data work (the two confirmations, the progress, the
+++ * restart and the notices). Hosted once by the main screen, so they show whether the
+++ * work was started from the top bar or from the settings.
+++ */
+++@Composable
+++fun ZaRustDataDialogs(
+++    submitError: (ErrorViewModel.ThrowableMessage) -> Unit
+++) {
+++    val context = LocalContext.current
+++    val appContext = context.applicationContext
+++    val version = HorizonBridge.MINECRAFT_VERSION
+++
+++    val askKeep = ZaRustDataWork.askKeep
+++    val askShare = ZaRustDataWork.askShare
+++    var includeUser by remember { mutableStateOf(false) }
+++
+++    val movingText = stringResource(R.string.zarust_data_moving)
+++    val packingText = stringResource(R.string.zarust_data_share_packing)
 ++
 ++    // "Keep data": what will happen, before anything is moved
 ++    askKeep?.let { target ->
@@ -23456,7 +25603,7 @@ index 0000000..6518d17
 ++            ),
 ++            dismissByDialog = true,
 ++            onConfirm = {
-++                askKeep = null
+++                ZaRustDataWork.askKeep = null
 ++                runDataTask(context = appContext, title = movingText, submitError = submitError) { cancelled, progress ->
 ++                    try {
 ++                        ZaRustData.moveUserData(
@@ -23493,7 +25640,7 @@ index 0000000..6518d17
 ++                    }
 ++                }
 ++            },
-++            onDismiss = { askKeep = null }
+++            onDismiss = { ZaRustDataWork.askKeep = null }
 ++        )
 ++    }
 ++
@@ -23520,8 +25667,9 @@ index 0000000..6518d17
 ++            },
 ++            confirmText = stringResource(R.string.generic_share),
 ++            onConfirm = {
-++                askShare = false
+++                ZaRustDataWork.askShare = false
 ++                val withUser = includeUser
+++                includeUser = false
 ++                runDataTask(context = appContext, title = packingText, submitError = submitError) { cancelled, progress ->
 ++                    val zip = ZaRustData.packShare(
 ++                        context = appContext,
@@ -23535,8 +25683,8 @@ index 0000000..6518d17
 ++                    shareZip(appContext, zip)
 ++                }
 ++            },
-++            onCancel = { askShare = false },
-++            onDismissRequest = { askShare = false }
+++            onCancel = { ZaRustDataWork.askShare = false; includeUser = false },
+++            onDismissRequest = { ZaRustDataWork.askShare = false; includeUser = false }
 ++        )
 ++    }
 ++
@@ -23729,7 +25877,7 @@ index 0000000..6518d17
 + 
 +             Row(
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
-+index 3d0dcf1..d270791 100644
++index 3d0dcf1..572a66b 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
 +@@ -18,6 +18,9 @@
@@ -23851,7 +25999,7 @@ index 0000000..6518d17
 +     LaunchedEffect(viewModel.isEditingLayout, viewModel.gameMenuState) {
 +         //向VMActivity同步状态，编辑控制布局或打开游戏菜单时，不会继续处理按键事件
 +         val allowKeyHandle = !viewModel.isEditingLayout && viewModel.gameMenuState != MenuState.SHOW
-+@@ -675,11 +746,60 @@ fun GameScreen(
++@@ -675,11 +746,63 @@ fun GameScreen(
 +                 )
 +             }
 + 
@@ -23888,7 +26036,10 @@ index 0000000..6518d17
 ++                    onReleasePointer = { viewModel.occupiedPointers.remove(it) },
 ++                    isCursorGrabbing = isGrabbing,
 ++                    hideLayerWhen = viewModel.controlLayerHideState,
-++                    isDark = isLauncherInDarkTheme()
+++                    isDark = isLauncherInDarkTheme(),
+++                    //The launcher-type buttons of the MCPE side are on screen exactly
+++                    //while the engine shows its MCPE buttons (in the world, no screen)
+++                    hideAll = !HorizonBridge.mcpeControlsVisible.value
 ++                ) {
 ++                McpeTouchLayer(
 ++                    modifier = Modifier.fillMaxSize(),
@@ -23913,7 +26064,7 @@ index 0000000..6518d17
 +                 eventHandler = viewModel.eventHandler,
 +                 checkOccupiedPointers = { viewModel.occupiedPointers.contains(it) },
 +                 opacity = { (controlsOpacity.toFloat() / 100f).coerceIn(0f, 1f) },
-+@@ -725,6 +845,7 @@ fun GameScreen(
++@@ -725,6 +848,7 @@ fun GameScreen(
 +                 onOccupiedPointer = { viewModel.occupiedPointers.add(it) },
 +                 onReleasePointer = { viewModel.occupiedPointers.remove(it) }
 +             )
@@ -23921,7 +26072,7 @@ index 0000000..6518d17
 +         }
 + 
 +         //陀螺仪控制
-+@@ -792,7 +913,9 @@ fun GameScreen(
++@@ -792,7 +916,9 @@ fun GameScreen(
 +             },
 +             onShowToast = { text, duration ->
 +                 eventViewModel.sendToast(text, duration)
@@ -23932,7 +26083,7 @@ index 0000000..6518d17
 +         )
 + 
 +         if (ControlSettings.gamepadControl.state) {
-+@@ -815,6 +938,7 @@ fun GameScreen(
++@@ -815,6 +941,7 @@ fun GameScreen(
 +                 ControlEditor(
 +                     viewModel = editorViewModel,
 +                     targetFile = it,
@@ -23940,7 +26091,7 @@ index 0000000..6518d17
 +                     exit = {
 +                         viewModel.exitControlEditor()
 +                     },
-+@@ -861,6 +985,19 @@ fun GameScreen(
++@@ -861,6 +988,19 @@ fun GameScreen(
 +                 )
 +             }
 +         }
@@ -23960,7 +26111,7 @@ index 0000000..6518d17
 +     }
 + 
 +     LaunchedEffect(Unit) {
-+@@ -869,7 +1006,10 @@ fun GameScreen(
++@@ -869,7 +1009,10 @@ fun GameScreen(
 +             .collect { event ->
 +                 when (event) {
 +                     is EventViewModel.Event.Game.OnBack -> {
@@ -23974,10 +26125,10 @@ index 0000000..6518d17
 +                                 context = context,
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeSkin.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeSkin.kt
 +new file mode 100644
-+index 0000000..874bc32
++index 0000000..df36cb7
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeSkin.kt
-+@@ -0,0 +1,93 @@
++@@ -0,0 +1,94 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -24022,6 +26173,7 @@ index 0000000..6518d17
 ++    "emote" to R.drawable.mcpe_icon_emote,
 ++    "chat" to R.drawable.mcpe_icon_chat,
 ++    "pause" to R.drawable.mcpe_icon_pause,
+++    "info" to R.drawable.mcpe_icon_info,
 ++    "attack" to R.drawable.mcpe_icon_attack,
 ++    "interact" to R.drawable.mcpe_icon_interact,
 ++    "jump" to R.drawable.mcpe_icon_jump,
@@ -24426,7 +26578,7 @@ index 0000000..6518d17
 ++    }
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/GameMenuSubscreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/GameMenuSubscreen.kt
-+index bfbe355..b32b26b 100644
++index bfbe355..387d7af 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/GameMenuSubscreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/GameMenuSubscreen.kt
 +@@ -56,6 +56,8 @@ import androidx.compose.ui.res.stringResource
@@ -24489,7 +26641,7 @@ index 0000000..6518d17
 + 
 +     LazyColumn(
 +         modifier = modifier.lazyScrollWithBar(listState),
-+@@ -530,6 +546,113 @@ private fun ControlOverview(
++@@ -530,6 +546,130 @@ private fun ControlOverview(
 +         contentPadding = PaddingValues(all = 8.dp),
 +         verticalArrangement = Arrangement.spacedBy(8.dp)
 +     ) {
@@ -24537,6 +26689,23 @@ index 0000000..6518d17
 ++                    color = color,
 ++                    contentColor = contentColor,
 ++                )
+++            }
+++            //Joystick lock: on = the joystick stays in its place, off = it appears under
+++            //the finger. The D-pad style has no joystick
+++            if (mcpeMode == 1 || mcpeMode == 3) {
+++                item {
+++                    MenuSwitchButton(
+++                        modifier = Modifier.fillMaxWidth(),
+++                        text = "Kunci Analog",
+++                        switch = McpeLayoutStore.joystickLock,
+++                        onSwitch = {
+++                            McpeLayoutStore.changeJoystickLock(it)
+++                            mcpeChanged()
+++                        },
+++                        color = color,
+++                        contentColor = contentColor,
+++                    )
+++                }
 ++            }
 ++            //Split controls: only for the two styles with the touch ring
 ++            if (mcpeMode == 2 || mcpeMode == 3) {
@@ -24854,7 +27023,7 @@ index 0000000..6518d17
 +     val linkColor: Color = Color(0xFFC67CBA)
 + ) {
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/MainScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/MainScreen.kt
-+index 713edfc..98b4e6b 100644
++index 713edfc..65c12da 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/MainScreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/MainScreen.kt
 +@@ -75,6 +75,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -24867,7 +27036,16 @@ index 0000000..6518d17
 + import com.movtery.zalithlauncher.coroutine.TaskSystem
 + import com.movtery.zalithlauncher.game.version.installed.Version
 + import com.movtery.zalithlauncher.game.version.installed.VersionsManager
-+@@ -134,6 +137,8 @@ fun MainScreen(
++@@ -105,6 +108,8 @@ import com.movtery.zalithlauncher.ui.screens.content.VersionSettingsScreen
++ import com.movtery.zalithlauncher.ui.screens.content.VersionsManageScreen
++ import com.movtery.zalithlauncher.ui.screens.content.WebViewScreen
++ import com.movtery.zalithlauncher.ui.screens.content.addoninfo.AddonInfoScreen
+++import com.movtery.zalithlauncher.ui.screens.content.settings.ZaRustDataDialogs
+++import com.movtery.zalithlauncher.ui.screens.content.settings.ZaRustDataTopBarItems
++ import com.movtery.zalithlauncher.ui.screens.content.navigateToDownload
++ import com.movtery.zalithlauncher.ui.screens.navigateTo
++ import com.movtery.zalithlauncher.ui.screens.onBack
++@@ -134,6 +139,8 @@ fun MainScreen(
 +     modifyVersionViewModel: ModifyVersionViewModel,
 +     submitError: (ErrorViewModel.ThrowableMessage) -> Unit
 + ) {
@@ -24876,7 +27054,7 @@ index 0000000..6518d17
 +     //监控当前是否有任务正在进行
 +     var taskRunning by remember { mutableStateOf(true) }
 +     LaunchedEffect(Unit) {
-+@@ -209,6 +214,23 @@ fun MainScreen(
++@@ -209,6 +216,23 @@ fun MainScreen(
 +                         )
 +                     )
 +                 },
@@ -24900,7 +27078,17 @@ index 0000000..6518d17
 +                 changeExpandedState = {
 +                     changeTasksExpandedState()
 +                 },
-+@@ -260,6 +282,7 @@ private fun <E: TitledNavKey> TopBar(
++@@ -231,6 +255,9 @@ fun MainScreen(
++                     )
++                 }
++ 
+++                // ZaRust: the confirmations and progress of "keep data" / share / import
+++                ZaRustDataDialogs(submitError = submitError)
+++
++                 TaskMenu(
++                     isExpanded = isTaskMenuExpanded,
++                     modifier = Modifier
++@@ -260,6 +287,7 @@ private fun <E: TitledNavKey> TopBar(
 +     toDownloadScreen: () -> Unit,
 +     toMultiplayerScreen: () -> Unit,
 +     openFileManager: () -> Unit,
@@ -24908,10 +27096,15 @@ index 0000000..6518d17
 +     changeExpandedState: () -> Unit,
 + ) {
 +     val festivals = LocalFestivals.current
-+@@ -408,6 +431,16 @@ private fun <E: TitledNavKey> TopBar(
++@@ -408,6 +436,21 @@ private fun <E: TitledNavKey> TopBar(
 +                     }
 +                 }
 + 
+++                // ZaRust: "keep data" and "share MC folder", on the home screen
+++                if (inLauncherScreen) {
+++                    ZaRustDataTopBarItems()
+++                }
+++
 ++                // ZaRust: straight into the editor of the control layout in use
 ++                IconButton(
 ++                    onClick = openControlEditor
@@ -25016,12 +27209,71 @@ index 0000000..6518d17
 + }
 + 
 + @Composable
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/ControlEditorElements.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/ControlEditorElements.kt
++index 79977c7..920ecc1 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/ControlEditorElements.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/ControlEditorElements.kt
++@@ -307,6 +307,27 @@ private fun EditorMenuContent(
++         contentPadding = PaddingValues(all = 8.dp),
++         verticalArrangement = Arrangement.spacedBy(8.dp)
++     ) {
+++        //ZaRust: "Koleksi Gaya Kontrol" is the first entry of the editor menu
+++        // 样式收藏柜
+++        item(key = "style_cabinet") {
+++            MenuTextButton(
+++                modifier = Modifier
+++                    .guideNode(
+++                        key = GuideKeys.Editor.Step.StyleCabinet,
+++                        holeShape = MaterialTheme.shapes.large
+++                    )
+++                    .fillMaxWidth(),
+++                text = stringResource(R.string.control_editor_style_cabinet),
+++                enabled = isPreviewMode.not(),
+++                onClick = {
+++                    openStyleCabinet()
+++                    closeScreen()
+++                },
+++                color = color,
+++                contentColor = contentColor,
+++            )
+++        }
+++
++         //添加按钮
++         item(key = "add_button") {
++             MenuTextButton(
++@@ -402,26 +423,6 @@ private fun EditorMenuContent(
++             )
++         }
++ 
++-        // 样式收藏柜
++-        item(key = "style_cabinet") {
++-            MenuTextButton(
++-                modifier = Modifier
++-                    .guideNode(
++-                        key = GuideKeys.Editor.Step.StyleCabinet,
++-                        holeShape = MaterialTheme.shapes.large
++-                    )
++-                    .fillMaxWidth(),
++-                text = stringResource(R.string.control_editor_style_cabinet),
++-                enabled = isPreviewMode.not(),
++-                onClick = {
++-                    openStyleCabinet()
++-                    closeScreen()
++-                },
++-                color = color,
++-                contentColor = contentColor,
++-            )
++-        }
++-
++         item {
++             Spacer(modifier = Modifier.height(8.dp))
++         }
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/McpeLayoutEditor.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/McpeLayoutEditor.kt
 +new file mode 100644
-+index 0000000..7d39126
++index 0000000..5be7332
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/McpeLayoutEditor.kt
-+@@ -0,0 +1,733 @@
++@@ -0,0 +1,753 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -25282,19 +27534,44 @@ index 0000000..6518d17
 ++                }
 ++            }
 ++        } else {
+++            //The panel sits at the top; when the selected button is under it there, the
+++            //panel goes to the bottom (and back once the button has left that area)
+++            val chosenPlacement = McpeLayoutStore.placement(mode, chosen)
+++            val chosenSide = (chosenPlacement.size * height).coerceAtLeast(1f)
+++            val chosenLeft = (chosenPlacement.x * width - chosenSide / 2f)
+++                .coerceIn(0f, max(0f, width - chosenSide))
+++            val chosenTop = (chosenPlacement.y * height - chosenSide / 2f)
+++                .coerceIn(0f, max(0f, height - chosenSide))
+++            val panelWidth = (if (panel == McpePanel.NONE) 1000f else 1200f) * unit
+++            val panelHeight = unit * when {
+++                panel != McpePanel.NONE -> 288f
+++                chosen == McpeLayoutStore.MOVE -> 160f
+++                else -> 256f
+++            }
+++            val panelLeft = (width - panelWidth) / 2f
+++            val panelAtBottom = chosenTop < panelHeight &&
+++                chosenLeft + chosenSide > panelLeft &&
+++                chosenLeft < panelLeft + panelWidth
+++            val panelAlign = if (panelAtBottom) Alignment.BottomCenter else Alignment.TopCenter
 ++            HintLabel(
 ++                text = "Click outside to deselect",
 ++                font = font,
 ++                textSize = textSize,
-++                modifier = Modifier
-++                    .align(Alignment.BottomCenter)
-++                    .padding(bottom = u(118f)),
+++                modifier = if (panelAtBottom) {
+++                    Modifier
+++                        .align(Alignment.TopCenter)
+++                        .padding(top = u(118f))
+++                } else {
+++                    Modifier
+++                        .align(Alignment.BottomCenter)
+++                        .padding(bottom = u(118f))
+++                },
 ++                pad = u(8f)
 ++            )
 ++            when (panel) {
 ++                McpePanel.NONE -> BedrockPanel(
 ++                    modifier = Modifier
-++                        .align(Alignment.TopCenter)
+++                        .align(panelAlign)
 ++                        .size(width = u(1000f), height = u(if (chosen == McpeLayoutStore.MOVE) 160f else 256f)),
 ++                    border = u(6f)
 ++                ) {
@@ -25411,7 +27688,7 @@ index 0000000..6518d17
 ++
 ++                    BedrockPanel(
 ++                        modifier = Modifier
-++                            .align(Alignment.TopCenter)
+++                            .align(panelAlign)
 ++                            .size(width = u(1200f), height = u(288f)),
 ++                        border = u(6f)
 ++                    ) {
@@ -25652,15 +27929,9 @@ index 0000000..6518d17
 ++                currentOnChange(at(down.position.x))
 ++                drag(down.id) { change ->
 ++                    change.consume()
-++                    //A finger that left the bar changes nothing until it is back on it; up
-++                    //and down it may stray by one bar height, a thumb does not slide level
-++                    val y = change.position.y
-++                    val x = change.position.x
-++                    if (x >= 0f && x <= size.width.toFloat() &&
-++                        y >= -size.height.toFloat() && y <= size.height * 2f
-++                    ) {
-++                        currentOnChange(at(x))
-++                    }
+++                    //Once the drag began on the bar it follows the finger's horizontal
+++                    //position wherever the finger goes, until the finger lifts
+++                    currentOnChange(at(change.position.x))
 ++                }
 ++                currentOnDone()
 ++            }
@@ -25719,7 +27990,8 @@ index 0000000..6518d17
 ++            Sprite(R.drawable.mcpe_controls_down, cell.align(Alignment.BottomCenter))
 ++        } else {
 ++            Sprite(R.drawable.mcpe_ui_joystick_frame, Modifier.fillMaxSize())
-++            Sprite(R.drawable.mcpe_ui_joystick_knob, Modifier.fillMaxSize(0.34f).align(Alignment.Center))
+++            //Bedrock's proportion: the knob is half the frame (32 px on 64 px)
+++            Sprite(R.drawable.mcpe_ui_joystick_knob, Modifier.fillMaxSize(0.5f).align(Alignment.Center))
 ++        }
 ++        McpeLayoutStore.INVENTORY -> {
 ++            //The engine's own icon for this button is downloaded game data, not in the app
@@ -25756,10 +28028,10 @@ index 0000000..6518d17
 ++    }
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/edit_widget/EditTextStyle.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/edit_widget/EditTextStyle.kt
-+index e3afa86..36f6bef 100644
++index e3afa86..35d20cd 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/edit_widget/EditTextStyle.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/edit_widget/EditTextStyle.kt
-+@@ -18,7 +18,31 @@
++@@ -18,7 +18,30 @@
 + 
 + package com.movtery.zalithlauncher.ui.screens.main.control_editor.edit_widget
 + 
@@ -25786,12 +28058,11 @@ index 0000000..6518d17
 ++import androidx.compose.ui.unit.IntSize
 ++import com.movtery.layer_controller.layout.LocalMcpeButtonSkin
 ++import com.movtery.layer_controller.layout.McpeButtonSkin
-++import kotlin.math.max
 ++import kotlin.math.min
 + import androidx.compose.foundation.layout.PaddingValues
 + import androidx.compose.foundation.layout.fillMaxSize
 + import androidx.compose.foundation.layout.padding
-+@@ -56,6 +80,8 @@ fun EditTextStyle(
++@@ -56,6 +79,8 @@ fun EditTextStyle(
 +         screenKey = screenKey,
 +         currentKey = currentKey
 +     ) {
@@ -25800,7 +28071,7 @@ index 0000000..6518d17
 +         LazyColumn(
 +             modifier = Modifier
 +                 .padding(start = 4.dp, end = 8.dp)
-+@@ -89,6 +115,8 @@ fun EditTextStyle(
++@@ -89,6 +114,8 @@ fun EditTextStyle(
 +                 }
 +                 is ObservableNormalData -> {
 +                     commonStyles(
@@ -25809,7 +28080,7 @@ index 0000000..6518d17
 +                         onEditWidgetText = {
 +                             onEditWidgetText(data.text)
 +                         },
-+@@ -116,6 +144,8 @@ fun EditTextStyle(
++@@ -116,6 +143,8 @@ fun EditTextStyle(
 + }
 + 
 + private fun LazyListScope.commonStyles(
@@ -25818,7 +28089,7 @@ index 0000000..6518d17
 +     onEditWidgetText: () -> Unit,
 +     textAlignment: TextAlignment,
 +     onTextAlignmentChanged: (TextAlignment) -> Unit,
-+@@ -136,6 +166,30 @@ private fun LazyListScope.commonStyles(
++@@ -136,6 +165,30 @@ private fun LazyListScope.commonStyles(
 +         )
 +     }
 + 
@@ -25849,7 +28120,7 @@ index 0000000..6518d17
 +     //文本对齐
 +     item(key = "text_alignment") {
 +         InfoLayoutSelectItem(
-+@@ -187,4 +241,103 @@ private fun LazyListScope.commonStyles(
++@@ -187,4 +240,104 @@ private fun LazyListScope.commonStyles(
 +             onValueChange = onTextUnderlineChanged
 +         )
 +     }
@@ -25914,12 +28185,13 @@ index 0000000..6518d17
 ++                    contentAlignment = Alignment.Center
 ++                ) {
 ++                    Canvas(modifier = Modifier.size(36.dp)) {
-++                        //Nearest filtered at a whole-pixel multiple, as on the button
+++                        //Every icon fills the same box, nearest filtered. A whole-pixel
+++                        //multiple made the four 18 px top icons larger than the 22 px ones
 ++                        val width = size.width.toInt()
 ++                        val height = size.height.toInt()
-++                        val unit = max(1, min(width / image.width, height / image.height))
-++                        val drawnWidth = image.width * unit
-++                        val drawnHeight = image.height * unit
+++                        val scale = min(width / image.width.toFloat(), height / image.height.toFloat())
+++                        val drawnWidth = (image.width * scale).toInt()
+++                        val drawnHeight = (image.height * scale).toInt()
 ++                        drawImage(
 ++                            image = image,
 ++                            srcOffset = IntOffset.Zero,
@@ -29241,6 +31513,19 @@ index 0000000..6518d17
 +zsHy+}&qQ-8loK(=D$vX}V_%Dk$lC>ln$@jnj+a03wdkkv=v1K<INCvAZ2PAuTF^sS
 +zMEEcR-OYFp{r1~mu3I<Q0a)_x#%MyS`kHasrJABJyV4>UhST;|Ow)ybc;k4cf%ANO
 +d9$uHn^bW~oICD|_^wR(U002ovPDHLkV1jaYVIKeh
++
++literal 0
++HcmV?d00001
++
++diff --git a/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_icon_info.png b/ZalithLauncher/src/main/res/drawable-nodpi/mcpe_icon_info.png
++new file mode 100644
++index 0000000000000000000000000000000000000000..f3b376c01027aee5ed649738a8b35731d39b77a8
++GIT binary patch
++literal 194
++zcmeAS@N?(olHy`uVBq!ia0vp^LLkh+1|-AI^@RhePEQxdkcv51r<~?&Fc4r>KUnuA
++zLGe~#)&-|8QX5*fBxQY2=vH!@uF=G7nWL~-Up^^<(`K=mQsKE&$&|T_hXN-}iaRS_
++zKKI+!9^)LZCAkVJ!gH5;UVY^<tNTaTl84I|`JearyXn1wL&mIWtF$&xDv9;)`8@5!
++tZ%uENh=xL$O{|9J4(u|mc$gf`u-8RT=z7T!PoSe1JYD@<);T3K0RT!oO6dRq
 +
 +literal 0
 +HcmV?d00001
@@ -33041,7 +35326,7 @@ index 0000000..6518d17
 +     <string name="settings_game_auto_pick_java_runtime_summary">Cuando se requiera Java, el launcher seleccionará automáticamente el entorno apropiado. Si no puede determinarlo, utilizará el entorno Java predeterminado</string>
 +     <string name="settings_game_java_runtime_title">Java Runtime</string>
 +diff --git a/ZalithLauncher/src/main/res/values-in/strings.xml b/ZalithLauncher/src/main/res/values-in/strings.xml
-+index 62258a0..7f7ab1c 100644
++index 62258a0..61884f9 100644
 +--- a/ZalithLauncher/src/main/res/values-in/strings.xml
 ++++ b/ZalithLauncher/src/main/res/values-in/strings.xml
 +@@ -317,6 +317,7 @@
@@ -33083,11 +35368,12 @@ index 0000000..6518d17
 +     <string name="control_editor_style_cabinet_conflict_overwrite">Timpa yang Ada</string>
 +     <string name="control_editor_style_cabinet_conflict_independent">Simpan sebagai Salinan Terpisah</string>
 +     <string name="control_editor_style_cabinet_delete">Yakin ingin menghapus gaya yang dikoleksi %s?</string>
-+@@ -1632,4 +1633,26 @@
++@@ -1632,4 +1633,27 @@
 +     <string name="sponsors_empty">Tidak ada data yang tersedia</string>
 +     <string name="sponsors_last_month_title">Sponsor Bulan Lalu</string>
 +     <string name="sponsors_last_month_summary">Berikut adalah para sponsor yang mendukung %s bulan lalu. Terima kasih atas semua dukungannya!</string>
 ++    <string name="zarust_shader_classic_experimental">Shader pack Java (eksperimental)</string>
+++    <string name="zarust_data_keep_bar">Pertahankan Data</string>
 ++    <string name="zarust_data_keep_title">Pertahankan data</string>
 ++    <string name="zarust_data_keep_summary">ON: dunia, pengaturan, kontrol &amp; log disimpan di /storage/emulated/0/ZaRust, jadi nggak ikut kehapus pas app di-uninstall. Salinan data 26.3 juga disimpan di sana (makan ±1 GB lagi) biar nggak usah download ulang. OFF: semuanya di penyimpanan internal app dan ikut kehapus bareng app.</string>
 ++    <string name="zarust_data_keep_on_message">Dunia, pengaturan, kontrol &amp; log bakal dipindah ke /storage/emulated/0/ZaRust, dan data 26.3 disalin ke sana juga (makan ±1 GB lagi), jadi tetap ada walau app di-uninstall. Kalau udah beres ZaRust nutup sendiri, tinggal buka lagi.</string>
@@ -33236,7 +35522,7 @@ index 0000000..6518d17
 +     <string name="settings_game_auto_pick_java_runtime_summary">在需要使用 Java 時，啟動器將自動選擇合適的環境。若無法判斷，將使用預設 Java 環境</string>
 +     <string name="settings_game_java_runtime_title">遊戲 Java 環境</string>
 +diff --git a/ZalithLauncher/src/main/res/values/strings.xml b/ZalithLauncher/src/main/res/values/strings.xml
-+index c8e9537..7b62e8b 100644
++index c8e9537..23018fe 100644
 +--- a/ZalithLauncher/src/main/res/values/strings.xml
 ++++ b/ZalithLauncher/src/main/res/values/strings.xml
 +@@ -1000,6 +1000,9 @@
@@ -33260,11 +35546,12 @@ index 0000000..6518d17
 +     <!-- Switch title in the Game settings tab to let the launcher pick a matching Java runtime -->
 +     <string name="settings_game_auto_pick_java_runtime_title">Auto-Select Java</string>
 +     <!-- Summary of the auto-select Java switch in the Game settings tab -->
-+@@ -3242,4 +3245,26 @@
++@@ -3242,4 +3245,27 @@
 +     <string name="note_weaver_room_size">Room size</string>
 +     <!-- Parameter slider in the NoteWeaver reverb effect -->
 +     <string name="note_weaver_damping">Damping</string>
 ++    <string name="zarust_shader_classic_experimental">Java shader pack (experimental)</string>
+++    <string name="zarust_data_keep_bar">Keep Data</string>
 ++    <string name="zarust_data_keep_title">Keep data</string>
 ++    <string name="zarust_data_keep_summary">ON: worlds, settings, controls and logs are kept in /storage/emulated/0/ZaRust, so they stay when the app is uninstalled. A copy of the 26.3 data is kept there too (about 1 GB extra) so it never has to be downloaded again. OFF: everything is in the app\'s internal storage and is deleted with the app.</string>
 ++    <string name="zarust_data_keep_on_message">Worlds, settings, controls and logs will be moved to /storage/emulated/0/ZaRust, and the 26.3 data is copied there too (about 1 GB extra), so they stay when the app is uninstalled. ZaRust closes when it is done; just open it again.</string>

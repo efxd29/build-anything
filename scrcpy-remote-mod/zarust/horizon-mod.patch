@@ -20800,10 +20800,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..d461a51
+index 0000000..7c8753a
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,14831 @@
+@@ -0,0 +1,14639 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +index 8d067e6..7d9c325 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
@@ -21402,10 +21402,10 @@ index 0000000..d461a51
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
 +new file mode 100644
-+index 0000000..7f8cb48
++index 0000000..a2d023c
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
-+@@ -0,0 +1,799 @@
++@@ -0,0 +1,787 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -21840,12 +21840,10 @@ index 0000000..d461a51
 ++        withContext(Dispatchers.IO) { importSharedData(activity) }
 ++        if (!gameDir.isDirectory && !gameDir.mkdirs()) {
 ++            log("Cannot create the game directory: ${gameDir.absolutePath}")
-++            if (ZaRustStorage.keepData(activity)) {
-++                val problem = ZaRustStorage.problem()
-++                if (problem != null) {
-++                    log("The game directory is in the shared ZaRust folder: $problem.")
-++                    log("Allow \"All files access\" for the launcher in the system settings (or switch \"Pertahankan data\" off in the launcher settings), then start the game again.")
-++                }
+++            val problem = ZaRustStorage.problem()
+++            if (problem != null) {
+++                log("The game directory is in the shared ZaRust folder: $problem.")
+++                log("Allow \"All files access\" for the launcher in the system settings, then start the game again.")
 ++            }
 ++            return 1
 ++        }
@@ -21976,16 +21974,6 @@ index 0000000..d461a51
 ++        }
 ++        bootProgress.floatValue = -1f
 ++        bootStage.value = ""
-++        if (!ZaRustStorage.keepData(activity)) {
-++            // "Keep data" is off: no second copy stays in the shared folder
-++            val context = activity.applicationContext
-++            Thread {
-++                try {
-++                    ZaRustData.dropSharedGameData(context, MINECRAFT_VERSION)
-++                } catch (_: Throwable) {
-++                }
-++            }.start()
-++        }
 ++    }
 ++
 ++    /** The game TextureView got a new surface while the session is running. */
@@ -23230,10 +23218,10 @@ index 0000000..d461a51
 +             DIR_RUNTIME_MOD = context.getDir("runtime_mod", 0)
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/ZaRustData.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/ZaRustData.kt
 +new file mode 100644
-+index 0000000..4536fe4
++index 0000000..4f7ab11
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/ZaRustData.kt
-+@@ -0,0 +1,692 @@
++@@ -0,0 +1,440 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -23259,10 +23247,8 @@ index 0000000..d461a51
 ++import android.content.Context
 ++import android.net.Uri
 ++import android.os.StatFs
-++import android.util.Log
 ++import org.json.JSONObject
 ++import java.io.BufferedInputStream
-++import java.io.BufferedOutputStream
 ++import java.io.ByteArrayOutputStream
 ++import java.io.File
 ++import java.io.FileInputStream
@@ -23271,31 +23257,23 @@ index 0000000..d461a51
 ++import java.util.concurrent.CancellationException
 ++import java.util.concurrent.atomic.AtomicInteger
 ++import java.util.concurrent.atomic.AtomicReference
-++import java.util.zip.Deflater
-++import java.util.zip.ZipEntry
 ++import java.util.zip.ZipInputStream
-++import java.util.zip.ZipOutputStream
 ++import kotlin.concurrent.thread
 ++
 ++/**
-++ * Moves the ZaRust files between the shared folder (`/storage/emulated/0/ZaRust`) and
-++ * the app's internal storage, and packs or unpacks them for another device.
+++ * The Minecraft resources of the Rust engine: imported into the app's internal storage
+++ * from the shared folder (`/storage/emulated/0/ZaRust`) or from a zip, without a download.
 ++ *
 ++ * Every function here blocks and must be called off the main thread. Nothing is ever
 ++ * deleted from a source before its copy is complete at the destination.
 ++ */
 ++object ZaRustData {
-++    private const val TAG = "ZaRustData"
-++
 ++    /** Not enough room at the destination; nothing was changed. */
 ++    class NotEnoughSpace(val needed: Long, val free: Long) :
 ++        IOException("Not enough free space: $needed bytes needed, $free bytes free")
 ++
 ++    /** The picked file is not a zip made by "share MC folder" for this game version. */
 ++    class NotAShareZip : IOException("Not a ZaRust share zip for this game version")
-++
-++    /** There are no complete Minecraft resources to share yet. */
-++    class NoGameData : IOException("The Minecraft resources are not installed yet")
 ++
 ++    private class Item(val file: File, val rel: String, val size: Long)
 ++
@@ -23327,15 +23305,6 @@ index 0000000..d461a51
 ++    private fun skipInData(rel: String): Boolean =
 ++        rel.startsWith("horizon-data.") || rel.endsWith(".partial") ||
 ++                rel == RECHECK || rel == IMPORT_DONE || rel == ".nomedia"
-++
-++    /** Logs and caches inside the game directory are not shared. */
-++    private fun skipInUser(rel: String): Boolean =
-++        rel.split('/').any { it == "logs" || it == "crash-reports" || it == ".horizon-cache" }
-++
-++    /** Top-level names of a ZaRust folder that "keep data" moves: everything of the user. */
-++    private fun isUserEntry(name: String): Boolean =
-++        name != "engine" && name != ".nomedia" && name != ".data-internal" && name != ".moving" &&
-++                !name.startsWith("minecraft-") && !name.contains(".old-")
 ++
 ++    /** A resources folder the engine can start from (it repairs what is missing). */
 ++    @JvmStatic
@@ -23394,9 +23363,6 @@ index 0000000..d461a51
 ++            }
 ++        }
 ++    }
-++
-++    private fun hasFiles(file: File): Boolean =
-++        file.isFile || file.walkTopDown().any { it.isFile }
 ++
 ++    /**
 ++     * Copies the files of [from] into [to] on a few threads.
@@ -23537,248 +23503,17 @@ index 0000000..d461a51
 ++            throw IOException("Cannot activate ${staging.absolutePath}")
 ++        }
 ++        File(target, IMPORT_DONE).delete()
-++        // The one-file copy in the shared folder was written for that path and is
-++        // never read again: only the loose files are kept there
-++        runCatching {
-++            val source = ZaRustStorage.sharedGameData(version)
-++            source.listFiles()?.forEach { file ->
-++                if (file.isFile && file.name.startsWith("horizon-data.")) file.delete()
-++            }
-++        }
 ++        return true
 ++    }
 ++
 ++    /**
-++     * "Keep data" on: the resources in internal storage are copied to the shared folder
-++     * when that has none, so that they survive uninstalling the app.
-++     *
-++     * @return whether a copy was written by this call
+++     * Removes the zips the removed "share MC folder" button of an earlier build left in
+++     * the app cache (a temporary copy, up to about 1 GB; nothing of the user).
 ++     */
-++    @JvmStatic
-++    fun backupGameData(
-++        context: Context,
-++        version: String,
-++        cancelled: () -> Boolean,
-++        progress: (Int, Int) -> Unit
-++    ): Boolean {
-++        val source = ZaRustStorage.gameData(context, version)
-++        val target = ZaRustStorage.sharedGameData(version)
-++        if (!gameDataPresent(source) || !File(source, DATA_MANIFEST).isFile) return false
-++        if (gameDataPresent(target)) return false
-++        val staging = File(target.parentFile, "${target.name}.exporting")
-++        copyTree(
-++            from = source,
-++            to = staging,
-++            resume = true,
-++            strict = true,
-++            skip = { rel -> skipInData(rel) },
-++            cancelled = cancelled,
-++            progress = progress
-++        )
-++        if (target.exists() && !target.deleteRecursively()) {
-++            throw IOException("Cannot replace ${target.absolutePath}")
-++        }
-++        if (!staging.renameTo(target)) {
-++            throw IOException("Cannot activate ${staging.absolutePath}")
-++        }
-++        return true
-++    }
-++
-++    /** Whether [backupGameData] has something to do (cheap; touches the shared folder). */
-++    @JvmStatic
-++    fun backupNeeded(context: Context, version: String): Boolean {
-++        if (!ZaRustStorage.keepData(context)) return false
-++        val source = ZaRustStorage.gameData(context, version)
-++        if (!gameDataPresent(source) || !File(source, DATA_MANIFEST).isFile) return false
-++        return ZaRustStorage.problem() == null && !gameDataPresent(ZaRustStorage.sharedGameData(version))
-++    }
-++
-++    /**
-++     * "Keep data" off: removes the copy of the resources in the shared folder, but only
-++     * while complete resources are in internal storage.
-++     */
-++    @JvmStatic
-++    fun dropSharedGameData(context: Context, version: String) {
-++        if (ZaRustStorage.keepData(context)) return
-++        if (!gameDataPresent(ZaRustStorage.gameData(context, version))) return
-++        val shared = ZaRustStorage.sharedGameData(version)
-++        val parent = shared.parentFile ?: return
-++        for (suffix in listOf("", ".exporting", ".partial", ".previous", ".moving")) {
-++            val folder = File(parent, shared.name + suffix)
-++            if (folder.exists()) folder.deleteRecursively()
-++        }
-++    }
-++
-++    /**
-++     * The "keep data" switch: moves the user's files (the game directory with its worlds
-++     * and options, control layouts, MCPE controls, logs and whatever else of the user is
-++     * in the folder) to the shared folder ([keep] = true) or to internal storage, then
-++     * records the choice.
-++     *
-++     * The files are copied to a staging folder first; the choice is only recorded once
-++     * all of them are in place, and the old copies are only deleted after that. A failure
-++     * or a cancel before that point leaves everything as it was. Files that are already
-++     * at the destination are not overwritten: they are kept beside the moved ones as
-++     * `<name>.old-<time>`.
-++     *
-++     * The paths of the running launcher still point to the old place afterwards: the
-++     * caller restarts the app.
-++     */
-++    @JvmStatic
-++    fun moveUserData(
-++        context: Context,
-++        keep: Boolean,
-++        cancelled: () -> Boolean,
-++        progress: (Int, Int) -> Unit
-++    ) {
-++        if (ZaRustStorage.keepData(context) == keep) return
-++        val internal = ZaRustStorage.internalRoot(context)
-++        val shared = ZaRustStorage.root()
-++        val from = if (keep) internal else shared
-++        val to = if (keep) shared else internal
-++        if (keep) {
-++            ZaRustStorage.problem()?.let { throw IOException(it) }
-++        }
-++        ensureFolder(to)
-++        // Without the permission the shared folder cannot be read: nothing to move then
-++        val entries = (from.listFiles() ?: emptyArray<File>()).filter { isUserEntry(it.name) }
-++        val staging = File(to, ".moving")
-++        if (staging.exists() && !staging.deleteRecursively()) {
-++            throw IOException("Cannot clear ${staging.absolutePath}")
-++        }
-++        try {
-++            if (entries.isNotEmpty()) {
-++                copyTree(
-++                    from = from,
-++                    to = staging,
-++                    resume = false,
-++                    strict = false,
-++                    skip = { rel -> !isUserEntry(rel.substringBefore('/')) },
-++                    cancelled = cancelled,
-++                    progress = progress
-++                )
-++            }
-++            if (cancelled()) throw CancellationException()
-++            val stamp = System.currentTimeMillis()
-++            for (moved in staging.listFiles() ?: emptyArray<File>()) {
-++                val target = File(to, moved.name)
-++                if (target.exists()) {
-++                    if (hasFiles(target)) {
-++                        if (!target.renameTo(File(to, "${moved.name}.old-$stamp"))) {
-++                            throw IOException("Cannot set ${target.absolutePath} aside")
-++                        }
-++                    } else if (!target.deleteRecursively()) {
-++                        throw IOException("Cannot replace ${target.absolutePath}")
-++                    }
-++                }
-++                if (!moved.renameTo(target)) {
-++                    throw IOException("Cannot activate ${moved.absolutePath}")
-++                }
-++            }
-++        } catch (e: Throwable) {
-++            runCatching { staging.deleteRecursively() }
-++            throw e
-++        }
-++        runCatching { staging.deleteRecursively() }
-++        ZaRustStorage.setKeepData(context, keep)
-++        // From here on the destination is the one in use: the old copies go
-++        for (entry in entries) {
-++            runCatching { entry.deleteRecursively() }
-++                .onFailure { Log.w(TAG, "Could not delete ${entry.absolutePath}", it) }
-++        }
-++    }
-++
-++    /** The folder of the app cache that holds the zip of "share MC folder". */
-++    @JvmStatic
-++    fun shareFolder(context: Context): File = File(context.cacheDir, SHARE_FOLDER)
-++
-++    /** Removes the share zips an earlier start of the launcher left in the cache. */
 ++    @JvmStatic
 ++    fun cleanShareFolder(context: Context) {
-++        val folder = shareFolder(context)
+++        val folder = File(context.cacheDir, SHARE_FOLDER)
 ++        if (folder.exists()) folder.deleteRecursively()
-++    }
-++
-++    /**
-++     * Packs what another device needs to play without downloading into one zip in the
-++     * app cache: `zarust-share.json`, then `minecraft-<version>-data/...` (the complete
-++     * resources). With [includeUser] also `user/.minecraft/...`,
-++     * `user/control_layouts/...` and `user/mcpe_controls/...` (worlds and settings).
-++     *
-++     * @param progress bytes read and bytes in total
-++     * @return the zip
-++     */
-++    @JvmStatic
-++    fun packShare(
-++        context: Context,
-++        version: String,
-++        includeUser: Boolean,
-++        cancelled: () -> Boolean,
-++        progress: (Long, Long) -> Unit
-++    ): File {
-++        val data = ZaRustStorage.gameData(context, version)
-++        if (!gameDataPresent(data) || !File(data, DATA_MANIFEST).isFile) throw NoGameData()
-++        val dataPrefix = "${data.name}/"
-++        val entries = ArrayList<Item>()
-++        for (item in listTree(data) { rel -> skipInData(rel) }) {
-++            entries.add(Item(item.file, dataPrefix + item.rel, item.size))
-++        }
-++        val dataFiles = entries.size
-++        if (includeUser) {
-++            val userRoot = ZaRustStorage.userRoot(context)
-++            for (name in SHARED_USER_FOLDERS) {
-++                val folder = File(userRoot, name)
-++                if (!folder.isDirectory) continue
-++                for (item in listTree(folder) { rel -> skipInUser(rel) }) {
-++                    entries.add(Item(item.file, "$USER_PREFIX$name/${item.rel}", item.size))
-++                }
-++            }
-++        }
-++        var total = 0L
-++        for (item in entries) total += item.size
-++
-++        val folder = shareFolder(context)
-++        if (folder.exists()) folder.deleteRecursively()
-++        ensureFolder(folder)
-++        requireSpace(folder, total)
-++        val zip = File(folder, "ZaRust-MC-$version.zip")
-++        val info = JSONObject()
-++            .put("format", SHARE_FORMAT)
-++            .put("minecraft", version)
-++            .put("files", entries.size)
-++            .put("data_files", dataFiles)
-++            .put("bytes", total)
-++            .put("worlds", includeUser)
-++        try {
-++            ZipOutputStream(BufferedOutputStream(FileOutputStream(zip), BUFFER)).use { out ->
-++                // Most of the data is compressed already (png, ogg): the fastest level
-++                out.setLevel(Deflater.BEST_SPEED)
-++                out.putNextEntry(ZipEntry(SHARE_INFO))
-++                out.write(info.toString().toByteArray(Charsets.UTF_8))
-++                out.closeEntry()
-++                val buffer = ByteArray(BUFFER)
-++                var done = 0L
-++                progress(0L, total)
-++                for (item in entries) {
-++                    if (cancelled()) throw CancellationException()
-++                    out.putNextEntry(ZipEntry(item.rel))
-++                    FileInputStream(item.file).use { input ->
-++                        while (true) {
-++                            val read = input.read(buffer)
-++                            if (read < 0) break
-++                            out.write(buffer, 0, read)
-++                        }
-++                    }
-++                    out.closeEntry()
-++                    done += item.size
-++                    progress(done, total)
-++                }
-++            }
-++        } catch (e: Throwable) {
-++            runCatching { zip.delete() }
-++            throw e
-++        }
-++        return zip
 ++    }
 ++
 ++    /** A path of a zip entry inside [base]; anything that would leave it is refused. */
@@ -23794,7 +23529,7 @@ index 0000000..d461a51
 ++    }
 ++
 ++    /**
-++     * Installs a zip made by [packShare] (picked with the system file picker): its
+++     * Installs a zip made by "share MC folder" of an earlier build (picked with the system file picker): its
 ++     * resources replace the ones in internal storage, without any download. The engine
 ++     * checks every file against the manifest and the official hashes at the next start
 ++     * and fetches only what is missing or damaged.
@@ -23821,9 +23556,10 @@ index 0000000..d461a51
 ++        if (staging.exists() && !staging.deleteRecursively()) {
 ++            throw IOException("Cannot clear ${staging.absolutePath}")
 ++        }
-++        val userRoot = ZaRustStorage.userRoot(context)
+++        // The game folder is always the shared ZaRust folder
+++        val userRoot = ZaRustStorage.root()
 ++        // Worlds and settings of the zip are left out while the shared folder cannot be written
-++        val userWritable = !ZaRustStorage.keepData(context) || ZaRustStorage.problem() == null
+++        val userWritable = ZaRustStorage.problem() == null
 ++        val dataPrefix = "${target.name}/"
 ++        val buffer = ByteArray(BUFFER)
 ++        try {
@@ -23926,12 +23662,414 @@ index 0000000..d461a51
 ++        }
 ++    }
 ++}
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/ZaRustRecovery.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/ZaRustRecovery.kt
++new file mode 100644
++index 0000000..b8aa433
++--- /dev/null
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/ZaRustRecovery.kt
++@@ -0,0 +1,396 @@
+++/*
+++ * ZaRust (modified version of Zalith Launcher 2)
+++ *
+++ * This file is an addition made for the modified version; it is not part of the
+++ * original Zalith Launcher 2 source.
+++ *
+++ * This program is free software: you can redistribute it and/or modify
+++ * it under the terms of the GNU General Public License as published by
+++ * the Free Software Foundation, either version 3 of the License, or
+++ * (at your option) any later version.
+++ *
+++ * This program is distributed in the hope that it will be useful,
+++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+++ * See the GNU General Public License for more details.
+++ *
+++ * You should have received a copy of the GNU General Public License
+++ * along with this program.  If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
+++ */
+++
+++package com.movtery.zalithlauncher.path
+++
+++import android.app.Application
+++import android.content.Context
+++import android.os.Build
+++import android.util.Log
+++import java.io.File
+++import java.io.FileInputStream
+++import java.io.FileOutputStream
+++import java.io.IOException
+++import java.text.SimpleDateFormat
+++import java.util.Date
+++import java.util.Locale
+++
+++/**
+++ * An earlier build had a "keep data" switch that moved the game directory, the control
+++ * layouts and the logs from the shared folder (`/storage/emulated/0/ZaRust`) into the
+++ * app's internal storage (`<filesDir>/ZaRust`) and back. The switch is gone: those files
+++ * are always in the shared folder again. This brings back whatever that switch left in
+++ * internal storage, moved completely or half-way, once, before the launcher uses a path.
+++ *
+++ * Nothing is overwritten and nothing of the user is deleted: a file is only removed from
+++ * its old place after it is at the new place with the same size, or when the new place
+++ * already has a file with exactly the same content. Where both places have a different
+++ * file of the same name, both are kept (one of them as `<name>.old-<time>`).
+++ *
+++ * What was done is written to `logs/zarust-recovery.log` in the shared folder.
+++ */
+++object ZaRustRecovery {
+++    private const val TAG = "ZaRustRecovery"
+++    /** The removed switch's marker in internal storage: "the user data is in here". */
+++    private const val INTERNAL_MARK = ".data-internal"
+++    /** In internal storage: this recovery ran to its end. */
+++    private const val DONE_MARK = ".layout-fixed"
+++    /** The removed switch's staging folder (copies whose originals were still in place). */
+++    private const val STAGING = ".moving"
+++    private const val PART = ".zarust-recover-part"
+++    private const val BUFFER = 1 shl 16
+++
+++    private var ran = false
+++    private val lines = StringBuilder()
+++    private var stamp = 0L
+++    private var moved = 0
+++    private var same = 0
+++    private var aside = 0
+++    private var failed = 0
+++
+++    private fun note(text: String) {
+++        Log.i(TAG, text)
+++        val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+++        lines.append('[').append(time).append("] ").append(text).append('\n')
+++    }
+++
+++    private fun problem(text: String) {
+++        failed++
+++        note("FAILED: $text")
+++    }
+++
+++    /** The launcher's own process (not the game, file manager or JVM process). */
+++    private fun inMainProcess(context: Context): Boolean {
+++        val main = context.applicationInfo.processName ?: context.packageName
+++        val current: String? = try {
+++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+++                Application.getProcessName()
+++            } else {
+++                File("/proc/self/cmdline").readText().substringBefore('\u0000').trim()
+++            }
+++        } catch (_: Throwable) {
+++            null
+++        }
+++        return current == null || current.isEmpty() || current == main
+++    }
+++
+++    /** A top-level name of a ZaRust folder that belongs to the user (not to the engine). */
+++    private fun isUserEntry(name: String): Boolean =
+++        name != "engine" && name != ".nomedia" && name != INTERNAL_MARK && name != DONE_MARK &&
+++                name != STAGING && !name.startsWith("minecraft-") && !name.contains(".old-") &&
+++                !name.endsWith(PART)
+++
+++    /** A top-level `<user entry>.old-<time>` the removed switch set aside. */
+++    private fun isSetAside(name: String): Boolean =
+++        name.contains(".old-") && !name.startsWith("minecraft-") && !name.startsWith("engine") &&
+++                isUserEntry(name.substringBefore(".old-"))
+++
+++    /** Regenerated by the launcher or the engine: never filled in from a set-aside copy. */
+++    private fun isVolatile(name: String): Boolean =
+++        name == "logs" || name == "crash-reports" || name == ".horizon-cache"
+++
+++    private fun sameContent(a: File, b: File): Boolean {
+++        if (!a.isFile || !b.isFile || a.length() != b.length()) return false
+++        try {
+++            FileInputStream(a).use { first ->
+++                FileInputStream(b).use { second ->
+++                    val one = ByteArray(BUFFER)
+++                    val two = ByteArray(BUFFER)
+++                    while (true) {
+++                        val read = readFully(first, one)
+++                        val other = readFully(second, two)
+++                        if (read != other) return false
+++                        if (read <= 0) return true
+++                        for (index in 0 until read) {
+++                            if (one[index] != two[index]) return false
+++                        }
+++                    }
+++                }
+++            }
+++        } catch (_: Throwable) {
+++            return false
+++        }
+++        return false
+++    }
+++
+++    private fun readFully(input: FileInputStream, buffer: ByteArray): Int {
+++        var filled = 0
+++        while (filled < buffer.size) {
+++            val read = input.read(buffer, filled, buffer.size - filled)
+++            if (read < 0) break
+++            filled += read
+++        }
+++        return filled
+++    }
+++
+++    /** A free `<name>.old-<time>` beside [file]. */
+++    private fun asideName(file: File): File {
+++        var candidate = File(file.parentFile, "${file.name}.old-$stamp")
+++        var count = 1
+++        while (candidate.exists()) {
+++            candidate = File(file.parentFile, "${file.name}.old-$stamp-$count")
+++            count++
+++        }
+++        return candidate
+++    }
+++
+++    /**
+++     * Moves one file. The source is only deleted once the destination has its size.
+++     * @return whether the file is at [to] now
+++     */
+++    private fun moveFile(from: File, to: File): Boolean {
+++        val parent = to.parentFile
+++        if (parent != null && !parent.isDirectory && !parent.mkdirs() && !parent.isDirectory) {
+++            problem("cannot create ${parent.absolutePath}; ${from.absolutePath} stays where it is")
+++            return false
+++        }
+++        if (to.exists()) {
+++            problem("${to.absolutePath} exists already; ${from.absolutePath} stays where it is")
+++            return false
+++        }
+++        // Same file system: no copy needed
+++        if (from.renameTo(to)) {
+++            moved++
+++            return true
+++        }
+++        val part = File(to.path + PART)
+++        try {
+++            val size = from.length()
+++            val modified = from.lastModified()
+++            FileInputStream(from).use { input ->
+++                FileOutputStream(part).use { output ->
+++                    val buffer = ByteArray(BUFFER)
+++                    while (true) {
+++                        val read = input.read(buffer)
+++                        if (read < 0) break
+++                        output.write(buffer, 0, read)
+++                    }
+++                    output.flush()
+++                }
+++            }
+++            if (part.length() != size) throw IOException("the copy has ${part.length()} of $size bytes")
+++            if (!part.renameTo(to)) throw IOException("the copy cannot be renamed into place")
+++            if (modified > 0L) runCatching { to.setLastModified(modified) }
+++            if (!from.delete()) {
+++                note("copied, but the old copy could not be deleted: ${from.absolutePath}")
+++            }
+++            moved++
+++            return true
+++        } catch (e: Throwable) {
+++            runCatching { part.delete() }
+++            problem("${from.absolutePath} -> ${to.absolutePath}: $e (the file stays where it is)")
+++            return false
+++        }
+++    }
+++
+++    /** Two folders of the same name under `saves` that are not the same world. */
+++    private fun differentWorlds(from: File, to: File): Boolean {
+++        if (from.parentFile?.name != "saves") return false
+++        val one = File(from, "level.dat")
+++        val two = File(to, "level.dat")
+++        return one.isFile && two.isFile && !sameContent(one, two)
+++    }
+++
+++    /**
+++     * Brings [from] (a file or folder) to [to], file by file.
+++     *
+++     * @param fromWins what happens when [to] has a different file of that name:
+++     * true: the one at [to] is renamed to `<name>.old-<time>` and the one of [from]
+++     * takes its place; false: the one of [from] is put beside it as `<name>.old-<time>`.
+++     * Two different worlds of the same name are never mixed: the whole folder is renamed.
+++     */
+++    private fun merge(from: File, to: File, fromWins: Boolean) {
+++        if (from.isDirectory) {
+++            if (to.exists() && (!to.isDirectory || differentWorlds(from, to))) {
+++                if (fromWins) {
+++                    val old = asideName(to)
+++                    if (!to.renameTo(old)) {
+++                        problem("cannot set ${to.absolutePath} aside; ${from.absolutePath} stays where it is")
+++                        return
+++                    }
+++                    aside++
+++                    note("kept both: ${to.absolutePath} was renamed to ${old.name}")
+++                    merge(from, to, true)
+++                } else {
+++                    val old = asideName(to)
+++                    aside++
+++                    note("kept both: ${from.absolutePath} goes to ${old.absolutePath}")
+++                    merge(from, old, false)
+++                }
+++                return
+++            }
+++            if (!to.isDirectory && !to.mkdirs() && !to.isDirectory) {
+++                problem("cannot create ${to.absolutePath}; ${from.absolutePath} stays where it is")
+++                return
+++            }
+++            val children = from.listFiles()
+++            if (children == null) {
+++                problem("cannot list ${from.absolutePath}")
+++                return
+++            }
+++            for (child in children) merge(child, File(to, child.name), fromWins)
+++            // Only goes when it is empty
+++            from.delete()
+++        } else if (from.isFile) {
+++            if (!to.exists()) {
+++                moveFile(from, to)
+++            } else if (sameContent(from, to)) {
+++                if (from.delete()) same++
+++            } else if (fromWins) {
+++                val old = asideName(to)
+++                if (!to.renameTo(old)) {
+++                    problem("cannot set ${to.absolutePath} aside; ${from.absolutePath} stays where it is")
+++                    return
+++                }
+++                aside++
+++                note("kept both: ${to.absolutePath} was renamed to ${old.name}")
+++                moveFile(from, to)
+++            } else {
+++                val old = asideName(to)
+++                if (moveFile(from, old)) {
+++                    aside++
+++                    note("kept both: ${from.absolutePath} is now ${old.absolutePath}")
+++                }
+++            }
+++        }
+++    }
+++
+++    /**
+++     * Files of a set-aside copy [from] that are missing in [to] go there; everything
+++     * else stays in the set-aside copy. An existing world is never touched.
+++     */
+++    private fun fillMissing(from: File, to: File) {
+++        if (isVolatile(from.name) || isVolatile(to.name)) return
+++        if (from.isDirectory) {
+++            if (!to.exists()) {
+++                val parent = to.parentFile
+++                if (parent != null && !parent.isDirectory) parent.mkdirs()
+++                if (from.renameTo(to)) {
+++                    moved++
+++                    note("brought back from a set-aside copy: ${to.absolutePath}")
+++                }
+++                return
+++            }
+++            if (!to.isDirectory || from.parentFile?.name == "saves") return
+++            val children = from.listFiles() ?: return
+++            for (child in children) fillMissing(child, File(to, child.name))
+++            from.delete()
+++        } else if (from.isFile) {
+++            if (!to.exists()) {
+++                if (from.renameTo(to)) {
+++                    moved++
+++                    note("brought back from a set-aside copy: ${to.absolutePath}")
+++                }
+++            } else if (sameContent(from, to)) {
+++                if (from.delete()) same++
+++            }
+++        }
+++    }
+++
+++    private fun writeLog(shared: File) {
+++        try {
+++            val folder = File(shared, "logs")
+++            if (!folder.isDirectory) folder.mkdirs()
+++            File(folder, "zarust-recovery.log").appendText(lines.toString())
+++        } catch (e: Throwable) {
+++            Log.w(TAG, "The recovery log could not be written", e)
+++        }
+++    }
+++
+++    /**
+++     * Called once the shared folder [shared] can be written, before the launcher works
+++     * out its other paths. Cheap when there is nothing to do.
+++     */
+++    @JvmStatic
+++    @Synchronized
+++    fun recover(context: Context, shared: File) {
+++        if (ran) return
+++        if (!inMainProcess(context)) return
+++        ran = true
+++        val internal = File(context.filesDir, "ZaRust")
+++        val mark = File(internal, INTERNAL_MARK)
+++        val done = File(internal, DONE_MARK)
+++        val names = internal.list() ?: emptyArray<String>()
+++        val switchedOff = mark.exists()
+++        val leftovers = names.filter { it == STAGING || isUserEntry(it) || isSetAside(it) }
+++        if (!switchedOff && leftovers.isEmpty() && done.exists()) return
+++
+++        stamp = System.currentTimeMillis()
+++        lines.setLength(0)
+++        moved = 0
+++        same = 0
+++        aside = 0
+++        failed = 0
+++        note("ZaRust folder check: \"keep data\" marker ${if (switchedOff) "present (the user data was moved to internal storage)" else "absent"}; in internal storage: ${if (leftovers.isEmpty()) "nothing of the user" else leftovers.joinToString()}")
+++
+++        // 1. Staging folders of an interrupted move: only copies, their originals were
+++        //    never deleted before the staging folder was emptied
+++        for (staging in listOf(File(internal, STAGING), File(shared, STAGING))) {
+++            if (staging.exists()) {
+++                val gone = staging.deleteRecursively()
+++                note("staging folder of an interrupted move ${staging.absolutePath}: ${if (gone) "removed (copies only)" else "could not be removed"}")
+++            }
+++        }
+++
+++        // 2. The user's files in internal storage go back to the shared folder
+++        for (name in names) {
+++            if (!isUserEntry(name)) continue
+++            val from = File(internal, name)
+++            val before = moved
+++            note("bringing back ${from.absolutePath} -> ${File(shared, name).absolutePath}")
+++            merge(from, File(shared, name), switchedOff)
+++            note("  ${moved - before} file(s) moved")
+++        }
+++
+++        // 3. Set-aside copies in internal storage would be lost with the app: to the shared folder
+++        for (name in names) {
+++            if (!isSetAside(name)) continue
+++            val from = File(internal, name)
+++            note("moving the set-aside copy ${from.absolutePath} -> ${File(shared, name).absolutePath}")
+++            merge(from, File(shared, name), false)
+++        }
+++
+++        // 4. Set-aside copies in the shared folder: what is missing in the real folder
+++        //    comes back, the rest stays where it is
+++        for (name in shared.list() ?: emptyArray<String>()) {
+++            if (!isSetAside(name)) continue
+++            val from = File(shared, name)
+++            fillMissing(from, File(shared, name.substringBefore(".old-")))
+++            if (from.exists()) note("set-aside copy kept as it is: ${from.absolutePath}")
+++        }
+++
+++        if (failed == 0) {
+++            if (mark.exists() && !mark.delete()) {
+++                problem("cannot delete ${mark.absolutePath}")
+++            }
+++        }
+++        if (failed == 0) {
+++            runCatching {
+++                if (!internal.isDirectory) internal.mkdirs()
+++                done.writeText("user data is in the shared ZaRust folder\n")
+++            }
+++        }
+++        val entry = File(shared, ".minecraft/versions/26.3-rust/26.3-rust.json")
+++        note("done: $moved moved, $same identical duplicate(s) removed, $aside kept under a second name, $failed failure(s)" +
+++                (if (failed > 0) "; the rest is tried again at the next start" else "") +
+++                "; ${entry.absolutePath} ${if (entry.isFile) "is there" else "is missing (the launcher writes it again when it lists the versions)"}")
+++        writeLog(shared)
+++    }
+++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/ZaRustStorage.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/ZaRustStorage.kt
 +new file mode 100644
-+index 0000000..0bcf72c
++index 0000000..884e220
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/path/ZaRustStorage.kt
-+@@ -0,0 +1,228 @@
++@@ -0,0 +1,197 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -23966,7 +24104,6 @@ index 0000000..d461a51
 ++import com.movtery.zalithlauncher.utils.checkStoragePermissions
 ++import com.movtery.zalithlauncher.utils.hasStoragePermission
 ++import java.io.File
-++import java.io.IOException
 ++
 ++/**
 ++ * Everything the launcher keeps on shared storage lives in one folder,
@@ -23979,13 +24116,12 @@ index 0000000..d461a51
 ++ *
 ++ * The Rust engine's home and the Minecraft resources are in the app's internal storage
 ++ * ([internalRoot]): shared storage is far too slow for their thousands of small files.
-++ * With "Keep data" switched off the user data is there as well ([userRoot]).
+++ * The game directory, the control layouts and the logs are always in the shared folder.
 ++ */
 ++object ZaRustStorage {
 ++    private const val TAG = "ZaRustStorage"
 ++    private const val FOLDER = "ZaRust"
 ++    private const val ENGINE_HOME = "engine"
-++    private const val INTERNAL_MARK = ".data-internal"
 ++
 ++    /** The folder exists and can be written. */
 ++    @Volatile
@@ -24004,31 +24140,6 @@ index 0000000..d461a51
 ++     */
 ++    @JvmStatic
 ++    fun internalRoot(context: Context): File = File(context.filesDir, FOLDER)
-++
-++    /**
-++     * "Keep data" of the launcher settings. On (the default): the game directory, the
-++     * control layouts and the logs live in the shared folder and survive uninstalling
-++     * the app. Off: they live in [internalRoot]. The choice is a marker file there, so
-++     * it is the same in the launcher and the game process and is gone after a reinstall.
-++     */
-++    @JvmStatic
-++    fun keepData(context: Context): Boolean = !File(internalRoot(context), INTERNAL_MARK).exists()
-++
-++    /** Records the "Keep data" choice; the caller has moved the files already. */
-++    @JvmStatic
-++    fun setKeepData(context: Context, keep: Boolean) {
-++        val mark = File(internalRoot(context), INTERNAL_MARK)
-++        if (keep) {
-++            if (mark.exists() && !mark.delete()) throw IOException("Cannot delete ${mark.absolutePath}")
-++        } else {
-++            mark.parentFile?.mkdirs()
-++            mark.writeText("user data in internal storage\n")
-++        }
-++    }
-++
-++    /** Where the game directory, control layouts and logs live right now. */
-++    @JvmStatic
-++    fun userRoot(context: Context): File = if (keepData(context)) root() else internalRoot(context)
 ++
 ++    /** The Rust engine's own working files (settings, logs, its unpacked tables): internal. */
 ++    @JvmStatic
@@ -24086,12 +24197,6 @@ index 0000000..d461a51
 ++     */
 ++    @JvmStatic
 ++    fun prepare(context: Context): File {
-++        if (!keepData(context)) {
-++            // "Keep data" is off: the user data lives in the app's internal storage
-++            val internal = internalRoot(context)
-++            if (!internal.isDirectory) internal.mkdirs()
-++            return internal
-++        }
 ++        val root = root()
 ++        // Already set up in this process: no write probe on every path refresh
 ++        if (usable && root.isDirectory) return root
@@ -24105,6 +24210,10 @@ index 0000000..d461a51
 ++        runCatching { File(root, ".nomedia").takeIf { !it.exists() }?.createNewFile() }
 ++        runCatching { adoptLegacyFiles(context, root) }
 ++            .onFailure { Log.w(TAG, "Could not move the earlier external files", it) }
+++        // What the removed "keep data" switch of an earlier build moved to internal
+++        // storage (or left half-moved) comes back before any path is used
+++        runCatching { ZaRustRecovery.recover(context, root) }
+++            .onFailure { Log.w(TAG, "Could not bring the user data back to the shared folder", it) }
 ++        return root
 ++    }
 ++
@@ -24140,8 +24249,6 @@ index 0000000..d461a51
 ++     */
 ++    @JvmStatic
 ++    fun onLauncherResumed(activity: Activity) {
-++        // "Keep data" is off: nothing the launcher needs is in the shared folder
-++        if (!keepData(activity)) return
 ++        if (hasStoragePermission) {
 ++            if (!usable) {
 ++                // Creates the folders now that they can exist
@@ -24161,7 +24268,7 @@ index 0000000..d461a51
 ++    }
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/provider/FolderProvider.java b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/provider/FolderProvider.java
-+index 951f9bd..aa50bba 100644
++index 951f9bd..24c8b70 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/provider/FolderProvider.java
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/provider/FolderProvider.java
 +@@ -69,6 +69,9 @@ public class FolderProvider extends DocumentsProvider {
@@ -24169,7 +24276,7 @@ index 0000000..d461a51
 +     private String packageName;
 +     private File androidDataDir;
 ++    // Unofficial modified version: the launcher's own ZaRust folder in internal storage
-++    // (engine home, Minecraft resources, and the user data when "keep data" is off)
+++    // (engine home and Minecraft resources)
 ++    private File zarustDir;
 + 
 +     /**
@@ -24332,7 +24439,7 @@ index 0000000..d461a51
 +                                 //已保存控制布局后进行的退出
 +                                 finish()
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt
-+index c851f2d..5851245 100644
++index c851f2d..89fd04c 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt
 +@@ -55,6 +55,7 @@ import com.movtery.zalithlauncher.game.version.installed.Version
@@ -24351,7 +24458,7 @@ index 0000000..d461a51
 + import kotlinx.coroutines.launch
 + import kotlinx.coroutines.withContext
 + import java.io.File
-+@@ -216,10 +218,16 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -216,10 +218,15 @@ class MainActivity : BaseAppCompatActivity() {
 +         //处理外部导入
 +         val isImporting = handleImportIfNeeded(intent)
 + 
@@ -24364,13 +24471,12 @@ index 0000000..d461a51
 ++        // inspected) runs on a background thread instead of holding up the first frame.
 ++        // The loader is synchronized, so anything that needs the result waits for it.
 ++        loadPluginsInBackground(force = false)
-++        // ZaRust: stale "share MC folder" zips leave the cache; with "keep data" on, the
-++        // copy of the Minecraft resources in the shared folder is written if it is missing
+++        // ZaRust: zips the "share MC folder" button of an earlier build left in the cache go
 ++        com.movtery.zalithlauncher.ui.screens.content.settings.zaRustDataHousekeeping(this)
 +         refreshData()
 + 
 +         //注册文件管理器事件监听
-+@@ -228,19 +236,11 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -228,19 +235,11 @@ class MainActivity : BaseAppCompatActivity() {
 +         //初始化通知管理（创建渠道）
 +         NotificationManager.initManager(this)
 + 
@@ -24394,7 +24500,7 @@ index 0000000..d461a51
 + 
 +         //错误信息展示
 +         lifecycleScope.launch {
-+@@ -335,6 +335,8 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -335,6 +334,8 @@ class MainActivity : BaseAppCompatActivity() {
 +             containsChinese = isChinese(this@MainActivity)
 +         )
 + 
@@ -24403,7 +24509,7 @@ index 0000000..d461a51
 +         setContent {
 +             ZalithLauncherTheme(
 +                 backgroundViewModel = backgroundViewModel,
-+@@ -417,23 +419,7 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -417,23 +418,7 @@ class MainActivity : BaseAppCompatActivity() {
 +                     }
 +                 }
 + 
@@ -24428,7 +24534,7 @@ index 0000000..d461a51
 + 
 +                 ModpackImportOperation(
 +                     operation = modpackImportViewModel.importOperation,
-+@@ -563,10 +549,48 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -563,10 +548,48 @@ class MainActivity : BaseAppCompatActivity() {
 +     override fun onNewIntent(intent: Intent) {
 +         super.onNewIntent(intent)
 +         handleImportIfNeeded(intent)
@@ -24481,7 +24587,7 @@ index 0000000..d461a51
 +     }
 + 
 +     override fun onDestroy() {
-+@@ -804,6 +828,8 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -804,6 +827,8 @@ class MainActivity : BaseAppCompatActivity() {
 + 
 +     override fun onResume() {
 +         super.onResume()
@@ -25221,7 +25327,7 @@ index 0000000..d461a51
 +     /**
 +      * debug版本关不掉的警告，防止有人把测试版当正式版用 XD
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/LauncherSettingsScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/LauncherSettingsScreen.kt
-+index 4c10fac..9aa0e29 100644
++index 4c10fac..9412a9e 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/LauncherSettingsScreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/LauncherSettingsScreen.kt
 +@@ -426,6 +426,16 @@ fun LauncherSettingsScreen(
@@ -25229,7 +25335,7 @@ index 0000000..d461a51
 +                 }
 +             }
 ++
-++            // ZaRust: where the data lives ("keep data"), and sharing or importing the MC folder
+++            // ZaRust: "import MC folder"
 ++            AnimatedItem { ctx ->
 ++                ZaRustDataSettings(
 ++                    submitError = submitError,
@@ -25243,10 +25349,10 @@ index 0000000..d461a51
 + }
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/ZaRustDataSettings.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/ZaRustDataSettings.kt
 +new file mode 100644
-+index 0000000..49fd787
++index 0000000..641fa85
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/ZaRustDataSettings.kt
-+@@ -0,0 +1,534 @@
++@@ -0,0 +1,274 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -25269,20 +25375,14 @@ index 0000000..d461a51
 ++
 ++package com.movtery.zalithlauncher.ui.screens.content.settings
 ++
-++import android.app.Activity
-++import android.content.ActivityNotFoundException
 ++import android.content.Context
-++import android.content.Intent
 ++import android.net.Uri
 ++import androidx.activity.compose.rememberLauncherForActivityResult
 ++import androidx.activity.result.contract.ActivityResultContracts
 ++import androidx.compose.foundation.layout.Arrangement
 ++import androidx.compose.foundation.layout.Column
-++import androidx.compose.foundation.layout.Row
 ++import androidx.compose.foundation.layout.fillMaxWidth
 ++import androidx.compose.material3.Button
-++import androidx.compose.material3.Icon
-++import androidx.compose.material3.IconButton
 ++import androidx.compose.material3.LinearProgressIndicator
 ++import androidx.compose.material3.MaterialTheme
 ++import androidx.compose.material3.Text
@@ -25290,46 +25390,32 @@ index 0000000..d461a51
 ++import androidx.compose.runtime.getValue
 ++import androidx.compose.runtime.mutableFloatStateOf
 ++import androidx.compose.runtime.mutableStateOf
-++import androidx.compose.runtime.remember
 ++import androidx.compose.runtime.setValue
-++import androidx.compose.ui.Alignment
 ++import androidx.compose.ui.Modifier
-++import androidx.compose.ui.draw.scale
 ++import androidx.compose.ui.platform.LocalContext
-++import androidx.compose.ui.res.painterResource
 ++import androidx.compose.ui.res.stringResource
 ++import androidx.compose.ui.unit.dp
 ++import androidx.compose.ui.window.DialogProperties
-++import androidx.core.content.FileProvider
 ++import com.movtery.zalithlauncher.R
 ++import com.movtery.zalithlauncher.bridge.HorizonBridge
 ++import com.movtery.zalithlauncher.coroutine.Task
 ++import com.movtery.zalithlauncher.coroutine.TaskSystem
 ++import com.movtery.zalithlauncher.path.ZaRustData
-++import com.movtery.zalithlauncher.path.ZaRustStorage
 ++import com.movtery.zalithlauncher.ui.androidText
 ++import com.movtery.zalithlauncher.ui.components.AppAlertDialog
-++import com.movtery.zalithlauncher.ui.components.ContentCheckBox
-++import com.movtery.zalithlauncher.ui.components.DefaultSwitch
 ++import com.movtery.zalithlauncher.ui.components.MarqueeText
 ++import com.movtery.zalithlauncher.ui.components.SimpleAlertDialog
 ++import com.movtery.zalithlauncher.ui.screens.content.settings.layouts.CardPosition
 ++import com.movtery.zalithlauncher.ui.screens.content.settings.layouts.SettingsCard
 ++import com.movtery.zalithlauncher.ui.screens.content.settings.layouts.SettingsCardColumn
-++import com.movtery.zalithlauncher.utils.checkStoragePermissions
-++import com.movtery.zalithlauncher.utils.killProgress
 ++import com.movtery.zalithlauncher.utils.logging.Logger
 ++import com.movtery.zalithlauncher.utils.string.getMessageOrToString
 ++import com.movtery.zalithlauncher.viewmodel.ErrorViewModel
 ++import kotlinx.coroutines.Dispatchers
 ++import kotlinx.coroutines.isActive
-++import java.io.File
 ++import java.util.concurrent.atomic.AtomicBoolean
 ++
 ++private const val TAG = "ZaRustDataSettings"
-++
-++/** One task at a time works on the ZaRust folders. */
-++private const val TASK_ID = "ZARUST_DATA"
 ++
 ++/**
 ++ * What the running task shows in the progress dialog. Kept outside the composition:
@@ -25340,15 +25426,9 @@ index 0000000..d461a51
 ++    var title by mutableStateOf<String?>(null)
 ++    /** 0..1, or negative while the amount of work is not known. */
 ++    var progress by mutableFloatStateOf(-1f)
-++    /** "Keep data" was changed: the launcher's paths are stale until it is restarted. */
-++    var restart by mutableStateOf(false)
 ++    /** A text to show once the task is over. */
 ++    var notice by mutableStateOf<String?>(null)
 ++    /** From [begin] until the task has really stopped (a cancel only clears [title]). */
-++    /** The value the "keep data" switch was moved to, while the confirmation is open. */
-++    var askKeep by mutableStateOf<Boolean?>(null)
-++    /** The "share MC folder" confirmation is open. */
-++    var askShare by mutableStateOf(false)
 ++    @Volatile
 ++    var running = false
 ++
@@ -25368,11 +25448,8 @@ index 0000000..d461a51
 ++private val housekeepingDone = AtomicBoolean(false)
 ++
 ++/**
-++ * Once per start of the launcher: removes the zips "share MC folder" left in the cache,
-++ * and with "keep data" on, writes the copy of the Minecraft resources that survives
-++ * uninstalling the app when the shared folder has none (resources that were downloaded
-++ * by this build, or a copy that was interrupted). The copy is an ordinary launcher task:
-++ * it shows in the task menu and can be cancelled there.
+++ * Once per start of the launcher: removes the zips the "share MC folder" button of an
+++ * earlier build left in the app cache.
 ++ */
 ++fun zaRustDataHousekeeping(context: Context) {
 ++    if (!housekeepingDone.compareAndSet(false, true)) return
@@ -25380,29 +25457,6 @@ index 0000000..d461a51
 ++    Thread {
 ++        try {
 ++            ZaRustData.cleanShareFolder(appContext)
-++            if (!ZaRustData.backupNeeded(appContext, HorizonBridge.MINECRAFT_VERSION)) return@Thread
-++            android.os.Handler(android.os.Looper.getMainLooper()).post {
-++                if (ZaRustDataWork.running) return@post
-++                TaskSystem.submitTask(
-++                    Task.runTask(
-++                        id = TASK_ID,
-++                        dispatcher = Dispatchers.IO,
-++                        task = { task ->
-++                            task.updateProgress(-1f)
-++                            task.updateMessage(androidText(R.string.zarust_data_copying_game_data))
-++                            ZaRustData.backupGameData(
-++                                context = appContext,
-++                                version = HorizonBridge.MINECRAFT_VERSION,
-++                                cancelled = { !isActive || ZaRustDataWork.running },
-++                                progress = { done, total -> task.updateProgress(fraction(done, total)) }
-++                            )
-++                        },
-++                        onError = { e ->
-++                            Logger.warning(TAG, "The copy of the Minecraft resources to the shared ZaRust folder failed.", e)
-++                        }
-++                    )
-++                )
-++            }
 ++        } catch (e: Throwable) {
 ++            Logger.warning(TAG, "The start-up work on the ZaRust folders failed.", e)
 ++        }
@@ -25417,26 +25471,7 @@ index 0000000..d461a51
 ++        (th.free / 1048576L).toString()
 ++    )
 ++    is ZaRustData.NotAShareZip -> context.getString(R.string.zarust_data_import_invalid)
-++    is ZaRustData.NoGameData -> context.getString(R.string.zarust_data_share_none)
 ++    else -> th.getMessageOrToString()
-++}
-++
-++/** Hands the zip to the system share sheet (LocalSend, SHAREit, ...). */
-++private fun shareZip(context: Context, zip: File) {
-++    val uri = FileProvider.getUriForFile(context, "${context.packageName}.provider", zip)
-++    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-++        type = "application/zip"
-++        putExtra(Intent.EXTRA_STREAM, uri)
-++        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-++    }
-++    val chooserIntent = Intent.createChooser(shareIntent, zip.name)
-++    chooserIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-++    chooserIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-++    try {
-++        context.startActivity(chooserIntent)
-++    } catch (_: ActivityNotFoundException) {
-++        ZaRustDataWork.notice = context.getString(R.string.zarust_data_share_no_app)
-++    }
 ++}
 ++
 ++/**
@@ -25450,8 +25485,6 @@ index 0000000..d461a51
 ++    work: (cancelled: () -> Boolean, progress: (Float) -> Unit) -> Unit
 ++) {
 ++    if (ZaRustDataWork.running) return
-++    // The start-up copy (if it still runs) gives way; it continues at the next start
-++    TaskSystem.cancelTask(TASK_ID)
 ++    ZaRustDataWork.begin(title)
 ++    val errorTitle = context.getString(R.string.generic_error)
 ++    TaskSystem.submitTask(
@@ -25484,76 +25517,7 @@ index 0000000..d461a51
 ++private fun fraction(done: Int, total: Int): Float =
 ++    if (total > 0) done.toFloat() / total.toFloat() else -1f
 ++
-++/**
-++ * The switch of "keep data" was moved to [value]: asks for the storage permission when
-++ * the shared folder needs it, else opens the confirmation ([ZaRustDataDialogs]).
-++ */
-++private fun requestKeepData(context: Context, value: Boolean, permissionText: String) {
-++    val appContext = context.applicationContext
-++    val current = ZaRustStorage.keepData(appContext)
-++    if (ZaRustDataWork.title != null || value == current) return
-++    if (value && ZaRustStorage.problem() != null) {
-++        // The shared folder needs the "all files access" permission first
-++        val activity = context as? Activity
-++        if (activity != null) {
-++            checkStoragePermissions(
-++                activity = activity,
-++                message = permissionText,
-++                messageSdk30 = permissionText
-++            )
-++        } else {
-++            ZaRustDataWork.notice = permissionText
-++        }
-++    } else {
-++        ZaRustDataWork.askKeep = value
-++    }
-++}
-++
-++/**
-++ * The ZaRust part of the home screen's top bar: the label and switch of "keep data",
-++ * then the "share MC folder" button. Both only open the confirmations of
-++ * [ZaRustDataDialogs]; the work is the same as before.
-++ */
-++@Composable
-++fun ZaRustDataTopBarItems() {
-++    val context = LocalContext.current
-++    val appContext = context.applicationContext
-++    val permissionText = stringResource(R.string.zarust_data_keep_need_permission)
-++    // The choice only changes together with a restart of the launcher
-++    val keepData = remember { ZaRustStorage.keepData(appContext) }
-++
-++    Row(
-++        verticalAlignment = Alignment.CenterVertically,
-++        horizontalArrangement = Arrangement.spacedBy(4.dp)
-++    ) {
-++        Text(
-++            text = stringResource(R.string.zarust_data_keep_bar),
-++            style = MaterialTheme.typography.labelLarge,
-++            maxLines = 1,
-++            softWrap = false
-++        )
-++        DefaultSwitch(
-++            checked = keepData,
-++            onCheckedChange = { value -> requestKeepData(context, value, permissionText) },
-++            modifier = Modifier.scale(0.7f)
-++        )
-++        IconButton(
-++            onClick = {
-++                if (ZaRustDataWork.title == null) ZaRustDataWork.askShare = true
-++            }
-++        ) {
-++            Icon(
-++                painter = painterResource(R.drawable.ic_share_filled),
-++                contentDescription = stringResource(R.string.zarust_data_share_title)
-++            )
-++        }
-++    }
-++}
-++
-++/**
-++ * The ZaRust card of the launcher settings: "import MC folder". "Keep data" and
-++ * "share MC folder" are in the home screen's top bar ([ZaRustDataTopBarItems]).
-++ */
+++/** The ZaRust card of the launcher settings: "import MC folder". */
 ++@Composable
 ++fun ZaRustDataSettings(
 ++    submitError: (ErrorViewModel.ThrowableMessage) -> Unit,
@@ -25604,119 +25568,11 @@ index 0000000..d461a51
 ++}
 ++
 ++/**
-++ * The dialogs of the ZaRust data work (the two confirmations, the progress, the
-++ * restart and the notices). Hosted once by the main screen, so they show whether the
-++ * work was started from the top bar or from the settings.
+++ * The dialogs of the ZaRust data work (the progress and the notices). Hosted once by
+++ * the main screen, so they show when the settings screen is left.
 ++ */
 ++@Composable
-++fun ZaRustDataDialogs(
-++    submitError: (ErrorViewModel.ThrowableMessage) -> Unit
-++) {
-++    val context = LocalContext.current
-++    val appContext = context.applicationContext
-++    val version = HorizonBridge.MINECRAFT_VERSION
-++
-++    val askKeep = ZaRustDataWork.askKeep
-++    val askShare = ZaRustDataWork.askShare
-++    var includeUser by remember { mutableStateOf(false) }
-++
-++    val movingText = stringResource(R.string.zarust_data_moving)
-++    val packingText = stringResource(R.string.zarust_data_share_packing)
-++
-++    // "Keep data": what will happen, before anything is moved
-++    askKeep?.let { target ->
-++        SimpleAlertDialog(
-++            title = stringResource(R.string.zarust_data_keep_title),
-++            text = stringResource(
-++                if (target) R.string.zarust_data_keep_on_message else R.string.zarust_data_keep_off_message
-++            ),
-++            dismissByDialog = true,
-++            onConfirm = {
-++                ZaRustDataWork.askKeep = null
-++                runDataTask(context = appContext, title = movingText, submitError = submitError) { cancelled, progress ->
-++                    try {
-++                        ZaRustData.moveUserData(
-++                            context = appContext,
-++                            keep = target,
-++                            cancelled = cancelled,
-++                            progress = { done, total -> progress(fraction(done, total)) }
-++                        )
-++                        progress(-1f)
-++                        if (target) {
-++                            // The copy of the resources that survives uninstalling the app
-++                            ZaRustData.backupGameData(
-++                                context = appContext,
-++                                version = version,
-++                                cancelled = cancelled,
-++                                progress = { done, total -> progress(fraction(done, total)) }
-++                            )
-++                        } else {
-++                            // Resources that are only in the shared folder come in first,
-++                            // then the shared copy goes
-++                            ZaRustData.importSharedGameData(
-++                                context = appContext,
-++                                version = version,
-++                                cancelled = cancelled,
-++                                progress = { done, total -> progress(fraction(done, total)) }
-++                            )
-++                            ZaRustData.dropSharedGameData(appContext, version)
-++                        }
-++                    } finally {
-++                        if (ZaRustStorage.keepData(appContext) == target) {
-++                            // Recorded: the launcher still works with the old paths
-++                            ZaRustDataWork.restart = true
-++                        }
-++                    }
-++                }
-++            },
-++            onDismiss = { ZaRustDataWork.askKeep = null }
-++        )
-++    }
-++
-++    // "Share MC folder": one choice, then the zip is written
-++    if (askShare) {
-++        SimpleAlertDialog(
-++            title = stringResource(R.string.zarust_data_share_title),
-++            text = {
-++                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-++                    Text(
-++                        text = stringResource(R.string.zarust_data_share_message),
-++                        style = MaterialTheme.typography.bodyMedium
-++                    )
-++                    ContentCheckBox(
-++                        checked = includeUser,
-++                        onCheckedChange = { includeUser = it }
-++                    ) {
-++                        Text(
-++                            text = stringResource(R.string.zarust_data_share_include_user),
-++                            style = MaterialTheme.typography.bodyMedium
-++                        )
-++                    }
-++                }
-++            },
-++            confirmText = stringResource(R.string.generic_share),
-++            onConfirm = {
-++                ZaRustDataWork.askShare = false
-++                val withUser = includeUser
-++                includeUser = false
-++                runDataTask(context = appContext, title = packingText, submitError = submitError) { cancelled, progress ->
-++                    val zip = ZaRustData.packShare(
-++                        context = appContext,
-++                        version = version,
-++                        includeUser = withUser,
-++                        cancelled = cancelled,
-++                        progress = { done, total ->
-++                            progress(if (total > 0L) done.toFloat() / total.toFloat() else -1f)
-++                        }
-++                    )
-++                    shareZip(appContext, zip)
-++                }
-++            },
-++            onCancel = { ZaRustDataWork.askShare = false; includeUser = false },
-++            onDismissRequest = { ZaRustDataWork.askShare = false; includeUser = false }
-++        )
-++    }
-++
+++fun ZaRustDataDialogs() {
 ++    // The running task: progress and cancel
 ++    ZaRustDataWork.title?.let { title ->
 ++        val progress = ZaRustDataWork.progress
@@ -25762,22 +25618,12 @@ index 0000000..d461a51
 ++    }
 ++
 ++    if (ZaRustDataWork.title == null) {
-++        if (ZaRustDataWork.restart) {
-++            // "Keep data" was changed: every path of the running launcher is stale
+++        ZaRustDataWork.notice?.let { notice ->
 ++            SimpleAlertDialog(
-++                title = stringResource(R.string.zarust_data_keep_title),
-++                text = stringResource(R.string.zarust_data_restart_message),
-++                dismissByDialog = false,
-++                onDismiss = { killProgress() }
+++                title = stringResource(R.string.generic_tip),
+++                text = notice,
+++                onDismiss = { ZaRustDataWork.notice = null }
 ++            )
-++        } else {
-++            ZaRustDataWork.notice?.let { notice ->
-++                SimpleAlertDialog(
-++                    title = stringResource(R.string.generic_tip),
-++                    text = notice,
-++                    onDismiss = { ZaRustDataWork.notice = null }
-++                )
-++            }
 ++        }
 ++    }
 ++}
@@ -27052,7 +26898,7 @@ index 0000000..d461a51
 +     val linkColor: Color = Color(0xFFC67CBA)
 + ) {
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/MainScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/MainScreen.kt
-+index 713edfc..65c12da 100644
++index 713edfc..8455135 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/MainScreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/MainScreen.kt
 +@@ -75,6 +75,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -27065,16 +26911,15 @@ index 0000000..d461a51
 + import com.movtery.zalithlauncher.coroutine.TaskSystem
 + import com.movtery.zalithlauncher.game.version.installed.Version
 + import com.movtery.zalithlauncher.game.version.installed.VersionsManager
-+@@ -105,6 +108,8 @@ import com.movtery.zalithlauncher.ui.screens.content.VersionSettingsScreen
++@@ -105,6 +108,7 @@ import com.movtery.zalithlauncher.ui.screens.content.VersionSettingsScreen
 + import com.movtery.zalithlauncher.ui.screens.content.VersionsManageScreen
 + import com.movtery.zalithlauncher.ui.screens.content.WebViewScreen
 + import com.movtery.zalithlauncher.ui.screens.content.addoninfo.AddonInfoScreen
 ++import com.movtery.zalithlauncher.ui.screens.content.settings.ZaRustDataDialogs
-++import com.movtery.zalithlauncher.ui.screens.content.settings.ZaRustDataTopBarItems
 + import com.movtery.zalithlauncher.ui.screens.content.navigateToDownload
 + import com.movtery.zalithlauncher.ui.screens.navigateTo
 + import com.movtery.zalithlauncher.ui.screens.onBack
-+@@ -134,6 +139,8 @@ fun MainScreen(
++@@ -134,6 +138,8 @@ fun MainScreen(
 +     modifyVersionViewModel: ModifyVersionViewModel,
 +     submitError: (ErrorViewModel.ThrowableMessage) -> Unit
 + ) {
@@ -27083,7 +26928,7 @@ index 0000000..d461a51
 +     //监控当前是否有任务正在进行
 +     var taskRunning by remember { mutableStateOf(true) }
 +     LaunchedEffect(Unit) {
-+@@ -209,6 +216,23 @@ fun MainScreen(
++@@ -209,6 +215,23 @@ fun MainScreen(
 +                         )
 +                     )
 +                 },
@@ -27107,17 +26952,17 @@ index 0000000..d461a51
 +                 changeExpandedState = {
 +                     changeTasksExpandedState()
 +                 },
-+@@ -231,6 +255,9 @@ fun MainScreen(
++@@ -231,6 +254,9 @@ fun MainScreen(
 +                     )
 +                 }
 + 
-++                // ZaRust: the confirmations and progress of "keep data" / share / import
-++                ZaRustDataDialogs(submitError = submitError)
+++                // ZaRust: the progress and notices of "import MC folder"
+++                ZaRustDataDialogs()
 ++
 +                 TaskMenu(
 +                     isExpanded = isTaskMenuExpanded,
 +                     modifier = Modifier
-+@@ -260,6 +287,7 @@ private fun <E: TitledNavKey> TopBar(
++@@ -260,6 +286,7 @@ private fun <E: TitledNavKey> TopBar(
 +     toDownloadScreen: () -> Unit,
 +     toMultiplayerScreen: () -> Unit,
 +     openFileManager: () -> Unit,
@@ -27125,15 +26970,10 @@ index 0000000..d461a51
 +     changeExpandedState: () -> Unit,
 + ) {
 +     val festivals = LocalFestivals.current
-+@@ -408,6 +436,21 @@ private fun <E: TitledNavKey> TopBar(
++@@ -408,6 +435,16 @@ private fun <E: TitledNavKey> TopBar(
 +                     }
 +                 }
 + 
-++                // ZaRust: "keep data" and "share MC folder", on the home screen
-++                if (inLauncherScreen) {
-++                    ZaRustDataTopBarItems()
-++                }
-++
 ++                // ZaRust: straight into the editor of the control layout in use
 ++                IconButton(
 ++                    onClick = openControlEditor
@@ -35355,7 +35195,7 @@ index 0000000..d461a51
 +     <string name="settings_game_auto_pick_java_runtime_summary">Cuando se requiera Java, el launcher seleccionará automáticamente el entorno apropiado. Si no puede determinarlo, utilizará el entorno Java predeterminado</string>
 +     <string name="settings_game_java_runtime_title">Java Runtime</string>
 +diff --git a/ZalithLauncher/src/main/res/values-in/strings.xml b/ZalithLauncher/src/main/res/values-in/strings.xml
-+index 62258a0..61884f9 100644
++index 62258a0..668f9cc 100644
 +--- a/ZalithLauncher/src/main/res/values-in/strings.xml
 ++++ b/ZalithLauncher/src/main/res/values-in/strings.xml
 +@@ -317,6 +317,7 @@
@@ -35397,27 +35237,11 @@ index 0000000..d461a51
 +     <string name="control_editor_style_cabinet_conflict_overwrite">Timpa yang Ada</string>
 +     <string name="control_editor_style_cabinet_conflict_independent">Simpan sebagai Salinan Terpisah</string>
 +     <string name="control_editor_style_cabinet_delete">Yakin ingin menghapus gaya yang dikoleksi %s?</string>
-+@@ -1632,4 +1633,27 @@
++@@ -1632,4 +1633,11 @@
 +     <string name="sponsors_empty">Tidak ada data yang tersedia</string>
 +     <string name="sponsors_last_month_title">Sponsor Bulan Lalu</string>
 +     <string name="sponsors_last_month_summary">Berikut adalah para sponsor yang mendukung %s bulan lalu. Terima kasih atas semua dukungannya!</string>
 ++    <string name="zarust_shader_classic_experimental">Shader pack Java (eksperimental)</string>
-++    <string name="zarust_data_keep_bar">Pertahankan Data</string>
-++    <string name="zarust_data_keep_title">Pertahankan data</string>
-++    <string name="zarust_data_keep_summary">ON: dunia, pengaturan, kontrol &amp; log disimpan di /storage/emulated/0/ZaRust, jadi nggak ikut kehapus pas app di-uninstall. Salinan data 26.3 juga disimpan di sana (makan ±1 GB lagi) biar nggak usah download ulang. OFF: semuanya di penyimpanan internal app dan ikut kehapus bareng app.</string>
-++    <string name="zarust_data_keep_on_message">Dunia, pengaturan, kontrol &amp; log bakal dipindah ke /storage/emulated/0/ZaRust, dan data 26.3 disalin ke sana juga (makan ±1 GB lagi), jadi tetap ada walau app di-uninstall. Kalau udah beres ZaRust nutup sendiri, tinggal buka lagi.</string>
-++    <string name="zarust_data_keep_off_message">Dunia, pengaturan, kontrol &amp; log bakal dipindah ke penyimpanan internal app, dan salinan data 26.3 di /storage/emulated/0/ZaRust dihapus (lega ±1 GB). Kalau app di-uninstall, semuanya ikut kehapus. Kalau udah beres ZaRust nutup sendiri, tinggal buka lagi.</string>
-++    <string name="zarust_data_keep_need_permission">Folder /storage/emulated/0/ZaRust butuh izin \"Akses semua file\". Kasih izinnya dulu, terus nyalain lagi.</string>
-++    <string name="zarust_data_restart_message">Udah beres. ZaRust ditutup dulu, tinggal buka lagi.</string>
-++    <string name="zarust_data_moving">Mindahin data…</string>
-++    <string name="zarust_data_copying_game_data">Nyalin data 26.3 ke folder ZaRust…</string>
-++    <string name="zarust_data_share_title">Bagikan folder MC</string>
-++    <string name="zarust_data_share_summary">Bungkus data 26.3 jadi satu zip buat dikirim (LocalSend, SHAREit, apa aja), jadi yang nerima nggak perlu download lagi</string>
-++    <string name="zarust_data_share_message">Data Minecraft 26.3 (±1 GB) dibungkus jadi satu file zip, habis itu tinggal pilih mau dikirim lewat apa.</string>
-++    <string name="zarust_data_share_include_user">Sertakan dunia &amp; pengaturan</string>
-++    <string name="zarust_data_share_packing">Ngebungkus folder MC…</string>
-++    <string name="zarust_data_share_none">Data 26.3 belum ada. Buka game-nya sekali dulu sampai download-nya kelar.</string>
-++    <string name="zarust_data_share_no_app">Nggak ada app yang bisa ngirim file-nya.</string>
 ++    <string name="zarust_data_import_title">Impor folder MC</string>
 ++    <string name="zarust_data_import_summary">Pilih zip hasil \"Bagikan folder MC\" buat masang data 26.3 tanpa download</string>
 ++    <string name="zarust_data_importing">Ngimpor folder MC…</string>
@@ -35551,7 +35375,7 @@ index 0000000..d461a51
 +     <string name="settings_game_auto_pick_java_runtime_summary">在需要使用 Java 時，啟動器將自動選擇合適的環境。若無法判斷，將使用預設 Java 環境</string>
 +     <string name="settings_game_java_runtime_title">遊戲 Java 環境</string>
 +diff --git a/ZalithLauncher/src/main/res/values/strings.xml b/ZalithLauncher/src/main/res/values/strings.xml
-+index c8e9537..23018fe 100644
++index c8e9537..face850 100644
 +--- a/ZalithLauncher/src/main/res/values/strings.xml
 ++++ b/ZalithLauncher/src/main/res/values/strings.xml
 +@@ -1000,6 +1000,9 @@
@@ -35575,27 +35399,11 @@ index 0000000..d461a51
 +     <!-- Switch title in the Game settings tab to let the launcher pick a matching Java runtime -->
 +     <string name="settings_game_auto_pick_java_runtime_title">Auto-Select Java</string>
 +     <!-- Summary of the auto-select Java switch in the Game settings tab -->
-+@@ -3242,4 +3245,27 @@
++@@ -3242,4 +3245,11 @@
 +     <string name="note_weaver_room_size">Room size</string>
 +     <!-- Parameter slider in the NoteWeaver reverb effect -->
 +     <string name="note_weaver_damping">Damping</string>
 ++    <string name="zarust_shader_classic_experimental">Java shader pack (experimental)</string>
-++    <string name="zarust_data_keep_bar">Keep Data</string>
-++    <string name="zarust_data_keep_title">Keep data</string>
-++    <string name="zarust_data_keep_summary">ON: worlds, settings, controls and logs are kept in /storage/emulated/0/ZaRust, so they stay when the app is uninstalled. A copy of the 26.3 data is kept there too (about 1 GB extra) so it never has to be downloaded again. OFF: everything is in the app\'s internal storage and is deleted with the app.</string>
-++    <string name="zarust_data_keep_on_message">Worlds, settings, controls and logs will be moved to /storage/emulated/0/ZaRust, and the 26.3 data is copied there too (about 1 GB extra), so they stay when the app is uninstalled. ZaRust closes when it is done; just open it again.</string>
-++    <string name="zarust_data_keep_off_message">Worlds, settings, controls and logs will be moved to the app\'s internal storage, and the copy of the 26.3 data in /storage/emulated/0/ZaRust is deleted (frees about 1 GB). Uninstalling the app then deletes all of it. ZaRust closes when it is done; just open it again.</string>
-++    <string name="zarust_data_keep_need_permission">The folder /storage/emulated/0/ZaRust needs the \"All files access\" permission. Allow it first, then switch this on again.</string>
-++    <string name="zarust_data_restart_message">Done. ZaRust closes now; just open it again.</string>
-++    <string name="zarust_data_moving">Moving data…</string>
-++    <string name="zarust_data_copying_game_data">Copying the 26.3 data to the ZaRust folder…</string>
-++    <string name="zarust_data_share_title">Share MC folder</string>
-++    <string name="zarust_data_share_summary">Packs the 26.3 data into one zip to send (LocalSend, SHAREit, anything), so the receiver downloads nothing</string>
-++    <string name="zarust_data_share_message">The Minecraft 26.3 data (about 1 GB) is packed into one zip file, then you pick what to send it with.</string>
-++    <string name="zarust_data_share_include_user">Include worlds &amp; settings</string>
-++    <string name="zarust_data_share_packing">Packing the MC folder…</string>
-++    <string name="zarust_data_share_none">The 26.3 data is not there yet. Open the game once and let it finish downloading first.</string>
-++    <string name="zarust_data_share_no_app">No app found that can send the file.</string>
 ++    <string name="zarust_data_import_title">Import MC folder</string>
 ++    <string name="zarust_data_import_summary">Pick a zip made with \"Share MC folder\" to install the 26.3 data without downloading</string>
 ++    <string name="zarust_data_importing">Importing the MC folder…</string>

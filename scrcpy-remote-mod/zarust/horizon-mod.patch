@@ -1119,6 +1119,47 @@ index 8f5ea2c..e64a700 100644
      let own =
          |path: &str| read(root, path).filter(|text| read(defaults, path).as_ref() != Some(text));
      let (own_vertex, own_fragment) = (own(VERTEX), own(FRAGMENT));
+diff --git a/crates/horizon-client-render/src/hud_layout.rs b/crates/horizon-client-render/src/hud_layout.rs
+index 648752d..6648ef0 100644
+--- a/crates/horizon-client-render/src/hud_layout.rs
++++ b/crates/horizon-client-render/src/hud_layout.rs
+@@ -299,6 +299,9 @@ pub fn hotbar_with_attack_side(
+     ));
+     // The off hand is opposite the main arm.
+     let offhand_left = i.right_handed;
++    // Host MCPE controls: the "..." inventory button is one more slot on the
++    // hotbar's right (20 wide); what sits right of the hotbar moves out by it.
++    let ext = if crate::android_runtime::host_mcpe() != 0 { 20 } else { 0 };
+     if i.offhand {
+         if offhand_left {
+             out.push(sprite(
+@@ -311,7 +314,7 @@ pub fn hotbar_with_attack_side(
+         } else {
+             out.push(sprite(
+                 "hud/hotbar_offhand_right",
+-                center + 91,
++                center + 91 + ext,
+                 h - 23,
+                 29,
+                 24,
+@@ -355,7 +358,7 @@ pub fn hotbar_with_attack_side(
+         let x = if offhand_left {
+             center - 91 - 26
+         } else {
+-            center + 91 + 10
++            center + 91 + 10 + ext
+         };
+         slot(40, x, h - 16 - 3, seed, i.offhand_pop, &mut out);
+     }
+@@ -366,7 +369,7 @@ pub fn hotbar_with_attack_side(
+         let mut x = if attack_left.unwrap_or(!offhand_left) {
+             center - 91 - 22
+         } else {
+-            center + 91 + 6
++            center + 91 + 6 + ext
+         };
+         if let Some(left) = attack_left
+             && i.offhand
 diff --git a/crates/horizon-client-render/src/keypad.rs b/crates/horizon-client-render/src/keypad.rs
 index 4c6892b..d2113d6 100644
 --- a/crates/horizon-client-render/src/keypad.rs
@@ -1830,7 +1871,7 @@ index afd2dbc..fb57b41 100644
              .and_then(|t| {
                  t.lines()
 diff --git a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-render/src/touch.rs
-index 9a49d22..c0b7288 100644
+index 9a49d22..d26bc10 100644
 --- a/crates/horizon-client-render/src/touch.rs
 +++ b/crates/horizon-client-render/src/touch.rs
 @@ -32,7 +32,45 @@ pub mod custom;
@@ -1916,7 +1957,17 @@ index 9a49d22..c0b7288 100644
      builtin_swipe_ctrl: BTreeMap<u64, Control>,
      latched_custom: BTreeSet<String>,
      latched_controls: u16,
-@@ -232,6 +293,18 @@ pub struct TouchControls {
+@@ -223,6 +284,9 @@ pub struct TouchControls {
+     pub vertical_movement: bool,
+     pub swimming: bool,
+     pub mounted: bool,
++    /// The vehicle ridden is a boat or a minecart (Bedrock's `box_exit` button)
++    /// rather than an animal (`horse_exit`).
++    pub mounted_box: bool,
+     pub sneaking: bool,
+     /// Snapshotted by a world gesture; drift cannot turn eating into mining.
+     pub hold_uses_item: bool,
+@@ -232,6 +296,20 @@ pub struct TouchControls {
      last_marker: Option<([f32; 2], Instant)>,
      last_sneak_tap: Option<Instant>,
      sprint_latched: bool,
@@ -1926,6 +1977,8 @@ index 9a49d22..c0b7288 100644
 +    interact: Option<(&'static str, bool)>,
 +    /// Its rectangle in surface fractions `[x, y, w, h]`.
 +    interact_rect: Option<[f32; 4]>,
++    /// The HUD's size in GUI units, as the last frame drew it.
++    hud_size: [f32; 2],
 +    /// The finger holding it.
 +    interact_finger: Option<u64>,
 +    /// Host MCPE controls: where the touch ring last pointed (surface
@@ -1935,7 +1988,7 @@ index 9a49d22..c0b7288 100644
  }
  
  impl Default for TouchControls {
-@@ -254,6 +327,16 @@ impl Default for TouchControls {
+@@ -254,6 +332,16 @@ impl Default for TouchControls {
              custom_fingers: BTreeMap::new(),
              custom_last_pos: BTreeMap::new(),
              custom_swipe_btn: BTreeMap::new(),
@@ -1952,18 +2005,27 @@ index 9a49d22..c0b7288 100644
              builtin_swipe_ctrl: BTreeMap::new(),
              latched_custom: BTreeSet::new(),
              latched_controls: 0,
-@@ -279,6 +362,10 @@ impl Default for TouchControls {
+@@ -272,6 +360,7 @@ impl Default for TouchControls {
+             vertical_movement: false,
+             swimming: false,
+             mounted: false,
++            mounted_box: false,
+             sneaking: false,
+             hold_uses_item: false,
+             holding_use: false,
+@@ -279,6 +368,11 @@ impl Default for TouchControls {
              break_progress: 0.0,
              last_marker: None,
              last_sneak_tap: None,
 +            interact: None,
 +            interact_rect: None,
++            hud_size: [0.0; 2],
 +            interact_finger: None,
 +            ring_last: None,
              sprint_latched: false,
          }
      }
-@@ -368,7 +455,9 @@ impl TouchControls {
+@@ -368,7 +462,9 @@ impl TouchControls {
      }
      pub fn control_at(&self, point: [f32; 2]) -> Option<Control> {
          Control::ALL.into_iter().rev().find(|c| {
@@ -1974,7 +2036,16 @@ index 9a49d22..c0b7288 100644
                  self.visible(*c)
              } else {
                  self.visible_for_state(*c, self.in_menu)
-@@ -390,25 +479,127 @@ impl TouchControls {
+@@ -387,28 +483,154 @@ impl TouchControls {
+                         .any(|(role, _)| matches!(role, Role::Move(_)))
+                     && layout::contains(area, point);
+             }
++            if *c == Control::Inventory
++                && let Some([x, y, w, h]) = self.host_inventory_rect()
++            {
++                // The touch area is the drawn rectangle.
++                return point[0] >= x && point[0] < x + w && point[1] >= y && point[1] < y + h;
++            }
              layout::contains(self.placement(*c).rect(self.aspect()), point)
          })
      }
@@ -2022,6 +2093,7 @@ index 9a49d22..c0b7288 100644
 +    /// scheme, or split controls on) there is no button, exactly when `pointer`
 +    /// draws no ring.
 +    pub fn set_interact(&mut self, label: Option<(&'static str, bool)>, hud: [f32; 2]) {
++        self.hud_size = hud;
 +        let before = self.interact.map(|i| i.0);
 +        self.place_interact(label, hud);
 +        // The press belongs to the button it landed on: a button that went away
@@ -2059,6 +2131,23 @@ index 9a49d22..c0b7288 100644
 +        let y = hud[1] - INTERACT_BOTTOM - h;
 +        self.interact = Some((name, leave));
 +        self.interact_rect = Some([x / hud[0], y / hud[1], w / hud[0], h / hud[1]]);
++    }
++    /// Host MCPE controls: the "..." inventory button is the end of the hotbar, as in
++    /// Bedrock's `hotbar_panel` (start cap, slots, the 20 x 22 ellipsis panel, end cap):
++    /// one more slot on the hotbar's right, taken from the hotbar's own rectangle every
++    /// frame, so it follows the GUI scale and the screen. In screen fractions; it covers
++    /// the hotbar's old one-pixel end (which becomes the divider) and 20 GUI units more.
++    pub fn host_inventory_rect(&self) -> Option<[f32; 4]> {
++        let [w, h] = self.hud_size;
++        (crate::android_runtime::host_mcpe() != 0
++            && self.editor.is_none()
++            && w >= 204.0
++            && h >= 22.0)
++            .then(|| {
++                // `hud_layout::hotbar`: 182 wide from `w / 2 - 91`, 22 high at the bottom.
++                let right = (w as i32 / 2 + 91) as f32;
++                [(right - 1.0) / w, (h - 22.0) / h, 21.0 / w, 22.0 / h]
++            })
 +    }
 +    fn interact_at(&self, point: [f32; 2]) -> Option<bool> {
 +        if crate::android_runtime::host_mcpe() == 0 || self.in_menu || self.editor.is_some() {
@@ -2104,7 +2193,7 @@ index 9a49d22..c0b7288 100644
          self.holding = false;
          self.holding_use = false;
      }
-@@ -452,8 +643,16 @@ impl TouchControls {
+@@ -452,8 +674,16 @@ impl TouchControls {
              .any(|c| self.visible_for_state(c, false))
      }
  
@@ -2122,7 +2211,7 @@ index 9a49d22..c0b7288 100644
              return false;
          }
          if self.editor.is_some() || self.inventory_mode {
-@@ -571,6 +770,14 @@ impl TouchControls {
+@@ -571,6 +801,14 @@ impl TouchControls {
          })
      }
      pub fn draw(&self, b: &mut HudBatch, a: &HudAtlas) {
@@ -2137,7 +2226,7 @@ index 9a49d22..c0b7288 100644
          set_current_hud_opacity_scale(if self.editor.is_some() {
              1.0
          } else {
-@@ -583,6 +790,11 @@ impl TouchControls {
+@@ -583,6 +821,11 @@ impl TouchControls {
          if self.editor.is_some() {
              self.draw_editor_toolbar(b, a);
          }
@@ -2149,7 +2238,42 @@ index 9a49d22..c0b7288 100644
          let state = self.state();
          for control in Control::ALL {
              if !self.visible_for_state(control, self.in_menu) {
-@@ -658,18 +870,24 @@ impl TouchControls {
+@@ -646,6 +889,34 @@ impl TouchControls {
+                         || (bt == Button::LeftTrigger && state.triggers[0] > 0.0)
+                         || (bt == Button::RightTrigger && state.triggers[1] > 0.0)
+                 });
++            if control == Control::Inventory
++                && let Some([rx, ry, rw, rh]) = self.host_inventory_rect()
++            {
++                let (x, y, bw, bh) = (rx * w, ry * h, rw * w, rh * h);
++                let pressed = held
++                    || self.fingers.values().any(|(_, point)| {
++                        point[0] >= rx && point[0] < rx + rw && point[1] >= ry && point[1] < ry + rh
++                    });
++                // The frame is the hotbar's own last slot with its right edge (the
++                // 21 right-hand columns of the 182), as opaque as the hotbar; darker
++                // while pressed. The dots keep the button's own opacity.
++                if let Some(mut r) = a.sprites.get("gui/sprites/hud/hotbar").copied() {
++                    r.u0 = r.u1 - (r.u1 - r.u0) * 21.0 / 182.0;
++                    let shade = if pressed { 170 } else { 255 };
++                    let alpha = (255.0 * self.hud_opacity_scale.clamp(0.0, 1.0)) as u8;
++                    b.rect_uv(x, y, bw, bh, r, rgba(shade, shade, shade, alpha));
++                }
++                // Bedrock: a 14 x 4 ellipsis in the middle of the 20 x 22 slot.
++                let unit = bw / 21.0;
++                fitted_sprite(
++                    b,
++                    a,
++                    "ui/more-dots",
++                    [x + unit * 4.0, y + unit * 4.0, unit * 14.0, unit * 14.0],
++                    color,
++                );
++                continue;
++            }
+             if control == Control::Move {
+                 // When in analog/joystick mode, center the base at the active touch-origin anchor
+                 // and return to p.center when released.
+@@ -658,18 +929,24 @@ impl TouchControls {
                  };
                  if self.settings.mode == Mode::Dpad {
                      let cell = size / 3.0;
@@ -2180,7 +2304,7 @@ index 9a49d22..c0b7288 100644
                          fitted_sprite(
                              b,
                              a,
-@@ -690,12 +908,19 @@ impl TouchControls {
+@@ -690,12 +967,19 @@ impl TouchControls {
                          } else {
                              (2, "down")
                          };
@@ -2200,7 +2324,7 @@ index 9a49d22..c0b7288 100644
                              sprite(
                                  b,
                                  a,
-@@ -714,12 +939,16 @@ impl TouchControls {
+@@ -714,12 +998,16 @@ impl TouchControls {
                          b,
                          a,
                          "ui/joystick_knob",
@@ -2223,7 +2347,7 @@ index 9a49d22..c0b7288 100644
                          color,
                      );
                  }
-@@ -729,6 +958,16 @@ impl TouchControls {
+@@ -729,6 +1017,16 @@ impl TouchControls {
                          .fingers
                          .values()
                          .any(|(_, point)| layout::contains(p.rect(self.aspect()), *point));
@@ -2240,7 +2364,27 @@ index 9a49d22..c0b7288 100644
                  let themed = match control {
                      Control::Chat => Some("chat"),
                      Control::Pause => Some("pause"),
-@@ -798,7 +1037,7 @@ impl TouchControls {
+@@ -742,6 +1040,7 @@ impl TouchControls {
+                 }) {
+                     continue;
+                 }
++                let host_mcpe_exit = crate::android_runtime::host_mcpe() != 0;
+                 let name = match control {
+                     Control::Sprint => "ui/sprint",
+                     Control::Attack => "ui/attack",
+@@ -750,6 +1049,11 @@ impl TouchControls {
+                     Control::Sneak if self.swimming => "controls/waterdescend",
+                     Control::Jump if self.vertical_movement => "controls/flyingascend",
+                     Control::Sneak if self.vertical_movement => "controls/flyingdescend",
++                    // Riding (Bedrock 1.21.80 on): the box with the cross leaves a
++                    // boat or a minecart, the horse with the cross gets off a mount.
++                    Control::Sneak if self.mounted && host_mcpe_exit => {
++                        if self.mounted_box { "ui/box_exit" } else { "ui/horse_exit" }
++                    }
+                     Control::Sneak if self.mounted => "controls/dismount",
+                     Control::Jump if self.settings.mode == Mode::Dpad => "controls/jump_dpad",
+                     Control::Sneak if self.settings.mode == Mode::Dpad => "controls/sneak_dpad",
+@@ -798,7 +1102,7 @@ impl TouchControls {
                              color,
                          );
                      }
@@ -2249,7 +2393,7 @@ index 9a49d22..c0b7288 100644
                          b,
                          a,
                          &format!("{name}{}", if held { "_pressed" } else { "" }),
-@@ -821,6 +1060,36 @@ impl TouchControls {
+@@ -821,6 +1125,36 @@ impl TouchControls {
                  }
              }
          }
@@ -2286,7 +2430,7 @@ index 9a49d22..c0b7288 100644
          self.draw_custom(b, a);
          if self.editor.is_some() {
              self.draw_editor(b, a);
-@@ -831,7 +1100,14 @@ impl TouchControls {
+@@ -831,7 +1165,14 @@ impl TouchControls {
              ring(b, a, center, radius, rgba(255, 255, 255, 210));
              // A complete inner circle expands towards the stationary outer rim.
              // Progress changes its radius, never its angular coverage.
@@ -2302,7 +2446,7 @@ index 9a49d22..c0b7288 100644
              if inner > 0.0
                  && let Some(white) = a.sprites.get("horizon/white")
              {
-@@ -877,9 +1153,37 @@ impl TouchControls {
+@@ -877,9 +1218,37 @@ impl TouchControls {
      }
      /// Coordinates are fractions of the drawable surface. Returns a look delta.
      pub fn update(&mut self, id: u64, point: [f32; 2], started: bool, ended: bool) -> [f32; 2] {
@@ -2340,7 +2484,7 @@ index 9a49d22..c0b7288 100644
          if ended {
              self.passthrough_fingers.remove(&id);
              self.builtin_swipe_ctrl.remove(&id);
-@@ -920,7 +1224,14 @@ impl TouchControls {
+@@ -920,7 +1289,14 @@ impl TouchControls {
                  && joy_zone_supported
                  && self.visible_for_state(Control::Move, self.in_menu)
              {
@@ -2356,7 +2500,7 @@ index 9a49d22..c0b7288 100644
                      JoystickMoveArea::MidBottomLeft if point[0] < 0.45 && point[1] > 0.35 => {
                          control = Some(Control::Move);
                      }
-@@ -948,8 +1259,7 @@ impl TouchControls {
+@@ -948,8 +1324,7 @@ impl TouchControls {
                      let anchor = if self.settings.mode != Mode::Dpad
                          && (self.dynamic_joystick()
                              || (joy_zone_supported
@@ -2366,7 +2510,7 @@ index 9a49d22..c0b7288 100644
                      {
                          [point[0].clamp(0.02, 0.98), point[1].clamp(0.02, 0.98)]
                      } else {
-@@ -977,6 +1287,15 @@ impl TouchControls {
+@@ -977,6 +1352,15 @@ impl TouchControls {
                      self.chat_requested = true;
                      Role::Ignore
                  }
@@ -2382,7 +2526,7 @@ index 9a49d22..c0b7288 100644
                  Some(Control::Settings) => {
                      self.settings_requested = true;
                      Role::Ignore
-@@ -991,6 +1310,11 @@ impl TouchControls {
+@@ -991,6 +1375,11 @@ impl TouchControls {
                  }
                  Some(Control::Sneak)
                      if self.settings.mode == Mode::Dpad
@@ -2394,7 +2538,7 @@ index 9a49d22..c0b7288 100644
                          && !self.vertical_movement
                          && !self.swimming
                          && !self.mounted =>
-@@ -1025,6 +1349,10 @@ impl TouchControls {
+@@ -1025,6 +1414,10 @@ impl TouchControls {
                      }
                      Self::button(c).map_or(Role::Ignore, Role::Button)
                  }
@@ -2405,7 +2549,7 @@ index 9a49d22..c0b7288 100644
                  None => Role::Look {
                      start: point,
                      since: Instant::now(),
-@@ -1179,17 +1507,23 @@ impl TouchControls {
+@@ -1179,17 +1572,23 @@ impl TouchControls {
      pub fn clear(&mut self) {
          self.inventory_shift = false;
          self.clear_custom();
@@ -2430,7 +2574,7 @@ index 9a49d22..c0b7288 100644
          self.holding_use = false;
          self.holding = false;
          self.chat_requested = false;
-@@ -1202,8 +1536,25 @@ impl TouchControls {
+@@ -1202,8 +1601,25 @@ impl TouchControls {
      pub fn take_tap(&mut self) -> Option<bool> {
          self.pending_tap.take()
      }
@@ -2456,7 +2600,7 @@ index 9a49d22..c0b7288 100644
          self.aim = self.tap_aim.take();
          self.holding_use = false;
          self.holding = false;
-@@ -1262,6 +1613,13 @@ impl TouchControls {
+@@ -1262,6 +1678,13 @@ impl TouchControls {
          if (self.settings.sprint_toggle || self.placement(Control::Sprint).toggleable)
              && self.settings.sprint_button
              && self.sprint_latched
@@ -2470,7 +2614,7 @@ index 9a49d22..c0b7288 100644
          {
              state.set(Button::LeftStick, true);
          }
-@@ -1592,6 +1950,38 @@ fn nine(
+@@ -1592,6 +2015,38 @@ fn nine(
  fn sprite(b: &mut HudBatch, a: &HudAtlas, name: &str, [x, y, w, h]: [f32; 4], color: u32) {
      fitted_sprite(b, a, name, [x, y, w, h], color);
  }
@@ -2509,7 +2653,7 @@ index 9a49d22..c0b7288 100644
  fn mining_radius(radius: f32, progress: f32) -> f32 {
      if progress.is_finite() {
          (radius - 1.5).max(0.0) * progress.clamp(0.0, 1.0)
-@@ -1672,7 +2062,11 @@ pub fn draw_single_mcpe_control(
+@@ -1672,7 +2127,11 @@ pub fn draw_single_mcpe_control(
                  b,
                  a,
                  "ui/joystick_knob",
@@ -2522,6 +2666,16 @@ index 9a49d22..c0b7288 100644
                  color,
              );
          } else {
+@@ -1726,6 +2185,9 @@ pub fn draw_single_mcpe_control(
+         Control::Sneak if tc.swimming => "controls/waterdescend",
+         Control::Jump if tc.vertical_movement => "controls/flyingascend",
+         Control::Sneak if tc.vertical_movement => "controls/flyingdescend",
++        Control::Sneak if tc.mounted && crate::android_runtime::host_mcpe() != 0 => {
++            if tc.mounted_box { "ui/box_exit" } else { "ui/horse_exit" }
++        }
+         Control::Sneak if tc.mounted => "controls/dismount",
+         Control::Jump if tc.settings.mode == Mode::Dpad => "controls/jump_dpad",
+         Control::Sneak if tc.settings.mode == Mode::Dpad => "controls/sneak_dpad",
 diff --git a/crates/horizon-client-render/src/touch/custom.rs b/crates/horizon-client-render/src/touch/custom.rs
 index 7e79161..5974d37 100644
 --- a/crates/horizon-client-render/src/touch/custom.rs
@@ -4362,10 +4516,10 @@ HcmV?d00001
 
 diff --git a/crates/horizon-client-render/src/touch/host_mcpe/mod.rs b/crates/horizon-client-render/src/touch/host_mcpe/mod.rs
 new file mode 100644
-index 0000000..bd6ebc3
+index 0000000..a582b7a
 --- /dev/null
 +++ b/crates/horizon-client-render/src/touch/host_mcpe/mod.rs
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,206 @@
 +//! ZaRust host mode, MCPE controls: the player's own control textures.
 +//!
 +//! The PNGs beside this file are the pixel-exact originals of the textures the
@@ -4419,6 +4573,10 @@ index 0000000..bd6ebc3
 +    ("gui/bedrock/controls/waterdescend_pressed", include_bytes!("controls_waterdescend_pressed.png")),
 +    ("gui/bedrock/controls/dismount", include_bytes!("controls_dismount.png")),
 +    ("gui/bedrock/controls/dismount_pressed", include_bytes!("controls_dismount_pressed.png")),
++    ("gui/bedrock/ui/box_exit", include_bytes!("ui_box_exit.png")),
++    ("gui/bedrock/ui/box_exit_pressed", include_bytes!("ui_box_exit_pressed.png")),
++    ("gui/bedrock/ui/horse_exit", include_bytes!("ui_horse_exit.png")),
++    ("gui/bedrock/ui/horse_exit_pressed", include_bytes!("ui_horse_exit_pressed.png")),
 +    ("gui/bedrock/controls/jump", include_bytes!("controls_jump.png")),
 +    ("gui/bedrock/controls/jump_pressed", include_bytes!("controls_jump_pressed.png")),
 +    ("gui/bedrock/controls/sneak", include_bytes!("controls_sneak.png")),
@@ -4645,6 +4803,65 @@ zGqW)O7yx37Dya7!0AMxItu>SjIcG6KMC&}I^s{C)&|0kRxo(NphSfkr2>-!S^bjVZ
 z9dZS2p7@JhMGxU^P!HPmcoOs!t^rc?6t1N}@_!HE@<)`Xl;T#B&k(|;H0+9ybFTa0
 z%Gh0X+g7R8M$J^j_)@FK)AR%YtQ}+=A1d&&%paJUZ|Qk&D|%N!nP7Hb00000NkvXX
 Hu0mjf=yz;I
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/ui_box_exit.png b/crates/horizon-client-render/src/touch/host_mcpe/ui_box_exit.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..28e08a765230527a58cf19ed041c2dcbbb2c9bd0
+GIT binary patch
+literal 240
+zcmV<M01y9(P)<h;3K|Lk000e1NJLTq000&M000&U1^@s6#I$TX0002DNkl<Zc%0SM
+z!3~2j429u8QHRKg8N*{_26`x~Aa#iJP*!LU&?*U`f?y7PCk)ny<w#(d@<KPpd{FPb
+ziWouwz-pqYbtxY>=bFG6V^-T5Dk51^S=UkyWNS?#^2O5YJz1=x#8Y(b1-1K|;B@*e
+zD4e*8Rd~x(hvAk~VU7Geydybn;{SuQ9mg1P&Nc0~{0J=$uWV?Iov?=r2GDg^Aend=
+q?rJ#96Zid14IIZO0A{Y$f2MD~!AGqv()kVm0000<MNUMnLSTYPGh<Q!
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/ui_box_exit_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/ui_box_exit_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..66646ad720d214fc71b540ed02ef19a3ccdda40e
+GIT binary patch
+literal 250
+zcmV<W00sYvP)<h;3K|Lk000e1NJLTq000&M000&U1^@s6#I$TX0002NNkl<Zc%0SM
+z!41P83<c01)L~d5QU_s%bO_7a&^;<;1-3~KO(Jki8xeEpzeEW1uuKF%rwr?Nv37?I
+zjWL>tAp`(`vqW?2CMQx#O`!L_7&{FmqGFL8Ymo&xZ4oo?7!iS)f5I|{R!BTYYn5vo
+zSK$rKaSf<#rnW+2XL@`JmX)>ixLWbmsIW!89^RF7tN8!mqQ~BQq?DR|FL?<a4o@y<
+z&3Yd{O)vnMrU!t})3gA<INnX*d4BCM(BaK{16<ogS=ANF#{d8T07*qoM6N<$f~LP>
+AU;qFB
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/ui_horse_exit.png b/crates/horizon-client-render/src/touch/host_mcpe/ui_horse_exit.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..347f6d86483f468832df5aa0626eb2deab696647
+GIT binary patch
+literal 254
+zcmV<a00IArP)<h;3K|Lk000e1NJLTq000&M000&U1^@s6#I$TX0002RNkl<Zc$~GB
+z!4ZQX5JewMil9WwpbTm-huDfUDMAmi1#=+DAcCN7{z+zc9y^Z#6(I|<QR)k|)`}3l
+z_W)=~Xw15$1!K%9;5d$}wa!7EbE~Fwol829&NVsbez5ra$YvWADSQta*V4Z1#CzZt
+zEk$sPidwQNj!apq6&=@rwd^{+lB#1dumlt`j$1E7ZS$hzt5LubzitwbkoSJ8B7LRK
+zMhDm=0t4u}I}jb-Fg(TJ@R_*pA7a3HegWa|;1563H&BLCbE$6zi~s-t07*qoM6N<$
+Ef~AFLU;qFB
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/ui_horse_exit_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/ui_horse_exit_pressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..518dc7d95876e2272fd968856c371bcde99f882d
+GIT binary patch
+literal 257
+zcmV+c0sj7pP)<h;3K|Lk000e1NJLTq000&M000&U1^@s6#I$TX0002UNkl<Zc$~GB
+z-3^2w5C#Wx#n^($6+#VO5rl5MJ}$8Zy3rTU;IjS%*YCv;Hp4QB3p^CJd?#zJ`$LCe
+zFd=&H0cb3tIqM}iQc6|8wrw}-MuUbBHbru+MK;uEMKQ(|7D6D#Sk#;yR;ZBhBWMnn
+zb!x|Xr!`u3!Fi_|{7O_6@>-gXv%Ou%aQ)g^4jtdgsbe#+1r!v=8nosI*>!w34w&-k
+zW-)}k_oWIsrE0Ux<F5$}pzlAxq5`1n-X`F2{H<Vk;LV!>u0v8*F9jK600000NkvXX
+Hu0mjf!@+2~
 
 literal 0
 HcmV?d00001
@@ -12441,7 +12658,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..3e17754 100644
+index d45b62a..5eb4a98 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -140,10 +140,13 @@ mod growth;
@@ -12879,7 +13096,13 @@ index d45b62a..3e17754 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -15151,6 +15326,19 @@ impl Game<'_> {
+@@ -15148,9 +15323,25 @@ impl Game<'_> {
+                 self.pad.touch.vertical_movement = self.player.as_ref().is_some_and(|p| p.flying);
+                 self.pad.touch.swimming = self.player.as_ref().is_some_and(|p| p.swimming);
+                 self.pad.touch.mounted = self.riding.is_some();
++                self.pad.touch.mounted_box = self.riding.is_some_and(|id| {
++                    self.boats.iter().any(|b| b.id == id) || self.carts.iter().any(|c| c.id == id)
++                });
                  self.pad.touch.shield_available = self.touch_shield_available();
                  self.pad.touch.sneaking = self.keys.contains(&KeyCode::ShiftLeft);
                  self.pad.touch.break_progress = self.touch_mining_progress();
@@ -12899,7 +13122,7 @@ index d45b62a..3e17754 100644
                  self.pad.touch.draw(&mut hud, &self.gui.atlas);
              }
              if !self.settings.keypad.enabled && (in_menu || !self.ui.hide_gui) {
-@@ -16606,6 +16794,42 @@ impl Game<'_> {
+@@ -16606,6 +16797,42 @@ impl Game<'_> {
              }
          }
          #[cfg(target_os = "android")]
@@ -12942,7 +13165,7 @@ index d45b62a..3e17754 100644
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
              && (self
-@@ -16649,6 +16873,7 @@ impl Game<'_> {
+@@ -16649,6 +16876,7 @@ impl Game<'_> {
          if let WindowEvent::Touch(touch) = &event {
              use winit::event::TouchPhase;
              self.last_input = Instant::now();
@@ -12950,7 +13173,7 @@ index d45b62a..3e17754 100644
              self.pad.menu.keyboard_focus = false;
              let size = if let Some(r) = self.renderer.as_ref() {
                  winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
-@@ -16658,6 +16883,27 @@ impl Game<'_> {
+@@ -16658,6 +16886,27 @@ impl Game<'_> {
                  return;
              };
              self.pad.touch.viewport(size.width, size.height);
@@ -12978,7 +13201,7 @@ index d45b62a..3e17754 100644
              if self.pad.touch.editor.is_some() {
                  let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
                  let mut b = HudBatch::new([size.width, size.height]);
-@@ -16703,6 +16949,9 @@ impl Game<'_> {
+@@ -16703,6 +16952,9 @@ impl Game<'_> {
              self.pad.touch.in_menu = in_menu && !waiting_for_key;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -12988,7 +13211,7 @@ index d45b62a..3e17754 100644
              let touch_controls_hidden = !crate::touch_visible()
                  && self.pad.touch.hud_opacity_scale <= 0.01
                  && self.pad.touch.editor.is_none();
-@@ -16779,6 +17028,17 @@ impl Game<'_> {
+@@ -16779,6 +17031,17 @@ impl Game<'_> {
                  {
                      return;
                  }
@@ -13006,7 +13229,7 @@ index d45b62a..3e17754 100644
                  self.pad.in_use = true;
                  if !self.pad_in_menu() && !self.captured && self.focused {
                      self.capture(true);
-@@ -16849,8 +17109,18 @@ impl Game<'_> {
+@@ -16849,8 +17112,18 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -13026,7 +13249,7 @@ index d45b62a..3e17754 100644
                      self.pad.touch.clear();
                      if let Err(error) = self.key_pressed(KeyCode::KeyT) {
                          log::warn!("Touch chat: {error}");
-@@ -16861,19 +17131,34 @@ impl Game<'_> {
+@@ -16861,19 +17134,34 @@ impl Game<'_> {
                      self.audio.play_button_click();
                      self.open_options(false);
                  } else if std::mem::take(&mut self.pad.touch.debug_requested) {
@@ -13063,7 +13286,7 @@ index d45b62a..3e17754 100644
                  if !self.android_inventory_controls() {
                      self.pad.touch.clear_world_gesture();
                  }
-@@ -16886,6 +17171,22 @@ impl Game<'_> {
+@@ -16886,6 +17174,22 @@ impl Game<'_> {
                      self.android_virtual_touch(touch, event_loop, id);
                      return;
                  }
@@ -13086,7 +13309,7 @@ index d45b62a..3e17754 100644
                  self.handle_window_event(
                      event_loop,
                      id,
-@@ -16894,7 +17195,19 @@ impl Game<'_> {
+@@ -16894,7 +17198,19 @@ impl Game<'_> {
                          position: touch.location,
                      },
                  );
@@ -13107,7 +13330,7 @@ index d45b62a..3e17754 100644
                      self.handle_window_event(
                          event_loop,
                          id,
-@@ -16972,7 +17285,10 @@ impl Game<'_> {
+@@ -16972,7 +17288,10 @@ impl Game<'_> {
                  &mut self.physical_keys,
                  &self.settings.keys,
                  &mut self.toggles,
@@ -13119,7 +13342,7 @@ index d45b62a..3e17754 100644
                  [
                      self.pad
                          .holds_action(&self.settings.controller, "key.sneak"),
-@@ -17322,7 +17638,7 @@ impl Game<'_> {
+@@ -17322,7 +17641,7 @@ impl Game<'_> {
                          // player sneaking or sprinting until the key is tapped.
                          for (slot, needs_toggle) in [
                              self.settings.toggle_crouch,
@@ -13128,7 +13351,7 @@ index d45b62a..3e17754 100644
                              self.settings.toggle_attack,
                              self.settings.toggle_use,
                          ]
-@@ -18171,7 +18487,17 @@ impl Game<'_> {
+@@ -18171,7 +18490,17 @@ impl Game<'_> {
                      self.advance_flight();
                      self.tick_world_icon();
                      let ticked = Instant::now();
@@ -13146,7 +13369,7 @@ index d45b62a..3e17754 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18277,12 +18603,45 @@ impl Game<'_> {
+@@ -18277,12 +18606,45 @@ impl Game<'_> {
                      if !consumed && let Some(Err(error)) = finished {
                          log::warn!("Horizon: couldn't save the world icon: {error}");
                      }
@@ -13192,7 +13415,7 @@ index d45b62a..3e17754 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18379,7 +18738,12 @@ impl Game<'_> {
+@@ -18379,7 +18741,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -13206,7 +13429,7 @@ index d45b62a..3e17754 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18433,6 +18797,17 @@ impl Game<'_> {
+@@ -18433,6 +18800,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -13224,7 +13447,7 @@ index d45b62a..3e17754 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +18876,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +18879,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -13232,7 +13455,7 @@ index d45b62a..3e17754 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +18921,9 @@ impl<'a> Game<'a> {
+@@ -18545,6 +18924,9 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -13242,7 +13465,7 @@ index d45b62a..3e17754 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -19054,10 +19433,57 @@ impl WorldRestLoader {
+@@ -19054,10 +19436,57 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -13301,7 +13524,7 @@ index d45b62a..3e17754 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19103,6 +19529,12 @@ impl Game<'_> {
+@@ -19103,6 +19532,12 @@ impl Game<'_> {
                  horizon_client::title::Mode::Main | horizon_client::title::Mode::Multiplayer(_)
              )
          });
@@ -13314,7 +13537,7 @@ index d45b62a..3e17754 100644
          world_loading::preload_world_data(
              on_world_screens,
              &self.options.resources,
-@@ -19111,6 +19543,17 @@ impl Game<'_> {
+@@ -19111,6 +19546,17 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -13332,7 +13555,7 @@ index d45b62a..3e17754 100644
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +19603,31 @@ impl Game<'_> {
+@@ -19160,14 +19606,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -13367,7 +13590,7 @@ index d45b62a..3e17754 100644
              return;
          }
          if !self
-@@ -19403,6 +19863,24 @@ impl Progress {
+@@ -19403,6 +19866,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -13392,7 +13615,7 @@ index d45b62a..3e17754 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19487,6 +19965,112 @@ struct GameplayTables {
+@@ -19487,6 +19968,112 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -13505,7 +13728,7 @@ index d45b62a..3e17754 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19496,7 +20080,9 @@ fn load_core(
+@@ -19496,7 +20083,9 @@ fn load_core(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
@@ -13516,7 +13739,7 @@ index d45b62a..3e17754 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,16 +20094,20 @@ fn load_core(
+@@ -19508,16 +20097,20 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -13546,7 +13769,7 @@ index d45b62a..3e17754 100644
                  .map_err(|e| e.to_string());
                  Ok((render, item_renderer))
              });
-@@ -19527,18 +20117,22 @@ fn load_core(
+@@ -19527,18 +20120,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -13574,7 +13797,7 @@ index d45b62a..3e17754 100644
              (
                  render.join(),
                  gameplay,
-@@ -19574,13 +20168,17 @@ fn gameplay_tables(
+@@ -19574,13 +20171,17 @@ fn gameplay_tables(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<GameplayTables, String> {
@@ -13598,7 +13821,7 @@ index d45b62a..3e17754 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19590,10 +20188,13 @@ fn gameplay_tables(
+@@ -19590,10 +20191,13 @@ fn gameplay_tables(
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
          let light = Step::spawn(scope, parallel, || {
@@ -13615,7 +13838,7 @@ index d45b62a..3e17754 100644
          (light.join(), motion)
      });
      Ok(GameplayTables {
-@@ -19621,6 +20222,33 @@ fn load_resources(
+@@ -19621,6 +20225,33 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -13649,7 +13872,7 @@ index d45b62a..3e17754 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19746,10 +20374,10 @@ fn load_resources(
+@@ -19746,10 +20377,10 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -13662,7 +13885,7 @@ index d45b62a..3e17754 100644
      }
      // Finish fallible CPU preparation before starting the tail, so an error
      // cannot detach a tail worker that races the next pack-loader generation.
-@@ -19767,7 +20395,14 @@ fn load_resources(
+@@ -19767,7 +20398,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -13678,7 +13901,7 @@ index d45b62a..3e17754 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19793,10 +20428,10 @@ fn load_resources(
+@@ -19793,10 +20431,10 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -13691,7 +13914,7 @@ index d45b62a..3e17754 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +20458,10 @@ fn load_resources(
+@@ -19823,10 +20461,10 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -13704,7 +13927,7 @@ index d45b62a..3e17754 100644
          }
          None
      };
-@@ -19864,49 +20499,62 @@ fn load_world_rest(
+@@ -19864,49 +20502,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -13783,7 +14006,7 @@ index d45b62a..3e17754 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +20594,21 @@ fn load_world_rest(
+@@ -19946,14 +20597,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -13807,7 +14030,7 @@ index d45b62a..3e17754 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -20527,10 +21182,10 @@ impl Loading {
+@@ -20527,10 +21185,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -13820,7 +14043,7 @@ index d45b62a..3e17754 100644
                      result
                  })?,
          );
-@@ -20583,6 +21238,8 @@ impl Loading {
+@@ -20583,6 +21241,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -13829,7 +14052,7 @@ index d45b62a..3e17754 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20616,6 +21273,11 @@ impl Loading {
+@@ -20616,6 +21276,11 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -13841,7 +14064,7 @@ index d45b62a..3e17754 100644
                  self.renderer = Some(r);
              }
              Err(e) => {
-@@ -20734,6 +21396,25 @@ impl Loading {
+@@ -20734,6 +21399,25 @@ impl Loading {
              ));
              return;
          }
@@ -13867,7 +14090,7 @@ index d45b62a..3e17754 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,6 +21468,13 @@ impl Loading {
+@@ -20787,6 +21471,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -13881,7 +14104,7 @@ index d45b62a..3e17754 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20937,6 +21625,11 @@ impl Loading {
+@@ -20937,6 +21628,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -13893,7 +14116,7 @@ index d45b62a..3e17754 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +21729,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +21732,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -13906,7 +14129,7 @@ index d45b62a..3e17754 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +21765,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +21768,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -13917,7 +14140,7 @@ index d45b62a..3e17754 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +21796,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +21799,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -13947,7 +14170,7 @@ index d45b62a..3e17754 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21111,7 +21835,7 @@ fn loading_app(
+@@ -21111,7 +21838,7 @@ fn loading_app(
      let loading = Loading {
          window: None,
          renderer: None,
@@ -13956,7 +14179,7 @@ index d45b62a..3e17754 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21171,7 +21895,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,7 +21898,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -13968,7 +14191,7 @@ index d45b62a..3e17754 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +22017,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +22020,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -16043,7 +16266,7 @@ index b017434..7c0ad02 100644
              if Some(b.id) == driven {
                  continue;
 diff --git a/crates/horizon-client/src/game/remote_vehicles.rs b/crates/horizon-client/src/game/remote_vehicles.rs
-index f40804f..e302063 100644
+index f40804f..1655bf0 100644
 --- a/crates/horizon-client/src/game/remote_vehicles.rs
 +++ b/crates/horizon-client/src/game/remote_vehicles.rs
 @@ -119,6 +119,12 @@ impl Game<'_> {
@@ -16059,7 +16282,41 @@ index f40804f..e302063 100644
          for m in &mut self.mobs {
              // `Entity.isVehicle` (the saddle reins of a ridden horse): the
              // server sends no rider on the mob itself, only this list.
-@@ -208,17 +214,23 @@ impl Game<'_> {
+@@ -154,10 +160,29 @@ impl Game<'_> {
+                 i.vehicle = None;
+             }
+         }
+-        if passengers.contains(&me)
+-            && let Some(r) = self.remote.as_mut()
+-        {
+-            r.first_passenger = passengers.first() == Some(&me);
++        if passengers.contains(&me) {
++            // `Entity.addPassenger` puts a boarding player in front of a first
++            // passenger that is not a player, so an animal that got into the boat
++            // first never takes the paddles. This game's own server sends a boat's
++            // list in plain boarding order (the animal first): in a boat the
++            // driver is the first passenger that is not a mob.
++            let is_boat = self.boats.iter().any(|b| b.id == vehicle_id);
++            let first = if is_boat {
++                passengers
++                    .iter()
++                    .find(|&&p| {
++                        // Another player is a mob of kind `minecraft:player` here.
++                        !self.mobs.iter().any(|m| {
++                            !m.removed && m.id as i32 == p && &*m.kind.id != "minecraft:player"
++                        })
++                    })
++            } else {
++                passengers.first()
++            };
++            let first = first == Some(&me);
++            if let Some(r) = self.remote.as_mut() {
++                r.first_passenger = first;
++            }
+         }
+         if passengers.contains(&me) {
+             if self.riding != Some(vehicle_id) {
+@@ -208,17 +233,23 @@ impl Game<'_> {
              // The seat does not move; the rider sits on the cushion.
              Some(c.seat())
          } else if let Some(i) = self.boats.iter().position(|b| b.id == id) {
@@ -16094,7 +16351,7 @@ index f40804f..e302063 100644
              // In front of a mob that shares the boat.
              Some(self.player_boat_seat(i))
          } else {
-@@ -259,6 +271,11 @@ impl Game<'_> {
+@@ -259,6 +290,11 @@ impl Game<'_> {
          else {
              return Vec::new();
          };
@@ -16106,7 +16363,7 @@ index f40804f..e302063 100644
          vec![
              S::MoveVehicle(play::MoveVehicleRequest {
                  position: [b.position.x, b.position.y, b.position.z],
-@@ -287,6 +304,10 @@ impl Game<'_> {
+@@ -287,6 +323,10 @@ impl Game<'_> {
              m.velocity = Vec3::ZERO;
              return;
          }
@@ -16117,7 +16374,7 @@ index f40804f..e302063 100644
          let Some(b) = self
              .riding
              .and_then(|id| self.boats.iter_mut().find(|b| b.id == id))
-@@ -320,7 +341,7 @@ impl Game<'_> {
+@@ -320,7 +360,7 @@ impl Game<'_> {
      /// the synched bubble time.
      pub(super) fn tick_remote_boat_bubbles(&mut self) {
          for i in 0..self.boats.len() {
@@ -16126,7 +16383,7 @@ index f40804f..e302063 100644
              if !driven {
                  self.refresh_boat_status(i);
              }
-@@ -340,6 +361,15 @@ impl Game<'_> {
+@@ -340,6 +380,15 @@ impl Game<'_> {
          }
      }
  
@@ -23694,10 +23951,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..ec36058
+index 0000000..2227d56
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,15166 @@
+@@ -0,0 +1,15175 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +index 8d067e6..7d9c325 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
@@ -30134,12 +30391,13 @@ index 0000000..ec36058
 +                     ) {
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/McpeBackButton.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/McpeBackButton.kt
 +new file mode 100644
-+index 0000000..2679a53
++index 0000000..0578423
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/McpeBackButton.kt
-+@@ -0,0 +1,95 @@
++@@ -0,0 +1,102 @@
 ++package com.movtery.zalithlauncher.ui.screens.game.elements
 ++
+++import kotlin.math.roundToInt
 ++import android.graphics.BitmapFactory
 ++import androidx.compose.foundation.Canvas
 ++import androidx.compose.foundation.gestures.detectTapGestures
@@ -30164,11 +30422,15 @@ index 0000000..ec36058
 ++import androidx.compose.ui.unit.dp
 ++import com.movtery.zalithlauncher.R
 ++
+++private const val BACK_RIGHT = 53f / 2048f
+++private const val BACK_TOP = 35f / 921f
+++private const val BACK_HEIGHT = 72f / 921f
+++
 ++/**
 ++ * ZaRust: the Back button, shown while a game screen is open that has no control of
-++ * its own to leave it (the chat, the credits). Top right, under the strip where the
-++ * engine's performance box is drawn, and moved left of the menu ball when the ball
-++ * sits there. The pack's 36x22 textures, drawn at a whole multiple, nearest filtered.
+++ * its own to leave it (the chat, the credits). In the top-right corner, where
+++ * Ben's mock-up puts it, and moved left of the menu ball only if the ball was dragged
+++ * onto that spot. The pack's 36x22 textures, drawn at a whole multiple, nearest filtered.
 ++ *
 ++ * @param ball the menu ball's top-left corner in pixels, null when it is not shown
 ++ */
@@ -30191,14 +30453,16 @@ index 0000000..ec36058
 ++        val density = LocalDensity.current
 ++        val screenWidth = constraints.maxWidth
 ++        val screenHeight = constraints.maxHeight
-++        //A whole multiple of the 36x22 texture, about a tenth of the screen's height
-++        val scale = (screenHeight / 10 / normal.height).coerceAtLeast(1)
+++        //Ben's mock-up (r9-img2, 2048x921): the button spans x 1881..1994, y 35..106.
+++        //Kept as fractions of the screen, anchored to the top-right corner: right edge
+++        //2.6 % in from the right, top 3.8 % down, 7.8 % of the height tall; drawn at the
+++        //whole multiple of the 36x22 texture nearest to that height
+++        val scale = (screenHeight * BACK_HEIGHT / normal.height).roundToInt().coerceAtLeast(1)
 ++        val width = normal.width * scale
 ++        val height = normal.height * scale
 ++        val margin = with(density) { 8.dp.roundToPx() }
-++        //Under the top strip (14 % of the height) the performance box takes
-++        val top = (screenHeight * 0.14f).toInt()
-++        var left = screenWidth - margin - width
+++        val top = (screenHeight * BACK_TOP).roundToInt()
+++        var left = screenWidth - (screenWidth * BACK_RIGHT).roundToInt() - width
 ++        if (ball != null) {
 ++            val ballSize = with(density) { 64.dp.roundToPx() }
 ++            val overlapsX = ball.x < left + width && ball.x + ballSize > left
@@ -30502,10 +30766,10 @@ index 0000000..ec36058
 +         }
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/McpeLayoutEditor.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/McpeLayoutEditor.kt
 +new file mode 100644
-+index 0000000..84564fa
++index 0000000..8730b9b
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/McpeLayoutEditor.kt
-+@@ -0,0 +1,792 @@
++@@ -0,0 +1,794 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -30649,8 +30913,10 @@ index 0000000..ec36058
 ++        val textSize = with(density) { (36f * unit).toSp() }
 ++        val shown = McpeLayoutStore.visibleControls(mode)
 ++
-++        //The MCPE buttons
-++        for (control in shown) {
+++        //The MCPE buttons. The "..." inventory button is not among them: in the game it is
+++        //the end of the hotbar (its place and size come from the hotbar, at any GUI scale),
+++        //so it is not dragged or sized here; "apply to all" still sets its opacity
+++        for (control in shown.filter { it != McpeLayoutStore.INVENTORY }) {
 ++            key(mode, control) {
 ++                val placement = McpeLayoutStore.placement(mode, control)
 ++                val side = (placement.size * height).coerceAtLeast(1f)
@@ -30712,7 +30978,7 @@ index 0000000..ec36058
 ++            }
 ++        }
 ++
-++        val chosen = selected?.takeIf { it in shown }
+++        val chosen = selected?.takeIf { it in shown && it != McpeLayoutStore.INVENTORY }
 ++        if (chosen == null) {
 ++            //"Touch and drag to reposition a button" over the Reset Default / Done bar
 ++            HintLabel(

@@ -1,5 +1,5 @@
 diff --git a/crates/horizon-client-render/src/android_runtime.rs b/crates/horizon-client-render/src/android_runtime.rs
-index 97da450..1773757 100644
+index 97da450..ed0475a 100644
 --- a/crates/horizon-client-render/src/android_runtime.rs
 +++ b/crates/horizon-client-render/src/android_runtime.rs
 @@ -17,9 +17,230 @@ static INPUT_MODE: std::sync::Mutex<(InputMode, InputMode)> =
@@ -121,7 +121,7 @@ index 97da450..1773757 100644
 +}
 +/// The MCPE crouch button is shown (as the quick-move latch) while an inventory or
 +/// container screen is open. Off = it is neither drawn nor touchable there.
-+static HOST_MCPE_SNEAK_IN_INVENTORY: AtomicBool = AtomicBool::new(true);
++static HOST_MCPE_SNEAK_IN_INVENTORY: AtomicBool = AtomicBool::new(false);
 +pub fn set_host_mcpe_sneak_in_inventory(show: bool) {
 +    HOST_MCPE_SNEAK_IN_INVENTORY.store(show, Ordering::Release);
 +}
@@ -2063,10 +2063,10 @@ index afd2dbc..fb57b41 100644
              .and_then(|t| {
                  t.lines()
 diff --git a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-render/src/touch.rs
-index 9a49d22..8eaf1b3 100644
+index 9a49d22..f5ccf10 100644
 --- a/crates/horizon-client-render/src/touch.rs
 +++ b/crates/horizon-client-render/src/touch.rs
-@@ -32,7 +32,45 @@ pub mod custom;
+@@ -32,7 +32,59 @@ pub mod custom;
  pub mod editor;
  pub use custom::CustomButton;
  pub use editor::{Editor, EditorDragKind, PickerStep};
@@ -2080,6 +2080,20 @@ index 9a49d22..8eaf1b3 100644
 +/// ZaRust MCPE: where the screen is split into the movement side and the look
 +/// side, as a fraction of its width.
 +const HOST_MOVE_SIDE: f32 = 0.5;
++/// Round 14: Bedrock's boat paddle keys of the D-pad style, as shares of the
++/// screen height (228.8 px and 40 px of 1080, measured on the real game).
++const HOST_PADDLE_SIDE: f32 = 228.8 / 1080.0;
++const HOST_PADDLE_BOTTOM: f32 = 40.0 / 1080.0;
++/// How far the knob's centre travels from the frame's centre, as a share of the
++/// frame's width. Host MCPE controls: 0.5, the knob's centre reaches the frame's
++/// edge on a circle (measured in every frame of a recording of the real game).
++fn joystick_knob_travel() -> f32 {
++    if crate::android_runtime::host_mcpe() != 0 {
++        0.5
++    } else {
++        0.25
++    }
++}
 +fn joystick_knob_scale() -> f32 {
 +    if crate::android_runtime::host_mcpe() != 0 {
 +        0.5
@@ -2112,7 +2126,7 @@ index 9a49d22..8eaf1b3 100644
  pub use layout::{
      Control, ControlStyle, JoystickMoveArea, JoystickStyle, Mode, Placement, PresetMeta, Settings,
  };
-@@ -162,8 +200,14 @@ pub fn screen_direction(
+@@ -162,8 +214,14 @@ pub fn screen_direction(
      ray.map(|v| v / length)
  }
  
@@ -2128,7 +2142,16 @@ index 9a49d22..8eaf1b3 100644
      (point[1] >= height - 22.0 && point[1] < height && (0.0..180.0).contains(&x))
          .then(|| (x / 20.0) as usize)
  }
-@@ -205,6 +249,25 @@ pub struct TouchControls {
+@@ -180,6 +238,8 @@ enum Role {
+     Ignore,
+     Shield,
+     Button(Button),
++    /// Round 14, host MCPE D-pad in a boat: a paddle key (`true` = the right one).
++    Paddle(bool),
+ }
+ 
+ pub struct TouchControls {
+@@ -205,6 +265,25 @@ pub struct TouchControls {
      custom_fingers: BTreeMap<u64, Vec<String>>,
      custom_last_pos: BTreeMap<u64, [f32; 2]>,
      custom_swipe_btn: BTreeMap<u64, usize>,
@@ -2154,7 +2177,7 @@ index 9a49d22..8eaf1b3 100644
      builtin_swipe_ctrl: BTreeMap<u64, Control>,
      latched_custom: BTreeSet<String>,
      latched_controls: u16,
-@@ -222,7 +285,15 @@ pub struct TouchControls {
+@@ -222,7 +301,17 @@ pub struct TouchControls {
      pub context_use: bool,
      pub vertical_movement: bool,
      pub swimming: bool,
@@ -2167,10 +2190,12 @@ index 9a49d22..8eaf1b3 100644
 +    /// The vehicle ridden is a boat or a minecart (Bedrock's `box_exit` button)
 +    /// rather than an animal (`horse_exit`).
 +    pub mounted_box: bool,
++    /// Round 12d: the vehicle ridden is a minecart (Bedrock's `gamePlayMinecart`).
++    pub mounted_cart: bool,
      pub sneaking: bool,
      /// Snapshotted by a world gesture; drift cannot turn eating into mining.
      pub hold_uses_item: bool,
-@@ -232,6 +303,20 @@ pub struct TouchControls {
+@@ -232,6 +321,20 @@ pub struct TouchControls {
      last_marker: Option<([f32; 2], Instant)>,
      last_sneak_tap: Option<Instant>,
      sprint_latched: bool,
@@ -2191,7 +2216,7 @@ index 9a49d22..8eaf1b3 100644
  }
  
  impl Default for TouchControls {
-@@ -254,6 +339,16 @@ impl Default for TouchControls {
+@@ -254,6 +357,16 @@ impl Default for TouchControls {
              custom_fingers: BTreeMap::new(),
              custom_last_pos: BTreeMap::new(),
              custom_swipe_btn: BTreeMap::new(),
@@ -2208,16 +2233,17 @@ index 9a49d22..8eaf1b3 100644
              builtin_swipe_ctrl: BTreeMap::new(),
              latched_custom: BTreeSet::new(),
              latched_controls: 0,
-@@ -272,6 +367,8 @@ impl Default for TouchControls {
+@@ -272,6 +385,9 @@ impl Default for TouchControls {
              vertical_movement: false,
              swimming: false,
              mounted: false,
 +            mounted_box: false,
++            mounted_cart: false,
 +            in_water: false,
              sneaking: false,
              hold_uses_item: false,
              holding_use: false,
-@@ -279,6 +376,11 @@ impl Default for TouchControls {
+@@ -279,6 +395,11 @@ impl Default for TouchControls {
              break_progress: 0.0,
              last_marker: None,
              last_sneak_tap: None,
@@ -2229,7 +2255,7 @@ index 9a49d22..8eaf1b3 100644
              sprint_latched: false,
          }
      }
-@@ -368,7 +470,9 @@ impl TouchControls {
+@@ -368,7 +489,9 @@ impl TouchControls {
      }
      pub fn control_at(&self, point: [f32; 2]) -> Option<Control> {
          Control::ALL.into_iter().rev().find(|c| {
@@ -2240,7 +2266,7 @@ index 9a49d22..8eaf1b3 100644
                  self.visible(*c)
              } else {
                  self.visible_for_state(*c, self.in_menu)
-@@ -387,28 +491,155 @@ impl TouchControls {
+@@ -387,28 +510,160 @@ impl TouchControls {
                          .any(|(role, _)| matches!(role, Role::Move(_)))
                      && layout::contains(area, point);
              }
@@ -2293,9 +2319,8 @@ index 9a49d22..8eaf1b3 100644
 +    /// Host MCPE controls: the contextual interact button for this frame (`None`
 +    /// hides it). `hud` is the HUD size in GUI units. The button is one GUI unit
 +    /// per texture pixel, centred above the hotbar and the status rows over it.
-+    /// It belongs to the touch ring: with a crosshair (the joystick + crosshair
-+    /// scheme, or split controls on) there is no button, exactly when `pointer`
-+    /// draws no ring.
++    /// Shown in every MCPE scheme (Round 14); with a crosshair its target is the
++    /// view centre, as there is no ring.
 +    pub fn set_interact(&mut self, label: Option<(&'static str, bool)>, hud: [f32; 2]) {
 +        self.hud_size = hud;
 +        let before = self.interact.map(|i| i.0);
@@ -2318,9 +2343,10 @@ index 9a49d22..8eaf1b3 100644
 +    fn place_interact(&mut self, label: Option<(&'static str, bool)>, hud: [f32; 2]) {
 +        self.interact = None;
 +        self.interact_rect = None;
-+        if self.crosshair() {
-+            return;
-+        }
++        // Round 14: no scheme test here any more. The button shows in every MCPE
++        // scheme, with the touch ring or with a crosshair / split controls (the
++        // real game builds it in every gameplay state of both scheme families,
++        // builder 0x8949e68; Round 8 Y2 had limited it to the ring schemes).
 +        let Some((name, leave)) = label else {
 +            return;
 +        };
@@ -2332,7 +2358,12 @@ index 9a49d22..8eaf1b3 100644
 +        }
 +        let (w, h) = (w as f32, h as f32);
 +        let x = ((hud[0] - w) / 2.0).round();
-+        let y = hud[1] - INTERACT_BOTTOM - h;
++        let mut y = hud[1] - INTERACT_BOTTOM - h;
++        if leave && self.host_dpad_boat() {
++            // Round 14: "Leave Boat" has its top level with the paddle keys' tops
++            // (measured on the real game: 691 and 692 of 921).
++            y = ((1.0 - HOST_PADDLE_BOTTOM - HOST_PADDLE_SIDE) * hud[1]).round();
++        }
 +        self.interact = Some((name, leave));
 +        self.interact_rect = Some([x / hud[0], y / hud[1], w / hud[0], h / hud[1]]);
 +    }
@@ -2398,7 +2429,7 @@ index 9a49d22..8eaf1b3 100644
          self.holding = false;
          self.holding_use = false;
      }
-@@ -452,8 +683,33 @@ impl TouchControls {
+@@ -452,13 +707,119 @@ impl TouchControls {
              .any(|c| self.visible_for_state(c, false))
      }
  
@@ -2409,6 +2440,78 @@ index 9a49d22..8eaf1b3 100644
 +            && self.in_water
 +            && !self.vertical_movement
 +            && !self.mounted
++    }
++
++    /// Round 12d, host MCPE controls only. Bedrock 1.26.66 (read from the native
++    /// library of the user's own copy): in a minecart, every scheme, the jump key
++    /// itself is drawn as `ui/box_exit` and leaves the cart (`button.jump` with the
++    /// box_exit art, builder 0x8941eac); in a boat with a joystick scheme the round
++    /// `button.dismount` (`ui/box_exit`) takes the jump key's screen slot (same
++    /// slot id 0x64a4d1b3 as `ui/jump`) and no jump key is built (0x8941014).
++    /// Neither state has a crouch key. The D-pad boat set (two paddle keys and
++    /// the wide Leave Boat) is not placed here: its position formula depends on
++    /// a per-device factor that was not identified.
++    fn host_exit_on_jump(&self) -> bool {
++        crate::android_runtime::host_mcpe() != 0
++            && self.mounted
++            && self.mounted_box
++            && (self.mounted_cart || self.settings.mode != Mode::Dpad)
++    }
++
++    /// Round 14, host MCPE controls, D-pad style, seated in a boat. Measured on a
++    /// screenshot of the real game on the user's phone (2400 x 1080): no D-pad, no
++    /// jump or crouch key; two square paddle keys (the `controls/up` art) 228.8 px
++    /// wide, centred at 10 % and 90 % of the width, 40 px above the bottom; and the
++    /// wide "Leave Boat" with its top level with theirs. The same numbers as the
++    /// game's own formula (size 32 k, top = bottom - size - 40, centres at 10 % and
++    /// 90 %), with k = 7.15 on that screen. Kept as fractions of the height.
++    fn host_dpad_boat(&self) -> bool {
++        crate::android_runtime::host_mcpe() != 0
++            && self.settings.mode == Mode::Dpad
++            && self.mounted
++            && self.mounted_box
++            && !self.mounted_cart
++            && self.editor.is_none()
++            && !self.in_menu
++            && !self.inventory_mode
++    }
++    /// The D-pad style in a minecart: of the D-pad only the up key is there (and
++    /// does nothing), with the `box_exit` key in the jump key's place.
++    fn host_dpad_cart(&self) -> bool {
++        crate::android_runtime::host_mcpe() != 0
++            && self.settings.mode == Mode::Dpad
++            && self.mounted
++            && self.mounted_cart
++            && self.editor.is_none()
++            && !self.in_menu
++            && !self.inventory_mode
++    }
++    /// The left and the right paddle key, in screen fractions.
++    fn host_paddle_rects(&self) -> Option<[[f32; 4]; 2]> {
++        if !self.host_dpad_boat() {
++            return None;
++        }
++        let side = HOST_PADDLE_SIDE;
++        let wide = side / self.aspect();
++        let top = 1.0 - HOST_PADDLE_BOTTOM - side;
++        Some([[0.10 - wide / 2.0, top, wide, side], [0.90 - wide / 2.0, top, wide, side]])
++    }
++    /// The lone up key of the D-pad in a minecart, in screen fractions.
++    fn host_cart_up_rect(&self) -> Option<[f32; 4]> {
++        if !self.host_dpad_cart() {
++            return None;
++        }
++        let [x, y, w, h] = self.placement(Control::Move).rect(self.aspect());
++        Some([x + w / 3.0, y, w / 3.0, h / 3.0])
++    }
++
++    /// The gamepad button a control stands for right now.
++    fn button_now(&self, c: Control) -> Option<Button> {
++        if c == Control::Jump && self.host_exit_on_jump() {
++            // The engine leaves a vehicle on the crouch key.
++            return Some(Button::RightStick);
++        }
++        Self::button(c)
 +    }
 +
 +    /// Round 12c, host MCPE controls only: the D-pad style in the swim pose.
@@ -2433,7 +2536,21 @@ index 9a49d22..8eaf1b3 100644
              return false;
          }
          if self.editor.is_some() || self.inventory_mode {
-@@ -571,6 +827,14 @@ impl TouchControls {
+             return true;
+         }
++        if c == Control::Sneak && !in_menu && self.host_exit_on_jump() {
++            return false;
++        }
++        if self.host_dpad_boat() && matches!(c, Control::Move | Control::Jump | Control::Sneak) {
++            return false;
++        }
++        if self.host_dpad_cart() && matches!(c, Control::Move | Control::Sneak) {
++            return false;
++        }
+         let p = self.placement(c);
+         if in_menu {
+             if self.in_inventory
+@@ -571,6 +932,14 @@ impl TouchControls {
          })
      }
      pub fn draw(&self, b: &mut HudBatch, a: &HudAtlas) {
@@ -2448,7 +2565,7 @@ index 9a49d22..8eaf1b3 100644
          set_current_hud_opacity_scale(if self.editor.is_some() {
              1.0
          } else {
-@@ -583,6 +847,11 @@ impl TouchControls {
+@@ -583,6 +952,11 @@ impl TouchControls {
          if self.editor.is_some() {
              self.draw_editor_toolbar(b, a);
          }
@@ -2460,7 +2577,13 @@ index 9a49d22..8eaf1b3 100644
          let state = self.state();
          for control in Control::ALL {
              if !self.visible_for_state(control, self.in_menu) {
-@@ -646,6 +915,74 @@ impl TouchControls {
+@@ -641,11 +1015,79 @@ impl TouchControls {
+                     } else {
+                         self.sneaking
+                     })
+-                || Self::button(control).is_some_and(|bt| {
++                || self.button_now(control).is_some_and(|bt| {
+                     state.held(bt)
                          || (bt == Button::LeftTrigger && state.triggers[0] > 0.0)
                          || (bt == Button::RightTrigger && state.triggers[1] > 0.0)
                  });
@@ -2535,7 +2658,7 @@ index 9a49d22..8eaf1b3 100644
              if control == Control::Move {
                  // When in analog/joystick mode, center the base at the active touch-origin anchor
                  // and return to p.center when released.
-@@ -658,18 +995,24 @@ impl TouchControls {
+@@ -658,18 +1100,24 @@ impl TouchControls {
                  };
                  if self.settings.mode == Mode::Dpad {
                      let cell = size / 3.0;
@@ -2566,7 +2689,7 @@ index 9a49d22..8eaf1b3 100644
                          fitted_sprite(
                              b,
                              a,
-@@ -690,12 +1033,19 @@ impl TouchControls {
+@@ -690,12 +1138,19 @@ impl TouchControls {
                          } else {
                              (2, "down")
                          };
@@ -2586,7 +2709,7 @@ index 9a49d22..8eaf1b3 100644
                              sprite(
                                  b,
                                  a,
-@@ -714,12 +1064,16 @@ impl TouchControls {
+@@ -714,12 +1169,16 @@ impl TouchControls {
                          b,
                          a,
                          "ui/joystick_knob",
@@ -2600,8 +2723,8 @@ index 9a49d22..8eaf1b3 100644
 +                            let knob = joystick_knob_scale();
 +                            let rest = (1.0 - knob) / 2.0;
 +                            [
-+                                x + size * (rest + state.left[0] * 0.25),
-+                                y + size * (rest - state.left[1] * 0.25),
++                                x + size * (rest + state.left[0] * joystick_knob_travel()),
++                                y + size * (rest - state.left[1] * joystick_knob_travel()),
 +                                size * knob,
 +                                size * knob,
 +                            ]
@@ -2609,7 +2732,7 @@ index 9a49d22..8eaf1b3 100644
                          color,
                      );
                  }
-@@ -729,6 +1083,16 @@ impl TouchControls {
+@@ -729,6 +1188,16 @@ impl TouchControls {
                          .fingers
                          .values()
                          .any(|(_, point)| layout::contains(p.rect(self.aspect()), *point));
@@ -2626,7 +2749,7 @@ index 9a49d22..8eaf1b3 100644
                  let themed = match control {
                      Control::Chat => Some("chat"),
                      Control::Pause => Some("pause"),
-@@ -742,14 +1106,29 @@ impl TouchControls {
+@@ -742,14 +1211,30 @@ impl TouchControls {
                  }) {
                      continue;
                  }
@@ -2640,6 +2763,7 @@ index 9a49d22..8eaf1b3 100644
 +                    // Round 12c: Bedrock's D-pad scheme shows the fly up/down art
 +                    // in the swim pose (`gamePlaySwimming` reuses the flying set
 +                    // there); any other water shows the water art (`gamePlayInWater`).
++                    Control::Jump if self.host_exit_on_jump() => "ui/box_exit",
 +                    Control::Jump if self.host_dpad_swim_fly_art() => "controls/flyingascend",
 +                    Control::Sneak if self.host_dpad_swim_fly_art() => "controls/flyingdescend",
 +                    Control::Jump if self.swimming || self.host_in_water() => {
@@ -2658,7 +2782,7 @@ index 9a49d22..8eaf1b3 100644
                      Control::Sneak if self.mounted => "controls/dismount",
                      Control::Jump if self.settings.mode == Mode::Dpad => "controls/jump_dpad",
                      Control::Sneak if self.settings.mode == Mode::Dpad => "controls/sneak_dpad",
-@@ -798,7 +1177,7 @@ impl TouchControls {
+@@ -798,7 +1283,7 @@ impl TouchControls {
                              color,
                          );
                      }
@@ -2667,10 +2791,32 @@ index 9a49d22..8eaf1b3 100644
                          b,
                          a,
                          &format!("{name}{}", if held { "_pressed" } else { "" }),
-@@ -821,6 +1200,36 @@ impl TouchControls {
+@@ -821,6 +1306,58 @@ impl TouchControls {
                  }
              }
          }
++        if self.settings.control_style != ControlStyle::Zalith {
++            let opacity = self.opacity(Control::Move);
++            let color = rgba(255, 255, 255, (opacity * 255.0).round() as u8);
++            if let Some(rects) = self.host_paddle_rects() {
++                for (i, [rx, ry, rw, rh]) in rects.into_iter().enumerate() {
++                    let pressed = self
++                        .fingers
++                        .values()
++                        .any(|(role, _)| matches!(role, Role::Paddle(r) if *r == (i == 1)));
++                    fitted_sprite(
++                        b,
++                        a,
++                        if pressed { "controls/up_pressed" } else { "controls/up" },
++                        [rx * w, ry * h, rw * w, rh * h],
++                        color,
++                    );
++                }
++            }
++            if let Some([rx, ry, rw, rh]) = self.host_cart_up_rect() {
++                fitted_sprite(b, a, "controls/up", [rx * w, ry * h, rw * w, rh * h], color);
++            }
++        }
 +        if crate::android_runtime::host_mcpe() != 0
 +            && !self.in_menu
 +            && self.editor.is_none()
@@ -2704,7 +2850,7 @@ index 9a49d22..8eaf1b3 100644
          self.draw_custom(b, a);
          if self.editor.is_some() {
              self.draw_editor(b, a);
-@@ -831,7 +1240,14 @@ impl TouchControls {
+@@ -831,7 +1368,14 @@ impl TouchControls {
              ring(b, a, center, radius, rgba(255, 255, 255, 210));
              // A complete inner circle expands towards the stationary outer rim.
              // Progress changes its radius, never its angular coverage.
@@ -2720,7 +2866,7 @@ index 9a49d22..8eaf1b3 100644
              if inner > 0.0
                  && let Some(white) = a.sprites.get("horizon/white")
              {
-@@ -877,9 +1293,37 @@ impl TouchControls {
+@@ -877,9 +1421,37 @@ impl TouchControls {
      }
      /// Coordinates are fractions of the drawable surface. Returns a look delta.
      pub fn update(&mut self, id: u64, point: [f32; 2], started: bool, ended: bool) -> [f32; 2] {
@@ -2758,7 +2904,32 @@ index 9a49d22..8eaf1b3 100644
          if ended {
              self.passthrough_fingers.remove(&id);
              self.builtin_swipe_ctrl.remove(&id);
-@@ -920,7 +1364,14 @@ impl TouchControls {
+@@ -907,6 +1479,24 @@ impl TouchControls {
+             }
+             return [0.0; 2];
+         }
++        if started
++            && self.settings.control_style != ControlStyle::Zalith
++            && let Some(rects) = self.host_paddle_rects()
++            && let Some(right) = rects.iter().position(|r| layout::contains(*r, point))
++        {
++            // Round 14: a paddle key of the D-pad style in a boat.
++            self.clicked = true;
++            self.fingers.insert(id, (Role::Paddle(right == 1), point));
++            return [0.0; 2];
++        }
++        if started
++            && self.settings.control_style != ControlStyle::Zalith
++            && self.host_cart_up_rect().is_some_and(|r| layout::contains(r, point))
++        {
++            // The up key in a minecart does nothing; the finger is not a look either.
++            self.fingers.insert(id, (Role::Ignore, point));
++            return [0.0; 2];
++        }
+         if started {
+             let mut control = self.control_at(point);
+             let has_move = self
+@@ -920,7 +1510,14 @@ impl TouchControls {
                  && joy_zone_supported
                  && self.visible_for_state(Control::Move, self.in_menu)
              {
@@ -2774,7 +2945,7 @@ index 9a49d22..8eaf1b3 100644
                      JoystickMoveArea::MidBottomLeft if point[0] < 0.45 && point[1] > 0.35 => {
                          control = Some(Control::Move);
                      }
-@@ -948,8 +1399,7 @@ impl TouchControls {
+@@ -948,8 +1545,7 @@ impl TouchControls {
                      let anchor = if self.settings.mode != Mode::Dpad
                          && (self.dynamic_joystick()
                              || (joy_zone_supported
@@ -2784,7 +2955,7 @@ index 9a49d22..8eaf1b3 100644
                      {
                          [point[0].clamp(0.02, 0.98), point[1].clamp(0.02, 0.98)]
                      } else {
-@@ -977,6 +1427,15 @@ impl TouchControls {
+@@ -977,6 +1573,15 @@ impl TouchControls {
                      self.chat_requested = true;
                      Role::Ignore
                  }
@@ -2800,7 +2971,7 @@ index 9a49d22..8eaf1b3 100644
                  Some(Control::Settings) => {
                      self.settings_requested = true;
                      Role::Ignore
-@@ -991,8 +1450,14 @@ impl TouchControls {
+@@ -991,8 +1596,14 @@ impl TouchControls {
                  }
                  Some(Control::Sneak)
                      if self.settings.mode == Mode::Dpad
@@ -2815,9 +2986,12 @@ index 9a49d22..8eaf1b3 100644
                          && !self.mounted =>
                  {
                      // The classic D-pad toggles crouching on a double tap.
-@@ -1025,6 +1490,10 @@ impl TouchControls {
+@@ -1023,8 +1634,12 @@ impl TouchControls {
+                     if self.placement(c).passthrough {
+                         self.passthrough_fingers.insert(id);
                      }
-                     Self::button(c).map_or(Role::Ignore, Role::Button)
+-                    Self::button(c).map_or(Role::Ignore, Role::Button)
++                    self.button_now(c).map_or(Role::Ignore, Role::Button)
                  }
 +                // ZaRust MCPE, the styles with the touch ring: the half of the screen
 +                // the joystick or D-pad sits in is the movement side. A finger that
@@ -2826,7 +3000,7 @@ index 9a49d22..8eaf1b3 100644
                  None => Role::Look {
                      start: point,
                      since: Instant::now(),
-@@ -1179,17 +1648,23 @@ impl TouchControls {
+@@ -1179,17 +1794,23 @@ impl TouchControls {
      pub fn clear(&mut self) {
          self.inventory_shift = false;
          self.clear_custom();
@@ -2851,7 +3025,7 @@ index 9a49d22..8eaf1b3 100644
          self.holding_use = false;
          self.holding = false;
          self.chat_requested = false;
-@@ -1202,8 +1677,25 @@ impl TouchControls {
+@@ -1202,8 +1823,25 @@ impl TouchControls {
      pub fn take_tap(&mut self) -> Option<bool> {
          self.pending_tap.take()
      }
@@ -2877,7 +3051,7 @@ index 9a49d22..8eaf1b3 100644
          self.aim = self.tap_aim.take();
          self.holding_use = false;
          self.holding = false;
-@@ -1262,6 +1754,13 @@ impl TouchControls {
+@@ -1262,6 +1900,13 @@ impl TouchControls {
          if (self.settings.sprint_toggle || self.placement(Control::Sprint).toggleable)
              && self.settings.sprint_button
              && self.sprint_latched
@@ -2891,7 +3065,29 @@ index 9a49d22..8eaf1b3 100644
          {
              state.set(Button::LeftStick, true);
          }
-@@ -1592,6 +2091,38 @@ fn nine(
+@@ -1309,6 +1954,21 @@ impl TouchControls {
+                 _ => {}
+             }
+         }
++        if self.host_dpad_boat() {
++            // Mojang's text for the D-pad style: the left or the right key turns
++            // left or right, both held move forward.
++            let held = |right: bool| {
++                self.fingers
++                    .values()
++                    .any(|(role, _)| matches!(role, Role::Paddle(r) if *r == right))
++            };
++            state.left = match (held(false), held(true)) {
++                (true, true) => [0.0, 1.0],
++                (true, false) => [-1.0, 0.0],
++                (false, true) => [1.0, 0.0],
++                _ => state.left,
++            };
++        }
+         if !self.inventory_mode && !self.in_menu {
+             for token in self.held_custom_tokens() {
+                 match token {
+@@ -1592,6 +2252,38 @@ fn nine(
  fn sprite(b: &mut HudBatch, a: &HudAtlas, name: &str, [x, y, w, h]: [f32; 4], color: u32) {
      fitted_sprite(b, a, name, [x, y, w, h], color);
  }
@@ -2930,7 +3126,7 @@ index 9a49d22..8eaf1b3 100644
  fn mining_radius(radius: f32, progress: f32) -> f32 {
      if progress.is_finite() {
          (radius - 1.5).max(0.0) * progress.clamp(0.0, 1.0)
-@@ -1672,7 +2203,11 @@ pub fn draw_single_mcpe_control(
+@@ -1672,7 +2364,11 @@ pub fn draw_single_mcpe_control(
                  b,
                  a,
                  "ui/joystick_knob",
@@ -2943,12 +3139,13 @@ index 9a49d22..8eaf1b3 100644
                  color,
              );
          } else {
-@@ -1722,10 +2257,15 @@ pub fn draw_single_mcpe_control(
+@@ -1722,10 +2418,16 @@ pub fn draw_single_mcpe_control(
          Control::Sprint => "ui/sprint",
          Control::Attack => "ui/attack",
          Control::Use => "ui/interact",
 -        Control::Jump if tc.swimming => "controls/waterascend",
 -        Control::Sneak if tc.swimming => "controls/waterdescend",
++        Control::Jump if tc.host_exit_on_jump() => "ui/box_exit",
 +        Control::Jump if tc.host_dpad_swim_fly_art() => "controls/flyingascend",
 +        Control::Sneak if tc.host_dpad_swim_fly_art() => "controls/flyingdescend",
 +        Control::Jump if tc.swimming || tc.host_in_water() => "controls/waterascend",
@@ -13165,7 +13362,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..1333083 100644
+index d45b62a..0476e04 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -140,10 +140,13 @@ mod growth;
@@ -13755,7 +13952,7 @@ index d45b62a..1333083 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -15147,10 +15410,30 @@ impl Game<'_> {
+@@ -15147,10 +15410,32 @@ impl Game<'_> {
                      self.pad.touch.settings.contextual_interact && self.touch_context_use();
                  self.pad.touch.vertical_movement = self.player.as_ref().is_some_and(|p| p.flying);
                  self.pad.touch.swimming = self.player.as_ref().is_some_and(|p| p.swimming);
@@ -13767,13 +13964,15 @@ index d45b62a..1333083 100644
 +                self.pad.touch.mounted_box = self.riding.is_some_and(|id| {
 +                    self.boats.iter().any(|b| b.id == id) || self.carts.iter().any(|c| c.id == id)
 +                });
++                self.pad.touch.mounted_cart =
++                    self.riding.is_some_and(|id| self.carts.iter().any(|c| c.id == id));
                  self.pad.touch.shield_available = self.touch_shield_available();
                  self.pad.touch.sneaking = self.keys.contains(&KeyCode::ShiftLeft);
                  self.pad.touch.break_progress = self.touch_mining_progress();
-+                // Only the schemes with the touch ring have the contextual button
-+                // (`set_interact` drops it under the same test).
++                // Round 14: every MCPE scheme has the contextual button, crosshair
++                // and split controls included (was: touch-ring schemes only, Y2).
 +                let (interact, interact_point) =
-+                    if in_menu || self.ui.hide_gui || self.pad.touch.crosshair() {
++                    if in_menu || self.ui.hide_gui {
 +                        (None, None)
 +                    } else {
 +                        self.host_mcpe_interact_target()
@@ -13786,7 +13985,7 @@ index d45b62a..1333083 100644
                  self.pad.touch.draw(&mut hud, &self.gui.atlas);
              }
              if !self.settings.keypad.enabled && (in_menu || !self.ui.hide_gui) {
-@@ -15483,6 +15766,8 @@ impl Game<'_> {
+@@ -15483,6 +15768,8 @@ impl Game<'_> {
                  self.settings.chunk_fade
              },
          };
@@ -13795,7 +13994,7 @@ index d45b62a..1333083 100644
          let result = match self.renderer.as_mut() {
              Some(renderer) => {
                  renderer.set_pass_timing(self.debug);
-@@ -15490,6 +15775,8 @@ impl Game<'_> {
+@@ -15490,6 +15777,8 @@ impl Game<'_> {
              }
              None => Err("renderer".into()),
          };
@@ -13804,7 +14003,7 @@ index d45b62a..1333083 100644
          // Restore storage even when rendering fails (for example, a lost surface).
          self.entity_vertices = entities;
          *self.entity_spans.get_mut() = entity_spans;
-@@ -16313,6 +16600,10 @@ impl ApplicationHandler for Game<'_> {
+@@ -16313,6 +16602,10 @@ impl ApplicationHandler for Game<'_> {
          {
              // MouseHandler.onMove with the pointer grabbed; applied once per frame.
              #[cfg(target_os = "android")]
@@ -13815,7 +14014,7 @@ index d45b62a..1333083 100644
              let (x, y) = {
                  if !horizon_client::android_runtime::note_input(
                      horizon_client::android_gamepad::InputMode::KeyboardMouse,
-@@ -16371,6 +16662,13 @@ impl Game<'_> {
+@@ -16371,6 +16664,13 @@ impl Game<'_> {
          if !ours {
              return;
          }
@@ -13829,7 +14028,7 @@ index d45b62a..1333083 100644
          #[cfg(target_os = "android")]
          if let WindowEvent::KeyboardInput { event, .. } = &mut event
              && !matches!(event.physical_key, PhysicalKey::Code(_))
-@@ -16606,6 +16904,42 @@ impl Game<'_> {
+@@ -16606,6 +16906,42 @@ impl Game<'_> {
              }
          }
          #[cfg(target_os = "android")]
@@ -13872,7 +14071,7 @@ index d45b62a..1333083 100644
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
              && (self
-@@ -16649,6 +16983,7 @@ impl Game<'_> {
+@@ -16649,6 +16985,7 @@ impl Game<'_> {
          if let WindowEvent::Touch(touch) = &event {
              use winit::event::TouchPhase;
              self.last_input = Instant::now();
@@ -13880,7 +14079,7 @@ index d45b62a..1333083 100644
              self.pad.menu.keyboard_focus = false;
              let size = if let Some(r) = self.renderer.as_ref() {
                  winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
-@@ -16658,6 +16993,27 @@ impl Game<'_> {
+@@ -16658,6 +16995,27 @@ impl Game<'_> {
                  return;
              };
              self.pad.touch.viewport(size.width, size.height);
@@ -13908,7 +14107,7 @@ index d45b62a..1333083 100644
              if self.pad.touch.editor.is_some() {
                  let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
                  let mut b = HudBatch::new([size.width, size.height]);
-@@ -16703,6 +17059,9 @@ impl Game<'_> {
+@@ -16703,6 +17061,9 @@ impl Game<'_> {
              self.pad.touch.in_menu = in_menu && !waiting_for_key;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -13918,7 +14117,7 @@ index d45b62a..1333083 100644
              let touch_controls_hidden = !crate::touch_visible()
                  && self.pad.touch.hud_opacity_scale <= 0.01
                  && self.pad.touch.editor.is_none();
-@@ -16779,6 +17138,17 @@ impl Game<'_> {
+@@ -16779,6 +17140,17 @@ impl Game<'_> {
                  {
                      return;
                  }
@@ -13936,7 +14135,7 @@ index d45b62a..1333083 100644
                  self.pad.in_use = true;
                  if !self.pad_in_menu() && !self.captured && self.focused {
                      self.capture(true);
-@@ -16849,8 +17219,18 @@ impl Game<'_> {
+@@ -16849,8 +17221,18 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -13956,7 +14155,7 @@ index d45b62a..1333083 100644
                      self.pad.touch.clear();
                      if let Err(error) = self.key_pressed(KeyCode::KeyT) {
                          log::warn!("Touch chat: {error}");
-@@ -16861,19 +17241,34 @@ impl Game<'_> {
+@@ -16861,19 +17243,34 @@ impl Game<'_> {
                      self.audio.play_button_click();
                      self.open_options(false);
                  } else if std::mem::take(&mut self.pad.touch.debug_requested) {
@@ -13993,7 +14192,7 @@ index d45b62a..1333083 100644
                  if !self.android_inventory_controls() {
                      self.pad.touch.clear_world_gesture();
                  }
-@@ -16886,6 +17281,22 @@ impl Game<'_> {
+@@ -16886,6 +17283,22 @@ impl Game<'_> {
                      self.android_virtual_touch(touch, event_loop, id);
                      return;
                  }
@@ -14016,7 +14215,7 @@ index d45b62a..1333083 100644
                  self.handle_window_event(
                      event_loop,
                      id,
-@@ -16894,7 +17305,19 @@ impl Game<'_> {
+@@ -16894,7 +17307,19 @@ impl Game<'_> {
                          position: touch.location,
                      },
                  );
@@ -14037,7 +14236,7 @@ index d45b62a..1333083 100644
                      self.handle_window_event(
                          event_loop,
                          id,
-@@ -16972,7 +17395,10 @@ impl Game<'_> {
+@@ -16972,7 +17397,10 @@ impl Game<'_> {
                  &mut self.physical_keys,
                  &self.settings.keys,
                  &mut self.toggles,
@@ -14049,7 +14248,7 @@ index d45b62a..1333083 100644
                  [
                      self.pad
                          .holds_action(&self.settings.controller, "key.sneak"),
-@@ -17322,7 +17748,7 @@ impl Game<'_> {
+@@ -17322,7 +17750,7 @@ impl Game<'_> {
                          // player sneaking or sprinting until the key is tapped.
                          for (slot, needs_toggle) in [
                              self.settings.toggle_crouch,
@@ -14058,7 +14257,7 @@ index d45b62a..1333083 100644
                              self.settings.toggle_attack,
                              self.settings.toggle_use,
                          ]
-@@ -18171,7 +18597,17 @@ impl Game<'_> {
+@@ -18171,7 +18599,17 @@ impl Game<'_> {
                      self.advance_flight();
                      self.tick_world_icon();
                      let ticked = Instant::now();
@@ -14076,7 +14275,7 @@ index d45b62a..1333083 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18218,6 +18654,29 @@ impl Game<'_> {
+@@ -18218,6 +18656,29 @@ impl Game<'_> {
                                  ms(render),
                              ];
                              self.frame_stats.record_phases(phases);
@@ -14106,7 +14305,7 @@ index d45b62a..1333083 100644
                              #[cfg(target_os = "android")]
                              {
                                  performance_sample = crate::performance::record(
-@@ -18277,12 +18736,45 @@ impl Game<'_> {
+@@ -18277,12 +18738,45 @@ impl Game<'_> {
                      if !consumed && let Some(Err(error)) = finished {
                          log::warn!("Horizon: couldn't save the world icon: {error}");
                      }
@@ -14152,7 +14351,7 @@ index d45b62a..1333083 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18379,7 +18871,12 @@ impl Game<'_> {
+@@ -18379,7 +18873,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -14166,7 +14365,7 @@ index d45b62a..1333083 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18433,6 +18930,17 @@ impl Game<'_> {
+@@ -18433,6 +18932,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -14184,7 +14383,7 @@ index d45b62a..1333083 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +19009,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +19011,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -14192,7 +14391,7 @@ index d45b62a..1333083 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +19054,9 @@ impl<'a> Game<'a> {
+@@ -18545,6 +19056,9 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -14202,7 +14401,7 @@ index d45b62a..1333083 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -18558,6 +19070,8 @@ impl<'a> Game<'a> {
+@@ -18558,6 +19072,8 @@ impl<'a> Game<'a> {
              destroying: HashMap::new(),
              destroy_delay: 0,
              use_delay: 0,
@@ -14211,7 +14410,7 @@ index d45b62a..1333083 100644
              creative,
              mode: if creative {
                  horizon_client::command::args::GameMode::Creative
-@@ -19054,10 +19568,57 @@ impl WorldRestLoader {
+@@ -19054,10 +19570,57 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -14270,7 +14469,7 @@ index d45b62a..1333083 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19071,6 +19632,17 @@ impl Game<'_> {
+@@ -19071,6 +19634,17 @@ impl Game<'_> {
          }
          self.pending_entry = Some(entry);
          log::info!("Horizon: world entry waiting for world resources");
@@ -14288,7 +14487,7 @@ index d45b62a..1333083 100644
          Ok(true)
      }
  
-@@ -19094,6 +19666,20 @@ impl Game<'_> {
+@@ -19094,6 +19668,20 @@ impl Game<'_> {
                  self.finish_open_world(prepared?)?;
              }
          }
@@ -14309,7 +14508,7 @@ index d45b62a..1333083 100644
          if self.rest_loader.is_some() {
              return Ok(());
          }
-@@ -19103,6 +19689,12 @@ impl Game<'_> {
+@@ -19103,6 +19691,12 @@ impl Game<'_> {
                  horizon_client::title::Mode::Main | horizon_client::title::Mode::Multiplayer(_)
              )
          });
@@ -14322,7 +14521,7 @@ index d45b62a..1333083 100644
          world_loading::preload_world_data(
              on_world_screens,
              &self.options.resources,
-@@ -19111,6 +19703,29 @@ impl Game<'_> {
+@@ -19111,6 +19705,29 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -14352,7 +14551,7 @@ index d45b62a..1333083 100644
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +19775,31 @@ impl Game<'_> {
+@@ -19160,14 +19777,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -14387,7 +14586,7 @@ index d45b62a..1333083 100644
              return;
          }
          if !self
-@@ -19403,6 +20035,24 @@ impl Progress {
+@@ -19403,6 +20037,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -14412,7 +14611,7 @@ index d45b62a..1333083 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19487,6 +20137,125 @@ struct GameplayTables {
+@@ -19487,6 +20139,125 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -14538,7 +14737,7 @@ index d45b62a..1333083 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19496,7 +20265,9 @@ fn load_core(
+@@ -19496,7 +20267,9 @@ fn load_core(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
@@ -14549,7 +14748,7 @@ index d45b62a..1333083 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,16 +20279,20 @@ fn load_core(
+@@ -19508,16 +20281,20 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -14579,7 +14778,7 @@ index d45b62a..1333083 100644
                  .map_err(|e| e.to_string());
                  Ok((render, item_renderer))
              });
-@@ -19527,18 +20302,22 @@ fn load_core(
+@@ -19527,18 +20304,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -14607,7 +14806,7 @@ index d45b62a..1333083 100644
              (
                  render.join(),
                  gameplay,
-@@ -19574,13 +20353,17 @@ fn gameplay_tables(
+@@ -19574,13 +20355,17 @@ fn gameplay_tables(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<GameplayTables, String> {
@@ -14631,7 +14830,7 @@ index d45b62a..1333083 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19590,10 +20373,13 @@ fn gameplay_tables(
+@@ -19590,10 +20375,13 @@ fn gameplay_tables(
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
          let light = Step::spawn(scope, parallel, || {
@@ -14648,7 +14847,7 @@ index d45b62a..1333083 100644
          (light.join(), motion)
      });
      Ok(GameplayTables {
-@@ -19621,6 +20407,33 @@ fn load_resources(
+@@ -19621,6 +20409,33 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -14682,7 +14881,7 @@ index d45b62a..1333083 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19746,10 +20559,10 @@ fn load_resources(
+@@ -19746,10 +20561,10 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -14695,7 +14894,7 @@ index d45b62a..1333083 100644
      }
      // Finish fallible CPU preparation before starting the tail, so an error
      // cannot detach a tail worker that races the next pack-loader generation.
-@@ -19767,7 +20580,14 @@ fn load_resources(
+@@ -19767,7 +20582,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -14711,7 +14910,7 @@ index d45b62a..1333083 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19793,10 +20613,10 @@ fn load_resources(
+@@ -19793,10 +20615,10 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -14724,7 +14923,7 @@ index d45b62a..1333083 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +20643,10 @@ fn load_resources(
+@@ -19823,10 +20645,10 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -14737,7 +14936,7 @@ index d45b62a..1333083 100644
          }
          None
      };
-@@ -19864,49 +20684,62 @@ fn load_world_rest(
+@@ -19864,49 +20686,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -14816,7 +15015,7 @@ index d45b62a..1333083 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +20779,21 @@ fn load_world_rest(
+@@ -19946,14 +20781,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -14840,7 +15039,7 @@ index d45b62a..1333083 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -20527,10 +21367,10 @@ impl Loading {
+@@ -20527,10 +21369,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -14853,7 +15052,7 @@ index d45b62a..1333083 100644
                      result
                  })?,
          );
-@@ -20583,6 +21423,8 @@ impl Loading {
+@@ -20583,6 +21425,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -14862,7 +15061,7 @@ index d45b62a..1333083 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20616,6 +21458,11 @@ impl Loading {
+@@ -20616,6 +21460,11 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -14874,7 +15073,7 @@ index d45b62a..1333083 100644
                  self.renderer = Some(r);
              }
              Err(e) => {
-@@ -20734,6 +21581,25 @@ impl Loading {
+@@ -20734,6 +21583,25 @@ impl Loading {
              ));
              return;
          }
@@ -14900,7 +15099,7 @@ index d45b62a..1333083 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,6 +21653,13 @@ impl Loading {
+@@ -20787,6 +21655,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -14914,7 +15113,7 @@ index d45b62a..1333083 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20937,6 +21810,11 @@ impl Loading {
+@@ -20937,6 +21812,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -14926,7 +15125,7 @@ index d45b62a..1333083 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +21914,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +21916,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -14939,7 +15138,7 @@ index d45b62a..1333083 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +21950,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +21952,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -14950,7 +15149,7 @@ index d45b62a..1333083 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +21981,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +21983,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -14980,7 +15179,7 @@ index d45b62a..1333083 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21111,7 +22020,7 @@ fn loading_app(
+@@ -21111,7 +22022,7 @@ fn loading_app(
      let loading = Loading {
          window: None,
          renderer: None,
@@ -14989,7 +15188,7 @@ index d45b62a..1333083 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21171,7 +22080,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,7 +22082,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -15001,7 +15200,7 @@ index d45b62a..1333083 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +22202,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +22204,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -26643,31 +26842,49 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..d4802bc
+index 0000000..ec72682
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,15582 @@
+@@ -0,0 +1,15613 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
-+index 8d067e6..7d9c325 100644
++index 8d067e6..c52d064 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 ++++ b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
-+@@ -68,6 +68,7 @@ import com.movtery.layer_controller.utils.getWidgetPosition
++@@ -68,6 +68,9 @@ import com.movtery.layer_controller.utils.getWidgetPosition
 +  * @param opacity 控制布局画布整体不透明度 0f~1f
 +  * @param markPointerAsMoveOnly 标记指针为仅接受滑动处理
 +  * @param hideLayerWhen 根据情况决定是否隐藏指定控件层
 ++ * @param hideAll ZaRust: every widget is hidden and takes no new touch (the content stays)
+++ * @param showLoadingIndicator ZaRust: false in the game, where the 240 dp bar that stands for
+++ *   "the layout file is still being read" showed under the Mojang loading bar at every start
 +  */
 + @Composable
 + fun ControlBoxLayout(
-+@@ -82,6 +83,7 @@ fun ControlBoxLayout(
++@@ -82,6 +85,8 @@ fun ControlBoxLayout(
 +     onReleasePointer: (PointerId) -> Unit = {},
 +     hideLayerWhen: HideLayerWhen = HideLayerWhen.None,
 +     isDark: Boolean = isSystemInDarkTheme(),
 ++    hideAll: Boolean = false,
+++    showLoadingIndicator: Boolean = true,
 +     content: @Composable BoxScope.() -> Unit
 + ) {
 +     when {
-+@@ -113,6 +115,7 @@ fun ControlBoxLayout(
++@@ -90,9 +95,11 @@ fun ControlBoxLayout(
++                 modifier = modifier,
++                 contentAlignment = Alignment.BottomCenter
++             ) {
++-                LinearProgressIndicator(
++-                    modifier = Modifier.padding(all = 16.dp)
++-                )
+++                if (showLoadingIndicator) {
+++                    LinearProgressIndicator(
+++                        modifier = Modifier.padding(all = 16.dp)
+++                    )
+++                }
++             }
++         }
++         else -> {
++@@ -113,6 +120,7 @@ fun ControlBoxLayout(
 +                             isCursorGrabbing = isCursorGrabbing,
 +                             hideLayerWhen = hideLayerWhen,
 +                             isDark = isDark,
@@ -26675,7 +26892,7 @@ index 0000000..d4802bc
 +                             content = content
 +                         )
 +                     }
-+@@ -138,6 +141,7 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
++@@ -138,6 +146,7 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
 +     isCursorGrabbing: Boolean,
 +     hideLayerWhen: HideLayerWhen,
 +     isDark: Boolean,
@@ -26683,7 +26900,7 @@ index 0000000..d4802bc
 +     content: @Composable BoxScope.() -> Unit
 + ) {
 +     val layers by observedLayout.layers.collectAsStateWithLifecycle()
-+@@ -148,6 +152,7 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
++@@ -148,6 +157,7 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
 +     val currentCheckOccupiedPointers by rememberUpdatedState(checkOccupiedPointers)
 +     val currentIsCursorGrabbing by rememberUpdatedState(isCursorGrabbing)
 +     val currentHideLayerWhen by rememberUpdatedState(hideLayerWhen)
@@ -26691,7 +26908,7 @@ index 0000000..d4802bc
 + 
 +     val density = LocalDensity.current
 +     val screenSize = remember(maxWidth, maxHeight) {
-+@@ -196,7 +201,7 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
++@@ -196,7 +206,7 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
 +                             }
 + 
 +                             //收集可见控件
@@ -26700,7 +26917,7 @@ index 0000000..d4802bc
 +                                 layers = layers,
 +                                 hideLayerWhen = currentHideLayerWhen,
 +                                 isCursorGrabbing = currentIsCursorGrabbing,
-+@@ -228,6 +233,7 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
++@@ -228,6 +238,7 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
 +             eventHandler = eventHandler,
 +             isCursorGrabbing = currentIsCursorGrabbing,
 +             hideLayerWhen = currentHideLayerWhen,
@@ -26708,7 +26925,7 @@ index 0000000..d4802bc
 +             onOccupiedPointer = onOccupiedPointer,
 +             onReleasePointer = onReleasePointer
 +         )
-+@@ -246,6 +252,7 @@ private fun ControlsRendererLayer(
++@@ -246,6 +257,7 @@ private fun ControlsRendererLayer(
 +     eventHandler: EventHandler,
 +     isCursorGrabbing: Boolean,
 +     hideLayerWhen: HideLayerWhen,
@@ -26716,7 +26933,7 @@ index 0000000..d4802bc
 +     onOccupiedPointer: (PointerId) -> Unit,
 +     onReleasePointer: (PointerId) -> Unit
 + ) {
-+@@ -254,7 +261,7 @@ private fun ControlsRendererLayer(
++@@ -254,7 +266,7 @@ private fun ControlsRendererLayer(
 +         content = {
 +             //按图层顺序渲染所有可见的控件
 +             layers.forEach { layer ->
@@ -28440,7 +28657,7 @@ index 0000000..d4802bc
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt
 +new file mode 100644
-+index 0000000..10079a1
++index 0000000..ed79486
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt
 +@@ -0,0 +1,354 @@
@@ -28548,7 +28765,7 @@ index 0000000..d4802bc
 ++     * The crouch button is shown while an inventory or container screen is open, where
 ++     * it is the quick-move latch. Off: it is neither drawn nor touchable there.
 ++     */
-++    var sneakInInventory by mutableStateOf(true)
+++    var sneakInInventory by mutableStateOf(false)
 ++        private set
 ++    /** The break progress (growing inner circle) is drawn inside the touch ring. */
 ++    var breakIndicator by mutableStateOf(true)
@@ -28698,7 +28915,7 @@ index 0000000..d4802bc
 ++        var readBreakIndicator = true
 ++        var readHaptics = false
 ++        var readJoystickLock = false
-++        var readSneakInInventory = true
+++        var readSneakInInventory = false
 ++        var readSplit = false
 ++        var readPick = true
 ++        var readRing = DEFAULT_RING
@@ -28714,7 +28931,7 @@ index 0000000..d4802bc
 ++                    readBreakIndicator = options.optBoolean("breakIndicator", true)
 ++                    readHaptics = options.optBoolean("haptics", false)
 ++                    readJoystickLock = options.optBoolean("joystickLock", false)
-++                    readSneakInInventory = options.optBoolean("sneakInInventory", true)
+++                    readSneakInInventory = options.optBoolean("sneakInInventory", false)
 ++                    readSplit = options.optBoolean("splitControls", false)
 ++                    readPick = options.optBoolean("pickBlock", true)
 ++                    readRing = options.optDouble("ringSize", DEFAULT_RING.toDouble()).toFloat()
@@ -32139,7 +32356,7 @@ index 0000000..d4802bc
 + 
 +             Row(
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
-+index 3d0dcf1..4208914 100644
++index 3d0dcf1..46eab57 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
 +@@ -18,6 +18,9 @@
@@ -32309,7 +32526,7 @@ index 0000000..d4802bc
 +     LaunchedEffect(viewModel.isEditingLayout, viewModel.gameMenuState) {
 +         //向VMActivity同步状态，编辑控制布局或打开游戏菜单时，不会继续处理按键事件
 +         val allowKeyHandle = !viewModel.isEditingLayout && viewModel.gameMenuState != MenuState.SHOW
-+@@ -675,11 +772,63 @@ fun GameScreen(
++@@ -675,11 +772,65 @@ fun GameScreen(
 +                 )
 +             }
 + 
@@ -32349,7 +32566,9 @@ index 0000000..d4802bc
 ++                    isDark = isLauncherInDarkTheme(),
 ++                    //The launcher-type buttons of the MCPE side are on screen exactly
 ++                    //while the engine shows its MCPE buttons (in the world, no screen)
-++                    hideAll = !HorizonBridge.mcpeControlsVisible.value
+++                    hideAll = !HorizonBridge.mcpeControlsVisible.value,
+++                    //No bar under the Mojang loading bar while the layout file is read
+++                    showLoadingIndicator = false
 ++                ) {
 ++                McpeTouchLayer(
 ++                    modifier = Modifier.fillMaxSize(),
@@ -32374,7 +32593,18 @@ index 0000000..d4802bc
 +                 eventHandler = viewModel.eventHandler,
 +                 checkOccupiedPointers = { viewModel.occupiedPointers.contains(it) },
 +                 opacity = { (controlsOpacity.toFloat() / 100f).coerceIn(0f, 1f) },
-+@@ -725,6 +874,7 @@ fun GameScreen(
++@@ -688,7 +839,9 @@ fun GameScreen(
++                 onReleasePointer = { viewModel.occupiedPointers.remove(it) },
++                 isCursorGrabbing = isGrabbing,
++                 hideLayerWhen = viewModel.controlLayerHideState,
++-                isDark = isLauncherInDarkTheme()
+++                isDark = isLauncherInDarkTheme(),
+++                //No bar under the Mojang loading bar while the layout file is read
+++                showLoadingIndicator = false
++             ) {
++                 //虚拟鼠标控制层
++                 MouseControlLayout(
++@@ -725,6 +878,7 @@ fun GameScreen(
 +                 onOccupiedPointer = { viewModel.occupiedPointers.add(it) },
 +                 onReleasePointer = { viewModel.occupiedPointers.remove(it) }
 +             )
@@ -32382,7 +32612,7 @@ index 0000000..d4802bc
 +         }
 + 
 +         //陀螺仪控制
-+@@ -792,7 +942,9 @@ fun GameScreen(
++@@ -792,7 +946,9 @@ fun GameScreen(
 +             },
 +             onShowToast = { text, duration ->
 +                 eventViewModel.sendToast(text, duration)
@@ -32393,7 +32623,7 @@ index 0000000..d4802bc
 +         )
 + 
 +         if (ControlSettings.gamepadControl.state) {
-+@@ -815,6 +967,7 @@ fun GameScreen(
++@@ -815,6 +971,7 @@ fun GameScreen(
 +                 ControlEditor(
 +                     viewModel = editorViewModel,
 +                     targetFile = it,
@@ -32401,7 +32631,7 @@ index 0000000..d4802bc
 +                     exit = {
 +                         viewModel.exitControlEditor()
 +                     },
-+@@ -861,6 +1014,31 @@ fun GameScreen(
++@@ -861,6 +1018,31 @@ fun GameScreen(
 +                 )
 +             }
 +         }
@@ -32433,7 +32663,7 @@ index 0000000..d4802bc
 +     }
 + 
 +     LaunchedEffect(Unit) {
-+@@ -869,7 +1047,10 @@ fun GameScreen(
++@@ -869,7 +1051,10 @@ fun GameScreen(
 +             .collect { event ->
 +                 when (event) {
 +                     is EventViewModel.Event.Game.OnBack -> {

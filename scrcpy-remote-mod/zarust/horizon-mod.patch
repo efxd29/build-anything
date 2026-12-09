@@ -1,8 +1,8 @@
 diff --git a/crates/horizon-client-render/src/android_runtime.rs b/crates/horizon-client-render/src/android_runtime.rs
-index 97da450..725558b 100644
+index 97da450..7c360d9 100644
 --- a/crates/horizon-client-render/src/android_runtime.rs
 +++ b/crates/horizon-client-render/src/android_runtime.rs
-@@ -17,6 +17,195 @@ static INPUT_MODE: std::sync::Mutex<(InputMode, InputMode)> =
+@@ -17,9 +17,230 @@ static INPUT_MODE: std::sync::Mutex<(InputMode, InputMode)> =
      std::sync::Mutex::new((InputMode::Auto, InputMode::Touch));
  static GAMEPADS: std::sync::LazyLock<std::sync::Mutex<Devices>> =
      std::sync::LazyLock::new(|| std::sync::Mutex::new(Devices::default()));
@@ -198,25 +198,66 @@ index 97da450..725558b 100644
  pub fn input_mode() -> InputMode {
      INPUT_MODE.lock().unwrap().0
  }
-@@ -190,6 +379,87 @@ pub fn compatibility() -> bool {
++/// Host mode: what the "Input device" option shows and keeps. `Auto` (the default)
++/// follows the host's control style: keyboard and mouse with the host's own
++/// controls, touch with its MCPE controls, exactly what the host start used to
++/// force. Any other value is used as it is in both styles.
++static HOST_INPUT_CHOICE: std::sync::Mutex<InputMode> = std::sync::Mutex::new(InputMode::Auto);
++/// The option's value: the host's choice in host mode, the mode itself otherwise.
++pub fn input_choice() -> InputMode {
++    if host_mode() {
++        *HOST_INPUT_CHOICE.lock().unwrap()
++    } else {
++        input_mode()
++    }
++}
++/// Sets the option's value and puts it into effect.
++pub fn choose_input(mode: InputMode) {
++    if host_mode() {
++        *HOST_INPUT_CHOICE.lock().unwrap() = mode;
++        apply_host_input();
++    } else {
++        configure_input(mode);
++    }
++}
++/// Host mode: the input mode the choice means with the control style of this moment
++/// (at the start, and again when the style is switched while the game runs).
++pub fn apply_host_input() {
++    let choice = *HOST_INPUT_CHOICE.lock().unwrap();
++    configure_input(match choice {
++        InputMode::Auto if host_mcpe() == 0 => InputMode::KeyboardMouse,
++        InputMode::Auto => InputMode::Touch,
++        chosen => chosen,
++    });
++}
+ pub fn active_input() -> InputMode {
+     INPUT_MODE.lock().unwrap().1
+ }
+@@ -190,6 +411,128 @@ pub fn compatibility() -> bool {
  
  pub use crate::clipboard::{ClipboardHooks, clipboard_get, clipboard_set, install_clipboard};
  
-+/// Host mode: how long a finger event takes from Android's event time to the engine,
-+/// to the game's input handling and to the presented frame. A few atomics per event and
-+/// one log line every ten seconds while touches arrive.
++/// Host mode: how long an input event takes from Android's event time to the engine,
++/// to the game's input handling and to the presented frame. Kept apart for the MCPE
++/// touches (`TOUCH`) and for the host's pointer (`POINTER`: the virtual mouse cursor in
++/// menus and the look drag in the world). A few atomics per event and one log line
++/// every ten seconds while such events arrive.
 +pub mod touch_latency {
 +    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-+    /// Event time (Android uptime, ms) of the oldest touch not yet handled / presented.
-+    static WAIT_APPLY: AtomicI64 = AtomicI64::new(0);
-+    static WAIT_FRAME: AtomicI64 = AtomicI64::new(0);
++    pub const TOUCH: usize = 0;
++    pub const POINTER: usize = 1;
++    const NAMES: [&str; 2] = ["touch latency", "pointer latency (cursor and look)"];
++    /// Event time (Android uptime, ms) of the oldest event not yet handled / presented.
++    static WAIT_APPLY: [AtomicI64; 2] = [AtomicI64::new(0), AtomicI64::new(0)];
++    static WAIT_FRAME: [AtomicI64; 2] = [AtomicI64::new(0), AtomicI64::new(0)];
 +    static LAST_REPORT: AtomicI64 = AtomicI64::new(0);
-+    // count, sum (ms), max (ms) for: event -> engine, event -> handled, event -> presented
-+    static STATS: [[AtomicU64; 3]; 3] = [
-+        [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
-+        [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
-+        [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
-+    ];
++    #[allow(clippy::declare_interior_mutable_const)]
++    const ZERO: AtomicU64 = AtomicU64::new(0);
++    // per source: count, sum (ms), max (ms) for: event -> engine, event -> handled,
++    // event -> presented
++    const ROW: [AtomicU64; 3] = [ZERO; 3];
++    const SOURCE: [[AtomicU64; 3]; 3] = [ROW; 3];
++    static STATS: [[[AtomicU64; 3]; 3]; 2] = [SOURCE; 2];
 +    /// `SystemClock.uptimeMillis()`: the clock Android stamps touch events with.
 +    pub fn uptime_ms() -> i64 {
 +        #[cfg(unix)]
@@ -229,37 +270,53 @@ index 97da450..725558b 100644
 +            0
 +        }
 +    }
-+    fn add(kind: usize, event_ms: i64, now: i64) {
++    fn add(source: usize, kind: usize, event_ms: i64, now: i64) {
 +        let ms = (now - event_ms).clamp(0, 60_000) as u64;
-+        STATS[kind][0].fetch_add(1, Ordering::Relaxed);
-+        STATS[kind][1].fetch_add(ms, Ordering::Relaxed);
-+        STATS[kind][2].fetch_max(ms, Ordering::Relaxed);
++        STATS[source][kind][0].fetch_add(1, Ordering::Relaxed);
++        STATS[source][kind][1].fetch_add(ms, Ordering::Relaxed);
++        STATS[source][kind][2].fetch_max(ms, Ordering::Relaxed);
 +    }
 +    /// The host handed a touch with this event time to the engine (host thread).
 +    pub fn arrived(event_ms: i64) {
++        arrived_from(TOUCH, event_ms);
++    }
++    /// The host handed an event of `source` with this event time to the engine.
++    pub fn arrived_from(source: usize, event_ms: i64) {
 +        if event_ms <= 0 {
 +            return;
 +        }
-+        add(0, event_ms, uptime_ms());
-+        let _ = WAIT_APPLY.compare_exchange(0, event_ms, Ordering::AcqRel, Ordering::Relaxed);
-+        let _ = WAIT_FRAME.compare_exchange(0, event_ms, Ordering::AcqRel, Ordering::Relaxed);
++        add(source, 0, event_ms, uptime_ms());
++        let _ =
++            WAIT_APPLY[source].compare_exchange(0, event_ms, Ordering::AcqRel, Ordering::Relaxed);
++        let _ =
++            WAIT_FRAME[source].compare_exchange(0, event_ms, Ordering::AcqRel, Ordering::Relaxed);
 +    }
 +    /// The game handled a touch event (engine thread).
 +    pub fn applied() {
-+        let event_ms = WAIT_APPLY.swap(0, Ordering::AcqRel);
++        applied_from(TOUCH);
++    }
++    /// The game handled an event of `source` (engine thread).
++    pub fn applied_from(source: usize) {
++        let event_ms = WAIT_APPLY[source].swap(0, Ordering::AcqRel);
 +        if event_ms > 0 {
-+            add(1, event_ms, uptime_ms());
++            add(source, 1, event_ms, uptime_ms());
 +        }
 +    }
 +    /// A frame was presented (engine thread). Returns a log line at most every ten
-+    /// seconds, and only when touches arrived since the last one.
++    /// seconds, and only when events arrived since the last one.
 +    pub fn presented() -> Option<String> {
-+        let event_ms = WAIT_FRAME.swap(0, Ordering::AcqRel);
-+        if event_ms == 0 {
++        let now = uptime_ms();
++        let mut any = false;
++        for source in [TOUCH, POINTER] {
++            let event_ms = WAIT_FRAME[source].swap(0, Ordering::AcqRel);
++            if event_ms != 0 {
++                add(source, 2, event_ms, now);
++                any = true;
++            }
++        }
++        if !any {
 +            return None;
 +        }
-+        let now = uptime_ms();
-+        add(2, event_ms, now);
 +        let last = LAST_REPORT.load(Ordering::Relaxed);
 +        if last == 0 {
 +            LAST_REPORT.store(now, Ordering::Relaxed);
@@ -269,17 +326,36 @@ index 97da450..725558b 100644
 +            return None;
 +        }
 +        LAST_REPORT.store(now, Ordering::Relaxed);
-+        let mut parts = [(0u64, 0.0f64, 0u64); 3];
-+        for (kind, part) in parts.iter_mut().enumerate() {
-+            let count = STATS[kind][0].swap(0, Ordering::Relaxed);
-+            let sum = STATS[kind][1].swap(0, Ordering::Relaxed);
-+            let max = STATS[kind][2].swap(0, Ordering::Relaxed);
-+            *part = (count, if count > 0 { sum as f64 / count as f64 } else { 0.0 }, max);
++        let mut lines = Vec::new();
++        for source in [TOUCH, POINTER] {
++            let mut parts = [(0u64, 0.0f64, 0u64); 3];
++            for (kind, part) in parts.iter_mut().enumerate() {
++                let count = STATS[source][kind][0].swap(0, Ordering::Relaxed);
++                let sum = STATS[source][kind][1].swap(0, Ordering::Relaxed);
++                let max = STATS[source][kind][2].swap(0, Ordering::Relaxed);
++                *part = (
++                    count,
++                    if count > 0 { sum as f64 / count as f64 } else { 0.0 },
++                    max,
++                );
++            }
++            if parts[0].0 == 0 {
++                continue;
++            }
++            lines.push(format!(
++                "{} (ms, from Android's event time): to engine avg {:.1} max {} ({} events); to game input avg {:.1} max {}; to presented engine frame avg {:.1} max {} ({} frames)",
++                NAMES[source],
++                parts[0].1,
++                parts[0].2,
++                parts[0].0,
++                parts[1].1,
++                parts[1].2,
++                parts[2].1,
++                parts[2].2,
++                parts[2].0
++            ));
 +        }
-+        Some(format!(
-+            "touch latency (ms, from Android's event time): to engine avg {:.1} max {} ({} events); to game input avg {:.1} max {}; to presented frame avg {:.1} max {} ({} frames)",
-+            parts[0].1, parts[0].2, parts[0].0, parts[1].1, parts[1].2, parts[2].1, parts[2].2, parts[2].0
-+        ))
++        (!lines.is_empty()).then(|| lines.join("; "))
 +    }
 +}
 +
@@ -1120,10 +1196,42 @@ index 8f5ea2c..e64a700 100644
          |path: &str| read(root, path).filter(|text| read(defaults, path).as_ref() != Some(text));
      let (own_vertex, own_fragment) = (own(VERTEX), own(FRAGMENT));
 diff --git a/crates/horizon-client-render/src/hud_layout.rs b/crates/horizon-client-render/src/hud_layout.rs
-index 648752d..6648ef0 100644
+index 648752d..8071309 100644
 --- a/crates/horizon-client-render/src/hud_layout.rs
 +++ b/crates/horizon-client-render/src/hud_layout.rs
-@@ -299,6 +299,9 @@ pub fn hotbar_with_attack_side(
+@@ -275,6 +275,22 @@ pub struct HotbarInputs {
+     pub attack: Option<f32>,
+ }
+ 
++/// GUI units the hotbar and what vanilla lines up with it (experience, jump and
++/// locator bars, hearts, armour, food, air, vehicle hearts) sit left of the screen's
++/// middle. Host MCPE controls: 10, so that the hotbar and the "..." inventory slot
++/// on its right (20 more) are centred as one strip of ten slots. 0 otherwise.
++pub fn hotbar_shift() -> i32 {
++    if crate::android_runtime::host_mcpe() != 0 {
++        10
++    } else {
++        0
++    }
++}
++/// The x the hotbar is centred on (`w / 2` in vanilla).
++pub fn hotbar_mid(w: i32) -> i32 {
++    w / 2 - hotbar_shift()
++}
++
+ /// `Hud.extractItemHotbar`.
+ pub fn hotbar(w: i32, h: i32, i: &HotbarInputs) -> Vec<GuiDraw> {
+     hotbar_with_attack_side(w, h, i, None)
+@@ -288,7 +304,7 @@ pub fn hotbar_with_attack_side(
+     attack_left: Option<bool>,
+ ) -> Vec<GuiDraw> {
+     let mut out = Vec::new();
+-    let center = w / 2;
++    let center = hotbar_mid(w);
+     out.push(sprite("hud/hotbar", center - 91, h - 22, 182, 22));
+     out.push(sprite(
+         "hud/hotbar_selection",
+@@ -299,6 +315,9 @@ pub fn hotbar_with_attack_side(
      ));
      // The off hand is opposite the main arm.
      let offhand_left = i.right_handed;
@@ -1133,7 +1241,7 @@ index 648752d..6648ef0 100644
      if i.offhand {
          if offhand_left {
              out.push(sprite(
-@@ -311,7 +314,7 @@ pub fn hotbar_with_attack_side(
+@@ -311,7 +330,7 @@ pub fn hotbar_with_attack_side(
          } else {
              out.push(sprite(
                  "hud/hotbar_offhand_right",
@@ -1142,7 +1250,7 @@ index 648752d..6648ef0 100644
                  h - 23,
                  29,
                  24,
-@@ -355,7 +358,7 @@ pub fn hotbar_with_attack_side(
+@@ -355,7 +374,7 @@ pub fn hotbar_with_attack_side(
          let x = if offhand_left {
              center - 91 - 26
          } else {
@@ -1151,7 +1259,7 @@ index 648752d..6648ef0 100644
          };
          slot(40, x, h - 16 - 3, seed, i.offhand_pop, &mut out);
      }
-@@ -366,7 +369,7 @@ pub fn hotbar_with_attack_side(
+@@ -366,7 +385,7 @@ pub fn hotbar_with_attack_side(
          let mut x = if attack_left.unwrap_or(!offhand_left) {
              center - 91 - 22
          } else {
@@ -1160,6 +1268,55 @@ index 648752d..6648ef0 100644
          };
          if let Some(left) = attack_left
              && i.offhand
+@@ -452,7 +471,7 @@ pub fn experience(
+ ) -> Vec<GuiDraw> {
+     let mut out = Vec::new();
+     if bar {
+-        let (left, top) = (w / 2 - 91, h - 32 + 3);
++        let (left, top) = (hotbar_mid(w) - 91, h - 32 + 3);
+         let filled = (progress * 183.0) as i32;
+         out.push(sprite("hud/experience_bar_background", left, top, 182, 5));
+         if filled > 0 {
+@@ -468,7 +487,7 @@ pub fn experience(
+     }
+     if level > 0 {
+         let text = level.to_string();
+-        let x = (w - width(&text)) / 2;
++        let x = (w - width(&text)) / 2 - hotbar_shift();
+         let y = h - 24 - 9 - 2;
+         for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+             self::text(
+@@ -547,7 +566,7 @@ pub fn vehicle_max_hearts(max_health: f32) -> i32 {
+ pub fn vehicle_health(w: i32, h: i32, hearts: i32, health: f32) -> Vec<GuiDraw> {
+     let mut out = Vec::new();
+     let current = f64::from(health).ceil() as i32;
+-    let x_right = w / 2 + 91;
++    let x_right = hotbar_mid(w) + 91;
+     let mut yo = h - 39;
+     let mut hearts = hearts;
+     let mut base = 0;
+@@ -665,7 +684,7 @@ impl HealthHud {
+         let old = self.display_health;
+         let mut random = LegacyRandom::new(i64::from(i.tick.wrapping_mul(312_871)));
+         let mut next = |bound: i32| random.next_int_bound(bound).unwrap_or(0);
+-        let (x_left, x_right, y_base) = (w / 2 - 91, w / 2 + 91, h - 39);
++        let (x_left, x_right, y_base) = (hotbar_mid(w) - 91, hotbar_mid(w) + 91, h - 39);
+         let max_health = i.max_health.max(old.max(current) as f32);
+         let absorption = ceil(i.absorption);
+         let rows = ceil((max_health + absorption as f32) / 2.0 / 10.0);
+diff --git a/crates/horizon-client-render/src/hud_overlays.rs b/crates/horizon-client-render/src/hud_overlays.rs
+index 6dad36f..bbadde0 100644
+--- a/crates/horizon-client-render/src/hud_overlays.rs
++++ b/crates/horizon-client-render/src/hud_overlays.rs
+@@ -577,7 +577,7 @@ pub fn boss_overlay(w: i32, h: i32, bars: &[BossBar], font: &Font) -> Vec<GuiDra
+ /// `JumpableVehicleBar.extractBackground`: `cooldown` is the mount's jump
+ /// cooldown and `scale` the player's `getJumpRidingScale()`.
+ pub fn jump_bar(w: i32, h: i32, cooldown: i32, scale: f32) -> Vec<GuiDraw> {
+-    let (left, top) = ((w - 182) / 2, h - 24 - 5);
++    let (left, top) = ((w - 182) / 2 - crate::hud_layout::hotbar_shift(), h - 24 - 5);
+     let sprite = |name: &'static str, width: i32, region: Option<[i32; 4]>| GuiDraw::Sprite {
+         sprite: Cow::Borrowed(name),
+         x: left,
 diff --git a/crates/horizon-client-render/src/keypad.rs b/crates/horizon-client-render/src/keypad.rs
 index 4c6892b..d2113d6 100644
 --- a/crates/horizon-client-render/src/keypad.rs
@@ -1174,7 +1331,7 @@ index 4c6892b..d2113d6 100644
              .and_then(|b| serde_json::from_slice(&b).ok())
              .unwrap_or_default()
 diff --git a/crates/horizon-client-render/src/level_loading.rs b/crates/horizon-client-render/src/level_loading.rs
-index 5c13bc7..8f1d538 100644
+index 5c13bc7..decf53d 100644
 --- a/crates/horizon-client-render/src/level_loading.rs
 +++ b/crates/horizon-client-render/src/level_loading.rs
 @@ -467,6 +467,10 @@ pub fn draw_loading_overlay(
@@ -1188,13 +1345,13 @@ index 5c13bc7..8f1d538 100644
      let text = Text::literal(line);
      let tw = atlas.font.width_text(&text) as i32;
      let text_top = (y0 - 9 - 3) as f32;
-@@ -480,6 +484,40 @@ pub fn draw_loading_overlay(
+@@ -480,6 +484,54 @@ pub fn draw_loading_overlay(
      );
  }
  
 +/// ZaRust: `LoadingOverlay`'s fade-out over the screen under it: the brand
-+/// background and the logo at `alpha` (1 = opaque), no bar (vanilla's bar has
-+/// already faded when the background starts to).
++/// background, the logo and the completely full bar at `alpha` (1 = opaque).
++/// The start is over when this is drawn, so the bar it fades out is full.
 +pub fn draw_loading_fade(batch: &mut HudBatch, atlas: &HudAtlas, dark: bool, alpha: f32) {
 +    let a = (alpha.clamp(0.0, 1.0) * 255.0).ceil() as u32;
 +    if a == 0 {
@@ -1224,6 +1381,20 @@ index 5c13bc7..8f1d538 100644
 +            batch.rect_uv(left as f32, y as f32, lw, lh, half, 0x00FF_FFFF | a << 24);
 +        }
 +    }
++    let bar_y = (f64::from(h) * 0.8325) as i32;
++    let x_center = (w as i32) / 2;
++    let [x0, y0, x1, y1] = [
++        x_center - half_width,
++        bar_y - 5,
++        x_center + half_width,
++        bar_y + 5,
++    ];
++    let white = 0x00FF_FFFF | a << 24;
++    fill_corners(batch, atlas, [x0 + 2, y0 + 2, x1 - 2, y1 - 2], white);
++    fill_corners(batch, atlas, [x0 + 1, y0, x1 - 1, y0 + 1], white);
++    fill_corners(batch, atlas, [x0 + 1, y1, x1 - 1, y1 - 1], white);
++    fill_corners(batch, atlas, [x0, y0, x0 + 1, y1], white);
++    fill_corners(batch, atlas, [x1, y0, x1 - 1, y1], white);
 +}
 +
  /// The startup loading screen: the stage's line and a progress bar, centred
@@ -1368,7 +1539,7 @@ index 2ed843e..75fd101 100644
          }
      }
 diff --git a/crates/horizon-client-render/src/options_ui.rs b/crates/horizon-client-render/src/options_ui.rs
-index 1b409ff..84473a8 100644
+index 1b409ff..6defd86 100644
 --- a/crates/horizon-client-render/src/options_ui.rs
 +++ b/crates/horizon-client-render/src/options_ui.rs
 @@ -144,8 +144,8 @@ impl Opt {
@@ -1382,6 +1553,27 @@ index 1b409ff..84473a8 100644
                  | Opt::ImprovedTransparency
                  | Opt::ChunkBuilder
                  // Saved, but the mouse doesn't read it yet.
+@@ -605,7 +605,7 @@ impl Opt {
+             ),
+             Opt::TouchDynamicAreaX => Some(format!("{:.0}%", s.touch.dynamic_area_x * 100.0)),
+             Opt::TouchDynamicAreaY => Some(format!("{:.0}%", s.touch.dynamic_area_y * 100.0)),
+-            Opt::AndroidInputMode => Some(crate::android_runtime::input_mode().label().into()),
++            Opt::AndroidInputMode => Some(crate::android_runtime::input_choice().label().into()),
+             Opt::TouchSwapJumpSneak => {
+                 Some(if s.touch.swap_jump_sneak { "ON" } else { "OFF" }.into())
+             }
+@@ -1131,9 +1131,9 @@ impl Opt {
+                 let all = crate::android_gamepad::InputMode::ALL;
+                 let i = all
+                     .iter()
+-                    .position(|m| *m == crate::android_runtime::input_mode())
++                    .position(|m| *m == crate::android_runtime::input_choice())
+                     .unwrap_or(0);
+-                crate::android_runtime::configure_input(
++                crate::android_runtime::choose_input(
+                     all[usize::from(next(i as u8, all.len() as u8))],
+                 );
+             }
 diff --git a/crates/horizon-client-render/src/packs.rs b/crates/horizon-client-render/src/packs.rs
 index 6849e51..d21ae9b 100644
 --- a/crates/horizon-client-render/src/packs.rs
@@ -1871,7 +2063,7 @@ index afd2dbc..fb57b41 100644
              .and_then(|t| {
                  t.lines()
 diff --git a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-render/src/touch.rs
-index 9a49d22..d26bc10 100644
+index 9a49d22..4975980 100644
 --- a/crates/horizon-client-render/src/touch.rs
 +++ b/crates/horizon-client-render/src/touch.rs
 @@ -32,7 +32,45 @@ pub mod custom;
@@ -1920,7 +2112,7 @@ index 9a49d22..d26bc10 100644
  pub use layout::{
      Control, ControlStyle, JoystickMoveArea, JoystickStyle, Mode, Placement, PresetMeta, Settings,
  };
-@@ -162,6 +200,10 @@ pub fn screen_direction(
+@@ -162,8 +200,14 @@ pub fn screen_direction(
      ray.map(|v| v / length)
  }
  
@@ -1929,9 +2121,14 @@ index 9a49d22..d26bc10 100644
 +/// rows of this HUD end at 49.
 +const INTERACT_BOTTOM: f32 = 51.0;
  pub fn hotbar_slot(width: f32, height: f32, point: [f32; 2]) -> Option<usize> {
-     let x = point[0] - (width / 2.0 - 90.0);
+-    let x = point[0] - (width / 2.0 - 90.0);
++    // `hud_layout::hotbar_shift`: the hotbar is left of the middle with the host MCPE
++    // controls.
++    let x = point[0] - (width / 2.0 - crate::hud_layout::hotbar_shift() as f32 - 90.0);
      (point[1] >= height - 22.0 && point[1] < height && (0.0..180.0).contains(&x))
-@@ -205,6 +247,25 @@ pub struct TouchControls {
+         .then(|| (x / 20.0) as usize)
+ }
+@@ -205,6 +249,25 @@ pub struct TouchControls {
      custom_fingers: BTreeMap<u64, Vec<String>>,
      custom_last_pos: BTreeMap<u64, [f32; 2]>,
      custom_swipe_btn: BTreeMap<u64, usize>,
@@ -1957,7 +2154,7 @@ index 9a49d22..d26bc10 100644
      builtin_swipe_ctrl: BTreeMap<u64, Control>,
      latched_custom: BTreeSet<String>,
      latched_controls: u16,
-@@ -223,6 +284,9 @@ pub struct TouchControls {
+@@ -223,6 +286,9 @@ pub struct TouchControls {
      pub vertical_movement: bool,
      pub swimming: bool,
      pub mounted: bool,
@@ -1967,7 +2164,7 @@ index 9a49d22..d26bc10 100644
      pub sneaking: bool,
      /// Snapshotted by a world gesture; drift cannot turn eating into mining.
      pub hold_uses_item: bool,
-@@ -232,6 +296,20 @@ pub struct TouchControls {
+@@ -232,6 +298,20 @@ pub struct TouchControls {
      last_marker: Option<([f32; 2], Instant)>,
      last_sneak_tap: Option<Instant>,
      sprint_latched: bool,
@@ -1988,7 +2185,7 @@ index 9a49d22..d26bc10 100644
  }
  
  impl Default for TouchControls {
-@@ -254,6 +332,16 @@ impl Default for TouchControls {
+@@ -254,6 +334,16 @@ impl Default for TouchControls {
              custom_fingers: BTreeMap::new(),
              custom_last_pos: BTreeMap::new(),
              custom_swipe_btn: BTreeMap::new(),
@@ -2005,7 +2202,7 @@ index 9a49d22..d26bc10 100644
              builtin_swipe_ctrl: BTreeMap::new(),
              latched_custom: BTreeSet::new(),
              latched_controls: 0,
-@@ -272,6 +360,7 @@ impl Default for TouchControls {
+@@ -272,6 +362,7 @@ impl Default for TouchControls {
              vertical_movement: false,
              swimming: false,
              mounted: false,
@@ -2013,7 +2210,7 @@ index 9a49d22..d26bc10 100644
              sneaking: false,
              hold_uses_item: false,
              holding_use: false,
-@@ -279,6 +368,11 @@ impl Default for TouchControls {
+@@ -279,6 +370,11 @@ impl Default for TouchControls {
              break_progress: 0.0,
              last_marker: None,
              last_sneak_tap: None,
@@ -2025,7 +2222,7 @@ index 9a49d22..d26bc10 100644
              sprint_latched: false,
          }
      }
-@@ -368,7 +462,9 @@ impl TouchControls {
+@@ -368,7 +464,9 @@ impl TouchControls {
      }
      pub fn control_at(&self, point: [f32; 2]) -> Option<Control> {
          Control::ALL.into_iter().rev().find(|c| {
@@ -2036,7 +2233,7 @@ index 9a49d22..d26bc10 100644
                  self.visible(*c)
              } else {
                  self.visible_for_state(*c, self.in_menu)
-@@ -387,28 +483,154 @@ impl TouchControls {
+@@ -387,28 +485,155 @@ impl TouchControls {
                          .any(|(role, _)| matches!(role, Role::Move(_)))
                      && layout::contains(area, point);
              }
@@ -2144,8 +2341,9 @@ index 9a49d22..d26bc10 100644
 +            && w >= 204.0
 +            && h >= 22.0)
 +            .then(|| {
-+                // `hud_layout::hotbar`: 182 wide from `w / 2 - 91`, 22 high at the bottom.
-+                let right = (w as i32 / 2 + 91) as f32;
++                // `hud_layout::hotbar`: 182 wide from `hotbar_mid - 91`, 22 high at the
++                // bottom. The strip of ten then runs from `w / 2 - 101` to `w / 2 + 101`.
++                let right = (crate::hud_layout::hotbar_mid(w as i32) + 91) as f32;
 +                [(right - 1.0) / w, (h - 22.0) / h, 21.0 / w, 22.0 / h]
 +            })
 +    }
@@ -2193,7 +2391,7 @@ index 9a49d22..d26bc10 100644
          self.holding = false;
          self.holding_use = false;
      }
-@@ -452,8 +674,16 @@ impl TouchControls {
+@@ -452,8 +677,16 @@ impl TouchControls {
              .any(|c| self.visible_for_state(c, false))
      }
  
@@ -2211,7 +2409,7 @@ index 9a49d22..d26bc10 100644
              return false;
          }
          if self.editor.is_some() || self.inventory_mode {
-@@ -571,6 +801,14 @@ impl TouchControls {
+@@ -571,6 +804,14 @@ impl TouchControls {
          })
      }
      pub fn draw(&self, b: &mut HudBatch, a: &HudAtlas) {
@@ -2226,7 +2424,7 @@ index 9a49d22..d26bc10 100644
          set_current_hud_opacity_scale(if self.editor.is_some() {
              1.0
          } else {
-@@ -583,6 +821,11 @@ impl TouchControls {
+@@ -583,6 +824,11 @@ impl TouchControls {
          if self.editor.is_some() {
              self.draw_editor_toolbar(b, a);
          }
@@ -2238,7 +2436,7 @@ index 9a49d22..d26bc10 100644
          let state = self.state();
          for control in Control::ALL {
              if !self.visible_for_state(control, self.in_menu) {
-@@ -646,6 +889,34 @@ impl TouchControls {
+@@ -646,6 +892,74 @@ impl TouchControls {
                          || (bt == Button::LeftTrigger && state.triggers[0] > 0.0)
                          || (bt == Button::RightTrigger && state.triggers[1] > 0.0)
                  });
@@ -2250,30 +2448,70 @@ index 9a49d22..d26bc10 100644
 +                    || self.fingers.values().any(|(_, point)| {
 +                        point[0] >= rx && point[0] < rx + rw && point[1] >= ry && point[1] < ry + rh
 +                    });
-+                // The frame is the hotbar's own last slot with its right edge (the
-+                // 21 right-hand columns of the 182), as opaque as the hotbar; darker
-+                // while pressed. The dots keep the button's own opacity.
++                // Bedrock's `hotbar_elipses_panel_right_art` (hud_screen.json): the 20 x 22
++                // slot image `hotbar_8` and the 1 x 22 end cap, which are pixel for pixel
++                // the 21 right-hand columns of this hotbar sprite, as opaque as the hotbar.
++                let hud_alpha = self.hud_opacity_scale.clamp(0.0, 1.0);
 +                if let Some(mut r) = a.sprites.get("gui/sprites/hud/hotbar").copied() {
 +                    r.u0 = r.u1 - (r.u1 - r.u0) * 21.0 / 182.0;
-+                    let shade = if pressed { 170 } else { 255 };
-+                    let alpha = (255.0 * self.hud_opacity_scale.clamp(0.0, 1.0)) as u8;
-+                    b.rect_uv(x, y, bw, bh, r, rgba(shade, shade, shade, alpha));
++                    let alpha = (255.0 * hud_alpha) as u8;
++                    b.rect_uv(x, y, bw, bh, r, rgba(255, 255, 255, alpha));
 +                }
-+                // Bedrock: a 14 x 4 ellipsis in the middle of the 20 x 22 slot.
++                // One GUI unit; the slot is the left 20 of the 21.
 +                let unit = bw / 21.0;
-+                fitted_sprite(
-+                    b,
-+                    a,
-+                    "ui/more-dots",
-+                    [x + unit * 4.0, y + unit * 4.0, unit * 14.0, unit * 14.0],
-+                    color,
-+                );
++                // `hotbar_elipses_button`: 16 x 16 in the slot's middle, the nine-sliced
++                // `button_borderless_light` (`_lightpressed` under a finger), alpha 0.45.
++                let plate = if pressed {
++                    "gui/bedrock/ui/button_borderless_lightpressed"
++                } else {
++                    "gui/bedrock/ui/button_borderless_light"
++                };
++                if let Some(r) = a.sprites.get(plate).copied() {
++                    let color = rgba(255, 255, 255, (255.0 * 0.45 * hud_alpha).round() as u8);
++                    let (left, top) = (x + unit * 2.0, y + unit * 3.0);
++                    // Texels 0, 1..3, 3 of the 4 over GUI units 0..1, 1..15, 15..16.
++                    let cuts = [(0.0, 1.0, 0.0, 1.0), (1.0, 3.0, 1.0, 15.0), (3.0, 4.0, 15.0, 16.0)];
++                    for (tv0, tv1, gy0, gy1) in cuts {
++                        for (tu0, tu1, gx0, gx1) in cuts {
++                            let mut part = r;
++                            part.u0 = r.u0 + (r.u1 - r.u0) * tu0 / 4.0;
++                            part.u1 = r.u0 + (r.u1 - r.u0) * tu1 / 4.0;
++                            part.v0 = r.v0 + (r.v1 - r.v0) * tv0 / 4.0;
++                            part.v1 = r.v0 + (r.v1 - r.v0) * tv1 / 4.0;
++                            control_quad(
++                                b,
++                                a,
++                                left + unit * gx0,
++                                top + unit * gy0,
++                                unit * (gx1 - gx0),
++                                unit * (gy1 - gy0),
++                                part,
++                                color,
++                            );
++                        }
++                    }
++                }
++                // `elipses_image`: `elipses.png` 14 x 4, centred with offset (0, 0.5),
++                // alpha 0.65: 3 from the slot's left, 9.5 from its top.
++                if let Some(r) = a.sprites.get("gui/bedrock/ui/elipses").copied() {
++                    let color = rgba(255, 255, 255, (255.0 * 0.65 * hud_alpha).round() as u8);
++                    control_quad(
++                        b,
++                        a,
++                        x + unit * 3.0,
++                        y + unit * 9.5,
++                        unit * 14.0,
++                        unit * 4.0,
++                        r,
++                        color,
++                    );
++                }
 +                continue;
 +            }
              if control == Control::Move {
                  // When in analog/joystick mode, center the base at the active touch-origin anchor
                  // and return to p.center when released.
-@@ -658,18 +929,24 @@ impl TouchControls {
+@@ -658,18 +972,24 @@ impl TouchControls {
                  };
                  if self.settings.mode == Mode::Dpad {
                      let cell = size / 3.0;
@@ -2304,7 +2542,7 @@ index 9a49d22..d26bc10 100644
                          fitted_sprite(
                              b,
                              a,
-@@ -690,12 +967,19 @@ impl TouchControls {
+@@ -690,12 +1010,19 @@ impl TouchControls {
                          } else {
                              (2, "down")
                          };
@@ -2324,7 +2562,7 @@ index 9a49d22..d26bc10 100644
                              sprite(
                                  b,
                                  a,
-@@ -714,12 +998,16 @@ impl TouchControls {
+@@ -714,12 +1041,16 @@ impl TouchControls {
                          b,
                          a,
                          "ui/joystick_knob",
@@ -2347,7 +2585,7 @@ index 9a49d22..d26bc10 100644
                          color,
                      );
                  }
-@@ -729,6 +1017,16 @@ impl TouchControls {
+@@ -729,6 +1060,16 @@ impl TouchControls {
                          .fingers
                          .values()
                          .any(|(_, point)| layout::contains(p.rect(self.aspect()), *point));
@@ -2364,7 +2602,7 @@ index 9a49d22..d26bc10 100644
                  let themed = match control {
                      Control::Chat => Some("chat"),
                      Control::Pause => Some("pause"),
-@@ -742,6 +1040,7 @@ impl TouchControls {
+@@ -742,6 +1083,7 @@ impl TouchControls {
                  }) {
                      continue;
                  }
@@ -2372,7 +2610,7 @@ index 9a49d22..d26bc10 100644
                  let name = match control {
                      Control::Sprint => "ui/sprint",
                      Control::Attack => "ui/attack",
-@@ -750,6 +1049,11 @@ impl TouchControls {
+@@ -750,6 +1092,11 @@ impl TouchControls {
                      Control::Sneak if self.swimming => "controls/waterdescend",
                      Control::Jump if self.vertical_movement => "controls/flyingascend",
                      Control::Sneak if self.vertical_movement => "controls/flyingdescend",
@@ -2384,7 +2622,7 @@ index 9a49d22..d26bc10 100644
                      Control::Sneak if self.mounted => "controls/dismount",
                      Control::Jump if self.settings.mode == Mode::Dpad => "controls/jump_dpad",
                      Control::Sneak if self.settings.mode == Mode::Dpad => "controls/sneak_dpad",
-@@ -798,7 +1102,7 @@ impl TouchControls {
+@@ -798,7 +1145,7 @@ impl TouchControls {
                              color,
                          );
                      }
@@ -2393,7 +2631,7 @@ index 9a49d22..d26bc10 100644
                          b,
                          a,
                          &format!("{name}{}", if held { "_pressed" } else { "" }),
-@@ -821,6 +1125,36 @@ impl TouchControls {
+@@ -821,6 +1168,36 @@ impl TouchControls {
                  }
              }
          }
@@ -2430,7 +2668,7 @@ index 9a49d22..d26bc10 100644
          self.draw_custom(b, a);
          if self.editor.is_some() {
              self.draw_editor(b, a);
-@@ -831,7 +1165,14 @@ impl TouchControls {
+@@ -831,7 +1208,14 @@ impl TouchControls {
              ring(b, a, center, radius, rgba(255, 255, 255, 210));
              // A complete inner circle expands towards the stationary outer rim.
              // Progress changes its radius, never its angular coverage.
@@ -2446,7 +2684,7 @@ index 9a49d22..d26bc10 100644
              if inner > 0.0
                  && let Some(white) = a.sprites.get("horizon/white")
              {
-@@ -877,9 +1218,37 @@ impl TouchControls {
+@@ -877,9 +1261,37 @@ impl TouchControls {
      }
      /// Coordinates are fractions of the drawable surface. Returns a look delta.
      pub fn update(&mut self, id: u64, point: [f32; 2], started: bool, ended: bool) -> [f32; 2] {
@@ -2484,7 +2722,7 @@ index 9a49d22..d26bc10 100644
          if ended {
              self.passthrough_fingers.remove(&id);
              self.builtin_swipe_ctrl.remove(&id);
-@@ -920,7 +1289,14 @@ impl TouchControls {
+@@ -920,7 +1332,14 @@ impl TouchControls {
                  && joy_zone_supported
                  && self.visible_for_state(Control::Move, self.in_menu)
              {
@@ -2500,7 +2738,7 @@ index 9a49d22..d26bc10 100644
                      JoystickMoveArea::MidBottomLeft if point[0] < 0.45 && point[1] > 0.35 => {
                          control = Some(Control::Move);
                      }
-@@ -948,8 +1324,7 @@ impl TouchControls {
+@@ -948,8 +1367,7 @@ impl TouchControls {
                      let anchor = if self.settings.mode != Mode::Dpad
                          && (self.dynamic_joystick()
                              || (joy_zone_supported
@@ -2510,7 +2748,7 @@ index 9a49d22..d26bc10 100644
                      {
                          [point[0].clamp(0.02, 0.98), point[1].clamp(0.02, 0.98)]
                      } else {
-@@ -977,6 +1352,15 @@ impl TouchControls {
+@@ -977,6 +1395,15 @@ impl TouchControls {
                      self.chat_requested = true;
                      Role::Ignore
                  }
@@ -2526,7 +2764,7 @@ index 9a49d22..d26bc10 100644
                  Some(Control::Settings) => {
                      self.settings_requested = true;
                      Role::Ignore
-@@ -991,6 +1375,11 @@ impl TouchControls {
+@@ -991,6 +1418,11 @@ impl TouchControls {
                  }
                  Some(Control::Sneak)
                      if self.settings.mode == Mode::Dpad
@@ -2538,7 +2776,7 @@ index 9a49d22..d26bc10 100644
                          && !self.vertical_movement
                          && !self.swimming
                          && !self.mounted =>
-@@ -1025,6 +1414,10 @@ impl TouchControls {
+@@ -1025,6 +1457,10 @@ impl TouchControls {
                      }
                      Self::button(c).map_or(Role::Ignore, Role::Button)
                  }
@@ -2549,7 +2787,7 @@ index 9a49d22..d26bc10 100644
                  None => Role::Look {
                      start: point,
                      since: Instant::now(),
-@@ -1179,17 +1572,23 @@ impl TouchControls {
+@@ -1179,17 +1615,23 @@ impl TouchControls {
      pub fn clear(&mut self) {
          self.inventory_shift = false;
          self.clear_custom();
@@ -2574,7 +2812,7 @@ index 9a49d22..d26bc10 100644
          self.holding_use = false;
          self.holding = false;
          self.chat_requested = false;
-@@ -1202,8 +1601,25 @@ impl TouchControls {
+@@ -1202,8 +1644,25 @@ impl TouchControls {
      pub fn take_tap(&mut self) -> Option<bool> {
          self.pending_tap.take()
      }
@@ -2600,7 +2838,7 @@ index 9a49d22..d26bc10 100644
          self.aim = self.tap_aim.take();
          self.holding_use = false;
          self.holding = false;
-@@ -1262,6 +1678,13 @@ impl TouchControls {
+@@ -1262,6 +1721,13 @@ impl TouchControls {
          if (self.settings.sprint_toggle || self.placement(Control::Sprint).toggleable)
              && self.settings.sprint_button
              && self.sprint_latched
@@ -2614,7 +2852,7 @@ index 9a49d22..d26bc10 100644
          {
              state.set(Button::LeftStick, true);
          }
-@@ -1592,6 +2015,38 @@ fn nine(
+@@ -1592,6 +2058,38 @@ fn nine(
  fn sprite(b: &mut HudBatch, a: &HudAtlas, name: &str, [x, y, w, h]: [f32; 4], color: u32) {
      fitted_sprite(b, a, name, [x, y, w, h], color);
  }
@@ -2653,7 +2891,7 @@ index 9a49d22..d26bc10 100644
  fn mining_radius(radius: f32, progress: f32) -> f32 {
      if progress.is_finite() {
          (radius - 1.5).max(0.0) * progress.clamp(0.0, 1.0)
-@@ -1672,7 +2127,11 @@ pub fn draw_single_mcpe_control(
+@@ -1672,7 +2170,11 @@ pub fn draw_single_mcpe_control(
                  b,
                  a,
                  "ui/joystick_knob",
@@ -2666,7 +2904,7 @@ index 9a49d22..d26bc10 100644
                  color,
              );
          } else {
-@@ -1726,6 +2185,9 @@ pub fn draw_single_mcpe_control(
+@@ -1726,6 +2228,9 @@ pub fn draw_single_mcpe_control(
          Control::Sneak if tc.swimming => "controls/waterdescend",
          Control::Jump if tc.vertical_movement => "controls/flyingascend",
          Control::Sneak if tc.vertical_movement => "controls/flyingdescend",
@@ -4547,10 +4785,10 @@ HcmV?d00001
 
 diff --git a/crates/horizon-client-render/src/touch/host_mcpe/mod.rs b/crates/horizon-client-render/src/touch/host_mcpe/mod.rs
 new file mode 100644
-index 0000000..68dd17f
+index 0000000..ca3f582
 --- /dev/null
 +++ b/crates/horizon-client-render/src/touch/host_mcpe/mod.rs
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,222 @@
 +//! ZaRust host mode, MCPE controls: the player's own control textures.
 +//!
 +//! The PNGs beside this file are the pixel-exact originals of the textures the
@@ -4759,6 +4997,19 @@ index 0000000..68dd17f
 +    // The "Overlay FPS" badge, blank, at its native 56 x 19 (his file is a x16
 +    // smooth upscale of it): black at half opacity with 3 x 3 corners cut out.
 +    ("gui/zarust/hud/fps_badge", include_bytes!("hud_fps_badge.png")),
++    // The hotbar's "..." inventory button, Mojang's own files (bedrock-samples
++    // 8f675ac1, resource_pack/textures/ui): elipses.png 14 x 4,
++    // button_borderless_light.png and button_borderless_lightpressed.png 4 x 4
++    // (nine-slice, 1 pixel border).
++    ("gui/bedrock/ui/elipses", include_bytes!("ui_elipses.png")),
++    (
++        "gui/bedrock/ui/button_borderless_light",
++        include_bytes!("ui_button_borderless_light.png"),
++    ),
++    (
++        "gui/bedrock/ui/button_borderless_lightpressed",
++        include_bytes!("ui_button_borderless_lightpressed.png"),
++    ),
 +];
 diff --git a/crates/horizon-client-render/src/touch/host_mcpe/top_chat_normal.png b/crates/horizon-client-render/src/touch/host_mcpe/top_chat_normal.png
 new file mode 100644
@@ -4866,6 +5117,42 @@ zjWL>tAp`(`vqW?2CMQx#O`!L_7&{FmqGFL8Ymo&xZ4oo?7!iS)f5I|{R!BTYYn5vo
 zSK$rKaSf<#rnW+2XL@`JmX)>ixLWbmsIW!89^RF7tN8!mqQ~BQq?DR|FL?<a4o@y<
 z&3Yd{O)vnMrU!t})3gA<INnX*d4BCM(BaK{16<ogS=ANF#{d8T07*qoM6N<$f~LP>
 AU;qFB
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/ui_button_borderless_light.png b/crates/horizon-client-render/src/touch/host_mcpe/ui_button_borderless_light.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..e407be537858e72f7e0969a91ad698f93f30a94c
+GIT binary patch
+literal 131
+zcmeAS@N?(olHy`uVBq!ia0vp^EFjFm1|(O0oL2|pq&xaLGB9lH=l+w(3gj~u2e~^j
+ztUD+363Ef@ba4#fh)(|T{r&y_@9*z#{@D1J{hx7z#PL2^=Eqm2gy=9Sq$;p+xVO3g
+aV`p$*WyH2`vyT!`BZH@_pUXO@geCw0>nMo;
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/ui_button_borderless_lightpressed.png b/crates/horizon-client-render/src/touch/host_mcpe/ui_button_borderless_lightpressed.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..37356e9210d111d0f93b4a51c37cc8f5bea3c808
+GIT binary patch
+literal 84
+zcmeAS@N?(olHy`uVBq!ia0vp^EFjFm1SHiab7}%9X-^l&5DwYogb&FL3P;n-G+138
+grQZy+6yR!NxZS}e^~$pM6;K(2r>mdKI;Vst0G^l>AOHXW
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/horizon-client-render/src/touch/host_mcpe/ui_elipses.png b/crates/horizon-client-render/src/touch/host_mcpe/ui_elipses.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..e1ee61f9b4fce1383429f2ea4f6041f88ac9d6e2
+GIT binary patch
+literal 186
+zcmeAS@N?(olHy`uVBq!ia0vp^d_c^?!3HGvUFO>kq!f}pf_xbms#F;m8k!jxe*Op2
+zFBuq04Hy_+B``2p&0t^<&z}^3)D5UM)YHW=q~cai-$q^rMV=#h-rE)|IxX|kNK7|r
+zqWeEC5!?Eusov_IM*L@(m*%F)F_lz4JGfb_*2gRNkKu!FXPWJviKcBkyncC*^is25
+hGoELq{mx2z&(L<P`gWSk$|9fz44$rjF6*2UngGrhKLh{(
 
 literal 0
 HcmV?d00001
@@ -10350,6 +10637,28 @@ index 29c0861..0d5607f 100644
      let _ = crate::platform::with_context(|env, activity| {
          env.call_method(activity, "firstFrame", "()V", &[])?;
          Ok(())
+diff --git a/crates/horizon-client/src/android/catalog.rs b/crates/horizon-client/src/android/catalog.rs
+index e17085a..609ebfc 100644
+--- a/crates/horizon-client/src/android/catalog.rs
++++ b/crates/horizon-client/src/android/catalog.rs
+@@ -72,6 +72,9 @@ pub struct Config {
+     #[serde(flatten)]
+     pub screen: crate::display::ScreenPreferences,
+     pub input_host: InputHost,
++    /// Host mode: `input_host` is a value the player picked in the options, not one
++    /// an older build stored on its own.
++    pub input_host_picked: bool,
+     pub keypad_controls: bool,
+     pub record_performance: bool,
+     pub worker_limit: u32,
+@@ -129,6 +132,7 @@ impl Default for Config {
+             orientation: Orientation::default(),
+             screen: crate::display::ScreenPreferences::default(),
+             input_host: InputHost::default(),
++            input_host_picked: false,
+             keypad_controls: false,
+             record_performance: false,
+             worker_limit: 0,
 diff --git a/crates/horizon-client/src/android/chooser.rs b/crates/horizon-client/src/android/chooser.rs
 index 60f580c..d05ca61 100644
 --- a/crates/horizon-client/src/android/chooser.rs
@@ -10421,10 +10730,10 @@ index 0282883..f6887a3 100644
      }
 diff --git a/crates/horizon-client/src/android/host.rs b/crates/horizon-client/src/android/host.rs
 new file mode 100644
-index 0000000..7f8e233
+index 0000000..20d2986
 --- /dev/null
 +++ b/crates/horizon-client/src/android/host.rs
-@@ -0,0 +1,1608 @@
+@@ -0,0 +1,1659 @@
 +//! Host mode: the engine runs inside another launcher's Activity.
 +//!
 +//! The embedding launcher (a Kotlin/Java app) owns the Activity, the surface, every
@@ -11137,8 +11446,10 @@ index 0000000..7f8e233
 +        }
 +        self.advance(events);
 +        if self.game.is_none() {
++            // The resource check's answer is looked for every 5 ms (it was 50:
++            // up to that long was lost between its end and the game's start).
 +            events.set_control_flow(ControlFlow::WaitUntil(
-+                Instant::now() + Duration::from_millis(50),
++                Instant::now() + Duration::from_millis(5),
 +            ));
 +        }
 +    }
@@ -11271,11 +11582,21 @@ index 0000000..7f8e233
 +    // The host draws every control and the engine only sees a keyboard and a mouse,
 +    // unless the host's MCPE controls are chosen: then the engine draws its Bedrock
 +    // style touch controls and the host forwards the raw touches of the game view.
++    // "Input device": Automatic unless the player picked a value himself (a value
++    // saved by an older build was the forced one, not a pick). Automatic follows the
++    // control style, which is what was forced here before.
 +    let mcpe = horizon_client::android_runtime::host_mcpe();
-+    if mcpe == 0 {
-+        crate::configure_input_mode(crate::catalog::InputHost::KeyboardMouse);
++    horizon_client::android_runtime::choose_input(if settings.input_host_picked {
++        settings.input_host
 +    } else {
-+        crate::configure_input_mode(crate::catalog::InputHost::Touch);
++        crate::catalog::InputHost::Auto
++    });
++    log(&format!(
++        "Horizon engine: input device option {:?}, in effect {:?}.",
++        horizon_client::android_runtime::input_choice(),
++        horizon_client::android_runtime::input_mode()
++    ));
++    if mcpe != 0 {
 +        log(&format!(
 +            "Horizon engine: MCPE touch controls active ({}).",
 +            match mcpe {
@@ -11762,6 +12083,49 @@ index 0000000..7f8e233
 +    }
 +}
 +
++/// `HorizonBridge.nativeCursorMoveAt(float x, float y, float dx, float dy, boolean
++/// relative, long eventTime)`: the host's pointer with the finger event's own time
++/// (`SystemClock.uptimeMillis` base, 0 = unknown) for the "pointer latency" log line.
++/// `relative` is the look drag (`CallbackBridge.sendCursorDelta`): while the pointer
++/// is grabbed its own `dx, dy` are the motion, exactly as the host computed them, so
++/// nothing depends on the difference of two absolute positions (which dropped the
++/// first move after every grab and rounded once the position had grown large).
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_com_movtery_zalithlauncher_bridge_HorizonBridge_nativeCursorMoveAt<
++    'local,
++>(
++    _env: JNIEnv<'local>,
++    _class: JClass<'local>,
++    x: jfloat,
++    y: jfloat,
++    dx: jfloat,
++    dy: jfloat,
++    relative: jboolean,
++    event_time: jni::sys::jlong,
++) {
++    use horizon_client::android_runtime::touch_latency;
++    touch_latency::arrived_from(touch_latency::POINTER, event_time);
++    let (x, y) = (f64::from(x), f64::from(y));
++    let previous = LAST_CURSOR
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .replace((x, y));
++    if GRABBED.load(Ordering::Acquire) {
++        let (dx, dy) = if relative != 0 {
++            (f64::from(dx), f64::from(dy))
++        } else if let Some((px, py)) = previous {
++            (x - px, y - py)
++        } else {
++            (0.0, 0.0)
++        };
++        if dx != 0.0 || dy != 0.0 {
++            push_host_input(HostInput::CursorDelta(dx, dy));
++        }
++    } else {
++        push_host_input(HostInput::CursorPosition(x, y));
++    }
++}
++
 +#[unsafe(no_mangle)]
 +pub extern "system" fn Java_com_movtery_zalithlauncher_bridge_HorizonBridge_nativeMouseButton<
 +    'local,
@@ -11808,11 +12172,7 @@ index 0000000..7f8e233
 +    // While the game runs the scheme switches at once: the input host follows here,
 +    // the game re-applies the scheme to its touch settings on its next frame.
 +    if horizon_client::android_runtime::host_mode() {
-+        crate::configure_input_mode(if horizon_client::android_runtime::host_mcpe() == 0 {
-+            crate::catalog::InputHost::KeyboardMouse
-+        } else {
-+            crate::catalog::InputHost::Touch
-+        });
++        horizon_client::android_runtime::apply_host_input();
 +    }
 +}
 +
@@ -12160,7 +12520,7 @@ index bc5570f..bf2ed86 100644
          let cls = env.get_object_class(activity)?;
          env.call_static_method(
 diff --git a/crates/horizon-client/src/android_main.rs b/crates/horizon-client/src/android_main.rs
-index 0aacf3f..6ab61aa 100644
+index 0aacf3f..53fe2b5 100644
 --- a/crates/horizon-client/src/android_main.rs
 +++ b/crates/horizon-client/src/android_main.rs
 @@ -7,6 +7,8 @@ pub use horizon_client::mod_list;
@@ -12172,7 +12532,7 @@ index 0aacf3f..6ab61aa 100644
  #[path = "android/launcher.rs"]
  mod launcher;
  // Share the desktop launcher's actual search, compatibility checks, downloads,
-@@ -103,9 +105,32 @@ pub(crate) fn touch_input(touch: bool) {
+@@ -103,13 +105,45 @@ pub(crate) fn touch_input(touch: bool) {
          catalog::InputHost::KeyboardMouse
      });
  }
@@ -12204,9 +12564,24 @@ index 0aacf3f..6ab61aa 100644
 +            })
 +        {
              let mut config = catalog::Config::load(&home);
-             let mode = horizon_client::android_runtime::input_mode();
-             if config.input_host != mode {
-@@ -126,6 +151,10 @@ pub(crate) const PUBLIC_BUILD: bool = match option_env!("HORIZON_ANDROID_PUBLIC"
+-            let mode = horizon_client::android_runtime::input_mode();
+-            if config.input_host != mode {
++            // Host mode: the option's own value; nothing is stored until it differs
++            // from what the start read (Automatic when nothing was picked).
++            let host = horizon_client::android_runtime::host_mode();
++            let mode = horizon_client::android_runtime::input_choice();
++            let stored = if host && !config.input_host_picked {
++                catalog::InputHost::Auto
++            } else {
++                config.input_host
++            };
++            if stored != mode {
+                 config.input_host = mode;
++                config.input_host_picked |= host;
+                 if let Err(e) = config.save(&home) {
+                     log::warn!("Saving input mode: {e}");
+                 }
+@@ -126,6 +160,10 @@ pub(crate) const PUBLIC_BUILD: bool = match option_env!("HORIZON_ANDROID_PUBLIC"
  fn android_on_create(state: &winit::platform::android::activity::OnCreateState<'_>) {
      init_logging();
      horizon_protocol::install_system_srv_lookup(android_dns::query_srv);
@@ -12217,7 +12592,7 @@ index 0aacf3f..6ab61aa 100644
      if let Err(error) =
          unsafe { native_ime::initialize(state.vm_as_ptr().cast(), state.activity_as_ptr().cast()) }
      {
-@@ -197,6 +226,32 @@ fn init_logging() {
+@@ -197,6 +235,32 @@ fn init_logging() {
      }
  }
  
@@ -12250,7 +12625,7 @@ index 0aacf3f..6ab61aa 100644
  #[unsafe(no_mangle)]
  fn android_main(app: AndroidApp) {
      horizon_client::mod_api::install_runtime_hooks(Default::default());
-@@ -210,7 +265,14 @@ fn android_main(app: AndroidApp) {
+@@ -210,7 +274,14 @@ fn android_main(app: AndroidApp) {
          app.enable_motion_axis(axis);
      }
      init_logging();
@@ -12266,7 +12641,7 @@ index 0aacf3f..6ab61aa 100644
          log::error!("Android supplied no application data directory");
          return;
      };
-@@ -225,6 +287,10 @@ fn android_main(app: AndroidApp) {
+@@ -225,6 +296,10 @@ fn android_main(app: AndroidApp) {
      struct ProcessExitGuard;
      impl Drop for ProcessExitGuard {
          fn drop(&mut self) {
@@ -12277,7 +12652,7 @@ index 0aacf3f..6ab61aa 100644
              diagnostics::finish();
              platform::finish();
              APP.with(|slot| *slot.borrow_mut() = None);
-@@ -233,13 +299,28 @@ fn android_main(app: AndroidApp) {
+@@ -233,13 +308,28 @@ fn android_main(app: AndroidApp) {
      }
      let _exit_guard = ProcessExitGuard;
      let engine_data = app.asset_manager().open(c"engine-data.zip");
@@ -12307,7 +12682,7 @@ index 0aacf3f..6ab61aa 100644
      horizon_client::android_runtime::install_clipboard(
          horizon_client::android_runtime::ClipboardHooks {
              get: platform::clipboard_get,
-@@ -259,10 +340,24 @@ fn android_main(app: AndroidApp) {
+@@ -259,10 +349,24 @@ fn android_main(app: AndroidApp) {
      horizon_client::crash::install(home.clone(), "client");
      exit_reports::install(&home);
      let _ = std::fs::remove_file(home.join("android-error.txt"));
@@ -12334,7 +12709,7 @@ index 0aacf3f..6ab61aa 100644
              drop(file);
              std::fs::rename(
                  home.join("engine-data.partial"),
-@@ -272,6 +367,12 @@ fn android_main(app: AndroidApp) {
+@@ -272,6 +376,12 @@ fn android_main(app: AndroidApp) {
          if let Err(error) = copied {
              log::error!("Cannot unpack engine data: {error}");
          }
@@ -12692,7 +13067,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..5eb4a98 100644
+index d45b62a..60884b4 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -140,10 +140,13 @@ mod growth;
@@ -12709,15 +13084,18 @@ index d45b62a..5eb4a98 100644
  mod item_particles;
  mod item_use;
  mod jigsaw_blocks;
-@@ -314,6 +317,7 @@ mod text_displays;
+@@ -314,6 +317,10 @@ mod text_displays;
  mod titles;
  mod tnt;
  mod totem;
++// ZaRust (B15): the frame-time split while a container screen is open.
++#[cfg(target_os = "android")]
++mod container_perf;
 +mod touch_scroll;
  mod trading;
  mod transient_blocks;
  mod trial_spawner;
-@@ -2132,6 +2136,9 @@ struct Game<'a> {
+@@ -2132,6 +2139,9 @@ struct Game<'a> {
      res: Arc<Resources>,
      rest_loader: Option<WorldRestLoader>,
      pending_entry: Option<PendingWorldEntry>,
@@ -12727,7 +13105,7 @@ index d45b62a..5eb4a98 100644
      world_loader: Option<world_loading::WorldLoader>,
      /// `DebugEntryChunkGeneration`'s `lastPos` and `result`: F3's `Density` line is sampled
      /// again only when the feet block (or the dimension) changes.
-@@ -2202,6 +2209,12 @@ struct Game<'a> {
+@@ -2202,6 +2212,12 @@ struct Game<'a> {
      craft_table: Option<[i32; 3]>,
      /// A quick craft drag over inventory slots: (button, game slots so far).
      inv_drag: Option<(i32, Vec<usize>)>,
@@ -12740,7 +13118,21 @@ index d45b62a..5eb4a98 100644
      /// `AbstractContainerScreen`'s quick craft and skip-release state.
      inv_clicks: horizon_client::container_screen::Clicks,
      /// The Mouse Tweaks extra's drag and wheel (`tweaks`).
-@@ -3168,7 +3181,13 @@ impl Game<'_> {
+@@ -2226,6 +2242,13 @@ struct Game<'a> {
+     destroying: HashMap<i32, ([i32; 3], u8, i64)>,
+     destroy_delay: u32,
+     use_delay: u32,
++    /// ZaRust host mode: this press of the use button was already taken by an
++    /// entity, so holding it on does not use again (one interaction and one arm
++    /// swing for each press). Cleared by the next press.
++    host_entity_used: bool,
++    /// ZaRust host mode: when this client swung its arm for an entity it used.
++    /// The server's own swing for that same use is then not played again.
++    host_entity_swing: Option<Instant>,
+     creative: bool,
+     /// The game mode; `creative` mirrors `mode == Creative`.
+     mode: horizon_client::command::args::GameMode,
+@@ -3168,7 +3191,13 @@ impl Game<'_> {
      fn interaction_direction(&self) -> [f64; 3] {
          let forward = view_vector(self.yaw, self.pitch);
          #[cfg(target_os = "android")]
@@ -12755,7 +13147,7 @@ index d45b62a..5eb4a98 100644
              let fov = self.locator_camera.map_or(70.0, |c| c.3);
              let size = self.window.as_ref().map(|w| w.inner_size());
              let aspect = size.map_or(16.0 / 9.0, |s| s.width as f64 / s.height.max(1) as f64);
-@@ -6848,6 +6867,7 @@ impl Game<'_> {
+@@ -6848,6 +6877,7 @@ impl Game<'_> {
          self.block_reach = self.interaction_range("minecraft:block_interaction_range", 4.5, 5.0);
          self.tick_debug_keys()?;
          self.tick_debug_charts();
@@ -12763,7 +13155,7 @@ index d45b62a..5eb4a98 100644
          self.tick_tutorial();
          if self.screen == Screen::Creative {
              self.refresh_creative_tabs();
-@@ -6952,7 +6972,7 @@ impl Game<'_> {
+@@ -6952,7 +6982,7 @@ impl Game<'_> {
          let riding = self.riding.is_some();
          let entity_collisions = self.player_entity_collisions();
          let spin_targets = self.spin_targets();
@@ -12772,7 +13164,7 @@ index d45b62a..5eb4a98 100644
          self.sync_player_body();
          // Read before `player` borrows `self` mutably.
          let dialog = self.dialog_open();
-@@ -7430,7 +7450,7 @@ impl Game<'_> {
+@@ -7430,7 +7460,7 @@ impl Game<'_> {
      /// screen, which is why the on-screen Sneak and Sprint buttons went dead.
      fn hold_toggle(&mut self, slot: usize, down: bool) -> Result<()> {
          use horizon_client::keymapping::KeyAction;
@@ -12781,7 +13173,7 @@ index d45b62a..5eb4a98 100644
          let action = if down {
              KeyAction::Press
          } else {
-@@ -7497,7 +7517,7 @@ impl Game<'_> {
+@@ -7497,7 +7527,7 @@ impl Game<'_> {
          }
          for (slot, mapping, needs_toggle) in [
              (0, "key.sneak", self.settings.toggle_crouch),
@@ -12790,7 +13182,7 @@ index d45b62a..5eb4a98 100644
          ] {
              let held = match horizon_client::keybinds::key_code(self.settings.keys.get(mapping)) {
                  Some(KeyCode::ShiftLeft | KeyCode::ShiftRight) => shift,
-@@ -7525,7 +7545,7 @@ impl Game<'_> {
+@@ -7525,7 +7555,7 @@ impl Game<'_> {
          // behind a screen (KeyboardHandler.keyPress).
          let toggle = match key {
              KeyCode::ShiftLeft => Some((0, self.settings.toggle_crouch)),
@@ -12799,7 +13191,7 @@ index d45b62a..5eb4a98 100644
              _ => None,
          };
          if let Some((slot, option)) = toggle {
-@@ -7567,7 +7587,7 @@ impl Game<'_> {
+@@ -7567,7 +7597,7 @@ impl Game<'_> {
          self.was_playing = playing;
          let options = [
              self.settings.toggle_crouch,
@@ -12808,7 +13200,7 @@ index d45b62a..5eb4a98 100644
              self.settings.toggle_attack,
              self.settings.toggle_use,
          ];
-@@ -7672,7 +7692,10 @@ impl Game<'_> {
+@@ -7672,7 +7702,10 @@ impl Game<'_> {
      /// toggles keeps its toggle state (`shouldSetOnIngameFocus`).
      fn restore_held_keys(&mut self) {
          let held: Vec<KeyCode> = self.physical_keys.iter().copied().collect();
@@ -12820,7 +13212,20 @@ index d45b62a..5eb4a98 100644
          for key in held {
              for mapped in self.settings.keys.translate_all(key) {
                  match mapped {
-@@ -7882,6 +7905,20 @@ impl Game<'_> {
+@@ -7866,8 +7899,12 @@ impl Game<'_> {
+     fn draw_item(&self, batch: &mut HudBatch, stack: &ItemStack, x: f32, y: f32) {
+         // `GuiGraphics.renderItem`: the resolved item model (tints, foil and
+         // special renderers included), then the decorations.
++        #[cfg(target_os = "android")]
++        let perf_started = Instant::now();
+         self.draw_item_model(batch, stack, x, y);
+         self.draw_item_decorations(batch, stack, x, y, None);
++        #[cfg(target_os = "android")]
++        container_perf::add(container_perf::ITEMS, perf_started.elapsed());
+     }
+     /// `extractSlot` of slot `slot` holding `stack` at (x, y): during a quick
+     /// craft drag a dragged slot shows what it would hold over a white
+@@ -7882,6 +7919,20 @@ impl Game<'_> {
          x: f32,
          y: f32,
      ) {
@@ -12841,7 +13246,7 @@ index d45b62a..5eb4a98 100644
          let carried;
          let (stack, capped) = match drag.and_then(|d| d.slots.get(&slot)) {
              Some(None) => return,
-@@ -7904,6 +7941,7 @@ impl Game<'_> {
+@@ -7904,6 +7955,7 @@ impl Game<'_> {
      /// `extractCarriedItem`: the carried stack at the cursor, showing what a
      /// quick craft drag over several slots leaves in hand.
      fn draw_carried(&mut self, batch: &mut HudBatch) {
@@ -12849,7 +13254,7 @@ index d45b62a..5eb4a98 100644
          let Some(mut stack) = self.carried.clone() else {
              return;
          };
-@@ -8043,8 +8081,12 @@ impl Game<'_> {
+@@ -8043,9 +8095,22 @@ impl Game<'_> {
                  (b.height * b.scale).round() as u32,
              ];
              self.draw_debug_overlay(b, safe_size);
@@ -12862,9 +13267,19 @@ index d45b62a..5eb4a98 100644
 +                    .draw(self.settings.horizon.overlay, b, &self.gui.atlas);
 +            }
          });
++        // ZaRust host mode: the "Overlay FPS" badge, like the performance box above
++        // over every screen of a loaded world (pause, options, inventory, chat), not
++        // in the HUD layer that open screens blur or leave out.
++        if !self.ui.hide_gui
++            && !self.debug
++            && !self.remote.as_ref().is_some_and(|r| r.level_load.is_active())
++        {
++            self.draw_host_fps(&mut batch);
++        }
          self.draw_pad_cursor(&mut batch);
          self.resolve_inline_profiles(&batch.inline_profiles);
-@@ -8129,6 +8171,20 @@ impl Game<'_> {
+         batch
+@@ -8129,6 +8194,20 @@ impl Game<'_> {
                  self.poll_native_builds();
                  self.draw_native_builds(&mut batch);
              }
@@ -12885,18 +13300,35 @@ index d45b62a..5eb4a98 100644
              return batch;
          }
          let atlas_ptr: *const HudAtlas = &self.gui.atlas;
-@@ -8377,6 +8433,10 @@ impl Game<'_> {
+@@ -8377,6 +8456,9 @@ impl Game<'_> {
              batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
          }
          self.draw_chat(&mut batch);
 +        if show_hud && !self.debug {
 +            self.draw_host_ping(&mut batch);
-+            self.draw_host_fps(&mut batch);
 +        }
          self.draw_tab_list(&mut batch);
          // Screen.extractBlurredBackground blurs the world and HUD, while the
          // screen's background, widgets, toasts and debug overlay stay sharp.
-@@ -9055,6 +9115,21 @@ impl Game<'_> {
+@@ -8388,6 +8470,8 @@ impl Game<'_> {
+         } else {
+             self.screen
+         };
++        #[cfg(target_os = "android")]
++        let perf_started = Instant::now();
+         match screen {
+             Screen::Paused if self.pause_menu => self.draw_pause_menu(&mut batch),
+             // PauseScreen(false): only its title, at the top.
+@@ -8429,6 +8513,8 @@ impl Game<'_> {
+             Screen::Mod => self.draw_mod_screen(&mut batch),
+             Screen::Playing | Screen::Options | Screen::Win => {}
+         }
++        #[cfg(target_os = "android")]
++        container_perf::add(container_perf::SCREEN, perf_started.elapsed());
+         self.fire_screen_render_post(&mut batch);
+         horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_saving_indicator(b));
+         horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_toasts(b, !show_hud));
+@@ -9055,6 +9141,21 @@ impl Game<'_> {
          slot: Option<usize>,
          button: i32,
          input: horizon_client::menu::Input,
@@ -12918,7 +13350,7 @@ index d45b62a..5eb4a98 100644
      ) -> bool {
          if let Some(slot) = slot
              && slot >= Creative::DISPLAY
-@@ -9830,10 +9905,7 @@ impl Game<'_> {
+@@ -9830,10 +9931,7 @@ impl Game<'_> {
              return;
          }
          let (slot, outside) = self.inventory_target();
@@ -12930,7 +13362,7 @@ index d45b62a..5eb4a98 100644
          let shift = self.has_shift_down();
          let target = Target::of(slot, outside);
          let input = self.inv_clicks.press(
-@@ -11541,15 +11613,25 @@ impl Game<'_> {
+@@ -11541,15 +11639,25 @@ impl Game<'_> {
                  use horizon_client::clipboard::Clipboard;
                  self.clipboard.set(&text);
              }
@@ -12958,7 +13390,7 @@ index d45b62a..5eb4a98 100644
                  self.connect_server_with_options(&address, &self.options.player_name(), None, lan)?
              }
              Action::DataPacks { dir, selected } => {
-@@ -11591,6 +11673,12 @@ impl Game<'_> {
+@@ -11591,6 +11699,12 @@ impl Game<'_> {
              return Ok(());
          }
          self.join_world_rest()?;
@@ -12971,7 +13403,7 @@ index d45b62a..5eb4a98 100644
          // Create World's data packs, in the world before it opens.
          if let Some(dir) = create.and_then(|o| o.pack_dir.as_deref()) {
              let world = std::env::current_dir()?.join("saves").join(folder);
-@@ -13589,7 +13677,12 @@ impl Game<'_> {
+@@ -13589,7 +13703,12 @@ impl Game<'_> {
                  self.settings.touch.auto_jump = self.settings.auto_jump;
                  let _ = self.settings.touch.save();
              }
@@ -12985,7 +13417,7 @@ index d45b62a..5eb4a98 100644
                  let s = self.settings.toggle_sprint || self.settings.touch.sprint_toggle;
                  self.settings.touch.sprint_toggle = s;
                  self.settings.touch.toggle_sprint = s;
-@@ -14174,6 +14267,15 @@ impl Game<'_> {
+@@ -14174,6 +14293,15 @@ impl Game<'_> {
              }
              search.draw(batch, atlas, None);
          }
@@ -13001,7 +13433,7 @@ index d45b62a..5eb4a98 100644
          // The hovered stack, and whether it is a grid slot (`CustomCreativeSlot`).
          let mut hovered: Option<(ItemStack, bool)> = None;
          if tab.inventory {
-@@ -14387,6 +14489,19 @@ impl Game<'_> {
+@@ -14387,6 +14515,19 @@ impl Game<'_> {
              }
              return;
          }
@@ -13021,7 +13453,20 @@ index d45b62a..5eb4a98 100644
          let tabs = self.creative_screen.tabs.clone();
          for (i, t) in tabs.iter().enumerate() {
              if !self.creative_screen.on_page(t) {
-@@ -14813,6 +14928,20 @@ impl Game<'_> {
+@@ -14405,7 +14546,11 @@ impl Game<'_> {
+         }
+         if self.creative_inventory_open() {
+             if Self::creative_trash_hovered(&batch, self.cursor) {
+-                if self.has_shift_down() {
++                // ZaRust MCPE controls: a tap with nothing carried clears the whole
++                // inventory, as Shift + click does (a finger has no Shift without the
++                // sneak button first). A carried stack is destroyed alone, as ever.
++                let mcpe_clear = trading::mcpe() && self.carried.is_none();
++                if self.has_shift_down() || mcpe_clear {
+                     let before = self.player_equipment();
+                     self.inventory.fill(None);
+                     self.armor.fill(None);
+@@ -14813,6 +14958,20 @@ impl Game<'_> {
                  );
                  return renderer.render(&loading_frame(&hud));
              }
@@ -13042,7 +13487,7 @@ index d45b62a..5eb4a98 100644
              return Ok(false);
          }
          // A pack reload covers the frame with its progress
-@@ -14842,16 +14971,17 @@ impl Game<'_> {
+@@ -14842,16 +15001,17 @@ impl Game<'_> {
          #[cfg(target_os = "android")]
          self.pad.touch.viewport(size[0], size[1]);
          let raw_menu_blur = self.menu_blur();
@@ -13066,7 +13511,7 @@ index d45b62a..5eb4a98 100644
          #[cfg(not(target_os = "android"))]
          let in_world_stationary_overlay = false;
          let menu_blur = if in_world_stationary_overlay {
-@@ -14859,7 +14989,10 @@ impl Game<'_> {
+@@ -14859,7 +15019,10 @@ impl Game<'_> {
          } else {
              raw_menu_blur
          };
@@ -13078,7 +13523,29 @@ index d45b62a..5eb4a98 100644
              && !self.shows_panorama()
              && menu_blur.is_some())
              || in_world_stationary_overlay;
-@@ -15132,9 +15265,51 @@ impl Game<'_> {
+@@ -15091,8 +15254,21 @@ impl Game<'_> {
+         } else {
+             Vec::new()
+         };
++        #[cfg(target_os = "android")]
++        let perf_started = Instant::now();
+         let mut hud = horizon_client::spans::time("hud", || self.hud(size));
+         #[cfg(target_os = "android")]
++        {
++            container_perf::add(container_perf::HUD, perf_started.elapsed());
++            container_perf::batch(
++                hud.vertices.len(),
++                hud.blends
++                    .iter()
++                    .filter(|(_, blend)| matches!(blend, horizon_client::hud::Blend::Depth(_)))
++                    .count(),
++            );
++        }
++        #[cfg(target_os = "android")]
+         {
+             self.pad.touch.auxiliary_only =
+                 self.settings.keypad.enabled && self.pad.touch.editor.is_none();
+@@ -15132,9 +15308,51 @@ impl Game<'_> {
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
              self.pad.touch.goy_rendered_by_ui = true;
@@ -13130,7 +13597,7 @@ index d45b62a..5eb4a98 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -15148,9 +15323,25 @@ impl Game<'_> {
+@@ -15148,9 +15366,25 @@ impl Game<'_> {
                  self.pad.touch.vertical_movement = self.player.as_ref().is_some_and(|p| p.flying);
                  self.pad.touch.swimming = self.player.as_ref().is_some_and(|p| p.swimming);
                  self.pad.touch.mounted = self.riding.is_some();
@@ -13156,7 +13623,50 @@ index d45b62a..5eb4a98 100644
                  self.pad.touch.draw(&mut hud, &self.gui.atlas);
              }
              if !self.settings.keypad.enabled && (in_menu || !self.ui.hide_gui) {
-@@ -16606,6 +16797,42 @@ impl Game<'_> {
+@@ -15483,6 +15717,8 @@ impl Game<'_> {
+                 self.settings.chunk_fade
+             },
+         };
++        #[cfg(target_os = "android")]
++        let perf_started = Instant::now();
+         let result = match self.renderer.as_mut() {
+             Some(renderer) => {
+                 renderer.set_pass_timing(self.debug);
+@@ -15490,6 +15726,8 @@ impl Game<'_> {
+             }
+             None => Err("renderer".into()),
+         };
++        #[cfg(target_os = "android")]
++        container_perf::add(container_perf::RENDERER, perf_started.elapsed());
+         // Restore storage even when rendering fails (for example, a lost surface).
+         self.entity_vertices = entities;
+         *self.entity_spans.get_mut() = entity_spans;
+@@ -16313,6 +16551,10 @@ impl ApplicationHandler for Game<'_> {
+         {
+             // MouseHandler.onMove with the pointer grabbed; applied once per frame.
+             #[cfg(target_os = "android")]
++            horizon_client::android_runtime::touch_latency::applied_from(
++                horizon_client::android_runtime::touch_latency::POINTER,
++            );
++            #[cfg(target_os = "android")]
+             let (x, y) = {
+                 if !horizon_client::android_runtime::note_input(
+                     horizon_client::android_gamepad::InputMode::KeyboardMouse,
+@@ -16371,6 +16613,13 @@ impl Game<'_> {
+         if !ours {
+             return;
+         }
++        // The "pointer latency" log line: the host's cursor reached the game.
++        #[cfg(target_os = "android")]
++        if matches!(event, WindowEvent::CursorMoved { .. }) {
++            horizon_client::android_runtime::touch_latency::applied_from(
++                horizon_client::android_runtime::touch_latency::POINTER,
++            );
++        }
+         #[cfg(target_os = "android")]
+         if let WindowEvent::KeyboardInput { event, .. } = &mut event
+             && !matches!(event.physical_key, PhysicalKey::Code(_))
+@@ -16606,6 +16855,42 @@ impl Game<'_> {
              }
          }
          #[cfg(target_os = "android")]
@@ -13199,7 +13709,7 @@ index d45b62a..5eb4a98 100644
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
              && (self
-@@ -16649,6 +16876,7 @@ impl Game<'_> {
+@@ -16649,6 +16934,7 @@ impl Game<'_> {
          if let WindowEvent::Touch(touch) = &event {
              use winit::event::TouchPhase;
              self.last_input = Instant::now();
@@ -13207,7 +13717,7 @@ index d45b62a..5eb4a98 100644
              self.pad.menu.keyboard_focus = false;
              let size = if let Some(r) = self.renderer.as_ref() {
                  winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
-@@ -16658,6 +16886,27 @@ impl Game<'_> {
+@@ -16658,6 +16944,27 @@ impl Game<'_> {
                  return;
              };
              self.pad.touch.viewport(size.width, size.height);
@@ -13235,7 +13745,7 @@ index d45b62a..5eb4a98 100644
              if self.pad.touch.editor.is_some() {
                  let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
                  let mut b = HudBatch::new([size.width, size.height]);
-@@ -16703,6 +16952,9 @@ impl Game<'_> {
+@@ -16703,6 +17010,9 @@ impl Game<'_> {
              self.pad.touch.in_menu = in_menu && !waiting_for_key;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -13245,7 +13755,7 @@ index d45b62a..5eb4a98 100644
              let touch_controls_hidden = !crate::touch_visible()
                  && self.pad.touch.hud_opacity_scale <= 0.01
                  && self.pad.touch.editor.is_none();
-@@ -16779,6 +17031,17 @@ impl Game<'_> {
+@@ -16779,6 +17089,17 @@ impl Game<'_> {
                  {
                      return;
                  }
@@ -13263,7 +13773,7 @@ index d45b62a..5eb4a98 100644
                  self.pad.in_use = true;
                  if !self.pad_in_menu() && !self.captured && self.focused {
                      self.capture(true);
-@@ -16849,8 +17112,18 @@ impl Game<'_> {
+@@ -16849,8 +17170,18 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -13283,7 +13793,7 @@ index d45b62a..5eb4a98 100644
                      self.pad.touch.clear();
                      if let Err(error) = self.key_pressed(KeyCode::KeyT) {
                          log::warn!("Touch chat: {error}");
-@@ -16861,19 +17134,34 @@ impl Game<'_> {
+@@ -16861,19 +17192,34 @@ impl Game<'_> {
                      self.audio.play_button_click();
                      self.open_options(false);
                  } else if std::mem::take(&mut self.pad.touch.debug_requested) {
@@ -13320,7 +13830,7 @@ index d45b62a..5eb4a98 100644
                  if !self.android_inventory_controls() {
                      self.pad.touch.clear_world_gesture();
                  }
-@@ -16886,6 +17174,22 @@ impl Game<'_> {
+@@ -16886,6 +17232,22 @@ impl Game<'_> {
                      self.android_virtual_touch(touch, event_loop, id);
                      return;
                  }
@@ -13343,7 +13853,7 @@ index d45b62a..5eb4a98 100644
                  self.handle_window_event(
                      event_loop,
                      id,
-@@ -16894,7 +17198,19 @@ impl Game<'_> {
+@@ -16894,7 +17256,19 @@ impl Game<'_> {
                          position: touch.location,
                      },
                  );
@@ -13364,7 +13874,7 @@ index d45b62a..5eb4a98 100644
                      self.handle_window_event(
                          event_loop,
                          id,
-@@ -16972,7 +17288,10 @@ impl Game<'_> {
+@@ -16972,7 +17346,10 @@ impl Game<'_> {
                  &mut self.physical_keys,
                  &self.settings.keys,
                  &mut self.toggles,
@@ -13376,7 +13886,7 @@ index d45b62a..5eb4a98 100644
                  [
                      self.pad
                          .holds_action(&self.settings.controller, "key.sneak"),
-@@ -17322,7 +17641,7 @@ impl Game<'_> {
+@@ -17322,7 +17699,7 @@ impl Game<'_> {
                          // player sneaking or sprinting until the key is tapped.
                          for (slot, needs_toggle) in [
                              self.settings.toggle_crouch,
@@ -13385,7 +13895,7 @@ index d45b62a..5eb4a98 100644
                              self.settings.toggle_attack,
                              self.settings.toggle_use,
                          ]
-@@ -18171,7 +18490,17 @@ impl Game<'_> {
+@@ -18171,7 +18548,17 @@ impl Game<'_> {
                      self.advance_flight();
                      self.tick_world_icon();
                      let ticked = Instant::now();
@@ -13403,7 +13913,37 @@ index d45b62a..5eb4a98 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18277,12 +18606,45 @@ impl Game<'_> {
+@@ -18218,6 +18605,29 @@ impl Game<'_> {
+                                 ms(render),
+                             ];
+                             self.frame_stats.record_phases(phases);
++                            // ZaRust (B15): the frame-time split while a container
++                            // screen is open, one line every five seconds.
++                            #[cfg(target_os = "android")]
++                            if horizon_client::android_runtime::host_mode()
++                                && let Some(line) = container_perf::frame(
++                                    self.title.is_none()
++                                        && matches!(
++                                            self.screen,
++                                            Screen::Inventory | Screen::Creative
++                                        ),
++                                    if self.screen == Screen::Creative {
++                                        "creative"
++                                    } else {
++                                        "inventory/container"
++                                    },
++                                    phases,
++                                    ms(r.last_wait),
++                                    ms(elapsed),
++                                    r.gpu_times.last().copied(),
++                                )
++                            {
++                                crate::host::log(&line);
++                            }
+                             #[cfg(target_os = "android")]
+                             {
+                                 performance_sample = crate::performance::record(
+@@ -18277,12 +18687,45 @@ impl Game<'_> {
                      if !consumed && let Some(Err(error)) = finished {
                          log::warn!("Horizon: couldn't save the world icon: {error}");
                      }
@@ -13449,7 +13989,7 @@ index d45b62a..5eb4a98 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18379,7 +18741,12 @@ impl Game<'_> {
+@@ -18379,7 +18822,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -13463,7 +14003,7 @@ index d45b62a..5eb4a98 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18433,6 +18800,17 @@ impl Game<'_> {
+@@ -18433,6 +18881,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -13481,7 +14021,7 @@ index d45b62a..5eb4a98 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +18879,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +18960,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -13489,7 +14029,7 @@ index d45b62a..5eb4a98 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +18924,9 @@ impl<'a> Game<'a> {
+@@ -18545,6 +19005,9 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -13499,7 +14039,16 @@ index d45b62a..5eb4a98 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -19054,10 +19436,57 @@ impl WorldRestLoader {
+@@ -18558,6 +19021,8 @@ impl<'a> Game<'a> {
+             destroying: HashMap::new(),
+             destroy_delay: 0,
+             use_delay: 0,
++            host_entity_used: false,
++            host_entity_swing: None,
+             creative,
+             mode: if creative {
+                 horizon_client::command::args::GameMode::Creative
+@@ -19054,10 +19519,57 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -13558,7 +14107,7 @@ index d45b62a..5eb4a98 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19103,6 +19532,12 @@ impl Game<'_> {
+@@ -19103,6 +19615,12 @@ impl Game<'_> {
                  horizon_client::title::Mode::Main | horizon_client::title::Mode::Multiplayer(_)
              )
          });
@@ -13571,7 +14120,7 @@ index d45b62a..5eb4a98 100644
          world_loading::preload_world_data(
              on_world_screens,
              &self.options.resources,
-@@ -19111,6 +19546,17 @@ impl Game<'_> {
+@@ -19111,6 +19629,17 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -13589,7 +14138,7 @@ index d45b62a..5eb4a98 100644
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +19606,31 @@ impl Game<'_> {
+@@ -19160,14 +19689,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -13624,7 +14173,7 @@ index d45b62a..5eb4a98 100644
              return;
          }
          if !self
-@@ -19403,6 +19866,24 @@ impl Progress {
+@@ -19403,6 +19949,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -13649,7 +14198,7 @@ index d45b62a..5eb4a98 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19487,6 +19968,112 @@ struct GameplayTables {
+@@ -19487,6 +20051,121 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -13685,6 +14234,15 @@ index d45b62a..5eb4a98 100644
 +    if let Some(record) = horizon_core::boot_progress::finish() {
 +        crate::host::log(&format!(
 +            "Horizon engine: start-up bar: record of this start: {record}."
++        ));
++        // One line with the whole start, counted from the host's `nativeStart`.
++        crate::host::timing(&format!(
++            "START-UP TOTAL, title on screen ({})",
++            if crate::host::last_start_clean() {
++                "usual start: the last start with this engine data reached the title"
++            } else {
++                "first start after an installation or update, or after a start that did not finish"
++            }
 +        ));
 +        crate::host::mark_start_clean();
 +    }
@@ -13762,7 +14320,7 @@ index d45b62a..5eb4a98 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19496,7 +20083,9 @@ fn load_core(
+@@ -19496,7 +20175,9 @@ fn load_core(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
@@ -13773,7 +14331,7 @@ index d45b62a..5eb4a98 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,16 +20097,20 @@ fn load_core(
+@@ -19508,16 +20189,20 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -13803,7 +14361,7 @@ index d45b62a..5eb4a98 100644
                  .map_err(|e| e.to_string());
                  Ok((render, item_renderer))
              });
-@@ -19527,18 +20120,22 @@ fn load_core(
+@@ -19527,18 +20212,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -13831,7 +14389,7 @@ index d45b62a..5eb4a98 100644
              (
                  render.join(),
                  gameplay,
-@@ -19574,13 +20171,17 @@ fn gameplay_tables(
+@@ -19574,13 +20263,17 @@ fn gameplay_tables(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<GameplayTables, String> {
@@ -13855,7 +14413,7 @@ index d45b62a..5eb4a98 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19590,10 +20191,13 @@ fn gameplay_tables(
+@@ -19590,10 +20283,13 @@ fn gameplay_tables(
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
          let light = Step::spawn(scope, parallel, || {
@@ -13872,7 +14430,7 @@ index d45b62a..5eb4a98 100644
          (light.join(), motion)
      });
      Ok(GameplayTables {
-@@ -19621,6 +20225,33 @@ fn load_resources(
+@@ -19621,6 +20317,33 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -13906,7 +14464,7 @@ index d45b62a..5eb4a98 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19746,10 +20377,10 @@ fn load_resources(
+@@ -19746,10 +20469,10 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -13919,7 +14477,7 @@ index d45b62a..5eb4a98 100644
      }
      // Finish fallible CPU preparation before starting the tail, so an error
      // cannot detach a tail worker that races the next pack-loader generation.
-@@ -19767,7 +20398,14 @@ fn load_resources(
+@@ -19767,7 +20490,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -13935,7 +14493,7 @@ index d45b62a..5eb4a98 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19793,10 +20431,10 @@ fn load_resources(
+@@ -19793,10 +20523,10 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -13948,7 +14506,7 @@ index d45b62a..5eb4a98 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +20461,10 @@ fn load_resources(
+@@ -19823,10 +20553,10 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -13961,7 +14519,7 @@ index d45b62a..5eb4a98 100644
          }
          None
      };
-@@ -19864,49 +20502,62 @@ fn load_world_rest(
+@@ -19864,49 +20594,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -14040,7 +14598,7 @@ index d45b62a..5eb4a98 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +20597,21 @@ fn load_world_rest(
+@@ -19946,14 +20689,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -14064,7 +14622,7 @@ index d45b62a..5eb4a98 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -20527,10 +21185,10 @@ impl Loading {
+@@ -20527,10 +21277,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -14077,7 +14635,7 @@ index d45b62a..5eb4a98 100644
                      result
                  })?,
          );
-@@ -20583,6 +21241,8 @@ impl Loading {
+@@ -20583,6 +21333,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -14086,7 +14644,7 @@ index d45b62a..5eb4a98 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20616,6 +21276,11 @@ impl Loading {
+@@ -20616,6 +21368,11 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -14098,7 +14656,7 @@ index d45b62a..5eb4a98 100644
                  self.renderer = Some(r);
              }
              Err(e) => {
-@@ -20734,6 +21399,25 @@ impl Loading {
+@@ -20734,6 +21491,25 @@ impl Loading {
              ));
              return;
          }
@@ -14124,7 +14682,7 @@ index d45b62a..5eb4a98 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,6 +21471,13 @@ impl Loading {
+@@ -20787,6 +21563,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -14138,7 +14696,7 @@ index d45b62a..5eb4a98 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20937,6 +21628,11 @@ impl Loading {
+@@ -20937,6 +21720,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -14150,7 +14708,7 @@ index d45b62a..5eb4a98 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +21732,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +21824,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -14163,7 +14721,7 @@ index d45b62a..5eb4a98 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +21768,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +21860,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -14174,7 +14732,7 @@ index d45b62a..5eb4a98 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +21799,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +21891,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -14204,7 +14762,7 @@ index d45b62a..5eb4a98 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21111,7 +21838,7 @@ fn loading_app(
+@@ -21111,7 +21930,7 @@ fn loading_app(
      let loading = Loading {
          window: None,
          renderer: None,
@@ -14213,7 +14771,7 @@ index d45b62a..5eb4a98 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21171,7 +21898,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,7 +21990,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -14225,7 +14783,7 @@ index d45b62a..5eb4a98 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +22020,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +22112,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -14248,9 +14806,18 @@ index 26a6626..77e0efe 100644
              .map(|v| Progress::from_json(&v))
              .unwrap_or_default();
 diff --git a/crates/horizon-client/src/game/android_input.rs b/crates/horizon-client/src/game/android_input.rs
-index d96d1a5..3fb8bb4 100644
+index d96d1a5..b55a692 100644
 --- a/crates/horizon-client/src/game/android_input.rs
 +++ b/crates/horizon-client/src/game/android_input.rs
+@@ -532,7 +532,7 @@ impl Game<'_> {
+         }
+     }
+ 
+-    fn android_custom_mouse(&mut self, button: MouseButton, down: bool) -> Result<()> {
++    pub(super) fn android_custom_mouse(&mut self, button: MouseButton, down: bool) -> Result<()> {
+         if self.screen == Screen::Options && self.options_waiting_for_key() {
+             if down {
+                 return self.options_bind_mouse(button);
 @@ -660,6 +660,11 @@ impl Game<'_> {
          events: &dyn super::event_loop::EventLoopCtl,
          id: WindowId,
@@ -14300,10 +14867,37 @@ index b06a096..0542fa5 100644
                      continue;
                  };
 diff --git a/crates/horizon-client/src/game/boat_passengers.rs b/crates/horizon-client/src/game/boat_passengers.rs
-index 735a1ed..83e2e7c 100644
+index 735a1ed..7e4edc4 100644
 --- a/crates/horizon-client/src/game/boat_passengers.rs
 +++ b/crates/horizon-client/src/game/boat_passengers.rs
-@@ -92,12 +92,120 @@ impl Game<'_> {
+@@ -4,7 +4,7 @@
+ //! it picks up (the end of `AbstractBoat.tick`), where they sit
+ //! (`positionRider`, `clampRotation`) and how they get out.
+ //! Saving them under the boat's `Passengers` lives in `persist.rs`.
+-use super::{Game, boats::Boat, lan_mobs::guest_bounds};
++use super::{Game, boats::Boat, lan::LanHost, lan_mobs::guest_bounds};
+ use horizon_client::{
+     camera::wrap_degrees,
+     mobs::{Mob, Species, Who, drops::is_animal, equine, riders},
+@@ -58,6 +58,17 @@ pub(super) fn boat_pushes(boat: Aabb, other: Aabb, other_is_boat: bool) -> bool
+         other.min_position().y <= boat.min_position().y
+     }
+ }
++/// `AbstractBoat.getControllingPassenger` over a boat's boarding order
++/// (`passengers`, players and mobs) and the players `aboard` it now: the
++/// first player that boarded. A lone player whose boarding was never
++/// recorded drives too.
++fn first_player_aboard(passengers: &[i32], aboard: &[i32]) -> Option<i32> {
++    passengers
++        .iter()
++        .copied()
++        .find(|p| aboard.contains(p))
++        .or_else(|| (aboard.len() == 1).then(|| aboard[0]))
++}
+ 
+ impl Game<'_> {
+     /// The players in boat `id`: the window's player (or the server player
+@@ -92,12 +103,123 @@ impl Game<'_> {
          let b = &self.boats[i];
          self.boat_passengers(b.id) < b.max_passengers() && !b.under_water()
      }
@@ -14330,8 +14924,14 @@ index 735a1ed..83e2e7c 100644
 +    /// and the server's guests in it. (A client's other players are mobs to
 +    /// it; its own place is in the boat's `passengers` list already.)
 +    fn players_aboard(&self, id: u32) -> Vec<i32> {
++        self.players_aboard_in(self.lan.as_ref(), id)
++    }
++    /// `players_aboard` read from the hub `lan`: a packet handler holds the
++    /// hub itself, taken out of `self.lan` for the length of the packets
++    /// (`tick_lan_packets`), so `self.lan` is empty there.
++    fn players_aboard_in(&self, lan: Option<&LanHost>, id: u32) -> Vec<i32> {
 +        let mut out = Vec::new();
-+        let Some(lan) = self.lan.as_ref() else {
++        let Some(lan) = lan else {
 +            return out;
 +        };
 +        if self.riding == Some(id) {
@@ -14351,17 +14951,14 @@ index 735a1ed..83e2e7c 100644
 +    /// boarding was never recorded (a restored save, a command) with a lone
 +    /// player aboard is that player's.
 +    pub(super) fn boat_driver(&self, id: u32) -> Option<i32> {
++        self.boat_driver_in(self.lan.as_ref(), id)
++    }
++    /// `boat_driver` read from the hub `lan`, for the packet handlers that
++    /// hold it (`guest_move_vehicle`, `guest_paddle_boat`): asked of
++    /// `self.lan` there, no player was ever aboard and no boat had a driver.
++    pub(super) fn boat_driver_in(&self, lan: Option<&LanHost>, id: u32) -> Option<i32> {
 +        let b = self.boats.iter().find(|b| b.id == id)?;
-+        let aboard = self.players_aboard(id);
-+        for &p in &b.passengers {
-+            if aboard.contains(&p) {
-+                return Some(p);
-+            }
-+        }
-+        if aboard.len() == 1 {
-+            return aboard.first().copied();
-+        }
-+        None
++        first_player_aboard(&b.passengers, &self.players_aboard_in(lan, id))
 +    }
 +    /// Keeps every boat's `passengers` to who is actually aboard, in
 +    /// boarding order (a server only; a client's list is the packet's):
@@ -14426,7 +15023,7 @@ index 735a1ed..83e2e7c 100644
      }
      /// `getRootVehicle` of mob `j`: the mob or boat at the bottom of what it
      /// rides, None when it rides nothing.
-@@ -252,6 +360,10 @@ impl Game<'_> {
+@@ -252,6 +374,10 @@ impl Game<'_> {
                          m.ai.nav.stop();
                          let mob = m.id;
                          count += 1;
@@ -14437,7 +15034,7 @@ index 735a1ed..83e2e7c 100644
                          // Mob.startRiding drops its lead.
                          self.break_leash(mob, true, false);
                      }
-@@ -358,7 +470,17 @@ impl Game<'_> {
+@@ -358,7 +484,17 @@ impl Game<'_> {
                      let animal = is_animal(m.species());
                      // Another player's too, on a server's client.
                      let offset = riders::vehicle_attachment(m);
@@ -14456,8 +15053,33 @@ index 735a1ed..83e2e7c 100644
                      // calculatePassengerBodyYRot.
                      let turn = match (animal && full, m.id.is_multiple_of(2)) {
                          (false, _) => 0.0,
+@@ -446,4 +582,24 @@ mod tests {
+         assert!(boat_pushes(boat, at(64.5), true));
+         assert!(!boat_pushes(boat, at(64.5625), true));
+     }
++
++    #[test]
++    fn the_first_player_that_boarded_drives() {
++        // A pig (7) got in first, then player 3, then player 5.
++        assert_eq!(first_player_aboard(&[7, 3, 5], &[5, 3]), Some(3));
++        assert_eq!(first_player_aboard(&[7, 5, 3], &[5, 3]), Some(5));
++        // Player 3 got out: 5 drives.
++        assert_eq!(first_player_aboard(&[7, 3, 5], &[5]), Some(5));
++    }
++
++    #[test]
++    fn a_lone_unrecorded_player_drives_and_nobody_drives_an_empty_boat() {
++        assert_eq!(first_player_aboard(&[], &[3]), Some(3));
++        assert_eq!(first_player_aboard(&[7], &[3]), Some(3));
++        // Two unrecorded players: no telling who was first.
++        assert_eq!(first_player_aboard(&[], &[3, 5]), None);
++        // Nobody aboard (what `self.lan` said while the hub was taken out
++        // of it for the packets): no driver, so every move was refused.
++        assert_eq!(first_player_aboard(&[3], &[]), None);
++    }
+ }
 diff --git a/crates/horizon-client/src/game/boats.rs b/crates/horizon-client/src/game/boats.rs
-index da78f7a..e6d1a2b 100644
+index da78f7a..0f8defe 100644
 --- a/crates/horizon-client/src/game/boats.rs
 +++ b/crates/horizon-client/src/game/boats.rs
 @@ -72,6 +72,13 @@ pub(super) struct Boat {
@@ -14482,7 +15104,19 @@ index da78f7a..e6d1a2b 100644
              input: [false; 4],
              on_ground: false,
              chest: false,
-@@ -711,6 +719,7 @@ impl Game<'_> {
+@@ -165,6 +173,11 @@ impl Boat {
+             Status::InWater | Status::UnderWater | Status::UnderFlowingWater
+         )
+     }
++    /// `AbstractBoat.status`, for the host's log of a ride.
++    #[cfg(target_os = "android")]
++    pub(super) fn status(&self) -> Status {
++        self.status
++    }
+     /// `getMaxPassengers`: two, one beside a chest.
+     pub fn max_passengers(&self) -> usize {
+         if self.chest { 1 } else { 2 }
+@@ -711,6 +724,7 @@ impl Game<'_> {
      }
      /// Every boat but the ridden one (which ticks with its rider).
      pub(super) fn tick_boats(&mut self) {
@@ -14490,7 +15124,7 @@ index da78f7a..e6d1a2b 100644
          // ServerLevel.tick: only entities in entity-ticking chunks tick.
          let ticking = self.entity_ticking_area();
          // A server player's boat is driven by its client (lan_vehicles.rs).
-@@ -763,7 +772,10 @@ impl Game<'_> {
+@@ -763,7 +777,10 @@ impl Game<'_> {
      /// client moves only the boat its player drives.
      fn boat_can_simulate_movement(&self, id: u32) -> bool {
          if self.remote.is_some() {
@@ -14501,7 +15135,7 @@ index da78f7a..e6d1a2b 100644
          } else {
              !self.guest_vehicles().contains(&id)
          }
-@@ -1013,6 +1025,27 @@ impl Game<'_> {
+@@ -1013,6 +1030,27 @@ impl Game<'_> {
              self.dismount(i);
              return Ok(());
          }
@@ -14529,7 +15163,7 @@ index da78f7a..e6d1a2b 100644
          // The boat steers with the input `LocalPlayer.rideTick` latched on the
          // previous tick; this tick's keys are latched after it ticked.
          let mut b = self.tick_boat(self.boats[i].clone(), true);
-@@ -1221,12 +1254,18 @@ impl Game<'_> {
+@@ -1221,12 +1259,18 @@ impl Game<'_> {
          if sneaking
              || self.boats[i].out_of_control >= 60.0
              || self.riding.is_some()
@@ -14579,6 +15213,151 @@ index f78f2a4..fd03b51 100644
              continue;
          };
          for e in entries.flatten() {
+diff --git a/crates/horizon-client/src/game/container_perf.rs b/crates/horizon-client/src/game/container_perf.rs
+new file mode 100644
+index 0000000..8f88a85
+--- /dev/null
++++ b/crates/horizon-client/src/game/container_perf.rs
+@@ -0,0 +1,139 @@
++//! ZaRust (bug B15), Android host mode only: where a frame's time goes while an
++//! inventory or container screen is open. One log line at most every five seconds,
++//! every figure a mean over the frames of that window. Nothing is drawn, nothing is
++//! changed: the parts only add up the times the frame already spent.
++use std::cell::RefCell;
++use std::time::{Duration, Instant};
++
++/// The whole of `Game::hud`: the HUD layers and the open screen.
++pub(super) const HUD: usize = 0;
++/// The open screen's own drawing inside `Game::hud` (`draw_inventory`, `draw_creative`).
++pub(super) const SCREEN: usize = 1;
++/// Every `Game::draw_item` of the frame (model and decorations), the hotbar's too.
++pub(super) const ITEMS: usize = 2;
++/// The whole `Renderer::render` call (surface wait, uploads and encoding).
++pub(super) const RENDERER: usize = 3;
++const PARTS: usize = 4;
++
++/// How often the line is written.
++const EVERY: Duration = Duration::from_secs(5);
++
++#[derive(Default)]
++struct State {
++    /// This frame's parts, taken by `frame`.
++    now: [Duration; PARTS],
++    /// This frame's GUI batch: vertices, and runs drawn in a render pass of their own.
++    vertices: usize,
++    depth_runs: usize,
++    /// The window: when it began, its frames and the sums over them (ms).
++    since: Option<Instant>,
++    frames: u32,
++    parts: [f64; PARTS],
++    phases: [f64; 4],
++    wait: f64,
++    interval: f64,
++    worst: f64,
++    gpu: f64,
++    gpu_frames: u32,
++    vertex_sum: u64,
++    depth_sum: u64,
++}
++
++thread_local! {
++    static STATE: RefCell<State> = RefCell::new(State::default());
++}
++
++/// Time spent in `part` this frame.
++pub(super) fn add(part: usize, spent: Duration) {
++    STATE.with(|s| {
++        if let Some(sum) = s.borrow_mut().now.get_mut(part) {
++            *sum += spent;
++        }
++    });
++}
++
++/// The frame's GUI batch as `Game::hud` built it.
++pub(super) fn batch(vertices: usize, depth_runs: usize) {
++    STATE.with(|s| {
++        let mut s = s.borrow_mut();
++        s.vertices = vertices;
++        s.depth_runs = depth_runs;
++    });
++}
++
++/// A frame was presented. `open`: a container screen is open (`name` says which).
++/// `phases` are the frame statistics' own (update, tick, build, encode), `wait_ms`
++/// the surface acquire and present, `interval_ms` the time since the last frame,
++/// `gpu_ms` the GPU's time when the driver reports it. The line, when one is due.
++pub(super) fn frame(
++    open: bool,
++    name: &str,
++    phases: [f32; 4],
++    wait_ms: f32,
++    interval_ms: f32,
++    gpu_ms: Option<f32>,
++) -> Option<String> {
++    STATE.with(|s| {
++        let mut s = s.borrow_mut();
++        let now = std::mem::take(&mut s.now);
++        let (vertices, depth_runs) = (s.vertices, s.depth_runs);
++        s.vertices = 0;
++        s.depth_runs = 0;
++        if !open {
++            // The window starts over with the next container screen.
++            if s.since.is_some() {
++                *s = State::default();
++            }
++            return None;
++        }
++        let since = *s.since.get_or_insert_with(Instant::now);
++        s.frames += 1;
++        for (sum, spent) in s.parts.iter_mut().zip(now) {
++            *sum += spent.as_secs_f64() * 1000.0;
++        }
++        for (sum, phase) in s.phases.iter_mut().zip(phases) {
++            *sum += f64::from(phase);
++        }
++        s.wait += f64::from(wait_ms);
++        s.interval += f64::from(interval_ms);
++        s.worst = s.worst.max(f64::from(interval_ms));
++        if let Some(gpu) = gpu_ms {
++            s.gpu += f64::from(gpu);
++            s.gpu_frames += 1;
++        }
++        s.vertex_sum += vertices as u64;
++        s.depth_sum += depth_runs as u64;
++        let window = since.elapsed();
++        if window < EVERY {
++            return None;
++        }
++        let n = f64::from(s.frames.max(1));
++        let [update, tick, build, encode] = s.phases.map(|v| v / n);
++        let [hud, screen, items, renderer] = s.parts.map(|v| v / n);
++        let wait = s.wait / n;
++        let interval = s.interval / n;
++        let gpu = if s.gpu_frames > 0 {
++            format!("{:.1} ms", s.gpu / f64::from(s.gpu_frames))
++        } else {
++            "not reported".to_owned()
++        };
++        let line = format!(
++            "Horizon engine: container screen perf ({name}, {:.1} s, {} frames, {:.1} fps): \
++             frame {interval:.1} ms (worst {:.1}) = world update {update:.1} + tick {tick:.1} \
++             + build {build:.1} [gui {hud:.1}, of it screen {screen:.1}, item icons {items:.1}; \
++             world geometry and rest {:.1}] + render encode {encode:.1} \
++             + surface wait/present {wait:.1} + unaccounted {:.1}; renderer call {renderer:.1} ms; \
++             gpu {gpu}; gui vertices {:.0}, own-pass depth runs {:.1}",
++            window.as_secs_f64(),
++            s.frames,
++            f64::from(s.frames) / window.as_secs_f64().max(0.001),
++            s.worst,
++            (build - hud).max(0.0),
++            (interval - update - tick - build - encode - wait).max(0.0),
++            s.vertex_sum as f64 / n,
++            s.depth_sum as f64 / n,
++        );
++        *s = State::default();
++        Some(line)
++    })
++}
 diff --git a/crates/horizon-client/src/game/debug_keys.rs b/crates/horizon-client/src/game/debug_keys.rs
 index 7ffbede..bfc7287 100644
 --- a/crates/horizon-client/src/game/debug_keys.rs
@@ -14690,17 +15469,17 @@ index 0000000..0681e4a
 +}
 diff --git a/crates/horizon-client/src/game/host_ping.rs b/crates/horizon-client/src/game/host_ping.rs
 new file mode 100644
-index 0000000..60a85a5
+index 0000000..d4be723
 --- /dev/null
 +++ b/crates/horizon-client/src/game/host_ping.rs
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,131 @@
 +//! ZaRust host mode: the signal bars and the ping in milliseconds at the bottom
 +//! left of the screen while the game is connected to a server over the network.
 +//! Never in single player (the integrated server answers within the tick). It is
 +//! part of the game's HUD, so it shows with both control styles.
 +//!
 +//! The number is this client's own round trip: a `PingRequest` every
-+//! [`EVERY_TICKS`] ticks and the time until its `PongResponse` (the same exchange
++//! [`EVERY`] (one second) and the time until its `PongResponse` (the same exchange
 +//! the F3 network chart uses). Until the first answer the server's own figure for
 +//! this player from the player list is shown, and "unknown" bars before either.
 +//! The bars follow `PlayerTabOverlay`'s thresholds (`tab_list::ping_sprite`).
@@ -14728,14 +15507,16 @@ index 0000000..60a85a5
 +const ONLY_MCPE: bool = false;
 +// ---------------------------------------------------------------------------
 +
-+/// A request every this many ticks (2 s). A choice.
-+const EVERY_TICKS: u32 = 40;
++/// A request this often, by the clock and not by ticks, so the number renews once
++/// a second whatever the tick rate is.
++const EVERY: Duration = Duration::from_secs(1);
 +/// An answer older than this is no longer shown as current.
 +const STALE: Duration = Duration::from_secs(10);
 +
 +#[derive(Default)]
 +pub(super) struct HostPing {
-+    ticks: u32,
++    /// When the last request was sent.
++    asked: Option<Instant>,
 +    /// The last round trip in milliseconds and when it arrived.
 +    last: Option<(i32, Instant)>,
 +}
@@ -14767,13 +15548,19 @@ index 0000000..60a85a5
 +            self.host_ping = HostPing::default();
 +            return;
 +        }
-+        let due = self.host_ping.ticks % EVERY_TICKS == 0;
-+        self.host_ping.ticks = self.host_ping.ticks.wrapping_add(1);
++        let due = self.host_ping.asked.is_none_or(|at| at.elapsed() >= EVERY);
 +        // The F3 network chart, while it shows, already asks every tick.
 +        if due && !(self.debug && self.debug_charts.network) {
 +            use horizon_protocol::packets::{play::Serverbound, status::Ping};
 +            let time = self.debug_millis();
 +            self.send(Serverbound::PingRequest(Ping { time }));
++            // On the second's own beat while the ticks keep up (a tick is 50 ms, so
++            // counting from "now" would stretch every interval a little).
++            let now = Instant::now();
++            self.host_ping.asked = Some(match self.host_ping.asked {
++                Some(at) if now.duration_since(at) < EVERY * 2 => at + EVERY,
++                _ => now,
++            });
 +        }
 +    }
 +    /// A `PongResponse` arrived `delay` milliseconds after its request.
@@ -15257,10 +16044,40 @@ index bf5b1b7..a14aa91 100644
      }
  
 diff --git a/crates/horizon-client/src/game/lan_vehicles.rs b/crates/horizon-client/src/game/lan_vehicles.rs
-index 0271c07..d31de6c 100644
+index 0271c07..98027ad 100644
 --- a/crates/horizon-client/src/game/lan_vehicles.rs
 +++ b/crates/horizon-client/src/game/lan_vehicles.rs
-@@ -201,8 +201,13 @@ impl Game<'_> {
+@@ -32,6 +32,29 @@ pub(super) fn input_keys(flags: u8) -> Keys {
+     }
+ }
+ 
++/// ZaRust host mode: the server refused a vehicle move and put the vehicle
++/// back, for the host's log; at most one line in two seconds.
++fn log_vehicle_put_back(why: &str) {
++    #[cfg(target_os = "android")]
++    {
++        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
++        if !horizon_client::android_runtime::host_mode() {
++            return;
++        }
++        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++        if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(2)) {
++            return;
++        }
++        *last = Some(std::time::Instant::now());
++        drop(last);
++        crate::host::log(&format!(
++            "Horizon engine: riding: the server put the vehicle back: {why}"
++        ));
++    }
++    #[cfg(not(target_os = "android"))]
++    let _ = why;
++}
++
+ fn corners(b: Aabb) -> ([f64; 3], [f64; 3]) {
+     let (lo, hi) = (b.min_position(), b.max_position());
+     ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z])
+@@ -201,16 +224,35 @@ impl Game<'_> {
          if before == Some(vehicle) {
              return;
          }
@@ -15276,7 +16093,16 @@ index 0271c07..d31de6c 100644
              host.hub.guests[gi].vehicle = before;
              return;
          }
-@@ -210,7 +215,12 @@ impl Game<'_> {
++        // Entity.addPassenger appends: the boarding is recorded here, where
++        // the hub is at hand (the interact itself ran with the hub taken out
++        // of `self.lan`, so `interact_boat` knew no entity id to record).
++        let me = host.hub.guests[gi].entity_id;
++        if let Some(b) = self.boats.iter_mut().find(|b| b.id == vehicle)
++            && !b.passengers.contains(&me)
++        {
++            b.passengers.push(me);
++        }
+         let at = self
              .boats
              .iter()
              .position(|b| b.id == vehicle)
@@ -15290,23 +16116,45 @@ index 0271c07..d31de6c 100644
              .or_else(|| {
                  self.carts
                      .iter()
-@@ -328,6 +338,15 @@ impl Game<'_> {
+@@ -328,6 +370,21 @@ impl Game<'_> {
              }
              return;
          };
 +        // Only the boat's controlling passenger drives it
 +        // (`getControllingPassenger`): a move from a second passenger is
 +        // put back where the boat is, like a minecart that is elsewhere.
-+        if let Some(i) = boat
-+            && self.boat_driver(self.boats[i].id) != Some(host.hub.guests[gi].entity_id)
-+        {
++        // The driver is read from the hub in hand: `self.lan` is empty
++        // while the packets are handled, and asked there no boat had a
++        // driver, so every move of every boat was put back (the boat could
++        // not be moved at all). A boat with no driver on record still goes
++        // with whoever moves it.
++        let me = host.hub.guests[gi].entity_id;
++        let driver = boat.and_then(|i| self.boat_driver_in(Some(&*host), self.boats[i].id));
++        if driver.is_some_and(|driver| driver != me) {
++            log_vehicle_put_back("the move came from a passenger, not the boat's driver");
 +            back(host, old, yaw);
 +            return;
 +        }
          let good = good.map_or(old, |g| Vec3::new(g[0], g[1], g[2]));
          let target = Vec3::new(
              x.clamp(-3.0E7, 3.0E7),
-@@ -387,21 +406,24 @@ impl Game<'_> {
+@@ -338,6 +395,7 @@ impl Game<'_> {
+         let moved = target.distance_squared(old) - velocity.length_squared();
+         if moved > 100.0 && !owner {
+             log::warn!("vehicle {id} moved too quickly! {moved}");
++            log_vehicle_put_back("it moved too quickly");
+             back(host, old, yaw);
+             return;
+         }
+@@ -363,6 +421,7 @@ impl Game<'_> {
+             .unwrap_or(true);
+         if free_before && (wrongly || !free_after) {
+             log::warn!("vehicle {id} moved wrongly");
++            log_vehicle_put_back("it moved wrongly (into a block, or off the server's path)");
+             back(host, old, yaw);
+             return;
+         }
+@@ -387,21 +446,25 @@ impl Game<'_> {
          b.previous_yaw = b.yaw;
          b.yaw = p.yaw;
          b.on_ground = p.on_ground;
@@ -15333,9 +16181,10 @@ index 0271c07..d31de6c 100644
 +            guest.and_then(|g| g.vehicle),
 +            guest.map(|g| g.entity_id),
 +        );
-+        let driver = vehicle.and_then(|v| self.boat_driver(v));
++        // From the hub in hand: `self.lan` is empty while packets are handled.
++        let driver = vehicle.and_then(|v| self.boat_driver_in(Some(host), v));
 +        if let Some(b) = self.boats.iter_mut().find(|b| Some(b.id) == vehicle)
-+            && driver == me
++            && (driver.is_none() || driver == me)
 +        {
              b.paddling = paddles;
          }
@@ -15395,7 +16244,7 @@ index d307ccc..429158d 100644
  pub fn packs_dir() -> PathBuf {
      std::env::current_dir()
 diff --git a/crates/horizon-client/src/game/pad.rs b/crates/horizon-client/src/game/pad.rs
-index 3efebf9..0cbbcff 100644
+index 3efebf9..e0ffd61 100644
 --- a/crates/horizon-client/src/game/pad.rs
 +++ b/crates/horizon-client/src/game/pad.rs
 @@ -23,6 +23,11 @@ pub(super) const HELP: &[&str] = &[
@@ -15458,7 +16307,7 @@ index 3efebf9..0cbbcff 100644
      }
  }
  
-@@ -253,7 +278,9 @@ impl Game<'_> {
+@@ -253,10 +278,13 @@ impl Game<'_> {
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
              self.pad.touch.inventory_mode = self.android_inventory_controls();
@@ -15469,7 +16318,11 @@ index 3efebf9..0cbbcff 100644
                  self.pad.touch.inventory_shift = false;
              }
              self.android_virtual_mouse_clicks(event_loop);
-@@ -266,6 +293,36 @@ impl Game<'_> {
++            self.touch_scroll_hold();
+             let active = horizon_client::android_runtime::active_input();
+             if self.pad.last_input_mode.replace(active).is_some_and(|old| {
+                 old == horizon_client::android_gamepad::InputMode::KeyboardMouse && old != active
+@@ -266,6 +294,36 @@ impl Game<'_> {
                  }
                  horizon_client::android_runtime::clear_keypad();
              }
@@ -15506,7 +16359,7 @@ index 3efebf9..0cbbcff 100644
              if !self.focused {
                  self.pad.touch.clear();
                  horizon_client::android_runtime::clear_keypad();
-@@ -332,6 +389,13 @@ impl Game<'_> {
+@@ -332,6 +390,13 @@ impl Game<'_> {
              if let Some(point) = self.pad.touch.aim {
                  self.pad.touch_aim = Some(point);
              }
@@ -15520,7 +16373,7 @@ index 3efebf9..0cbbcff 100644
              if self.pad.touch.aim.is_some()
                  && self.pad.touch.holding
                  && (self.pad.touch.holding_use
-@@ -465,8 +529,9 @@ impl Game<'_> {
+@@ -465,8 +530,9 @@ impl Game<'_> {
                  return Ok(());
              }
          } else if button == Button::Start {
@@ -15531,7 +16384,7 @@ index 3efebf9..0cbbcff 100644
                  self.audio.play_button_click();
              }
              return if down { self.pad_back() } else { Ok(()) };
-@@ -505,6 +570,290 @@ impl Game<'_> {
+@@ -505,6 +571,290 @@ impl Game<'_> {
              })
      }
  
@@ -15822,7 +16675,7 @@ index 3efebf9..0cbbcff 100644
      #[cfg(target_os = "android")]
      pub(super) fn touch_context_use(&self) -> bool {
          if self.touch_entity_accepts_use()
-@@ -599,6 +948,74 @@ impl Game<'_> {
+@@ -599,6 +949,74 @@ impl Game<'_> {
          }
      }
  
@@ -15897,7 +16750,7 @@ index 3efebf9..0cbbcff 100644
      /// A bound action: a vanilla mapping acts as its default key or mouse
      /// button, like a rebound keyboard key.
      fn pad_action(&mut self, action: &str, down: bool) -> Result<()> {
-@@ -610,6 +1027,20 @@ impl Game<'_> {
+@@ -610,6 +1028,20 @@ impl Game<'_> {
                  }
                  Ok(())
              }
@@ -15918,7 +16771,7 @@ index 3efebf9..0cbbcff 100644
              #[cfg(target_os = "android")]
              "key.sprint" => {
                  // The touch button must always land, screen or not.
-@@ -623,11 +1054,61 @@ impl Game<'_> {
+@@ -623,11 +1055,61 @@ impl Game<'_> {
                  }
                  Ok(())
              }
@@ -15982,7 +16835,7 @@ index 3efebf9..0cbbcff 100644
                  // A stick click flips sneaking instead of holding it, as
                  // vanilla's toggle crouch does: a screen opening releases it
                  // and closing restores it (ToggleKeyMapping).
-@@ -766,6 +1247,16 @@ impl Game<'_> {
+@@ -766,6 +1248,16 @@ impl Game<'_> {
          {
              return;
          }
@@ -16029,7 +16882,7 @@ index f19ff35..a66ac4c 100644
              .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
              .and_then(|v| v["values"].as_array().cloned())
 diff --git a/crates/horizon-client/src/game/remote.rs b/crates/horizon-client/src/game/remote.rs
-index ade68e8..87a8106 100644
+index ade68e8..1bbbafe 100644
 --- a/crates/horizon-client/src/game/remote.rs
 +++ b/crates/horizon-client/src/game/remote.rs
 @@ -638,6 +638,36 @@ pub(super) struct Remote {
@@ -16235,7 +17088,25 @@ index ade68e8..87a8106 100644
                  }));
              }
              C::BlockUpdate(p) => self.server_block(p.pos, p.state),
-@@ -4730,6 +4824,12 @@ impl Game<'_> {
+@@ -3924,7 +4018,16 @@ impl Game<'_> {
+                     duration: p.duration,
+                 };
+                 if self.remote.as_ref().is_some_and(|r| r.entity_id == p.id) {
+-                    self.swing_hand(hand, animation);
++                    // ZaRust host mode: this client swung already when it used the
++                    // entity; a server that swings the player for the same use
++                    // (this engine's own always does) would start a second swing.
++                    let own = self
++                        .host_entity_swing
++                        .take()
++                        .is_some_and(|at| at.elapsed() < Duration::from_secs(1));
++                    if !own {
++                        self.swing_hand(hand, animation);
++                    }
+                 } else if let Some(m) = self.mobs.iter_mut().find(|m| m.id == p.id as u32) {
+                     m.swing_hand_modified(hand == Hand::Off, animation);
+                 }
+@@ -4730,6 +4833,12 @@ impl Game<'_> {
      /// The player list's view of the connection: the listed players (with
      /// their downloaded skins once ready), online mode, and which players
      /// are in the level with an upside-down name.
@@ -16248,7 +17119,7 @@ index ade68e8..87a8106 100644
      pub(super) fn remote_tab_players(
          &mut self,
      ) -> Option<(Vec<horizon_client::tab_list::TabPlayer>, bool, Vec<u128>)> {
-@@ -5430,6 +5530,8 @@ impl Game<'_> {
+@@ -5430,6 +5539,8 @@ impl Game<'_> {
              return;
          }
          r.level_load.finish();
@@ -16257,7 +17128,7 @@ index ade68e8..87a8106 100644
          if !r.loaded_sent {
              r.loaded_sent = true;
              self.send(S::PlayerLoaded(Empty));
-@@ -5547,7 +5649,7 @@ impl Game<'_> {
+@@ -5547,7 +5658,7 @@ impl Game<'_> {
          self.tick_client_load();
          let entity_collisions = self.player_entity_collisions();
          let pushed = self.remote_pushes();
@@ -16266,6 +17137,47 @@ index ade68e8..87a8106 100644
          let Some(player) = self.player.as_mut() else {
              return Ok(());
          };
+@@ -6917,6 +7028,13 @@ impl Game<'_> {
+         if self.hands_busy() {
+             return;
+         }
++        // ZaRust host mode: an entity took this press already. Vanilla uses
++        // again every fourth tick for as long as the button is down, which on a
++        // touch screen turns one press of a fifth of a second into two
++        // interactions and two arm swings.
++        if self.host_entity_used && horizon_client::android_runtime::host_mode() {
++            return;
++        }
+         // Resolve the crosshair once. A passing entity interaction keeps
+         // that target and may only fall back to using the item itself.
+         let entity = self.entity_targeted();
+@@ -7949,6 +8067,9 @@ impl Game<'_> {
+                 self.toggles
+                     .button(3, pressed, false, self.settings.toggle_use);
+                 self.right = self.toggles.is_down(3);
++                if pressed {
++                    self.host_entity_used = false;
++                }
+                 Some(Button::Use)
+             }
+             MouseButton::Middle => Some(Button::Pick),
+@@ -9550,7 +9671,15 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
+         if self.0.pad.touch_shield {
+             return false;
+         }
+-        self.0.remote_use_entity(Hand::Main)
++        let swings = self.0.swings_started;
++        let used = self.0.remote_use_entity(Hand::Main);
++        if used && horizon_client::android_runtime::host_mode() {
++            self.0.host_entity_used = true;
++            if self.0.swings_started != swings {
++                self.0.host_entity_swing = Some(Instant::now());
++            }
++        }
++        used
+     }
+     fn use_block(&mut self) -> bool {
+         #[cfg(target_os = "android")]
 diff --git a/crates/horizon-client/src/game/remote_objects.rs b/crates/horizon-client/src/game/remote_objects.rs
 index b017434..7c0ad02 100644
 --- a/crates/horizon-client/src/game/remote_objects.rs
@@ -16302,10 +17214,22 @@ index b017434..7c0ad02 100644
              if Some(b.id) == driven {
                  continue;
 diff --git a/crates/horizon-client/src/game/remote_vehicles.rs b/crates/horizon-client/src/game/remote_vehicles.rs
-index f40804f..1655bf0 100644
+index f40804f..e6116da 100644
 --- a/crates/horizon-client/src/game/remote_vehicles.rs
 +++ b/crates/horizon-client/src/game/remote_vehicles.rs
-@@ -119,6 +119,12 @@ impl Game<'_> {
+@@ -16,6 +16,11 @@ use horizon_client::mobs::{Mob, equine, happy_ghast};
+ use horizon_core::geometry::{Aabb, Vec3};
+ use horizon_protocol::packets::play::{self, Serverbound as S};
+ 
++/// ZaRust host mode: how often the server put the driven boat back
++/// (`remote_move_vehicle`) since the last "riding" line of the host's log.
++#[cfg(target_os = "android")]
++static BOAT_PUT_BACK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++
+ /// An object under the crosshair: its entity id, how far along the view it
+ /// was hit, and where (`EntityHitResult.getLocation` minus the entity's
+ /// position, the interact packet's location).
+@@ -119,6 +124,12 @@ impl Game<'_> {
              return;
          };
          let vehicle_id = vehicle as u32;
@@ -16318,7 +17242,7 @@ index f40804f..1655bf0 100644
          for m in &mut self.mobs {
              // `Entity.isVehicle` (the saddle reins of a ridden horse): the
              // server sends no rider on the mob itself, only this list.
-@@ -154,10 +160,29 @@ impl Game<'_> {
+@@ -154,10 +165,29 @@ impl Game<'_> {
                  i.vehicle = None;
              }
          }
@@ -16352,7 +17276,7 @@ index f40804f..1655bf0 100644
          }
          if passengers.contains(&me) {
              if self.riding != Some(vehicle_id) {
-@@ -208,17 +233,23 @@ impl Game<'_> {
+@@ -208,17 +238,25 @@ impl Game<'_> {
              // The seat does not move; the rider sits on the cushion.
              Some(c.seat())
          } else if let Some(i) = self.boats.iter().position(|b| b.id == id) {
@@ -16384,10 +17308,12 @@ index f40804f..1655bf0 100644
 +                self.yaw += delta.clamp(-105.0, 105.0) - delta;
 +                self.boats[i] = b;
 +            }
++            #[cfg(target_os = "android")]
++            self.log_boat_ride(i, keys);
              // In front of a mob that shares the boat.
              Some(self.player_boat_seat(i))
          } else {
-@@ -259,6 +290,11 @@ impl Game<'_> {
+@@ -259,6 +297,11 @@ impl Game<'_> {
          else {
              return Vec::new();
          };
@@ -16399,7 +17325,7 @@ index f40804f..1655bf0 100644
          vec![
              S::MoveVehicle(play::MoveVehicleRequest {
                  position: [b.position.x, b.position.y, b.position.z],
-@@ -287,6 +323,10 @@ impl Game<'_> {
+@@ -287,6 +330,10 @@ impl Game<'_> {
              m.velocity = Vec3::ZERO;
              return;
          }
@@ -16410,7 +17336,66 @@ index f40804f..1655bf0 100644
          let Some(b) = self
              .riding
              .and_then(|id| self.boats.iter_mut().find(|b| b.id == id))
-@@ -320,7 +360,7 @@ impl Game<'_> {
+@@ -298,6 +345,58 @@ impl Game<'_> {
+         b.yaw = yaw;
+         b.previous_yaw = yaw;
+         b.velocity = Vec3::ZERO;
++        #[cfg(target_os = "android")]
++        BOAT_PUT_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    }
++
++    /// ZaRust host mode: one line in the host's log every two seconds while
++    /// the player sits in boat `i`: whether this client drives it, the
++    /// input it steers with, where the boat is and how it moves, and how
++    /// often the server put it back since the last line.
++    #[cfg(target_os = "android")]
++    fn log_boat_ride(&self, i: usize, keys: Keys) {
++        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
++        if !horizon_client::android_runtime::host_mode() {
++            return;
++        }
++        {
++            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++            if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(2)) {
++                return;
++            }
++            *last = Some(std::time::Instant::now());
++        }
++        let b = &self.boats[i];
++        let put_back = BOAT_PUT_BACK.swap(0, std::sync::atomic::Ordering::Relaxed);
++        crate::host::log(&format!(
++            "Horizon engine: riding: boat {} driver={} (me={:?}, passengers={:?}) \
++             input forward={} back={} left={} right={} stick={:?} status={:?} \
++             velocity=({:.3}, {:.3}, {:.3}) yaw={:.1} at=({:.2}, {:.2}, {:.2}) \
++             server corrections since the last line={} server={}",
++            b.id,
++            if self.drives_boat() { "yes" } else { "no" },
++            self.remote.as_ref().map(|r| r.entity_id),
++            b.passengers,
++            keys.forward,
++            keys.backward,
++            keys.left,
++            keys.right,
++            keys.analog,
++            b.status(),
++            b.velocity.x,
++            b.velocity.y,
++            b.velocity.z,
++            b.yaw,
++            b.position.x,
++            b.position.y,
++            b.position.z,
++            put_back,
++            if self.integrated.is_some() {
++                "integrated"
++            } else {
++                "remote"
++            },
++        ));
+     }
+ 
+     /// `AbstractBoat.handleEntityEvent`: 71 and 72, a bubble column dragging
+@@ -320,7 +419,7 @@ impl Game<'_> {
      /// the synched bubble time.
      pub(super) fn tick_remote_boat_bubbles(&mut self) {
          for i in 0..self.boats.len() {
@@ -16419,7 +17404,7 @@ index f40804f..1655bf0 100644
              if !driven {
                  self.refresh_boat_status(i);
              }
-@@ -340,6 +380,15 @@ impl Game<'_> {
+@@ -340,6 +439,15 @@ impl Game<'_> {
          }
      }
  
@@ -16605,10 +17590,10 @@ index 0c2026e..8ae950f 100644
              if let Some(stack) = tooltip_stack.filter(|s| self.tooltip_with_carried(s)) {
 diff --git a/crates/horizon-client/src/game/touch_scroll.rs b/crates/horizon-client/src/game/touch_scroll.rs
 new file mode 100644
-index 0000000..defb99c
+index 0000000..ee79ec5
 --- /dev/null
 +++ b/crates/horizon-client/src/game/touch_scroll.rs
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,182 @@
 +//! ZaRust, host MCPE controls only: a finger that goes down on a scrollable list of
 +//! a container screen (the creative item grid, the stonecutter's and loom's buttons,
 +//! a merchant's trades) and moves up or down scrolls that list, as Bedrock's touch
@@ -16619,6 +17604,10 @@ index 0000000..defb99c
 +/// How far, in GUI pixels, a finger may move and still be a tap. Past it, up or
 +/// down, the touch scrolls. A choice (a third of a slot).
 +const SLOP: f32 = 5.0;
++/// How long a finger rests on an item of a creative item tab before it takes a full
++/// stack: the long press of the touch controls (`touch::HOLD_DELAY`, 350 ms).
++#[cfg_attr(not(target_os = "android"), allow(dead_code))]
++const HOLD: Duration = Duration::from_millis(350);
 +
 +#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 +pub(super) struct TouchScroll {
@@ -16630,6 +17619,10 @@ index 0000000..defb99c
 +    /// The height of one row of the list under the finger.
 +    row: f32,
 +    scrolling: bool,
++    since: Instant,
++    /// The finger rested long enough and took its full stack: no tap when it lifts,
++    /// no scrolling if it moves afterwards.
++    held: bool,
 +}
 +
 +/// What a touch on an inventory screen is to the scrolling.
@@ -16654,7 +17647,12 @@ index 0000000..defb99c
 +        let local = (p.0 - ox, p.1 - oy);
 +        if self.screen == Screen::Creative {
 +            let grid = local.0 >= 9.0 && local.0 < 171.0 && local.1 >= 18.0 && local.1 < 108.0;
-+            return (grid && self.creative_screen.can_scroll(&self.pack.names)).then_some(18.0);
++            // The item tabs take every touch on the grid (for the long press), also
++            // when they are too short to scroll.
++            return (grid
++                && (self.creative_tab_open()
++                    || self.creative_screen.can_scroll(&self.pack.names)))
++            .then_some(18.0);
 +        }
 +        self.station_touch_row(local)
 +    }
@@ -16686,6 +17684,8 @@ index 0000000..defb99c
 +                travel: 0.0,
 +                row,
 +                scrolling: false,
++                since: Instant::now(),
++                held: false,
 +            });
 +            return TouchScrollEvent::Taken;
 +        }
@@ -16699,6 +17699,7 @@ index 0000000..defb99c
 +            }
 +            TouchPhase::Ended => {
 +                let tap = !state.scrolling
++                    && !state.held
 +                    && (p.0 - state.start.0).hypot(p.1 - state.start.1) <= SLOP;
 +                self.touch_scroll = None;
 +                if tap {
@@ -16707,6 +17708,7 @@ index 0000000..defb99c
 +                    TouchScrollEvent::Taken
 +                }
 +            }
++            _ if state.held => TouchScrollEvent::Taken,
 +            _ => {
 +                state.travel += p.1 - state.last_y;
 +                state.last_y = p.1;
@@ -16735,6 +17737,42 @@ index 0000000..defb99c
 +                }
 +                TouchScrollEvent::Taken
 +            }
++        }
++    }
++}
++
++#[cfg(target_os = "android")]
++impl Game<'_> {
++    /// Once a frame: a finger resting on an item of a creative item tab (the search
++    /// tab too) for `HOLD` without having moved past `SLOP` takes a full stack of it,
++    /// what Shift + click does there (`CreativeModeInventoryScreen.slotClicked` with
++    /// QUICK_MOVE: the item's maximum stack size; a carried stack of the same item is
++    /// filled to its maximum; with another item carried, the click puts it away as a
++    /// plain click does).
++    pub(super) fn touch_scroll_hold(&mut self) {
++        let Some(state) = self.touch_scroll.as_mut() else {
++            return;
++        };
++        if state.held
++            || state.scrolling
++            || state.since.elapsed() < HOLD
++            || horizon_client::android_runtime::host_mcpe() == 0
++        {
++            return;
++        }
++        state.held = true;
++        let at = state.start;
++        if !self.creative_tab_open() {
++            return;
++        }
++        self.cursor = at;
++        let shift = std::mem::replace(&mut self.pad.touch.inventory_shift, true);
++        let clicked = self
++            .android_custom_mouse(MouseButton::Left, true)
++            .and_then(|()| self.android_custom_mouse(MouseButton::Left, false));
++        self.pad.touch.inventory_shift = shift;
++        if let Err(error) = clicked {
++            log::warn!("Taking a full stack by long press failed: {error}");
 +        }
 +    }
 +}
@@ -17194,7 +18232,7 @@ index fa4540f..b126a61 100644
      for (name, d) in raw {
          let float = |key: &str| -> Result<f32> {
 diff --git a/crates/horizon-client/src/locator_bar.rs b/crates/horizon-client/src/locator_bar.rs
-index ecead2c..4c96c26 100644
+index ecead2c..754b8de 100644
 --- a/crates/horizon-client/src/locator_bar.rs
 +++ b/crates/horizon-client/src/locator_bar.rs
 @@ -10,7 +10,7 @@ use horizon_core::geometry::trig;
@@ -17259,6 +18297,25 @@ index ecead2c..4c96c26 100644
                      .ok()
                      .and_then(|t| WaypointStyle::parse(&t))
                  {
+@@ -440,7 +442,7 @@ impl View<'_> {
+ pub fn background(gui_width: i32, gui_height: i32) -> (&'static str, [i32; 4]) {
+     (
+         "gui/sprites/hud/locator_bar_background",
+-        [gui_width / 2 - 91, gui_height - 32 + 3, 182, 5],
++        [crate::hud_layout::hotbar_mid(gui_width) - 91, gui_height - 32 + 3, 182, 5],
+     )
+ }
+ 
+@@ -477,7 +479,8 @@ impl ClientWaypoints {
+             if angle <= -60.0 || angle > 60.0 {
+                 continue;
+             }
+-            let middle = ((view.gui_width - 9) as f32 / 2.0).ceil() as i32;
++            let middle = ((view.gui_width - 9) as f32 / 2.0).ceil() as i32
++                - crate::hud_layout::hotbar_shift();
+             let style = view.styles.get(&w.style);
+             let distance = (distance_sq as f32).sqrt();
+             let color = w.color.map_or_else(
 diff --git a/crates/horizon-client/src/merchant.rs b/crates/horizon-client/src/merchant.rs
 index 0a1cc5e..70881b1 100644
 --- a/crates/horizon-client/src/merchant.rs
@@ -17515,7 +18572,7 @@ index 97b0e76..9227fe7 100644
                  })
                  .collect()
 diff --git a/crates/horizon-client/src/official_install.rs b/crates/horizon-client/src/official_install.rs
-index 69ff64c..726b05a 100644
+index 69ff64c..5da7281 100644
 --- a/crates/horizon-client/src/official_install.rs
 +++ b/crates/horizon-client/src/official_install.rs
 @@ -20,6 +20,62 @@ const CATALOG: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v
@@ -17638,7 +18695,7 @@ index 69ff64c..726b05a 100644
          if backup.exists() && !destination.exists() {
              fs::rename(&backup, &destination)?;
          }
-@@ -534,6 +598,1289 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
+@@ -534,6 +598,1331 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
      result
  }
  
@@ -18438,6 +19495,26 @@ index 69ff64c..726b05a 100644
 +        return false;
 +    }
 +    let stamp = root.join(PACK_STAMP);
++    // The usual start: the stamp's second line names the manifest file it was
++    // made from (length and time of its last change). While that is the file
++    // on disk, the manifest (about 28 thousand entries) is not read, parsed,
++    // sorted and hashed again: the answer could only be the same.
++    let seen = manifest_mark(root);
++    let stamp_text = fs::read_to_string(&stamp).unwrap_or_default();
++    if let (Some(seen), Some(marked)) = (&seen, stamp_text.lines().nth(1))
++        && marked.trim() == seen
++        && stamp_text.lines().next().is_some_and(|line| !line.trim().is_empty())
++        && prepared_files::usable(root)
++    {
++        prepared_files::forget(root);
++        note(&format!(
++            "data file: hit, {} files served from {} (stamp and manifest unchanged, checked in {} ms)",
++            prepared_files::file_count(root).unwrap_or(0),
++            prepared_files::FILE_NAME,
++            started.elapsed().as_millis()
++        ));
++        return true;
++    }
 +    // Of the manifest, only what the data file holds: the names and sizes of
 +    // its files. A build with other engine tables changes the manifest, not this.
 +    let manifest = read_json(&root.join(DATA_MANIFEST));
@@ -18461,8 +19538,18 @@ index 69ff64c..726b05a 100644
 +    }
 +    let wanted = format!("{:x} {} v1", hasher.finalize(), listed.len());
 +    let names: Vec<String> = listed.iter().map(|(name, _)| (*name).clone()).collect();
-+    let stamped = fs::read_to_string(&stamp).is_ok_and(|text| text.trim() == wanted);
++    let stamped = stamp_text.lines().next().is_some_and(|line| line.trim() == wanted);
++    // What the stamp file holds: the names-and-sizes line, then the manifest's mark.
++    let stamp_body = match &seen {
++        Some(seen) => format!("{wanted}\n{seen}\n"),
++        None => wanted.clone(),
++    };
 +    if stamped && prepared_files::usable(root) {
++        // An older build's stamp, or a manifest rewritten with the same files
++        // (new engine tables): the next start takes the short way.
++        if seen.is_some() && stamp_text != stamp_body {
++            let _ = fs::write(&stamp, &stamp_body);
++        }
 +        prepared_files::forget(root);
 +        note(&format!(
 +            "data file: hit, {} files served from {} (checked in {} ms)",
@@ -18503,7 +19590,7 @@ index 69ff64c..726b05a 100644
 +    };
 +    match result {
 +        Ok(count) if prepared_files::usable(root) => {
-+            if let Err(error) = fs::write(&stamp, &wanted) {
++            if let Err(error) = fs::write(&stamp, &stamp_body) {
 +                note(&format!(
 +                    "data file: its stamp could not be written ({error}); it is written again at the next launch"
 +                ));
@@ -18530,6 +19617,19 @@ index 69ff64c..726b05a 100644
 +            false
 +        }
 +    }
++}
++
++/// The data manifest file as it is on disk now: its length and the time of its
++/// last change. `None` when either cannot be asked.
++fn manifest_mark(root: &Path) -> Option<String> {
++    let meta = fs::metadata(root.join(DATA_MANIFEST)).ok()?;
++    let changed = meta
++        .modified()
++        .ok()?
++        .duration_since(std::time::UNIX_EPOCH)
++        .ok()?
++        .as_nanos();
++    Some(format!("manifest {} {changed}", meta.len()))
 +}
 +
 +fn manifest_digest(root: &Path) -> Option<String> {
@@ -18771,11 +19871,10 @@ index 69ff64c..726b05a 100644
 +    // are not asked for one by one again. Only the handful of facts that can
 +    // change between launches are looked at: the completion markers, and
 +    // whether this build carries other engine tables.
-+    if let Some(entries) = quick_check(&root, &engine) {
-+        let recorded = read_json(&root.join(DATA_MANIFEST));
-+        let current = recorded
-+            .as_ref()
-+            .is_some_and(|manifest| manifest["engine_data"] == engine_stamp(&entries));
++    if let Some((entries, manifest)) = quick_check(&root, &engine) {
++        // The manifest the quick check just read: not read and parsed again.
++        let current = manifest["engine_data"] == engine_stamp(&entries);
++        drop(manifest);
 +        let mut usable = true;
 +        if !current {
 +            if engine_files_match(&root, &entries) {
@@ -18899,7 +19998,7 @@ index 69ff64c..726b05a 100644
 +/// The folder is the one this installation fully checked before: same manifest,
 +/// completion markers present, derived tables of the current kind. Returns this
 +/// build's engine tables then. Costs a few file reads, whatever the folder's size.
-+fn quick_check(root: &Path, engine: &Path) -> Option<Vec<EngineEntry>> {
++fn quick_check(root: &Path, engine: &Path) -> Option<(Vec<EngineEntry>, Value)> {
 +    if needs_deep_check(root) || verification_marker().is_none() || !marked(root) {
 +        return None;
 +    }
@@ -18913,7 +20012,7 @@ index 69ff64c..726b05a 100644
 +    {
 +        return None;
 +    }
-+    engine_entries(engine)
++    Some((engine_entries(engine)?, manifest))
 +}
 +
 +/// Makes the next launch check every file again: called when the game could not
@@ -22536,10 +23635,10 @@ index 039faab..44877c5 100644
                  log::error!("Couldn't load credits from file minecraft:texts/{name}: {e}");
 diff --git a/crates/horizon-core/src/boot_progress.rs b/crates/horizon-core/src/boot_progress.rs
 new file mode 100644
-index 0000000..8dedef6
+index 0000000..ef24f24
 --- /dev/null
 +++ b/crates/horizon-core/src/boot_progress.rs
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,300 @@
 +//! ZaRust host mode: the progress of the start-up loading screen.
 +//!
 +//! The start is a fixed row of phases, from the engine's first line of work
@@ -22549,7 +23648,8 @@ index 0000000..8dedef6
 +//! when it has one (files checked, files read into the data file), else the
 +//! bytes the loaders have read so far against the bytes that phase read last
 +//! time. Nothing is animated: the value is work done over work expected, and it
-+//! never goes back. The host's placeholder screen and the engine's own loading
++//! never goes back (only the last two phases, which have nothing to count,
++//! follow the clock against their time at the last start). The host's placeholder screen and the engine's own loading
 +//! screen both draw this one value, so the bar is one bar from start to title.
 +use std::{
 +    path::PathBuf,
@@ -22561,6 +23661,8 @@ index 0000000..8dedef6
 +};
 +
 +const COUNT: usize = 9;
++/// The first of the phases that have no unit of work of their own (see `fraction`).
++const CLOCKED: usize = 7;
 +/// The phase the data file (`horizon-data.bin`) is checked or written in.
 +const DATA_FILE: usize = 1;
 +/// The record's line for the last start that had to write the data file.
@@ -22772,6 +23874,12 @@ index 0000000..8dedef6
 +    } else if bytes > 0 {
 +        let read = BYTES.load(Ordering::Relaxed) - state.bytes_at;
 +        (read as f64 / bytes as f64).min(1.0)
++    } else if state.current >= CLOCKED && weight > 0 {
++        // The last two phases (the renderer's preparation, the game's creation)
++        // are one piece of work each with nothing to count: inside them the bar
++        // follows the clock against what the phase took at the last start. This
++        // part is an estimate; it stops at the phase's end if the phase runs long.
++        (state.since.elapsed().as_secs_f64() * 1000.0 / f64::from(weight)).min(1.0)
 +    } else {
 +        0.0
 +    };
@@ -23987,10 +25095,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..2227d56
+index 0000000..bd748ee
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,15175 @@
+@@ -0,0 +1,15465 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +index 8d067e6..7d9c325 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
@@ -24589,10 +25697,10 @@ index 0000000..2227d56
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
 +new file mode 100644
-+index 0000000..836100f
++index 0000000..b36b787
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
-+@@ -0,0 +1,872 @@
++@@ -0,0 +1,901 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -25272,9 +26380,34 @@ index 0000000..2227d56
 ++        if (started) nativeChar(codepoint)
 ++    }
 ++
+++    /**
+++     * uptimeMillis of the finger event the touch layer is handling right now (0 = not
+++     * known: gamepad, gyroscope, mouse). Only read for the engine's "pointer latency"
+++     * log line.
+++     */
+++    @JvmField
+++    @Volatile
+++    var pointerEventTime = 0L
+++
+++    private fun takePointerEventTime(): Long {
+++        val time = pointerEventTime
+++        pointerEventTime = 0L
+++        return time
+++    }
+++
 ++    @JvmStatic
 ++    fun cursorPos(x: Float, y: Float) {
-++        if (started) nativeCursorPos(x, y)
+++        if (started) nativeCursorMoveAt(x, y, 0f, 0f, false, takePointerEventTime())
+++    }
+++
+++    /**
+++     * The look drag (pointer grabbed): [dx], [dy] are the motion itself, [x], [y] the
+++     * running position they were added to. The engine turns the camera by exactly
+++     * these deltas; nothing is derived from the difference of two positions.
+++     */
+++    @JvmStatic
+++    fun cursorDelta(x: Float, y: Float, dx: Float, dy: Float) {
+++        if (started) nativeCursorMoveAt(x, y, dx, dy, true, takePointerEventTime())
 ++    }
 ++
 ++    @JvmStatic
@@ -25396,6 +26529,10 @@ index 0000000..2227d56
 ++
 ++    @JvmStatic
 ++    external fun nativeCursorPos(x: Float, y: Float)
+++
+++    /** JNI: (FFFFZJ)V. The pointer with its motion and the finger event's time. */
+++    @JvmStatic
+++    external fun nativeCursorMoveAt(x: Float, y: Float, dx: Float, dy: Float, relative: Boolean, eventTime: Long)
 ++
 ++    @JvmStatic
 ++    external fun nativeMouseButton(button: Int, down: Boolean)
@@ -25729,10 +26866,10 @@ index 0000000..2227d56
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt
 +new file mode 100644
-+index 0000000..1dde0e0
++index 0000000..f71ddbb
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt
-+@@ -0,0 +1,351 @@
++@@ -0,0 +1,353 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -25796,11 +26933,13 @@ index 0000000..2227d56
 ++    const val MIN_SIZE = 0.045f
 ++    const val MAX_SIZE = 0.45f
 ++    /**
-++     * Bedrock's own default of every button that its "Customize Controls" screen can
-++     * change (options.txt `gfx_touchButton*Opacity`, `gfx_touchDpadOpacity`,
-++     * `gfx_classicButton*Opacity`, `gfx_thumbstickopacity`: all 0.5).
+++     * The default of every button except the four of the top row: 70 % (a fresh
+++     * layout, Reset Default and the reset arrow of one button). Bedrock's own default
+++     * is 0.5 (options.txt `gfx_touchButton*Opacity`, `gfx_touchDpadOpacity`,
+++     * `gfx_classicButton*Opacity`, `gfx_thumbstickopacity`); 0.7 is what was asked for.
+++     * A button whose placement was saved keeps the value saved with it.
 ++     */
-++    const val DEFAULT_OPACITY = 0.5f
+++    const val DEFAULT_OPACITY = 0.7f
 ++    /**
 ++     * The four top buttons: Bedrock has no opacity option for them and draws their
 ++     * texture as it is. The texture itself is 80 % opaque, so 1 here is 80 % on screen.
@@ -27714,7 +28853,7 @@ index 0000000..2227d56
 +                 .setContentText(contentText)
 +                 .setWhen(System.currentTimeMillis())
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/ControlEditorActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/ControlEditorActivity.kt
-+index 1dab230..f7e4f64 100644
++index 1dab230..c44ed3e 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/ControlEditorActivity.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/ControlEditorActivity.kt
 +@@ -27,10 +27,14 @@ import androidx.activity.viewModels
@@ -27732,6 +28871,15 @@ index 0000000..2227d56
 + import com.movtery.zalithlauncher.setting.RendererSettings
 + import com.movtery.zalithlauncher.ui.base.BaseAppCompatActivity
 + import com.movtery.zalithlauncher.ui.screens.content.elements.Background
++@@ -47,7 +51,7 @@ private const val BUNDLE_CONTROL = "BUNDLE_CONTROL"
++ 
++ @AndroidEntryPoint
++ class ControlEditorActivity : BaseAppCompatActivity() {
++-    override fun isIgnoreNotch(): Boolean = RendererSettings.gameFullScreen.getValue()
+++    override fun isIgnoreNotch(): Boolean = true
++ 
++     override fun getTaskDescriptionTitle(): String = getString(R.string.control_manage_info_edit)
++ 
 +@@ -65,9 +69,18 @@ class ControlEditorActivity : BaseAppCompatActivity() {
 +         val controlPath: String = intent.extras?.getString(BUNDLE_CONTROL) ?: return runFinish()
 +         /** 控制布局文件 */
@@ -27779,7 +28927,7 @@ index 0000000..2227d56
 +                                 //已保存控制布局后进行的退出
 +                                 finish()
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt
-+index c851f2d..89fd04c 100644
++index c851f2d..e1308d1 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt
 +@@ -55,6 +55,7 @@ import com.movtery.zalithlauncher.game.version.installed.Version
@@ -27798,7 +28946,17 @@ index 0000000..2227d56
 + import kotlinx.coroutines.launch
 + import kotlinx.coroutines.withContext
 + import java.io.File
-+@@ -216,10 +218,15 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -128,7 +130,8 @@ private const val TAG = "MainActivity"
++ 
++ @AndroidEntryPoint
++ class MainActivity : BaseAppCompatActivity() {
++-    override fun isIgnoreNotch(): Boolean = LauncherSettings.launcherFullScreen.getValue()
+++    //ZaRust: always full screen, the cutout area included (the setting is gone)
+++    override fun isIgnoreNotch(): Boolean = true
++ 
++     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
++         FestivalTapObserver.observe(event)
++@@ -216,10 +219,15 @@ class MainActivity : BaseAppCompatActivity() {
 +         //处理外部导入
 +         val isImporting = handleImportIfNeeded(intent)
 + 
@@ -27816,7 +28974,7 @@ index 0000000..2227d56
 +         refreshData()
 + 
 +         //注册文件管理器事件监听
-+@@ -228,19 +235,11 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -228,19 +236,11 @@ class MainActivity : BaseAppCompatActivity() {
 +         //初始化通知管理（创建渠道）
 +         NotificationManager.initManager(this)
 + 
@@ -27840,7 +28998,7 @@ index 0000000..2227d56
 + 
 +         //错误信息展示
 +         lifecycleScope.launch {
-+@@ -335,6 +334,8 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -335,12 +335,13 @@ class MainActivity : BaseAppCompatActivity() {
 +             containsChinese = isChinese(this@MainActivity)
 +         )
 + 
@@ -27849,6 +29007,12 @@ index 0000000..2227d56
 +         setContent {
 +             ZalithLauncherTheme(
 +                 backgroundViewModel = backgroundViewModel,
++                 festivals = festivals
++             ) {
++-                ObserveFullScreenSetting(LauncherSettings.launcherFullScreen.state)
++ 
++                 val guides = rememberAppGuides(eventViewModel)
++                 GuideHost(
 +@@ -417,23 +418,7 @@ class MainActivity : BaseAppCompatActivity() {
 +                     }
 +                 }
@@ -28006,10 +29170,18 @@ index 0000000..2227d56
 + 
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
-+index f97b65f..e0107c9 100644
++index f97b65f..d27f7d7 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
-+@@ -95,6 +95,7 @@ import com.movtery.zalithlauncher.BuildKeys
++@@ -32,6 +32,7 @@ import android.os.SystemClock
++ import android.view.Display
++ import android.view.InputDevice
++ import android.view.KeyEvent
+++import android.view.MotionEvent
++ import android.view.Surface
++ import android.view.TextureView
++ import android.view.TextureView.SurfaceTextureListener
++@@ -95,6 +96,7 @@ import com.movtery.zalithlauncher.BuildKeys
 + import com.movtery.zalithlauncher.R
 + import com.movtery.zalithlauncher.bridge.CURSOR_DISABLED
 + import com.movtery.zalithlauncher.bridge.FliteTts
@@ -28017,7 +29189,7 @@ index 0000000..2227d56
 + import com.movtery.zalithlauncher.bridge.LoggerBridge
 + import com.movtery.zalithlauncher.bridge.ZLBridge
 + import com.movtery.zalithlauncher.bridge.ZLBridgeStates
-+@@ -142,7 +143,10 @@ import com.movtery.zalithlauncher.utils.computeGameRenderSize
++@@ -142,7 +144,10 @@ import com.movtery.zalithlauncher.utils.computeGameRenderSize
 + import com.movtery.zalithlauncher.utils.device.PhysicalMouseChecker
 + import com.movtery.zalithlauncher.utils.getDisplayFriendlyRes
 + import com.movtery.zalithlauncher.utils.getParcelableSafely
@@ -28028,7 +29200,7 @@ index 0000000..2227d56
 + import com.movtery.zalithlauncher.viewmodel.ErrorViewModel
 + import com.movtery.zalithlauncher.viewmodel.EventViewModel
 + import com.movtery.zalithlauncher.viewmodel.GamepadViewModel
-+@@ -173,6 +177,11 @@ import android.view.WindowInsets as AndroidWindowInsets
++@@ -173,6 +178,11 @@ import android.view.WindowInsets as AndroidWindowInsets
 + private const val INTENT_RUN_GAME = "BUNDLE_RUN_GAME"
 + private const val INTENT_RUN_JAR = "INTENT_RUN_JAR"
 + private const val INTENT_GAME_CONFIG = "INTENT_GAME_CONFIG"
@@ -28040,7 +29212,7 @@ index 0000000..2227d56
 + private const val INTENT_JAR_INFO = "INTENT_JAR_INFO"
 + 
 + data class LaunchSession(
-+@@ -199,6 +208,15 @@ private val vmInitializationMutex = Mutex()
++@@ -199,6 +209,15 @@ private val vmInitializationMutex = Mutex()
 + class VMViewModel : ViewModel() {
 +     var isRunning = false
 + 
@@ -28056,7 +29228,7 @@ index 0000000..2227d56
 +     /**
 +      * 是否允许VMActivity处理按键
 +      */
-+@@ -279,8 +297,13 @@ class VMViewModel : ViewModel() {
++@@ -279,8 +298,13 @@ class VMViewModel : ViewModel() {
 +                         }
 +                     }
 +                 )
@@ -28072,7 +29244,17 @@ index 0000000..2227d56
 + 
 +                 sender = LWJGLCharSender
 + 
-+@@ -496,14 +519,20 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -436,7 +460,8 @@ class VMViewModel : ViewModel() {
++ }
++ 
++ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++-    override fun isIgnoreNotch(): Boolean = RendererSettings.gameFullScreen.getValue()
+++    //ZaRust: always full screen, the cutout area included (the setting is gone)
+++    override fun isIgnoreNotch(): Boolean = true
++ 
++     private val errorViewModel: ErrorViewModel by viewModels()
++ 
++@@ -496,14 +521,20 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         //初始化物理鼠标连接检查器
 +         PhysicalMouseChecker.initChecker(this)
 + 
@@ -28094,7 +29276,15 @@ index 0000000..2227d56
 +             if (RendererSettings.sustainedPerformance.getValue()) {
 +                 setSustainedPerformanceMode(true)
 +             }
-+@@ -631,6 +660,30 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -579,7 +610,6 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++ 
++         setContent {
++             ZalithLauncherTheme {
++-                ObserveFullScreenSetting(RendererSettings.gameFullScreen.state)
++                 //游戏内菜单切换“请求最高刷新率”后自动重应用策略
++                 LaunchedEffect(RendererSettings.requestMaxRefreshRate.state) {
++                     applyMaxRefreshRatePolicy()
++@@ -631,6 +661,30 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         startInitialization()
 +     }
 + 
@@ -28125,7 +29315,7 @@ index 0000000..2227d56
 +     private fun startInitialization() {
 +         vmViewModel.currentLayout?.let { layout ->
 +             // 已有操作状态即表示初始化均已完成
-+@@ -648,7 +701,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -648,7 +702,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +                     // 加载渲染器
 +                     Renderers.init()
 +                     // 加载插件
@@ -28138,7 +29328,7 @@ index 0000000..2227d56
 +                     refreshData()
 + 
 +                     val session = vmViewModel.createSession(
-+@@ -677,6 +734,18 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -677,6 +735,18 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +             // LoggerBridge 的初始化必须保持在主线程
 +             withContext(Dispatchers.Main) {
 +                 LoggerBridge.start(logFile.absolutePath)
@@ -28157,7 +29347,7 @@ index 0000000..2227d56
 +             }
 + 
 +             val layout = vmViewModel.publishSession(session)
-+@@ -686,6 +755,15 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -686,6 +756,15 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 + 
 +     private fun configureSessionCallbacks(session: LaunchSession) {
 +         CallbackBridge.setGraphicOutputListener {
@@ -28173,7 +29363,7 @@ index 0000000..2227d56
 +             session.handler.onGraphicOutput()
 +         }
 +         CallbackBridge.setDirectGamepadEnableHandler {
-+@@ -709,10 +787,29 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -709,10 +788,53 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         if (vmViewModel.currentLayout == null) return
 +         CallbackBridge.nativeSetWindowAttrib(LwjglGlfwKeycode.GLFW_FOCUSED, nativeWindowFocused)
 +         CallbackBridge.nativeSetWindowAttrib(LwjglGlfwKeycode.GLFW_HOVERED, nativeWindowHovered)
@@ -28190,7 +29380,31 @@ index 0000000..2227d56
 ++            runCatching {
 ++                window.decorView.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER)
 ++            }
+++            //The request on the decor view alone does not hold: Android only passes it on
+++            //when the value changes and the view already has a parent (the first call, in
+++            //onCreate, has none), and every focus change inside the window makes each view
+++            //group recompute its own value from its children, which clears the decor view's.
+++            //The game view is a plain view (no children), so its request stays; asking for
+++            //"none" first makes the next call a change, which is what gets passed up.
+++            gameTextureView?.takeIf { it.isAttachedToWindow }?.let { view ->
+++                runCatching {
+++                    view.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_NONE)
+++                    view.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER)
+++                }
+++            }
 ++        }
+++    }
+++
+++    /**
+++     * ZaRust: every touch gesture asks for unbuffered delivery again when its first
+++     * finger goes down (the per-gesture request, which works on every Android version
+++     * and cannot be lost between gestures).
+++     */
+++    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+++        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+++            runCatching { window.decorView.requestUnbufferedDispatch(event) }
+++        }
+++        return super.dispatchTouchEvent(event)
 +     }
 + 
 +     private fun onLauncherExit(exitCode: Int, isSignal: Boolean) {
@@ -28203,7 +29417,7 @@ index 0000000..2227d56
 +         if (exitCode != 0) {
 +             val session = vmViewModel.currentLayout?.session
 +                 ?: error("LaunchSession not initialized")
-+@@ -767,6 +864,8 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -767,6 +889,8 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 + 
 +     override fun onWindowFocusChanged(hasFocus: Boolean) {
 +         super.onWindowFocusChanged(hasFocus)
@@ -28212,7 +29426,7 @@ index 0000000..2227d56
 +         nativeWindowFocused = if (hasFocus) 1 else 0
 +         if (!hasFocus && vmViewModel.currentLayout != null) {
 +             CallbackBridge.resetInputState()
-+@@ -906,6 +1005,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -906,6 +1030,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +     }
 + 
 +     override fun onDestroy() {
@@ -28224,7 +29438,7 @@ index 0000000..2227d56
 +         cancelPendingSurfaceLaunch()
 +         availableSurfaceTexture = null
 +         surfaceGeneration++
-+@@ -915,6 +1019,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -915,6 +1044,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         SdlBridge.reset()
 +         FliteTts.shutdown()
 +         super.onDestroy()
@@ -28232,7 +29446,7 @@ index 0000000..2227d56
 +     }
 + 
 +     private fun stopAllService() {
-+@@ -1072,7 +1177,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1072,7 +1202,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         val layout = vmViewModel.currentLayout
 +         if (vmViewModel.isRunning) {
 +             val runningLayout = layout ?: error("Running game without a launch session")
@@ -28245,7 +29459,7 @@ index 0000000..2227d56
 +             // surface 重建后新 SurfaceTexture 的渲染 buffer 回落视图尺寸，须重新恢复渲染状态；
 +             // 复用分支若不重置销毁标记，后续尺寸回调会被持续阻塞，错位状态将无法自愈
 +             runningLayout.session.handler.mIsSurfaceDestroyed = false
-+@@ -1103,6 +1212,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1103,6 +1237,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +             SdlBridge.unregisterSurface(nativeSurface)
 +         }
 +         vmViewModel.currentLayout?.session?.handler?.mIsSurfaceDestroyed = true
@@ -28253,7 +29467,21 @@ index 0000000..2227d56
 +         return true
 +     }
 + 
-+@@ -1179,11 +1289,25 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1175,15 +1310,39 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++                         }
++                     }.also { texture ->
++                         gameTextureView = texture
+++                        //ZaRust: unbuffered touch is asked for again once the game view is
+++                        //in the window (see requestUnbufferedTouch)
+++                        texture.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
+++                            override fun onViewAttachedToWindow(v: android.view.View) {
+++                                requestUnbufferedTouch()
+++                            }
+++
+++                            override fun onViewDetachedFromWindow(v: android.view.View) {
+++                            }
+++                        })
++                     }
 +                 }
 +             )
 + 
@@ -28282,7 +29510,7 @@ index 0000000..2227d56
 +                 }
 +                 is VMOperation.Layout -> {
 +                     content(operation)
-+@@ -1302,6 +1426,7 @@ fun runGame(
++@@ -1302,6 +1461,7 @@ fun runGame(
 +     val intent = Intent(context, VMActivity::class.java).apply {
 +         putExtra(INTENT_RUN_GAME, true)
 +         putExtra(INTENT_GAME_CONFIG, LaunchConfig(version, account))
@@ -28290,6 +29518,65 @@ index 0000000..2227d56
 +     }
 +     context.startActivity(intent)
 + }
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/base/FullScreenAppCompatActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/base/FullScreenAppCompatActivity.kt
++index 362721d..7af0b3f 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/base/FullScreenAppCompatActivity.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/base/FullScreenAppCompatActivity.kt
++@@ -31,6 +31,8 @@ import androidx.activity.compose.LocalActivity
++ import androidx.annotation.CallSuper
++ import androidx.compose.runtime.Composable
++ import androidx.compose.runtime.LaunchedEffect
+++import androidx.core.view.WindowInsetsCompat
+++import androidx.core.view.WindowInsetsControllerCompat
++ import kotlin.math.abs
++ 
++ abstract class FullScreenAppCompatActivity : AbstractAppCompatActivity() {
++@@ -59,6 +61,13 @@ abstract class FullScreenAppCompatActivity : AbstractAppCompatActivity() {
++     override fun dispatchTouchEvent(event: MotionEvent): Boolean =
++         windowController.dispatchTouchEvent(event)
++ 
+++    //ZaRust: full screen again whenever the window gets the focus back (after a dialog,
+++    //the keyboard, the recent-apps screen, bars swiped in from the edge)
+++    override fun onWindowFocusChanged(hasFocus: Boolean) {
+++        super.onWindowFocusChanged(hasFocus)
+++        if (hasFocus) windowController.applyFullscreen()
+++    }
+++
++     fun refreshIgnoreNotch() {
++         windowController.refreshIgnoreNotch()
++         // 同步刷新已挂载的 Dialog 窗口，避免 Dialog 与宿主窗口的刘海模式不一致
++@@ -229,13 +238,30 @@ private class FullScreenWindow(
++         decorView.setOnSystemUiVisibilityChangeListener(visibilityChangeListener)
++         visibilityChangeListener.onSystemUiVisibilityChange(decorView.systemUiVisibility) //call it once since the UI state may not change after the call, so the activity wont become fullscreen
++ 
+++        //ZaRust: the same request through the current API as well (the flags above are the
+++        //old one, which newer Android versions do not always honour after the bars were
+++        //shown once): bars hidden, shown only for a moment by a swipe from the edge
+++        if (!isInMultiWindowMode()) {
+++            runCatching {
+++                val controller = WindowInsetsControllerCompat(window, decorView)
+++                controller.systemBarsBehavior =
+++                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+++                controller.hide(WindowInsetsCompat.Type.systemBars())
+++            }
+++        }
+++
++         refreshIgnoreNotch()
++     }
++ 
++     fun refreshIgnoreNotch() {
++         if (Build.VERSION.SDK_INT >= VERSION_CODES.P) {
++             val mode = if (isIgnoreNotch()) {
++-                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+++                //ZaRust: every cutout from Android 11 on, the short edges' before
+++                if (Build.VERSION.SDK_INT >= VERSION_CODES.R) {
+++                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+++                } else {
+++                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+++                }
++             } else {
++                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
++             }
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/components/SponsorEffects.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/components/SponsorEffects.kt
 +index 7369932..1717e0f 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/components/SponsorEffects.kt
@@ -28373,10 +29660,27 @@ index 0000000..2227d56
 +                 cursorShape = cursorShape,
 +                 mouseSize = mouseSize,
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/mouse/TouchInput.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/mouse/TouchInput.kt
-+index e22d4a9..3569cad 100644
++index e22d4a9..404b3cf 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/mouse/TouchInput.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/mouse/TouchInput.kt
-+@@ -379,10 +379,12 @@ fun TouchpadLayout(
++@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
++ import androidx.lifecycle.compose.collectAsStateWithLifecycle
++ import com.movtery.zalithlauncher.bridge.CURSOR_DISABLED
++ import com.movtery.zalithlauncher.bridge.CURSOR_ENABLED
+++import com.movtery.zalithlauncher.bridge.HorizonBridge
++ import com.movtery.zalithlauncher.game.sdl.SdlBridge
++ import com.movtery.zalithlauncher.setting.enums.MouseControlMode
++ import com.movtery.zalithlauncher.setting.enums.MouseTouchBlockMode
++@@ -233,6 +234,8 @@ fun TouchpadLayout(
++                         try {
++                             while (true) {
++                                 val event = awaitPointerEvent()
+++                                //ZaRust: the finger event's own time, for the engine's latency log line
+++                                event.changes.firstOrNull()?.let { HorizonBridge.pointerEventTime = it.uptimeMillis }
++                                 event.changes
++                                     .filter { it.changedToDown() }
++                                     .forEach { change ->
++@@ -379,10 +382,12 @@ fun TouchpadLayout(
 +                                                                     ?.cancel() //取消长按计时
 +                                                             }
 + 
@@ -28745,10 +30049,32 @@ index 0000000..2227d56
 +     /**
 +      * debug版本关不掉的警告，防止有人把测试版当正式版用 XD
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/LauncherSettingsScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/LauncherSettingsScreen.kt
-+index 4c10fac..9412a9e 100644
++index 4c10fac..df807b0 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/LauncherSettingsScreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/LauncherSettingsScreen.kt
-+@@ -426,6 +426,16 @@ fun LauncherSettingsScreen(
++@@ -217,19 +217,12 @@ fun LauncherSettingsScreen(
++ 
++                     SwitchSettingsCard(
++                         modifier = Modifier.fillMaxWidth(),
++-                        position = CardPosition.Middle,
+++                        position = CardPosition.Bottom,
++                         unit = LauncherSettings.launcherFestivalEffects,
++                         title = stringResource(R.string.settings_launcher_festivals_effects_title),
++                         summary = stringResource(R.string.settings_launcher_festivals_effects_summary)
++                     )
++-
++-                    SwitchSettingsCard(
++-                        modifier = Modifier.fillMaxWidth(),
++-                        position = CardPosition.Bottom,
++-                        unit = LauncherSettings.launcherFullScreen,
++-                        title = stringResource(R.string.settings_launcher_full_screen_title),
++-                        summary = stringResource(R.string.settings_launcher_full_screen_summary)
++-                    )
+++                    //ZaRust: the launcher is always full screen; its switch is gone
++                 }
++             }
++ 
++@@ -426,6 +419,16 @@ fun LauncherSettingsScreen(
 +                     )
 +                 }
 +             }
@@ -28765,6 +30091,25 @@ index 0000000..2227d56
 +         }
 +     }
 + }
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/RendererSettingsScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/RendererSettingsScreen.kt
++index 33678b1..e261a67 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/RendererSettingsScreen.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/RendererSettingsScreen.kt
++@@ -364,13 +364,7 @@ fun RendererSettingsScreen(
++                         }
++                     }
++ 
++-                    SwitchSettingsCard(
++-                        modifier = Modifier.fillMaxWidth(),
++-                        position = CardPosition.Bottom,
++-                        unit = RendererSettings.gameFullScreen,
++-                        title = stringResource(R.string.settings_renderer_full_screen_title),
++-                        summary = stringResource(R.string.settings_renderer_full_screen_summary)
++-                    )
+++                    //ZaRust: the game is always full screen; its switch is gone
++                 }
++             }
++ 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/ZaRustDataSettings.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/settings/ZaRustDataSettings.kt
 +new file mode 100644
 +index 0000000..641fa85
@@ -29170,7 +30515,7 @@ index 0000000..2227d56
 + 
 +             Row(
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
-+index 3d0dcf1..8deadff 100644
++index 3d0dcf1..dff5fef 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
 +@@ -18,6 +18,9 @@
@@ -29223,7 +30568,7 @@ index 0000000..2227d56
 +                 delay(1000L.milliseconds)
 +             }
 +         }
-+@@ -329,12 +342,65 @@ private class GameViewModel(
++@@ -329,22 +342,97 @@ private class GameViewModel(
 +         }
 +     }
 + 
@@ -29287,18 +30632,44 @@ index 0000000..2227d56
 ++    }
 ++
 +     private val layoutMutex = Mutex()
+++    private class ParsedLayout(val modified: Long, val length: Long, val layout: ControlLayout)
+++    private val parsedLayouts = java.util.concurrent.ConcurrentHashMap<String, ParsedLayout>()
 +     suspend fun loadControlLayout(layoutFile: File? = version.getControlPath()) {
 +         layoutMutex.withLock {
-+@@ -345,6 +411,8 @@ private class GameViewModel(
++             withContext(Dispatchers.Main) {
++                 observableLayout = null
++-                val layout = withContext(Dispatchers.IO) {
++-                    delay(10L.milliseconds) //刻意等待一会再加载
+++                //ZaRust: a file read before and unchanged since (same time stamp and
+++                //size) is not read and parsed again: a style switch is immediate
+++                val known = layoutFile?.let { file ->
+++                    parsedLayouts[file.absolutePath]?.takeIf {
+++                        it.modified == file.lastModified() && it.length == file.length()
+++                    }
+++                }
+++                val layout = if (known != null) {
 +                     currentControlFile = layoutFile
-+                     getLayout(layoutFile)
++-                    getLayout(layoutFile)
+++                    known.layout
+++                } else {
+++                    withContext(Dispatchers.IO) {
+++                        delay(10L.milliseconds) //刻意等待一会再加载
+++                        currentControlFile = layoutFile
+++                        val modified = layoutFile?.lastModified() ?: 0L
+++                        val length = layoutFile?.length() ?: 0L
+++                        val read = getLayout(layoutFile)
+++                        if (layoutFile != null && read !== EmptyControlLayout) {
+++                            parsedLayouts[layoutFile.absolutePath] = ParsedLayout(modified, length, read)
+++                        }
+++                        read
+++                    }
 +                 }
 ++                //ZaRust: which side this layout belongs to, set together with it
 ++                layoutIsMcpe = layoutFile != null && layoutFile == McpeLayoutStore.zalithButtonsFile()
 +                 //将控制布局加载为可供Compose加载的形式
 +                 observableLayout = ObservableControlLayout(layout)
 +             }
-+@@ -600,6 +668,15 @@ fun GameScreen(
++@@ -600,6 +688,15 @@ fun GameScreen(
 +         getUserName = getAccountName
 +     )
 + 
@@ -29314,7 +30685,7 @@ index 0000000..2227d56
 +     LaunchedEffect(viewModel.isEditingLayout, viewModel.gameMenuState) {
 +         //向VMActivity同步状态，编辑控制布局或打开游戏菜单时，不会继续处理按键事件
 +         val allowKeyHandle = !viewModel.isEditingLayout && viewModel.gameMenuState != MenuState.SHOW
-+@@ -675,11 +752,63 @@ fun GameScreen(
++@@ -675,11 +772,63 @@ fun GameScreen(
 +                 )
 +             }
 + 
@@ -29379,7 +30750,7 @@ index 0000000..2227d56
 +                 eventHandler = viewModel.eventHandler,
 +                 checkOccupiedPointers = { viewModel.occupiedPointers.contains(it) },
 +                 opacity = { (controlsOpacity.toFloat() / 100f).coerceIn(0f, 1f) },
-+@@ -725,6 +854,7 @@ fun GameScreen(
++@@ -725,6 +874,7 @@ fun GameScreen(
 +                 onOccupiedPointer = { viewModel.occupiedPointers.add(it) },
 +                 onReleasePointer = { viewModel.occupiedPointers.remove(it) }
 +             )
@@ -29387,7 +30758,7 @@ index 0000000..2227d56
 +         }
 + 
 +         //陀螺仪控制
-+@@ -792,7 +922,9 @@ fun GameScreen(
++@@ -792,7 +942,9 @@ fun GameScreen(
 +             },
 +             onShowToast = { text, duration ->
 +                 eventViewModel.sendToast(text, duration)
@@ -29398,7 +30769,7 @@ index 0000000..2227d56
 +         )
 + 
 +         if (ControlSettings.gamepadControl.state) {
-+@@ -815,6 +947,7 @@ fun GameScreen(
++@@ -815,6 +967,7 @@ fun GameScreen(
 +                 ControlEditor(
 +                     viewModel = editorViewModel,
 +                     targetFile = it,
@@ -29406,7 +30777,7 @@ index 0000000..2227d56
 +                     exit = {
 +                         viewModel.exitControlEditor()
 +                     },
-+@@ -861,6 +994,28 @@ fun GameScreen(
++@@ -861,6 +1014,28 @@ fun GameScreen(
 +                 )
 +             }
 +         }
@@ -29435,7 +30806,7 @@ index 0000000..2227d56
 +     }
 + 
 +     LaunchedEffect(Unit) {
-+@@ -869,7 +1024,10 @@ fun GameScreen(
++@@ -869,7 +1044,10 @@ fun GameScreen(
 +             .collect { event ->
 +                 when (event) {
 +                     is EventViewModel.Event.Game.OnBack -> {
@@ -29449,10 +30820,10 @@ index 0000000..2227d56
 +                                 context = context,
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeSkin.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeSkin.kt
 +new file mode 100644
-+index 0000000..a8a6cfc
++index 0000000..70c0f97
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeSkin.kt
-+@@ -0,0 +1,93 @@
++@@ -0,0 +1,103 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -29531,7 +30902,11 @@ index 0000000..2227d56
 ++fun rememberMcpeButtonSkin(): McpeButtonSkin {
 ++    val blank = ImageBitmap.imageResource(R.drawable.mcpe_blank_button)
 ++    val resources = LocalContext.current.resources
+++    //ZaRust: decoded once per process; a style switch in the game reuses them
 ++    return remember(blank, resources) {
+++        cachedSkin?.takeIf { cachedSkinResources === resources }?.let {
+++            return@remember it
+++        }
 ++        val options = BitmapFactory.Options().apply { inScaled = false }
 ++        val icons = LinkedHashMap<String, ImageBitmap>()
 ++        for ((name, id) in McpeButtonIcons) {
@@ -29543,9 +30918,15 @@ index 0000000..2227d56
 ++            blank = blank,
 ++            fontFamily = FontFamily(Font(R.font.mojangles)),
 ++            icons = icons
-++        )
+++        ).also {
+++            cachedSkin = it
+++            cachedSkinResources = resources
+++        }
 ++    }
 ++}
+++
+++private var cachedSkin: McpeButtonSkin? = null
+++private var cachedSkinResources: android.content.res.Resources? = null
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeTouchLayer.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/McpeTouchLayer.kt
 +new file mode 100644
 +index 0000000..b6075b9
@@ -30546,6 +31927,23 @@ index 0000000..2227d56
 +     val packageColor: Color = Color(0xFFC67CBA),
 +     val linkColor: Color = Color(0xFFC67CBA)
 + ) {
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/ErrorScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/ErrorScreen.kt
++index de5a4a7..5d704d5 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/ErrorScreen.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/ErrorScreen.kt
++@@ -165,11 +165,7 @@ private fun ErrorScreenLandscape(
++         modifier = Modifier.fillMaxSize(),
++         containerColor = backgroundColor(),
++         contentColor = onBackgroundColor(),
++-        contentWindowInsets = if (LauncherSettings.launcherFullScreen.state) {
++-            WindowInsets()
++-        } else {
++-            WindowInsets.safeContent.only(WindowInsetsSides.Horizontal)
++-        }
+++        contentWindowInsets = WindowInsets()
++     ) { innerPadding ->
++         Row(
++             modifier = Modifier
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/MainScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/MainScreen.kt
 +index 713edfc..8455135 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/MainScreen.kt
@@ -32263,7 +33661,7 @@ index 0000000..2227d56
 +         }
 +     }
 +diff --git a/ZalithLauncher/src/main/java/org/lwjgl/glfw/CallbackBridge.java b/ZalithLauncher/src/main/java/org/lwjgl/glfw/CallbackBridge.java
-+index 71466c7..f4a724c 100644
++index 71466c7..226bb6f 100644
 +--- a/ZalithLauncher/src/main/java/org/lwjgl/glfw/CallbackBridge.java
 ++++ b/ZalithLauncher/src/main/java/org/lwjgl/glfw/CallbackBridge.java
 +@@ -19,6 +19,7 @@ import androidx.annotation.Nullable;
@@ -32334,7 +33732,7 @@ index 0000000..2227d56
 +         mouseX += x;
 +         mouseY += y;
 ++        if (HorizonBridge.isActive()) {
-++            HorizonBridge.cursorPos(mouseX, mouseY);
+++            HorizonBridge.cursorDelta(mouseX, mouseY, x, y);
 ++            return;
 ++        }
 +         nativeSendCursorPos(mouseX, mouseY);

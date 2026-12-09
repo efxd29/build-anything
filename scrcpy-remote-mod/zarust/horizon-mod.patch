@@ -856,10 +856,62 @@ index bc0fa4c..ae5d177 100644
          .flatten()
          .flatten()
 diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
-index fa98329..250881b 100644
+index fa98329..ac8a264 100644
 --- a/crates/horizon-client-render/src/gfx.rs
 +++ b/crates/horizon-client-render/src/gfx.rs
-@@ -9857,7 +9857,7 @@ mod tests {
+@@ -1718,6 +1718,27 @@ const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon
+ fn startup_step(step: std::fmt::Arguments) {
+     log::info!("Horizon renderer: {step}");
+     log::logger().flush();
++    startup_mark(&step.to_string());
++}
++/// ZaRust speed R14: the steps of a renderer's creation with their times, kept for the
++/// host's log (`take_startup_marks`); at most a few dozen short lines per start.
++static STARTUP_MARKS: std::sync::Mutex<Vec<(String, std::time::Instant)>> =
++    std::sync::Mutex::new(Vec::new());
++fn startup_mark(step: &str) {
++    #[cfg(target_os = "android")]
++    if crate::android_runtime::host_mode() {
++        let mut marks = STARTUP_MARKS.lock().unwrap_or_else(|e| e.into_inner());
++        if marks.len() < 64 {
++            let step: String = step.chars().take(60).collect();
++            marks.push((step, std::time::Instant::now()));
++        }
++    }
++    #[cfg(not(target_os = "android"))]
++    let _ = step;
++}
++/// The steps recorded since the last call.
++pub fn take_startup_marks() -> Vec<(String, std::time::Instant)> {
++    std::mem::take(&mut *STARTUP_MARKS.lock().unwrap_or_else(|e| e.into_inner()))
+ }
+ /// How far the first frame on a new device got, for `startup_step`.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+@@ -2724,6 +2745,7 @@ impl Renderer {
+         } else {
+             entity_source
+         };
++        startup_mark("entity pipelines begin");
+         let entity_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+             label: Some("Horizon entities"),
+             source: wgpu::ShaderSource::Wgsl(entity_source.into()),
+@@ -3429,6 +3451,7 @@ impl Renderer {
+             bind_group_layouts: &[Some(&border_bindings)],
+             ..Default::default()
+         });
++        startup_mark("world border pipeline begins");
+         let border_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+             label: Some("Horizon world border"),
+             source: wgpu::ShaderSource::Wgsl(include_str!("border.wgsl").into()),
+@@ -3489,6 +3512,7 @@ impl Renderer {
+             multiview_mask: None,
+             cache: None,
+         });
++        startup_mark("screen pipelines begin");
+         let screen_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+             label: Some("Horizon screen effects"),
+             source: wgpu::ShaderSource::Wgsl(include_str!("screen.wgsl").into()),
+@@ -9857,7 +9881,7 @@ mod tests {
          // Improved transparency's files are appended to terrain.wgsl and entity.wgsl.
          let mut sources: Vec<(std::path::PathBuf, String)> = Vec::new();
          for path in files {
@@ -10974,10 +11026,10 @@ index 0282883..f6887a3 100644
      }
 diff --git a/crates/horizon-client/src/android/host.rs b/crates/horizon-client/src/android/host.rs
 new file mode 100644
-index 0000000..9380b15
+index 0000000..4f6c00e
 --- /dev/null
 +++ b/crates/horizon-client/src/android/host.rs
-@@ -0,0 +1,1673 @@
+@@ -0,0 +1,1679 @@
 +//! Host mode: the engine runs inside another launcher's Activity.
 +//!
 +//! The embedding launcher (a Kotlin/Java app) owns the Activity, the surface, every
@@ -11568,6 +11620,12 @@ index 0000000..9380b15
 +    /// Install resources if needed, then start the game once a surface exists.
 +    fn advance(&mut self, events: &ActiveEventLoop) {
 +        if self.failed || self.game.is_some() {
++            return;
++        }
++        // ZaRust speed R14: after "Quit Game" the loop is on its way out (`check_return`
++        // asked for the exit). An event still delivered until then must not start the
++        // game a second time (it did: loader and renderer ran again behind the launcher).
++        if STOPPED.load(Ordering::Acquire) {
 +            return;
 +        }
 +        if let Some(receiver) = &self.install {
@@ -13362,7 +13420,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..0476e04 100644
+index d45b62a..1c7a53a 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -140,10 +140,13 @@ mod growth;
@@ -14611,7 +14669,7 @@ index d45b62a..0476e04 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19487,6 +20139,125 @@ struct GameplayTables {
+@@ -19487,6 +20139,134 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -14665,6 +14723,15 @@ index d45b62a..0476e04 100644
 +/// ZaRust speed study: when the pending world or server entry started to wait.
 +#[cfg(target_os = "android")]
 +static ENTRY_WAIT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
++
++/// ZaRust speed R14: the calling thread's time on a core and time waiting for one, in
++/// nanoseconds, from `/proc/thread-self/schedstat`.
++#[cfg(target_os = "android")]
++pub(crate) fn thread_schedstat() -> Option<(u64, u64)> {
++    let text = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
++    let mut fields = text.split_whitespace();
++    Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
++}
 +
 +fn stage_line(text: String) {
 +    #[cfg(target_os = "android")]
@@ -14737,7 +14804,7 @@ index d45b62a..0476e04 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19496,7 +20267,9 @@ fn load_core(
+@@ -19496,7 +20276,9 @@ fn load_core(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
@@ -14748,7 +14815,7 @@ index d45b62a..0476e04 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,16 +20281,20 @@ fn load_core(
+@@ -19508,16 +20290,20 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -14778,7 +14845,7 @@ index d45b62a..0476e04 100644
                  .map_err(|e| e.to_string());
                  Ok((render, item_renderer))
              });
-@@ -19527,18 +20304,22 @@ fn load_core(
+@@ -19527,18 +20313,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -14806,7 +14873,7 @@ index d45b62a..0476e04 100644
              (
                  render.join(),
                  gameplay,
-@@ -19574,13 +20355,17 @@ fn gameplay_tables(
+@@ -19574,13 +20364,17 @@ fn gameplay_tables(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<GameplayTables, String> {
@@ -14830,7 +14897,7 @@ index d45b62a..0476e04 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19590,10 +20375,13 @@ fn gameplay_tables(
+@@ -19590,10 +20384,13 @@ fn gameplay_tables(
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
          let light = Step::spawn(scope, parallel, || {
@@ -14847,7 +14914,7 @@ index d45b62a..0476e04 100644
          (light.join(), motion)
      });
      Ok(GameplayTables {
-@@ -19621,6 +20409,33 @@ fn load_resources(
+@@ -19621,6 +20418,33 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -14881,7 +14948,7 @@ index d45b62a..0476e04 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19746,10 +20561,10 @@ fn load_resources(
+@@ -19746,10 +20570,19 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -14891,10 +14958,19 @@ index d45b62a..0476e04 100644
              started.elapsed().as_millis()
 -        );
 +        ));
++        // ZaRust speed R14: the loader thread's own share (its workers are not in it).
++        #[cfg(target_os = "android")]
++        if let Some((run, wait)) = thread_schedstat() {
++            stage_line(format!(
++                "Horizon: loader thread up to core-ready: ran {} ms, waited {} ms for a core",
++                run / 1_000_000,
++                wait / 1_000_000
++            ));
++        }
      }
      // Finish fallible CPU preparation before starting the tail, so an error
      // cannot detach a tail worker that races the next pack-loader generation.
-@@ -19767,7 +20582,14 @@ fn load_resources(
+@@ -19767,7 +20600,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -14910,7 +14986,7 @@ index d45b62a..0476e04 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19793,10 +20615,10 @@ fn load_resources(
+@@ -19793,10 +20633,10 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -14923,7 +14999,7 @@ index d45b62a..0476e04 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +20645,10 @@ fn load_resources(
+@@ -19823,10 +20663,10 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -14936,7 +15012,7 @@ index d45b62a..0476e04 100644
          }
          None
      };
-@@ -19864,49 +20686,62 @@ fn load_world_rest(
+@@ -19864,49 +20704,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -15015,7 +15091,7 @@ index d45b62a..0476e04 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +20781,21 @@ fn load_world_rest(
+@@ -19946,14 +20799,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -15039,7 +15115,7 @@ index d45b62a..0476e04 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -20527,10 +21369,10 @@ impl Loading {
+@@ -20527,10 +21387,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -15052,7 +15128,7 @@ index d45b62a..0476e04 100644
                      result
                  })?,
          );
-@@ -20583,6 +21425,8 @@ impl Loading {
+@@ -20583,6 +21443,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -15061,7 +15137,20 @@ index d45b62a..0476e04 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20616,6 +21460,11 @@ impl Loading {
+@@ -20606,6 +21468,12 @@ impl Loading {
+             stop
+         });
+         let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
++        // ZaRust speed R14: this thread's own running and waiting time over the
++        // renderer's creation (the kernel's `schedstat`), and the creation's steps.
++        #[cfg(target_os = "android")]
++        let (sched_before, created_from) = (thread_schedstat(), Instant::now());
++        #[cfg(target_os = "android")]
++        let _ = horizon_client::gfx::take_startup_marks();
+         match loading_renderer(
+             window.clone(),
+             offscreen,
+@@ -20616,6 +21484,32 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -15070,10 +15159,50 @@ index d45b62a..0476e04 100644
 +                    "loading renderer created (adapter, device, surface, pipelines; {:?}, {}x{})",
 +                    r.info.backend, r.config.width, r.config.height
 +                ));
++                #[cfg(target_os = "android")]
++                if horizon_client::android_runtime::host_mode() {
++                    let mut line = String::from("Horizon engine: startup timing: loading renderer steps:");
++                    for (step, at) in horizon_client::gfx::take_startup_marks() {
++                        line.push_str(&format!(
++                            " [{} ms] {step};",
++                            at.saturating_duration_since(created_from).as_millis()
++                        ));
++                    }
++                    crate::host::log(&line);
++                    if let (Some((run0, wait0)), Some((run1, wait1))) =
++                        (sched_before, thread_schedstat())
++                    {
++                        crate::host::log(&format!(
++                            "Horizon engine: startup timing: loading renderer took {} ms on the clock; this thread ran {} ms and waited {} ms for a core (the rest it slept, e.g. in the driver).",
++                            created_from.elapsed().as_millis(),
++                            (run1 - run0) / 1_000_000,
++                            (wait1 - wait0) / 1_000_000
++                        ));
++                    }
++                }
                  self.renderer = Some(r);
              }
              Err(e) => {
-@@ -20734,6 +21583,25 @@ impl Loading {
+@@ -20663,11 +21557,18 @@ impl Loading {
+         };
+         let bundle = self.gui.as_ref().expect("the menu bundle was just set");
+         if let Some(renderer) = &mut self.renderer {
++            #[cfg(target_os = "android")]
++            let ui_at = Instant::now();
+             if let Err(e) = renderer.set_loading_ui(&bundle.atlas, bundle.panorama.as_ref()) {
+                 self.error = Some(e);
+             } else {
+                 horizon_client::hud::GUI_SCALE.store(self.settings.gui_scale, Ordering::Relaxed);
+             }
++            #[cfg(target_os = "android")]
++            crate::host::timing(&format!(
++                "title artwork given to the loading renderer (took {} ms)",
++                ui_at.elapsed().as_millis()
++            ));
+             return;
+         }
+         let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
+@@ -20734,6 +21635,25 @@ impl Loading {
              ));
              return;
          }
@@ -15099,7 +15228,7 @@ index d45b62a..0476e04 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,6 +21655,13 @@ impl Loading {
+@@ -20787,6 +21707,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -15113,7 +15242,21 @@ index d45b62a..0476e04 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20937,6 +21812,11 @@ impl Loading {
+@@ -20818,6 +21745,13 @@ impl Loading {
+     }
+     fn finish(&mut self, loaded: Loaded) -> Result<Option<split::Split<'static>>> {
+         let handoff_at = Instant::now();
++        // ZaRust speed R14: when the hand-over starts, and which renderer it takes.
++        #[cfg(target_os = "android")]
++        crate::host::timing(&format!(
++            "hand-over to the game starts (loading screen shown = {}, background renderer prepared = {})",
++            self.shown,
++            self.prepared_renderer.is_some()
++        ));
+         let mut options = self.options.take().ok_or("loading already finished")?;
+         options.resources = loaded.root.clone();
+         // StartupMenu owns world selection until it can hand it to Game.
+@@ -20937,6 +21871,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -15125,7 +15268,7 @@ index d45b62a..0476e04 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +21916,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +21975,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -15138,7 +15281,7 @@ index d45b62a..0476e04 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +21952,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +22011,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -15149,7 +15292,7 @@ index d45b62a..0476e04 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +21983,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +22042,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -15179,7 +15322,7 @@ index d45b62a..0476e04 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21111,7 +22022,7 @@ fn loading_app(
+@@ -21111,7 +22081,7 @@ fn loading_app(
      let loading = Loading {
          window: None,
          renderer: None,
@@ -15188,7 +15331,7 @@ index d45b62a..0476e04 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21171,7 +22082,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,7 +22141,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -15200,7 +15343,7 @@ index d45b62a..0476e04 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +22204,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +22263,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -15803,6 +15946,76 @@ index 7ffbede..bfc7287 100644
              self.settings.force_unicode,
              [batch.width as i32, batch.height as i32],
          );
+diff --git a/crates/horizon-client/src/game/dedicated.rs b/crates/horizon-client/src/game/dedicated.rs
+index f29c70a..83a248a 100644
+--- a/crates/horizon-client/src/game/dedicated.rs
++++ b/crates/horizon-client/src/game/dedicated.rs
+@@ -1100,13 +1100,64 @@ impl Game<'_> {
+                 .map(|s| horizon_core::geometry::Vec3::new(s[0] + 0.5, s[1], s[2] + 0.5));
+             return Ok(());
+         }
++        // ZaRust speed R14b: the streaming centre is still its default (0, 0) on the first
++        // pass below: `update_world` runs before `spawn_player` moves it, so the first
++        // batch of chunk jobs (three per worker) went to the columns around the origin,
++        // loaded or generated there, and the columns the player needs waited behind them.
++        // The centre `spawn_player` sets on its first pass is set here first, in its two
++        // plain cases only: the saved position, else a known spawn with no player spawn
++        // search pending. Travelling, a new world and the spawn search are unchanged.
++        if self.travelling.is_none() {
++            let at = match self.level.position {
++                Some(p) => Some((p[0], p[2])),
++                None if self.player_spawn.is_none() => self
++                    .spawn
++                    .map(|s| (s.x, s.z))
++                    .or_else(|| self.level.spawn.map(|s| (s[0] + 0.5, s[2] + 0.5))),
++                None => None,
++            };
++            if let Some((x, z)) = at {
++                self.streaming.center = ((x.floor() as i32) >> 4, (z.floor() as i32) >> 4);
++            }
++        }
++        // ZaRust speed R14: what the wait for the spawn area is made of, for the host's
++        // log (one line per world opened): how many passes, when the first column was in
++        // the world, how many were loaded and lit when the 3x3 around the player was.
++        #[cfg(target_os = "android")]
++        let (began, mut passes, mut first_column) = (Instant::now(), 0u32, None::<u128>);
+         while self.player.is_none() {
+             self.update_world();
+             self.spawn_player()?;
++            #[cfg(target_os = "android")]
++            {
++                passes += 1;
++                if first_column.is_none() && !self.world.chunks.is_empty() {
++                    first_column = Some(began.elapsed().as_millis());
++                }
++            }
+             if Instant::now() > deadline {
+                 return Err("the spawn area did not load".into());
+             }
+-            std::thread::sleep(Duration::from_millis(2));
++            // Woken by the next finished chunk job instead of sleeping the whole 2 ms
++            // (`Streaming::wait`: "a server pumps generation with this between its ticks").
++            self.streaming.wait(Duration::from_millis(2));
++        }
++        #[cfg(target_os = "android")]
++        {
++            let (cx, cz) = self.streaming.center;
++            let r = self.streaming.radius;
++            let lit = (-r..=r)
++                .flat_map(|dz| (-r..=r).map(move |dx| (cx + dx, cz + dz)))
++                .filter(|&(x, z)| self.streaming.is_lit(x, z))
++                .count();
++            crate::host::join_event(&format!(
++                "integrated server: spawn area: {passes} passes in {} ms, first column in the world after {} ms, {} columns loaded and {lit} lit when the player's 3x3 was lit (radius {r}, {} chunk workers, {} jobs still queued)",
++                began.elapsed().as_millis(),
++                first_column.map_or_else(|| "?".to_owned(), |ms| ms.to_string()),
++                self.world.chunks.len(),
++                self.res.core.threads,
++                self.streaming.pending(),
++            ));
+         }
+         self.player = None;
+         Ok(())
 diff --git a/crates/horizon-client/src/game/host_fps.rs b/crates/horizon-client/src/game/host_fps.rs
 new file mode 100644
 index 0000000..0681e4a
@@ -16022,7 +16235,7 @@ index 0000000..d4be723
 +    }
 +}
 diff --git a/crates/horizon-client/src/game/integrated.rs b/crates/horizon-client/src/game/integrated.rs
-index 2f976d3..83fb68a 100644
+index 2f976d3..6662536 100644
 --- a/crates/horizon-client/src/game/integrated.rs
 +++ b/crates/horizon-client/src/game/integrated.rs
 @@ -364,6 +364,8 @@ impl Game<'_> {
@@ -16130,7 +16343,44 @@ index 2f976d3..83fb68a 100644
          let Some(Starting {
              mut handle,
              player,
-@@ -687,7 +745,14 @@ impl Game<'_> {
+@@ -609,7 +667,36 @@ impl Game<'_> {
+         }
+         let mut next = Instant::now();
+         let mut was_paused = false;
++        // ZaRust speed R14: the first ticks after the world opened, for the host's log
++        // (the owner is placed and gets its first chunks in them).
++        #[cfg(target_os = "android")]
++        let (mut early_ticks, mut early_at, mut placed, mut batch) =
++            (0u32, Instant::now(), false, false);
+         while !flags.stop.load(Ordering::Relaxed) {
++            #[cfg(target_os = "android")]
++            if !batch {
++                if early_ticks > 0 && early_ticks <= 12 {
++                    crate::host::join_event(&format!(
++                        "integrated server: pass {early_ticks} of the tick loop took {} ms (the wait for its slot included)",
++                        early_at.elapsed().as_millis()
++                    ));
++                }
++                let owner = self.lan.as_ref().and_then(|h| h.hub.guests.first());
++                if !placed && owner.is_some() {
++                    placed = true;
++                    crate::host::join_event(&format!(
++                        "integrated server: the player is in the server's list after {early_ticks} passes"
++                    ));
++                }
++                if owner.is_some_and(|g| !g.sent_chunks.is_empty()) {
++                    batch = true;
++                    crate::host::join_event(&format!(
++                        "integrated server: first chunks sent to the player after {early_ticks} passes"
++                    ));
++                }
++                early_ticks += 1;
++                early_at = Instant::now();
++            }
+             self.run_tasks();
+             if self.agent.hold_server {
+                 // Keep servicing control requests so the fixture can release the barrier.
+@@ -687,7 +774,14 @@ impl Game<'_> {
          // `load_world`, with the world `serve` started preparing.
          self.join_world_rest()?;
          self.perf.world_opening();
@@ -16146,7 +16396,7 @@ index 2f976d3..83fb68a 100644
          if let Some(sync) = opening.sync {
              sync.adopt(&self.pack_files());
          }
-@@ -695,6 +760,7 @@ impl Game<'_> {
+@@ -695,6 +789,7 @@ impl Game<'_> {
          // IntegratedServer runs the server mods; the window the client mods.
          self.mods.dev = self.options.dev_mods.clone();
          self.start_mods();
@@ -16154,7 +16404,7 @@ index 2f976d3..83fb68a 100644
          // Math.max(2, options.renderDistance): past vanilla's 32 when the
          // window's render distance is (Horizon's options go to 64).
          let view_distance = self.settings.render_distance.max(2);
-@@ -752,6 +818,7 @@ impl Game<'_> {
+@@ -752,6 +847,7 @@ impl Game<'_> {
              force_game_mode: false,
          };
          self.lan_host(settings, net, config, None)?;
@@ -16162,7 +16412,7 @@ index 2f976d3..83fb68a 100644
          let commands = self.allow_commands();
          let pipe = {
              let host = self
-@@ -781,12 +848,18 @@ impl Game<'_> {
+@@ -781,12 +877,18 @@ impl Game<'_> {
          view.start(Stage::LoadInitialChunks, 0);
          view.finish(Stage::LoadInitialChunks);
          let _ = ready.send(Ok((pipe, self.level.name.clone())));
@@ -16182,7 +16432,7 @@ index 2f976d3..83fb68a 100644
          // The close request: lifecycle observation stops.
          self.native_lifecycle.begin_close();
          // MinecraftServer.stopServer's start: everyone is still here.
-@@ -810,12 +883,17 @@ impl Game<'_> {
+@@ -810,12 +912,17 @@ impl Game<'_> {
              }
              self.lan = Some(host);
          }
@@ -16200,7 +16450,7 @@ index 2f976d3..83fb68a 100644
          // `WorldCloseFinal` follows a successful final save.
          self.native_lifecycle_world_closed();
          self.session_lock = None;
-@@ -1101,6 +1179,19 @@ impl Game<'_> {
+@@ -1101,6 +1208,19 @@ impl Game<'_> {
      }
  }
  
@@ -16220,7 +16470,7 @@ index 2f976d3..83fb68a 100644
  /// The server thread: a game of its own over the shared resources.
  #[allow(clippy::too_many_arguments)]
  fn serve(
-@@ -1136,7 +1227,10 @@ fn serve(
+@@ -1136,7 +1256,10 @@ fn serve(
          world,
          sync: preload_sync_data(&options.resources),
      };
@@ -16232,10 +16482,14 @@ index 2f976d3..83fb68a 100644
          Ok(server) => server,
          Err(e) => {
              // The world's session lock is let go before the failure is told.
-@@ -1194,6 +1288,14 @@ fn server_game(
+@@ -1193,9 +1316,23 @@ fn server_game(
+     options: Options,
      settings: Settings,
  ) -> Result<Game<'_>> {
++    // ZaRust speed R14: the three parts of "building the server's game", for the log.
++    let mut at = Instant::now();
      let gui = UiResources::server(&options.resources)?;
++    stage("building the server's game: its interface resources (font)", &mut at);
 +    // ZaRust host mode: the sound registry is read once, not for every world opened.
 +    #[cfg(target_os = "android")]
 +    let audio = if horizon_client::android_runtime::host_mode() {
@@ -16245,8 +16499,14 @@ index 2f976d3..83fb68a 100644
 +    };
 +    #[cfg(not(target_os = "android"))]
      let audio = Audio::silent(&options.resources);
-     Game::new(res, pack, gui, options, settings, audio, None)
+-    Game::new(res, pack, gui, options, settings, audio, None)
++    stage("building the server's game: sounds", &mut at);
++    let game = Game::new(res, pack, gui, options, settings, audio, None);
++    stage("building the server's game: the game itself", &mut at);
++    game
  }
+ 
+ /// Who the integrated server turns away: anyone but the owner until it is opened to the LAN,
 diff --git a/crates/horizon-client/src/game/item_flights.rs b/crates/horizon-client/src/game/item_flights.rs
 new file mode 100644
 index 0000000..cd95b33
@@ -16670,6 +16930,38 @@ index f019d1c..578815d 100644
          Ok(out) => {
              if announce {
                  horizon_protocol::mod_list::set_local(announced);
+diff --git a/crates/horizon-client/src/game/options.rs b/crates/horizon-client/src/game/options.rs
+index 25f791d..2b83b70 100644
+--- a/crates/horizon-client/src/game/options.rs
++++ b/crates/horizon-client/src/game/options.rs
+@@ -644,6 +644,27 @@ impl Game<'_> {
+         if (!self.settings.vsync || self.settings.max_fps >= 260)
+             && !self.settings.horizon.battery
+         {
++            // ZaRust speed R14: while the own world's server starts and until its first
++            // chunk is here, the loading screen has nothing new to show, yet it was
++            // presented as fast as the loop turns (181-214 frames a second in the log of
++            // 2026-12-09) beside the server thread and the chunk workers, which run ten
++            // nice levels below (`behind_server`). It is presented about 60 times a
++            // second there, as stock Horizon's 60 fps limit does; nothing else is paced.
++            if horizon_client::android_runtime::host_mode()
++                && (self.integrated_starting.is_some()
++                    || (self.integrated.is_some()
++                        && self.world.chunks.is_empty()
++                        && self.join_screen_name().is_some()))
++            {
++                static LAST: std::sync::Mutex<Option<std::time::Instant>> =
++                    std::sync::Mutex::new(None);
++                const STEP: std::time::Duration = std::time::Duration::from_millis(16);
++                let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++                if let Some(wait) = last.and_then(|at| STEP.checked_sub(at.elapsed())) {
++                    std::thread::sleep(wait);
++                }
++                *last = Some(std::time::Instant::now());
++            }
+             return;
+         }
+         let limit = self.framerate_limit();
 diff --git a/crates/horizon-client/src/game/packs.rs b/crates/horizon-client/src/game/packs.rs
 index d307ccc..429158d 100644
 --- a/crates/horizon-client/src/game/packs.rs

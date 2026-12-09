@@ -1,5 +1,5 @@
 diff --git a/crates/horizon-client-render/src/android_runtime.rs b/crates/horizon-client-render/src/android_runtime.rs
-index 97da450..7c360d9 100644
+index 97da450..1773757 100644
 --- a/crates/horizon-client-render/src/android_runtime.rs
 +++ b/crates/horizon-client-render/src/android_runtime.rs
 @@ -17,9 +17,230 @@ static INPUT_MODE: std::sync::Mutex<(InputMode, InputMode)> =
@@ -87,7 +87,7 @@ index 97da450..7c360d9 100644
 +static HOST_MCPE_EASY_SPRINT: AtomicBool = AtomicBool::new(false);
 +static HOST_MCPE_SPLIT: AtomicBool = AtomicBool::new(false);
 +static HOST_MCPE_PICK: AtomicBool = AtomicBool::new(true);
-+static HOST_MCPE_RING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(32);
++static HOST_MCPE_RING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(64);
 +/// Attack (index 4) drags by default, as in the engine's own factory layout.
 +static HOST_MCPE_DRAG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1 << 4);
 +/// Crouch button: true = a tap keeps crouching until the next tap, false = crouch
@@ -2063,7 +2063,7 @@ index afd2dbc..fb57b41 100644
              .and_then(|t| {
                  t.lines()
 diff --git a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-render/src/touch.rs
-index 9a49d22..4975980 100644
+index 9a49d22..8eaf1b3 100644
 --- a/crates/horizon-client-render/src/touch.rs
 +++ b/crates/horizon-client-render/src/touch.rs
 @@ -32,7 +32,45 @@ pub mod custom;
@@ -2154,9 +2154,15 @@ index 9a49d22..4975980 100644
      builtin_swipe_ctrl: BTreeMap<u64, Control>,
      latched_custom: BTreeSet<String>,
      latched_controls: u16,
-@@ -223,6 +286,9 @@ pub struct TouchControls {
+@@ -222,7 +285,15 @@ pub struct TouchControls {
+     pub context_use: bool,
      pub vertical_movement: bool,
      pub swimming: bool,
++    /// Round 12c (E1): the player touches water at all, swim pose or not. The
++    /// game holds the crouch key as "descend" there, so the D-pad centre key must
++    /// be a plain held button there too (Bedrock: `gamePlayInWater` has no crouch
++    /// toggle, its centre key is the held `button.sneak` drawn as water-descend).
++    pub in_water: bool,
      pub mounted: bool,
 +    /// The vehicle ridden is a boat or a minecart (Bedrock's `box_exit` button)
 +    /// rather than an animal (`horse_exit`).
@@ -2164,7 +2170,7 @@ index 9a49d22..4975980 100644
      pub sneaking: bool,
      /// Snapshotted by a world gesture; drift cannot turn eating into mining.
      pub hold_uses_item: bool,
-@@ -232,6 +298,20 @@ pub struct TouchControls {
+@@ -232,6 +303,20 @@ pub struct TouchControls {
      last_marker: Option<([f32; 2], Instant)>,
      last_sneak_tap: Option<Instant>,
      sprint_latched: bool,
@@ -2185,7 +2191,7 @@ index 9a49d22..4975980 100644
  }
  
  impl Default for TouchControls {
-@@ -254,6 +334,16 @@ impl Default for TouchControls {
+@@ -254,6 +339,16 @@ impl Default for TouchControls {
              custom_fingers: BTreeMap::new(),
              custom_last_pos: BTreeMap::new(),
              custom_swipe_btn: BTreeMap::new(),
@@ -2202,15 +2208,16 @@ index 9a49d22..4975980 100644
              builtin_swipe_ctrl: BTreeMap::new(),
              latched_custom: BTreeSet::new(),
              latched_controls: 0,
-@@ -272,6 +362,7 @@ impl Default for TouchControls {
+@@ -272,6 +367,8 @@ impl Default for TouchControls {
              vertical_movement: false,
              swimming: false,
              mounted: false,
 +            mounted_box: false,
++            in_water: false,
              sneaking: false,
              hold_uses_item: false,
              holding_use: false,
-@@ -279,6 +370,11 @@ impl Default for TouchControls {
+@@ -279,6 +376,11 @@ impl Default for TouchControls {
              break_progress: 0.0,
              last_marker: None,
              last_sneak_tap: None,
@@ -2222,7 +2229,7 @@ index 9a49d22..4975980 100644
              sprint_latched: false,
          }
      }
-@@ -368,7 +464,9 @@ impl TouchControls {
+@@ -368,7 +470,9 @@ impl TouchControls {
      }
      pub fn control_at(&self, point: [f32; 2]) -> Option<Control> {
          Control::ALL.into_iter().rev().find(|c| {
@@ -2233,7 +2240,7 @@ index 9a49d22..4975980 100644
                  self.visible(*c)
              } else {
                  self.visible_for_state(*c, self.in_menu)
-@@ -387,28 +485,155 @@ impl TouchControls {
+@@ -387,28 +491,155 @@ impl TouchControls {
                          .any(|(role, _)| matches!(role, Role::Move(_)))
                      && layout::contains(area, point);
              }
@@ -2391,10 +2398,27 @@ index 9a49d22..4975980 100644
          self.holding = false;
          self.holding_use = false;
      }
-@@ -452,8 +677,16 @@ impl TouchControls {
+@@ -452,8 +683,33 @@ impl TouchControls {
              .any(|c| self.visible_for_state(c, false))
      }
  
++    /// Round 12c, host MCPE controls only: in water without the swim pose, not
++    /// flying and not riding (Bedrock's `gamePlayInWater` state).
++    fn host_in_water(&self) -> bool {
++        crate::android_runtime::host_mcpe() != 0
++            && self.in_water
++            && !self.vertical_movement
++            && !self.mounted
++    }
++
++    /// Round 12c, host MCPE controls only: the D-pad style in the swim pose.
++    fn host_dpad_swim_fly_art(&self) -> bool {
++        crate::android_runtime::host_mcpe() != 0
++            && self.settings.mode == Mode::Dpad
++            && self.swimming
++            && !self.mounted
++    }
++
 +    /// Host MCPE controls: the crouch button was switched off for inventory and
 +    /// container screens in the host's layout editor.
 +    fn sneak_hidden_in_inventory(&self, c: Control) -> bool {
@@ -2409,7 +2433,7 @@ index 9a49d22..4975980 100644
              return false;
          }
          if self.editor.is_some() || self.inventory_mode {
-@@ -571,6 +804,14 @@ impl TouchControls {
+@@ -571,6 +827,14 @@ impl TouchControls {
          })
      }
      pub fn draw(&self, b: &mut HudBatch, a: &HudAtlas) {
@@ -2424,7 +2448,7 @@ index 9a49d22..4975980 100644
          set_current_hud_opacity_scale(if self.editor.is_some() {
              1.0
          } else {
-@@ -583,6 +824,11 @@ impl TouchControls {
+@@ -583,6 +847,11 @@ impl TouchControls {
          if self.editor.is_some() {
              self.draw_editor_toolbar(b, a);
          }
@@ -2436,7 +2460,7 @@ index 9a49d22..4975980 100644
          let state = self.state();
          for control in Control::ALL {
              if !self.visible_for_state(control, self.in_menu) {
-@@ -646,6 +892,74 @@ impl TouchControls {
+@@ -646,6 +915,74 @@ impl TouchControls {
                          || (bt == Button::LeftTrigger && state.triggers[0] > 0.0)
                          || (bt == Button::RightTrigger && state.triggers[1] > 0.0)
                  });
@@ -2511,7 +2535,7 @@ index 9a49d22..4975980 100644
              if control == Control::Move {
                  // When in analog/joystick mode, center the base at the active touch-origin anchor
                  // and return to p.center when released.
-@@ -658,18 +972,24 @@ impl TouchControls {
+@@ -658,18 +995,24 @@ impl TouchControls {
                  };
                  if self.settings.mode == Mode::Dpad {
                      let cell = size / 3.0;
@@ -2542,7 +2566,7 @@ index 9a49d22..4975980 100644
                          fitted_sprite(
                              b,
                              a,
-@@ -690,12 +1010,19 @@ impl TouchControls {
+@@ -690,12 +1033,19 @@ impl TouchControls {
                          } else {
                              (2, "down")
                          };
@@ -2562,7 +2586,7 @@ index 9a49d22..4975980 100644
                              sprite(
                                  b,
                                  a,
-@@ -714,12 +1041,16 @@ impl TouchControls {
+@@ -714,12 +1064,16 @@ impl TouchControls {
                          b,
                          a,
                          "ui/joystick_knob",
@@ -2585,7 +2609,7 @@ index 9a49d22..4975980 100644
                          color,
                      );
                  }
-@@ -729,6 +1060,16 @@ impl TouchControls {
+@@ -729,6 +1083,16 @@ impl TouchControls {
                          .fingers
                          .values()
                          .any(|(_, point)| layout::contains(p.rect(self.aspect()), *point));
@@ -2602,7 +2626,7 @@ index 9a49d22..4975980 100644
                  let themed = match control {
                      Control::Chat => Some("chat"),
                      Control::Pause => Some("pause"),
-@@ -742,6 +1083,7 @@ impl TouchControls {
+@@ -742,14 +1106,29 @@ impl TouchControls {
                  }) {
                      continue;
                  }
@@ -2610,8 +2634,20 @@ index 9a49d22..4975980 100644
                  let name = match control {
                      Control::Sprint => "ui/sprint",
                      Control::Attack => "ui/attack",
-@@ -750,6 +1092,11 @@ impl TouchControls {
-                     Control::Sneak if self.swimming => "controls/waterdescend",
+                     Control::Use => "ui/interact",
+-                    Control::Jump if self.swimming => "controls/waterascend",
+-                    Control::Sneak if self.swimming => "controls/waterdescend",
++                    // Round 12c: Bedrock's D-pad scheme shows the fly up/down art
++                    // in the swim pose (`gamePlaySwimming` reuses the flying set
++                    // there); any other water shows the water art (`gamePlayInWater`).
++                    Control::Jump if self.host_dpad_swim_fly_art() => "controls/flyingascend",
++                    Control::Sneak if self.host_dpad_swim_fly_art() => "controls/flyingdescend",
++                    Control::Jump if self.swimming || self.host_in_water() => {
++                        "controls/waterascend"
++                    }
++                    Control::Sneak if self.swimming || self.host_in_water() => {
++                        "controls/waterdescend"
++                    }
                      Control::Jump if self.vertical_movement => "controls/flyingascend",
                      Control::Sneak if self.vertical_movement => "controls/flyingdescend",
 +                    // Riding (Bedrock 1.21.80 on): the box with the cross leaves a
@@ -2622,7 +2658,7 @@ index 9a49d22..4975980 100644
                      Control::Sneak if self.mounted => "controls/dismount",
                      Control::Jump if self.settings.mode == Mode::Dpad => "controls/jump_dpad",
                      Control::Sneak if self.settings.mode == Mode::Dpad => "controls/sneak_dpad",
-@@ -798,7 +1145,7 @@ impl TouchControls {
+@@ -798,7 +1177,7 @@ impl TouchControls {
                              color,
                          );
                      }
@@ -2631,7 +2667,7 @@ index 9a49d22..4975980 100644
                          b,
                          a,
                          &format!("{name}{}", if held { "_pressed" } else { "" }),
-@@ -821,6 +1168,36 @@ impl TouchControls {
+@@ -821,6 +1200,36 @@ impl TouchControls {
                  }
              }
          }
@@ -2668,7 +2704,7 @@ index 9a49d22..4975980 100644
          self.draw_custom(b, a);
          if self.editor.is_some() {
              self.draw_editor(b, a);
-@@ -831,7 +1208,14 @@ impl TouchControls {
+@@ -831,7 +1240,14 @@ impl TouchControls {
              ring(b, a, center, radius, rgba(255, 255, 255, 210));
              // A complete inner circle expands towards the stationary outer rim.
              // Progress changes its radius, never its angular coverage.
@@ -2684,7 +2720,7 @@ index 9a49d22..4975980 100644
              if inner > 0.0
                  && let Some(white) = a.sprites.get("horizon/white")
              {
-@@ -877,9 +1261,37 @@ impl TouchControls {
+@@ -877,9 +1293,37 @@ impl TouchControls {
      }
      /// Coordinates are fractions of the drawable surface. Returns a look delta.
      pub fn update(&mut self, id: u64, point: [f32; 2], started: bool, ended: bool) -> [f32; 2] {
@@ -2722,7 +2758,7 @@ index 9a49d22..4975980 100644
          if ended {
              self.passthrough_fingers.remove(&id);
              self.builtin_swipe_ctrl.remove(&id);
-@@ -920,7 +1332,14 @@ impl TouchControls {
+@@ -920,7 +1364,14 @@ impl TouchControls {
                  && joy_zone_supported
                  && self.visible_for_state(Control::Move, self.in_menu)
              {
@@ -2738,7 +2774,7 @@ index 9a49d22..4975980 100644
                      JoystickMoveArea::MidBottomLeft if point[0] < 0.45 && point[1] > 0.35 => {
                          control = Some(Control::Move);
                      }
-@@ -948,8 +1367,7 @@ impl TouchControls {
+@@ -948,8 +1399,7 @@ impl TouchControls {
                      let anchor = if self.settings.mode != Mode::Dpad
                          && (self.dynamic_joystick()
                              || (joy_zone_supported
@@ -2748,7 +2784,7 @@ index 9a49d22..4975980 100644
                      {
                          [point[0].clamp(0.02, 0.98), point[1].clamp(0.02, 0.98)]
                      } else {
-@@ -977,6 +1395,15 @@ impl TouchControls {
+@@ -977,6 +1427,15 @@ impl TouchControls {
                      self.chat_requested = true;
                      Role::Ignore
                  }
@@ -2764,7 +2800,7 @@ index 9a49d22..4975980 100644
                  Some(Control::Settings) => {
                      self.settings_requested = true;
                      Role::Ignore
-@@ -991,6 +1418,11 @@ impl TouchControls {
+@@ -991,8 +1450,14 @@ impl TouchControls {
                  }
                  Some(Control::Sneak)
                      if self.settings.mode == Mode::Dpad
@@ -2775,8 +2811,11 @@ index 9a49d22..4975980 100644
 +                            && crate::android_runtime::host_mcpe_sneak_toggle())
                          && !self.vertical_movement
                          && !self.swimming
++                        && !self.in_water
                          && !self.mounted =>
-@@ -1025,6 +1457,10 @@ impl TouchControls {
+                 {
+                     // The classic D-pad toggles crouching on a double tap.
+@@ -1025,6 +1490,10 @@ impl TouchControls {
                      }
                      Self::button(c).map_or(Role::Ignore, Role::Button)
                  }
@@ -2787,7 +2826,7 @@ index 9a49d22..4975980 100644
                  None => Role::Look {
                      start: point,
                      since: Instant::now(),
-@@ -1179,17 +1615,23 @@ impl TouchControls {
+@@ -1179,17 +1648,23 @@ impl TouchControls {
      pub fn clear(&mut self) {
          self.inventory_shift = false;
          self.clear_custom();
@@ -2812,7 +2851,7 @@ index 9a49d22..4975980 100644
          self.holding_use = false;
          self.holding = false;
          self.chat_requested = false;
-@@ -1202,8 +1644,25 @@ impl TouchControls {
+@@ -1202,8 +1677,25 @@ impl TouchControls {
      pub fn take_tap(&mut self) -> Option<bool> {
          self.pending_tap.take()
      }
@@ -2838,7 +2877,7 @@ index 9a49d22..4975980 100644
          self.aim = self.tap_aim.take();
          self.holding_use = false;
          self.holding = false;
-@@ -1262,6 +1721,13 @@ impl TouchControls {
+@@ -1262,6 +1754,13 @@ impl TouchControls {
          if (self.settings.sprint_toggle || self.placement(Control::Sprint).toggleable)
              && self.settings.sprint_button
              && self.sprint_latched
@@ -2852,7 +2891,7 @@ index 9a49d22..4975980 100644
          {
              state.set(Button::LeftStick, true);
          }
-@@ -1592,6 +2058,38 @@ fn nine(
+@@ -1592,6 +2091,38 @@ fn nine(
  fn sprite(b: &mut HudBatch, a: &HudAtlas, name: &str, [x, y, w, h]: [f32; 4], color: u32) {
      fitted_sprite(b, a, name, [x, y, w, h], color);
  }
@@ -2891,7 +2930,7 @@ index 9a49d22..4975980 100644
  fn mining_radius(radius: f32, progress: f32) -> f32 {
      if progress.is_finite() {
          (radius - 1.5).max(0.0) * progress.clamp(0.0, 1.0)
-@@ -1672,7 +2170,11 @@ pub fn draw_single_mcpe_control(
+@@ -1672,7 +2203,11 @@ pub fn draw_single_mcpe_control(
                  b,
                  a,
                  "ui/joystick_knob",
@@ -2904,8 +2943,16 @@ index 9a49d22..4975980 100644
                  color,
              );
          } else {
-@@ -1726,6 +2228,9 @@ pub fn draw_single_mcpe_control(
-         Control::Sneak if tc.swimming => "controls/waterdescend",
+@@ -1722,10 +2257,15 @@ pub fn draw_single_mcpe_control(
+         Control::Sprint => "ui/sprint",
+         Control::Attack => "ui/attack",
+         Control::Use => "ui/interact",
+-        Control::Jump if tc.swimming => "controls/waterascend",
+-        Control::Sneak if tc.swimming => "controls/waterdescend",
++        Control::Jump if tc.host_dpad_swim_fly_art() => "controls/flyingascend",
++        Control::Sneak if tc.host_dpad_swim_fly_art() => "controls/flyingdescend",
++        Control::Jump if tc.swimming || tc.host_in_water() => "controls/waterascend",
++        Control::Sneak if tc.swimming || tc.host_in_water() => "controls/waterdescend",
          Control::Jump if tc.vertical_movement => "controls/flyingascend",
          Control::Sneak if tc.vertical_movement => "controls/flyingdescend",
 +        Control::Sneak if tc.mounted && crate::android_runtime::host_mcpe() != 0 => {
@@ -3602,30 +3649,30 @@ HcmV?d00001
 
 diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_board.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_board.png
 new file mode 100644
-index 0000000000000000000000000000000000000000..bd5a7722b161306b64ef0c70c97f0ee0abd8379e
+index 0000000000000000000000000000000000000000..9f4c5fe954906597e8abf5346e56ce91d415ca5d
 GIT binary patch
-literal 290
-zcmV+-0p0$IP)<h;3K|Lk000e1NJLTq0027x000&U1^@s6ei!6h0002#Nkl<Zc-rNd
-zQ4WJ342FLQhwz9TqsQP3?qOcVWQSl6^9t_4un1wgI*6q9NuaTOEiF}rMP|qsr2?q6
-zRxG7+4gjE~gRc2Zy3lo<7)bAZG}cl<b37Us60@~PM68!_^_zm_0Oa)2x!TSkqD>p7
-zwl~+t_cn8SWJ|*yc@9omk8?WB!KNEeBfd4CgKrA<ALsmXLO3Z>tU%Q$Fr{sulC$5S
-zxCM->uK>)UcT77D3HNMh8J%+%?x4K)QFL4Hh`1jDW=}zq=mqd8`uO(!EspFsKE&s&
-o27qC>i-w%0*XQa1F7m_e4ON|kHO1~DMgRZ+07*qoM6N<$f^BSnod5s;
+literal 284
+zcmV+%0ptFOP)<h;3K|Lk000e1NJLTq0027x000&U1^@s6ei!6h0002vNkl<Zc-rNd
+z!41P83`IYPAsCS{7=szoL$gYx4&fY{71BdR1&Ag^Pz4#EVz2_w#$XV5%MSh`ga<Xo
+zu%&d)0RSX-(2!519a?KPkVF*ek}GJAM`9ou3RWF;T5F4bmfD}`t;Je<IEE?(D76dQ
+z&n9zeWLtT=_S-ut)N?l7!KM>WBYxDLgYOEq#yP*NkdhQ>mb3rZU|NrTNzQ(QD&4?J
+z?FE3{*N$n$QG4|CR5Ci}1}-XyD2i^6k*c`}s51k0wK37kdihS%EspH6JjS^7%=4W!
+i<hDIOM-MQ_gWC(Kqk}Wdp8W0r0000<MNUMnLSTYbU3X3Z
 
 literal 0
 HcmV?d00001
 
 diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_board_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_board_pressed.png
 new file mode 100644
-index 0000000000000000000000000000000000000000..f108d0a3e20af55df54b96f5f116e5a85a39864f
+index 0000000000000000000000000000000000000000..aa7abb37774514a70b3c7f9324f55b42c5e48e60
 GIT binary patch
-literal 301
-zcmV+|0n+}7P)<h;3K|Lk000e1NJLTq0027x000&U1^@s6ei!6h0002=Nkl<Zc-rNd
-zQ4WJ342FLlhvC5snCu{&!Cj)q@gPgQfJ?ZEFD~w77$t~f;&i1i3O1Inm9_#TB-#5q
-zq`;aP(7LYKQYxhY06BNiDW9+(Xsy{mN-1aKoGYk{NBES9DCp&(`o9(t3&5pk&+Y9D
-zBJ$c0dwX+gd~Gp@M>aO>H}}R#)3HnEbg=fq?TGv4UGS%Z-Qt{2zL1bD5-maPkzium
-zK4i}>L4_u;Q2h+RVA?6W2y>{jri)Ta%{wUWBK|E>TO{{2&fI<k#F_#pxd5QPf1+(4
-zD2jq5WL4eJbsff&in6@2jcC){$I=5Nat8GRSUQBfF|hO;00000NkvXXu0mjfqH%@Z
+literal 296
+zcmV+@0oVSCP)<h;3K|Lk000e1NJLTq0027x000&U1^@s6ei!6h0002*Nkl<Zc-rll
+z(G7zj5Qcv#!|>n&CLM$s>=HMQgEVmgo45%tHuj|$OB73>ksQ4j1unpM=N%_NK~lY+
+za|x`K1?{?yEv42P03f)7uKA=pFpeV|NTt+ATW|&4;t?ffW9b_tqM*rK{iAkjAtLV@
+zG87<GZ{2^inNvNR%G$B-)=2C2mQHrC?#5k@`}()wvx1E=&Np93NQfkh*<U1>)N7v-
+zvwKjX2`p5<0x;Wh$~}Z*kDi>WD6RFssL0w=F(Q10Gq)cBd8EKeE&ynno*0G)>bhnL
+u*|s+rW3b#*G|iQ*NBjQ196dlGcTg{^K!mzUYT7^m0000<MNUMnLSTa27JG~U
 
 literal 0
 HcmV?d00001
@@ -4377,30 +4424,30 @@ HcmV?d00001
 
 diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_ride_cart.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_ride_cart.png
 new file mode 100644
-index 0000000000000000000000000000000000000000..a2f1719c357cf7e7ed39838723c860aa1141f249
+index 0000000000000000000000000000000000000000..aeafcbc3e34b311428ea155038ee4660d271f118
 GIT binary patch
-literal 277
-zcmV+w0qXvVP)<h;3K|Lk000e1NJLTq001!n000&U1^@s6X*G0`0002oNkl<Zc-q}q
-z!41P83_K7+Fd}0x1~a6OW|c@C!hJL=q>qRyAWG}1Bsl&cgA?8PaBM|kwFPobsYt*%
-zCk}lG0RW(-64>H4`GK{zd+<b*_*xo)5>Aa1n5i9l?^!S7#_vLc1FRI6??vBx|2F=Y
-zM3~lD+JcH8|E<{WB=U^sYwfwNlqmV%#vMX}Lza{MCWYNn!NY5Ull|I$jg$hg#2F;-
-zggy6(IC_K-PS~-DC{g36df*O#=2L(K(<|`1$ZIqVmsE*qx{0j`4FKbK6$yTxAFofW
-b_#XvN#^-A_CEFy900000NkvXXu0mjf`Sf+j
+literal 276
+zcmV+v0qg#WP)<h;3K|Lk000e1NJLTq001!n000&U1^@s6X*G0`0002nNkl<Zc-q~V
+z!41P83`GrM2u5TK#_$a3p;;wThj0(g3hAMu3Ra+XQA!+NA{z(&2QgSN@UjK;nlT9=
+zgrH76A_4$_)e5lI?f8KA{_x_7DD$m0fGwRCPGF~iaJ9i0qi8aoU-Dy&n{$`qO%M{0
+zQr<eAME)YQ38K|F1YdFfti5*_h?4(pUKa=ntYr0fsfj&zuzO8NR=*anK^Xv8QV+s!
+z!qy}9AFT%>p763GqHH&M)q}JFbe|H`^iD)~m7mctT=Jcmrkn0Ab{wxN#n1EOeZ;E&
+aQSby13u`l$hEa9^0000<MNUMnLSTZL`*ErO
 
 literal 0
 HcmV?d00001
 
 diff --git a/crates/horizon-client-render/src/touch/host_mcpe/interact_ride_cart_pressed.png b/crates/horizon-client-render/src/touch/host_mcpe/interact_ride_cart_pressed.png
 new file mode 100644
-index 0000000000000000000000000000000000000000..48f1c8eeb72a6c1c7f6b38a204b7b046cf1ca0e4
+index 0000000000000000000000000000000000000000..a7a870d7ad6a6a39a092ba1be9613c053f6c4f91
 GIT binary patch
-literal 284
-zcmV+%0ptFOP)<h;3K|Lk000e1NJLTq001!n000&U1^@s6X*G0`0002vNkl<Zc-q}p
-z!3~2j3_Q{dlLreRb&$+Jm+&|lq!J5IiB0%W(N9xBl%{n>N{l~|!x7!tvMvD*5Y=;?
-zC2Od>0Oy=I_SRYefRZX;$y<jXhG8h4yfJ2#D`^5^Jar08M6AQP_^m>3MJ$F3_k2!7
-zZ}GnrLg%j1l9VU8b;tfLBCL40rv59c6S4eT+%6(GVmZ~%GT1pgxcf|Ss-N0ViK+n1
-z-o8T<DcL8yYg=pAjx9BGiSxh>mAY6-xd7@<010sdK+|+b-``NzwJ7p!d%-x4c)jeJ
-i<}9uQU3Wds8~Xumt!%umTBUvf0000<MNUMnLSTZwNp{5m
+literal 282
+zcmV+#0p<RQP)<h;3K|Lk000e1NJLTq001!n000&U1^@s6X*G0`0002tNkl<Zc-rlk
+z(G7zj5Qcv!!|>n&CLM$s>=HMQgEVmgo4AQDHuj}7mI#&-D@S@SgySIpcLWZA0!%#H
+znKOg10Bzf{Q*Vp`07$L?OWn#H7=|Hx@mlM*zT^h5rc;)1JE_nh5k)QL#{2q2w7Ry>
+zp9B#D;)`4Qt;lbLCPAc{3*lzmZA0_2f$;S|jXMM)1~w-9yPSzVcku8t5tIFpKLjNJ
+z%(i^HMI`l#{YBL_#{7$2HYP(4D=rT}wH3g@P5@|{?&$j)s;XiozG*HP#}TieU0t8q
+g?LgOE%lTtJ0Jg$xx)s8c4FCWD07*qoM6N<$f*D73N&o-=
 
 literal 0
 HcmV?d00001
@@ -10730,10 +10777,10 @@ index 0282883..f6887a3 100644
      }
 diff --git a/crates/horizon-client/src/android/host.rs b/crates/horizon-client/src/android/host.rs
 new file mode 100644
-index 0000000..20d2986
+index 0000000..9380b15
 --- /dev/null
 +++ b/crates/horizon-client/src/android/host.rs
-@@ -0,0 +1,1659 @@
+@@ -0,0 +1,1673 @@
 +//! Host mode: the engine runs inside another launcher's Activity.
 +//!
 +//! The embedding launcher (a Kotlin/Java app) owns the Activity, the surface, every
@@ -10990,6 +11037,19 @@ index 0000000..20d2986
 +pub(crate) fn back_needed(needed: bool) {
 +    if BACK_NEEDED.swap(i32::from(needed), Ordering::AcqRel) != i32::from(needed) {
 +        notify(EVENT_BACK, i32::from(needed), "");
++    }
++}
++
++const EVENT_CHAT: i32 = 8;
++/// What the host was last told about the chat: -1 nothing yet.
++static CHAT_OPEN: AtomicI32 = AtomicI32::new(-1);
++
++/// The in-game chat screen is open or not. The host shows its zoomed preview of
++/// the text field (the panel above the soft keyboard) for the chat only, not for
++/// any other text field. Sent on a change.
++pub(crate) fn chat_open(open: bool) {
++    if CHAT_OPEN.swap(i32::from(open), Ordering::AcqRel) != i32::from(open) {
++        notify(EVENT_CHAT, i32::from(open), "");
 +    }
 +}
 +
@@ -11281,7 +11341,8 @@ index 0000000..20d2986
 +                    }
 +                    let text = if total > 0 {
 +                        let percent = done.saturating_mul(100) / total;
-+                        if matches!(update.stage, InstallStage::Download) {
++                        // The wait for the network shows the download's own megabytes.
++                        if matches!(update.stage, InstallStage::Download | InstallStage::Waiting) {
 +                            format!(
 +                                "Horizon engine: {label} {percent}% ({}/{} MiB)",
 +                                done / 1_048_576,
@@ -12723,7 +12784,7 @@ index 0aacf3f..53fe2b5 100644
      let mut launcher = launcher::Launcher::new(home.clone());
      let result = android_event_loop()
 diff --git a/crates/horizon-client/src/android_resources.rs b/crates/horizon-client/src/android_resources.rs
-index ba8b006..bb15fd1 100644
+index ba8b006..7762119 100644
 --- a/crates/horizon-client/src/android_resources.rs
 +++ b/crates/horizon-client/src/android_resources.rs
 @@ -29,8 +29,10 @@ fn walk(root: &Path, files: &mut Vec<std::path::PathBuf>) -> Result<()> {
@@ -12821,25 +12882,37 @@ index ba8b006..bb15fd1 100644
  }
  
  /// Repair the generated table omitted from earlier public APKs. Vanilla template
-@@ -131,9 +167,10 @@ pub fn repair_structure_transforms(engine: &Path, root: &Path) -> Result<()> {
+@@ -131,9 +167,19 @@ pub fn repair_structure_transforms(engine: &Path, root: &Path) -> Result<()> {
  pub fn controls(root: &Path) -> Result<()> {
      controls_with_progress(root, |_, _| {})
  }
 -pub fn controls_with_progress(root: &Path, progress: impl Fn(u64, u64)) -> Result<()> {
 +pub fn controls_with_progress(root: &Path, progress: impl Fn(u64, u64) + Sync) -> Result<()> {
++    controls_watched(root, progress, &crate::official_install::Quiet)
++}
++/// As [`controls_with_progress`]. A texture is tried again when its download
++/// fails; `watch` decides whether a lost network is waited out.
++pub(crate) fn controls_watched(
++    root: &Path,
++    progress: impl Fn(u64, u64) + Sync,
++    watch: &dyn crate::official_install::Watch,
++) -> Result<()> {
++    use crate::official_install::{Failure, patiently, receive};
      use sha2::{Digest, Sha256};
-     use std::io::Read;
+-    use std::io::Read;
 +    use std::sync::atomic::{AtomicU64, Ordering};
      let manifest: serde_json::Value = serde_json::from_str(include_str!(
          "../../../packaging/android/bedrock-controls.json"
      ))?;
-@@ -143,14 +180,17 @@ pub fn controls_with_progress(root: &Path, progress: impl Fn(u64, u64)) -> Resul
+@@ -143,14 +189,17 @@ pub fn controls_with_progress(root: &Path, progress: impl Fn(u64, u64)) -> Resul
      let target = root.join("assets/minecraft/textures/gui/bedrock");
      let agent = ureq::AgentBuilder::new()
          .redirects(0)
+-        .timeout_connect(std::time::Duration::from_secs(30))
+-        .timeout_read(std::time::Duration::from_secs(60))
 +        .max_idle_connections_per_host(8)
-         .timeout_connect(std::time::Duration::from_secs(30))
-         .timeout_read(std::time::Duration::from_secs(60))
++        .timeout_connect(std::time::Duration::from_secs(15))
++        .timeout_read(std::time::Duration::from_secs(30))
          .build();
      let entries = manifest["files"]
          .as_array()
@@ -12853,7 +12926,7 @@ index ba8b006..bb15fd1 100644
          let name = entry["path"].as_str().ok_or("Missing control path")?;
          let hash = entry["sha256"].as_str().ok_or("Missing control checksum")?;
          let size = entry["size"]
-@@ -168,8 +208,8 @@ pub fn controls_with_progress(root: &Path, progress: impl Fn(u64, u64)) -> Resul
+@@ -168,8 +217,8 @@ pub fn controls_with_progress(root: &Path, progress: impl Fn(u64, u64)) -> Resul
          if fs::read(&file).is_ok_and(|data| {
              data.len() as u64 == size && format!("{:x}", Sha256::digest(data)) == hash
          }) {
@@ -12864,13 +12937,38 @@ index ba8b006..bb15fd1 100644
          }
          let source = if name == "LICENSE.md" {
              "LICENSE.md".into()
-@@ -193,9 +233,9 @@ pub fn controls_with_progress(root: &Path, progress: impl Fn(u64, u64)) -> Resul
-         }
+@@ -181,21 +230,23 @@ pub fn controls_with_progress(root: &Path, progress: impl Fn(u64, u64)) -> Resul
+         };
+         let url =
+             format!("https://raw.githubusercontent.com/Mojang/bedrock-samples/{revision}/{source}");
+-        let mut bytes = Vec::new();
+-        agent
+-            .get(&url)
+-            .call()?
+-            .into_reader()
+-            .take(size + 1)
+-            .read_to_end(&mut bytes)?;
+-        if bytes.len() as u64 != size || format!("{:x}", Sha256::digest(&bytes)) != hash {
+-            return Err(format!("Control texture checksum mismatch: {name}").into());
+-        }
++        let bytes = patiently(&format!("control texture {name}"), watch, || {
++            let bytes = receive(&agent, &url, size + 1, Some(size), watch)?;
++            if format!("{:x}", Sha256::digest(&bytes)) != hash {
++                return Err(Failure::Refused("checksum mismatch".into()));
++            }
++            Ok(bytes)
++        })?;
          fs::create_dir_all(file.parent().ok_or("Missing texture parent")?)?;
-         fs::write(file, bytes)?;
+-        fs::write(file, bytes)?;
 -        progress(index as u64 + 1, entries.len() as u64);
 -    }
 -    Ok(())
++        // Never half a texture under its own name: written beside it, then renamed.
++        let mut part = file.clone().into_os_string();
++        part.push(".partial");
++        let part = std::path::PathBuf::from(part);
++        fs::write(&part, bytes)?;
++        fs::rename(&part, &file)?;
 +        progress(done.fetch_add(1, Ordering::Relaxed) + 1, total);
 +        Ok(())
 +    })
@@ -13067,7 +13165,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..60884b4 100644
+index d45b62a..1333083 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -140,10 +140,13 @@ mod growth;
@@ -13328,7 +13426,23 @@ index d45b62a..60884b4 100644
          self.fire_screen_render_post(&mut batch);
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_saving_indicator(b));
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_toasts(b, !show_hud));
-@@ -9055,6 +9141,21 @@ impl Game<'_> {
+@@ -8967,6 +9053,15 @@ impl Game<'_> {
+                     if self.craft_size == 3 {
+                         let inventory = self.translate("container.inventory", "Inventory");
+                         batch.text(atlas, &inventory, ox + 8.0, oy + 72.0, grey, false);
++                    } else if trading::mcpe() {
++                        // ZaRust MCPE controls: the close cross of the player's own
++                        // inventory, as on the creative and the trading screen.
++                        trading::draw_cross(
++                            batch,
++                            atlas,
++                            ox + trading::INVENTORY_CROSS_AT.0,
++                            oy + trading::INVENTORY_CROSS_AT.1,
++                        );
+                     }
+                 }
+             }
+@@ -9055,6 +9150,21 @@ impl Game<'_> {
          slot: Option<usize>,
          button: i32,
          input: horizon_client::menu::Input,
@@ -13350,7 +13464,7 @@ index d45b62a..60884b4 100644
      ) -> bool {
          if let Some(slot) = slot
              && slot >= Creative::DISPLAY
-@@ -9830,10 +9931,7 @@ impl Game<'_> {
+@@ -9830,10 +9940,7 @@ impl Game<'_> {
              return;
          }
          let (slot, outside) = self.inventory_target();
@@ -13362,7 +13476,49 @@ index d45b62a..60884b4 100644
          let shift = self.has_shift_down();
          let target = Target::of(slot, outside);
          let input = self.inv_clicks.press(
-@@ -11541,15 +11639,25 @@ impl Game<'_> {
+@@ -10238,7 +10345,41 @@ impl Game<'_> {
+             self.container_changed(key);
+         }
+     }
++    /// ZaRust MCPE controls: the player's own inventory (no container, station,
++    /// mount or crafting table) is open, the screen that carries the close cross.
++    fn inventory_cross_shown(&self) -> bool {
++        trading::mcpe()
++            && self.screen == Screen::Inventory
++            && self.container.is_none()
++            && self.craft_size != 3
++            && self.station.is_none()
++            && !self.brewing_open()
++            && !self.mount_active()
++    }
+     fn click_inventory(&mut self, right: bool) {
++        // ZaRust MCPE controls: the close cross, the same as Escape.
++        if !right
++            && self.inventory_cross_shown()
++            && let Some(size) = self
++                .renderer
++                .as_ref()
++                .map(|r| [r.config.width, r.config.height])
++        {
++            let batch = HudBatch::new(size);
++            let (ox, oy) = self.inventory_origin(&batch);
++            if trading::cross_hit(
++                (self.cursor.0 - ox, self.cursor.1 - oy),
++                trading::INVENTORY_CROSS_HIT,
++            ) {
++                self.inv_clicks.skip_release();
++                self.audio
++                    .play("minecraft:ui.button.click", None, 0.25, 1.0);
++                if let Err(error) = self.key_pressed(KeyCode::Escape) {
++                    log::warn!("closing the inventory failed: {error}");
++                }
++                return;
++            }
++        }
+         if self.mod_browser_press(right) || self.mount_click(right) {
+             return;
+         }
+@@ -11541,15 +11682,25 @@ impl Game<'_> {
                  use horizon_client::clipboard::Clipboard;
                  self.clipboard.set(&text);
              }
@@ -13390,7 +13546,7 @@ index d45b62a..60884b4 100644
                  self.connect_server_with_options(&address, &self.options.player_name(), None, lan)?
              }
              Action::DataPacks { dir, selected } => {
-@@ -11591,6 +11699,12 @@ impl Game<'_> {
+@@ -11591,6 +11742,12 @@ impl Game<'_> {
              return Ok(());
          }
          self.join_world_rest()?;
@@ -13403,7 +13559,7 @@ index d45b62a..60884b4 100644
          // Create World's data packs, in the world before it opens.
          if let Some(dir) = create.and_then(|o| o.pack_dir.as_deref()) {
              let world = std::env::current_dir()?.join("saves").join(folder);
-@@ -13589,7 +13703,12 @@ impl Game<'_> {
+@@ -13589,7 +13746,12 @@ impl Game<'_> {
                  self.settings.touch.auto_jump = self.settings.auto_jump;
                  let _ = self.settings.touch.save();
              }
@@ -13417,7 +13573,7 @@ index d45b62a..60884b4 100644
                  let s = self.settings.toggle_sprint || self.settings.touch.sprint_toggle;
                  self.settings.touch.sprint_toggle = s;
                  self.settings.touch.toggle_sprint = s;
-@@ -14174,6 +14293,15 @@ impl Game<'_> {
+@@ -14174,6 +14336,15 @@ impl Game<'_> {
              }
              search.draw(batch, atlas, None);
          }
@@ -13433,7 +13589,7 @@ index d45b62a..60884b4 100644
          // The hovered stack, and whether it is a grid slot (`CustomCreativeSlot`).
          let mut hovered: Option<(ItemStack, bool)> = None;
          if tab.inventory {
-@@ -14387,6 +14515,19 @@ impl Game<'_> {
+@@ -14387,6 +14558,19 @@ impl Game<'_> {
              }
              return;
          }
@@ -13453,7 +13609,7 @@ index d45b62a..60884b4 100644
          let tabs = self.creative_screen.tabs.clone();
          for (i, t) in tabs.iter().enumerate() {
              if !self.creative_screen.on_page(t) {
-@@ -14405,7 +14546,11 @@ impl Game<'_> {
+@@ -14405,7 +14589,11 @@ impl Game<'_> {
          }
          if self.creative_inventory_open() {
              if Self::creative_trash_hovered(&batch, self.cursor) {
@@ -13466,7 +13622,7 @@ index d45b62a..60884b4 100644
                      let before = self.player_equipment();
                      self.inventory.fill(None);
                      self.armor.fill(None);
-@@ -14813,6 +14958,20 @@ impl Game<'_> {
+@@ -14813,6 +15001,20 @@ impl Game<'_> {
                  );
                  return renderer.render(&loading_frame(&hud));
              }
@@ -13487,7 +13643,7 @@ index d45b62a..60884b4 100644
              return Ok(false);
          }
          // A pack reload covers the frame with its progress
-@@ -14842,16 +15001,17 @@ impl Game<'_> {
+@@ -14842,16 +15044,17 @@ impl Game<'_> {
          #[cfg(target_os = "android")]
          self.pad.touch.viewport(size[0], size[1]);
          let raw_menu_blur = self.menu_blur();
@@ -13511,7 +13667,7 @@ index d45b62a..60884b4 100644
          #[cfg(not(target_os = "android"))]
          let in_world_stationary_overlay = false;
          let menu_blur = if in_world_stationary_overlay {
-@@ -14859,7 +15019,10 @@ impl Game<'_> {
+@@ -14859,7 +15062,10 @@ impl Game<'_> {
          } else {
              raw_menu_blur
          };
@@ -13523,7 +13679,7 @@ index d45b62a..60884b4 100644
              && !self.shows_panorama()
              && menu_blur.is_some())
              || in_world_stationary_overlay;
-@@ -15091,8 +15254,21 @@ impl Game<'_> {
+@@ -15091,8 +15297,21 @@ impl Game<'_> {
          } else {
              Vec::new()
          };
@@ -13545,7 +13701,7 @@ index d45b62a..60884b4 100644
          {
              self.pad.touch.auxiliary_only =
                  self.settings.keypad.enabled && self.pad.touch.editor.is_none();
-@@ -15132,9 +15308,51 @@ impl Game<'_> {
+@@ -15132,9 +15351,53 @@ impl Game<'_> {
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
              self.pad.touch.goy_rendered_by_ui = true;
@@ -13558,6 +13714,8 @@ index d45b62a..60884b4 100644
 +                crate::host::back_needed(
 +                    self.title.is_none() && matches!(self.screen, Screen::Chat | Screen::Win),
 +                );
++                // The host's zoomed text preview belongs to the chat only.
++                crate::host::chat_open(self.title.is_none() && self.screen == Screen::Chat);
 +            }
 +            #[cfg(target_os = "android")]
 +            if horizon_client::android_runtime::host_mcpe() != 0 {
@@ -13597,9 +13755,14 @@ index d45b62a..60884b4 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -15148,9 +15366,25 @@ impl Game<'_> {
+@@ -15147,10 +15410,30 @@ impl Game<'_> {
+                     self.pad.touch.settings.contextual_interact && self.touch_context_use();
                  self.pad.touch.vertical_movement = self.player.as_ref().is_some_and(|p| p.flying);
                  self.pad.touch.swimming = self.player.as_ref().is_some_and(|p| p.swimming);
++                self.pad.touch.in_water = self
++                    .player
++                    .as_ref()
++                    .is_some_and(|p| p.fluids.was_touching_water);
                  self.pad.touch.mounted = self.riding.is_some();
 +                self.pad.touch.mounted_box = self.riding.is_some_and(|id| {
 +                    self.boats.iter().any(|b| b.id == id) || self.carts.iter().any(|c| c.id == id)
@@ -13623,7 +13786,7 @@ index d45b62a..60884b4 100644
                  self.pad.touch.draw(&mut hud, &self.gui.atlas);
              }
              if !self.settings.keypad.enabled && (in_menu || !self.ui.hide_gui) {
-@@ -15483,6 +15717,8 @@ impl Game<'_> {
+@@ -15483,6 +15766,8 @@ impl Game<'_> {
                  self.settings.chunk_fade
              },
          };
@@ -13632,7 +13795,7 @@ index d45b62a..60884b4 100644
          let result = match self.renderer.as_mut() {
              Some(renderer) => {
                  renderer.set_pass_timing(self.debug);
-@@ -15490,6 +15726,8 @@ impl Game<'_> {
+@@ -15490,6 +15775,8 @@ impl Game<'_> {
              }
              None => Err("renderer".into()),
          };
@@ -13641,7 +13804,7 @@ index d45b62a..60884b4 100644
          // Restore storage even when rendering fails (for example, a lost surface).
          self.entity_vertices = entities;
          *self.entity_spans.get_mut() = entity_spans;
-@@ -16313,6 +16551,10 @@ impl ApplicationHandler for Game<'_> {
+@@ -16313,6 +16600,10 @@ impl ApplicationHandler for Game<'_> {
          {
              // MouseHandler.onMove with the pointer grabbed; applied once per frame.
              #[cfg(target_os = "android")]
@@ -13652,7 +13815,7 @@ index d45b62a..60884b4 100644
              let (x, y) = {
                  if !horizon_client::android_runtime::note_input(
                      horizon_client::android_gamepad::InputMode::KeyboardMouse,
-@@ -16371,6 +16613,13 @@ impl Game<'_> {
+@@ -16371,6 +16662,13 @@ impl Game<'_> {
          if !ours {
              return;
          }
@@ -13666,7 +13829,7 @@ index d45b62a..60884b4 100644
          #[cfg(target_os = "android")]
          if let WindowEvent::KeyboardInput { event, .. } = &mut event
              && !matches!(event.physical_key, PhysicalKey::Code(_))
-@@ -16606,6 +16855,42 @@ impl Game<'_> {
+@@ -16606,6 +16904,42 @@ impl Game<'_> {
              }
          }
          #[cfg(target_os = "android")]
@@ -13709,7 +13872,7 @@ index d45b62a..60884b4 100644
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
              && (self
-@@ -16649,6 +16934,7 @@ impl Game<'_> {
+@@ -16649,6 +16983,7 @@ impl Game<'_> {
          if let WindowEvent::Touch(touch) = &event {
              use winit::event::TouchPhase;
              self.last_input = Instant::now();
@@ -13717,7 +13880,7 @@ index d45b62a..60884b4 100644
              self.pad.menu.keyboard_focus = false;
              let size = if let Some(r) = self.renderer.as_ref() {
                  winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
-@@ -16658,6 +16944,27 @@ impl Game<'_> {
+@@ -16658,6 +16993,27 @@ impl Game<'_> {
                  return;
              };
              self.pad.touch.viewport(size.width, size.height);
@@ -13745,7 +13908,7 @@ index d45b62a..60884b4 100644
              if self.pad.touch.editor.is_some() {
                  let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
                  let mut b = HudBatch::new([size.width, size.height]);
-@@ -16703,6 +17010,9 @@ impl Game<'_> {
+@@ -16703,6 +17059,9 @@ impl Game<'_> {
              self.pad.touch.in_menu = in_menu && !waiting_for_key;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -13755,7 +13918,7 @@ index d45b62a..60884b4 100644
              let touch_controls_hidden = !crate::touch_visible()
                  && self.pad.touch.hud_opacity_scale <= 0.01
                  && self.pad.touch.editor.is_none();
-@@ -16779,6 +17089,17 @@ impl Game<'_> {
+@@ -16779,6 +17138,17 @@ impl Game<'_> {
                  {
                      return;
                  }
@@ -13773,7 +13936,7 @@ index d45b62a..60884b4 100644
                  self.pad.in_use = true;
                  if !self.pad_in_menu() && !self.captured && self.focused {
                      self.capture(true);
-@@ -16849,8 +17170,18 @@ impl Game<'_> {
+@@ -16849,8 +17219,18 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -13793,7 +13956,7 @@ index d45b62a..60884b4 100644
                      self.pad.touch.clear();
                      if let Err(error) = self.key_pressed(KeyCode::KeyT) {
                          log::warn!("Touch chat: {error}");
-@@ -16861,19 +17192,34 @@ impl Game<'_> {
+@@ -16861,19 +17241,34 @@ impl Game<'_> {
                      self.audio.play_button_click();
                      self.open_options(false);
                  } else if std::mem::take(&mut self.pad.touch.debug_requested) {
@@ -13830,7 +13993,7 @@ index d45b62a..60884b4 100644
                  if !self.android_inventory_controls() {
                      self.pad.touch.clear_world_gesture();
                  }
-@@ -16886,6 +17232,22 @@ impl Game<'_> {
+@@ -16886,6 +17281,22 @@ impl Game<'_> {
                      self.android_virtual_touch(touch, event_loop, id);
                      return;
                  }
@@ -13853,7 +14016,7 @@ index d45b62a..60884b4 100644
                  self.handle_window_event(
                      event_loop,
                      id,
-@@ -16894,7 +17256,19 @@ impl Game<'_> {
+@@ -16894,7 +17305,19 @@ impl Game<'_> {
                          position: touch.location,
                      },
                  );
@@ -13874,7 +14037,7 @@ index d45b62a..60884b4 100644
                      self.handle_window_event(
                          event_loop,
                          id,
-@@ -16972,7 +17346,10 @@ impl Game<'_> {
+@@ -16972,7 +17395,10 @@ impl Game<'_> {
                  &mut self.physical_keys,
                  &self.settings.keys,
                  &mut self.toggles,
@@ -13886,7 +14049,7 @@ index d45b62a..60884b4 100644
                  [
                      self.pad
                          .holds_action(&self.settings.controller, "key.sneak"),
-@@ -17322,7 +17699,7 @@ impl Game<'_> {
+@@ -17322,7 +17748,7 @@ impl Game<'_> {
                          // player sneaking or sprinting until the key is tapped.
                          for (slot, needs_toggle) in [
                              self.settings.toggle_crouch,
@@ -13895,7 +14058,7 @@ index d45b62a..60884b4 100644
                              self.settings.toggle_attack,
                              self.settings.toggle_use,
                          ]
-@@ -18171,7 +18548,17 @@ impl Game<'_> {
+@@ -18171,7 +18597,17 @@ impl Game<'_> {
                      self.advance_flight();
                      self.tick_world_icon();
                      let ticked = Instant::now();
@@ -13913,7 +14076,7 @@ index d45b62a..60884b4 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18218,6 +18605,29 @@ impl Game<'_> {
+@@ -18218,6 +18654,29 @@ impl Game<'_> {
                                  ms(render),
                              ];
                              self.frame_stats.record_phases(phases);
@@ -13943,7 +14106,7 @@ index d45b62a..60884b4 100644
                              #[cfg(target_os = "android")]
                              {
                                  performance_sample = crate::performance::record(
-@@ -18277,12 +18687,45 @@ impl Game<'_> {
+@@ -18277,12 +18736,45 @@ impl Game<'_> {
                      if !consumed && let Some(Err(error)) = finished {
                          log::warn!("Horizon: couldn't save the world icon: {error}");
                      }
@@ -13989,7 +14152,7 @@ index d45b62a..60884b4 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18379,7 +18822,12 @@ impl Game<'_> {
+@@ -18379,7 +18871,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -14003,7 +14166,7 @@ index d45b62a..60884b4 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18433,6 +18881,17 @@ impl Game<'_> {
+@@ -18433,6 +18930,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -14021,7 +14184,7 @@ index d45b62a..60884b4 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +18960,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +19009,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -14029,7 +14192,7 @@ index d45b62a..60884b4 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +19005,9 @@ impl<'a> Game<'a> {
+@@ -18545,6 +19054,9 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -14039,7 +14202,7 @@ index d45b62a..60884b4 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -18558,6 +19021,8 @@ impl<'a> Game<'a> {
+@@ -18558,6 +19070,8 @@ impl<'a> Game<'a> {
              destroying: HashMap::new(),
              destroy_delay: 0,
              use_delay: 0,
@@ -14048,7 +14211,7 @@ index d45b62a..60884b4 100644
              creative,
              mode: if creative {
                  horizon_client::command::args::GameMode::Creative
-@@ -19054,10 +19519,57 @@ impl WorldRestLoader {
+@@ -19054,10 +19568,57 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -14107,7 +14270,46 @@ index d45b62a..60884b4 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19103,6 +19615,12 @@ impl Game<'_> {
+@@ -19071,6 +19632,17 @@ impl Game<'_> {
+         }
+         self.pending_entry = Some(entry);
+         log::info!("Horizon: world entry waiting for world resources");
++        // ZaRust speed study: why and since when this entry waits, for the log.
++        #[cfg(target_os = "android")]
++        {
++            *ENTRY_WAIT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
++            crate::host::join_event(&format!(
++                "entry held: rest resources still loading = {}, world loader busy = {}, loading screen frame hold = {}",
++                self.rest_loader.is_some(),
++                self.world_loader.is_some(),
++                self.entry_hold.is_some()
++            ));
++        }
+         Ok(true)
+     }
+ 
+@@ -19094,6 +19666,20 @@ impl Game<'_> {
+                 self.finish_open_world(prepared?)?;
+             }
+         }
++        // ZaRust host mode (speed-r13): the world data preload and, for a signed-in
++        // account, the integrated server's key pair start as soon as the title is up,
++        // beside the rest resources instead of after them. Since the staged start a
++        // world tapped early waited for rest, then for the whole preload, one after
++        // the other. The preload needs only the block registry (core).
++        #[cfg(target_os = "android")]
++        if horizon_client::android_runtime::host_mode() && self.title.is_some() {
++            world_loading::preload_world_data(
++                true,
++                &self.options.resources,
++                self.pack.assets.registry,
++            );
++            horizon_client::lan::OnlineMode::prewarm();
++        }
+         if self.rest_loader.is_some() {
+             return Ok(());
+         }
+@@ -19103,6 +19689,12 @@ impl Game<'_> {
                  horizon_client::title::Mode::Main | horizon_client::title::Mode::Multiplayer(_)
              )
          });
@@ -14120,7 +14322,7 @@ index d45b62a..60884b4 100644
          world_loading::preload_world_data(
              on_world_screens,
              &self.options.resources,
-@@ -19111,6 +19629,17 @@ impl Game<'_> {
+@@ -19111,6 +19703,29 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -14135,10 +14337,22 @@ index d45b62a..60884b4 100644
 +            // surface that presents nothing must not hold the entry back.
 +            return Ok(());
 +        }
++        #[cfg(target_os = "android")]
++        if self.pending_entry.is_some()
++            && let Some(since) = ENTRY_WAIT
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .take()
++        {
++            crate::host::join_event(&format!(
++                "entry released after waiting {} ms (rest resources and loading screen frame)",
++                since.elapsed().as_millis()
++            ));
++        }
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +19689,31 @@ impl Game<'_> {
+@@ -19160,14 +19775,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -14173,7 +14387,7 @@ index d45b62a..60884b4 100644
              return;
          }
          if !self
-@@ -19403,6 +19949,24 @@ impl Progress {
+@@ -19403,6 +20035,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -14198,7 +14412,7 @@ index d45b62a..60884b4 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19487,6 +20051,121 @@ struct GameplayTables {
+@@ -19487,6 +20137,125 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -14249,6 +14463,10 @@ index d45b62a..60884b4 100644
 +}
 +
 +/// ZaRust host mode: one of the engine's own stage lines, also in the host's log.
++/// ZaRust speed study: when the pending world or server entry started to wait.
++#[cfg(target_os = "android")]
++static ENTRY_WAIT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
++
 +fn stage_line(text: String) {
 +    #[cfg(target_os = "android")]
 +    if horizon_client::android_runtime::host_mode() {
@@ -14320,7 +14538,7 @@ index d45b62a..60884b4 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19496,7 +20175,9 @@ fn load_core(
+@@ -19496,7 +20265,9 @@ fn load_core(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
@@ -14331,7 +14549,7 @@ index d45b62a..60884b4 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,16 +20189,20 @@ fn load_core(
+@@ -19508,16 +20279,20 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -14361,7 +14579,7 @@ index d45b62a..60884b4 100644
                  .map_err(|e| e.to_string());
                  Ok((render, item_renderer))
              });
-@@ -19527,18 +20212,22 @@ fn load_core(
+@@ -19527,18 +20302,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -14389,7 +14607,7 @@ index d45b62a..60884b4 100644
              (
                  render.join(),
                  gameplay,
-@@ -19574,13 +20263,17 @@ fn gameplay_tables(
+@@ -19574,13 +20353,17 @@ fn gameplay_tables(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<GameplayTables, String> {
@@ -14413,7 +14631,7 @@ index d45b62a..60884b4 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19590,10 +20283,13 @@ fn gameplay_tables(
+@@ -19590,10 +20373,13 @@ fn gameplay_tables(
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
          let light = Step::spawn(scope, parallel, || {
@@ -14430,7 +14648,7 @@ index d45b62a..60884b4 100644
          (light.join(), motion)
      });
      Ok(GameplayTables {
-@@ -19621,6 +20317,33 @@ fn load_resources(
+@@ -19621,6 +20407,33 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -14464,7 +14682,7 @@ index d45b62a..60884b4 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19746,10 +20469,10 @@ fn load_resources(
+@@ -19746,10 +20559,10 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -14477,7 +14695,7 @@ index d45b62a..60884b4 100644
      }
      // Finish fallible CPU preparation before starting the tail, so an error
      // cannot detach a tail worker that races the next pack-loader generation.
-@@ -19767,7 +20490,14 @@ fn load_resources(
+@@ -19767,7 +20580,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -14493,7 +14711,7 @@ index d45b62a..60884b4 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19793,10 +20523,10 @@ fn load_resources(
+@@ -19793,10 +20613,10 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -14506,7 +14724,7 @@ index d45b62a..60884b4 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +20553,10 @@ fn load_resources(
+@@ -19823,10 +20643,10 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -14519,7 +14737,7 @@ index d45b62a..60884b4 100644
          }
          None
      };
-@@ -19864,49 +20594,62 @@ fn load_world_rest(
+@@ -19864,49 +20684,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -14598,7 +14816,7 @@ index d45b62a..60884b4 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +20689,21 @@ fn load_world_rest(
+@@ -19946,14 +20779,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -14622,7 +14840,7 @@ index d45b62a..60884b4 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -20527,10 +21277,10 @@ impl Loading {
+@@ -20527,10 +21367,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -14635,7 +14853,7 @@ index d45b62a..60884b4 100644
                      result
                  })?,
          );
-@@ -20583,6 +21333,8 @@ impl Loading {
+@@ -20583,6 +21423,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -14644,7 +14862,7 @@ index d45b62a..60884b4 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20616,6 +21368,11 @@ impl Loading {
+@@ -20616,6 +21458,11 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -14656,7 +14874,7 @@ index d45b62a..60884b4 100644
                  self.renderer = Some(r);
              }
              Err(e) => {
-@@ -20734,6 +21491,25 @@ impl Loading {
+@@ -20734,6 +21581,25 @@ impl Loading {
              ));
              return;
          }
@@ -14682,7 +14900,7 @@ index d45b62a..60884b4 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,6 +21563,13 @@ impl Loading {
+@@ -20787,6 +21653,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -14696,7 +14914,7 @@ index d45b62a..60884b4 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20937,6 +21720,11 @@ impl Loading {
+@@ -20937,6 +21810,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -14708,7 +14926,7 @@ index d45b62a..60884b4 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +21824,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +21914,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -14721,7 +14939,7 @@ index d45b62a..60884b4 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +21860,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +21950,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -14732,7 +14950,7 @@ index d45b62a..60884b4 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +21891,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +21981,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -14762,7 +14980,7 @@ index d45b62a..60884b4 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21111,7 +21930,7 @@ fn loading_app(
+@@ -21111,7 +22020,7 @@ fn loading_app(
      let loading = Loading {
          window: None,
          renderer: None,
@@ -14771,7 +14989,7 @@ index d45b62a..60884b4 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21171,7 +21990,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,7 +22080,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -14783,7 +15001,7 @@ index d45b62a..60884b4 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +22112,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +22202,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -15605,7 +15823,7 @@ index 0000000..d4be723
 +    }
 +}
 diff --git a/crates/horizon-client/src/game/integrated.rs b/crates/horizon-client/src/game/integrated.rs
-index 2f976d3..9d2049c 100644
+index 2f976d3..83fb68a 100644
 --- a/crates/horizon-client/src/game/integrated.rs
 +++ b/crates/horizon-client/src/game/integrated.rs
 @@ -364,6 +364,8 @@ impl Game<'_> {
@@ -15745,7 +15963,7 @@ index 2f976d3..9d2049c 100644
          let commands = self.allow_commands();
          let pipe = {
              let host = self
-@@ -781,7 +848,11 @@ impl Game<'_> {
+@@ -781,12 +848,18 @@ impl Game<'_> {
          view.start(Stage::LoadInitialChunks, 0);
          view.finish(Stage::LoadInitialChunks);
          let _ = ready.send(Ok((pipe, self.level.name.clone())));
@@ -15758,7 +15976,32 @@ index 2f976d3..9d2049c 100644
      }
  
      /// `MinecraftServer.stopServer`: the players are saved and sent away,
-@@ -1101,6 +1172,19 @@ impl Game<'_> {
+     /// then the world is saved.
+     fn stop_integrated(&mut self) -> Result<()> {
++        // ZaRust speed study (S3): the stop's steps, on the server thread.
++        let mut at = Instant::now();
+         // The close request: lifecycle observation stops.
+         self.native_lifecycle.begin_close();
+         // MinecraftServer.stopServer's start: everyone is still here.
+@@ -810,12 +883,17 @@ impl Game<'_> {
+             }
+             self.lan = Some(host);
+         }
++        stage("stop: players saved and sent away", &mut at);
+         std::thread::sleep(Duration::from_millis(100));
++        stage("stop: fixed 100 ms pause", &mut at);
+         // ServerPlayer.disconnect: nobody is left in a bed.
+         self.free_player_beds()?;
+         self.save_game()?;
++        stage("stop: world saved (save_game)", &mut at);
+         self.lan_close(false);
++        stage("stop: hub closed", &mut at);
+         self.save.flush()?;
++        stage("stop: save writers flushed to storage", &mut at);
+         // `WorldCloseFinal` follows a successful final save.
+         self.native_lifecycle_world_closed();
+         self.session_lock = None;
+@@ -1101,6 +1179,19 @@ impl Game<'_> {
      }
  }
  
@@ -15778,7 +16021,7 @@ index 2f976d3..9d2049c 100644
  /// The server thread: a game of its own over the shared resources.
  #[allow(clippy::too_many_arguments)]
  fn serve(
-@@ -1136,7 +1220,10 @@ fn serve(
+@@ -1136,7 +1227,10 @@ fn serve(
          world,
          sync: preload_sync_data(&options.resources),
      };
@@ -15790,7 +16033,7 @@ index 2f976d3..9d2049c 100644
          Ok(server) => server,
          Err(e) => {
              // The world's session lock is let go before the failure is told.
-@@ -1194,6 +1281,14 @@ fn server_game(
+@@ -1194,6 +1288,14 @@ fn server_game(
      settings: Settings,
  ) -> Result<Game<'_>> {
      let gui = UiResources::server(&options.resources)?;
@@ -16244,7 +16487,7 @@ index d307ccc..429158d 100644
  pub fn packs_dir() -> PathBuf {
      std::env::current_dir()
 diff --git a/crates/horizon-client/src/game/pad.rs b/crates/horizon-client/src/game/pad.rs
-index 3efebf9..e0ffd61 100644
+index 3efebf9..3c0acaa 100644
 --- a/crates/horizon-client/src/game/pad.rs
 +++ b/crates/horizon-client/src/game/pad.rs
 @@ -23,6 +23,11 @@ pub(super) const HELP: &[&str] = &[
@@ -16384,7 +16627,7 @@ index 3efebf9..e0ffd61 100644
                  self.audio.play_button_click();
              }
              return if down { self.pad_back() } else { Ok(()) };
-@@ -505,6 +571,290 @@ impl Game<'_> {
+@@ -505,6 +571,318 @@ impl Game<'_> {
              })
      }
  
@@ -16449,6 +16692,9 @@ index 3efebf9..e0ffd61 100644
 +            return boost.then_some(("boost", false));
 +        }
 +        let sneaking = self.keys.contains(&KeyCode::ShiftLeft);
++        // Round 12: follow Mojang's data ("Mount" on untamed horses, donkeys,
++        // mules, zombie horses and llamas). false = "Ride" for all of them.
++        const BEDROCK_MOUNT: bool = true;
 +        use horizon_client::mobs::leash::{self, Holder};
 +        // The nearest entity the view hits before a block.
 +        enum Hit {
@@ -16511,6 +16757,11 @@ index 3efebf9..e0ffd61 100644
 +                    // "Board", not the horse of the mounts' "Ride".
 +                    "minecart" => Some("ride_cart"),
 +                    "chest_minecart" | "hopper_minecart" => Some("open"),
++                    // Mojang's tnt_minecart.json: `action.interact.creeper` ("Ignite")
++                    // with flint and steel or a fire charge in the hand.
++                    "tnt_minecart" => {
++                        (held == "flint_and_steel" || held == "fire_charge").then_some("ignite")
++                    }
 +                    _ => None,
 +                }
 +            }
@@ -16557,8 +16808,9 @@ index 3efebf9..e0ffd61 100644
 +                                (!baby).then_some("trade")
 +                            }
 +                        }
-+                        // ZaRust: the horse family is "Ride" (the button with the horse
-+                        // glyph) tame or not. Mojang's data has "Mount" for the wild ones.
++                        // Mojang's entity files: the wild ones are "Mount"
++                        // (`action.interact.mount`), the tamed ones "Ride"
++                        // (`action.interact.ride.horse`); both carry the horse glyph.
 +                        "horse" | "donkey" | "mule" | "zombie_horse" => {
 +                            if sneaking || baby {
 +                                None
@@ -16573,8 +16825,10 @@ index 3efebf9..e0ffd61 100644
 +                                && kind != "zombie_horse"
 +                            {
 +                                Some("attach_chest")
-+                            } else {
++                            } else if e.tame || !BEDROCK_MOUNT {
 +                                Some("ride")
++                            } else {
++                                Some("mount")
 +                            }
 +                        }
 +                        "llama" | "trader_llama" => {
@@ -16582,8 +16836,10 @@ index 3efebf9..e0ffd61 100644
 +                                None
 +                            } else if e.tame && held == "chest" && !e.chested {
 +                                Some("attach_chest")
-+                            } else {
++                            } else if e.tame || !BEDROCK_MOUNT {
 +                                Some("ride")
++                            } else {
++                                Some("mount")
 +                            }
 +                        }
 +                        "skeleton_horse" => (!sneaking && !baby).then_some("ride"),
@@ -16603,7 +16859,9 @@ index 3efebf9..e0ffd61 100644
 +                                Some("saddle")
 +                            } else if held == "shears" && e.saddled && !sneaking {
 +                                Some("remove_saddle")
-+                            } else if e.saddled && !(kind == "strider" && sneaking) {
++                            } else if e.saddled && !sneaking {
++                                // `crouching_skip_interact` (default true): no "Ride"
++                                // while sneaking, pig and strider alike.
 +                                Some("ride")
 +                            } else {
 +                                None
@@ -16615,6 +16873,19 @@ index 3efebf9..e0ffd61 100644
 +                                held.ends_with("_harness").then_some("equip_harness")
 +                            } else if held == "shears" && !sneaking {
 +                                Some("remove_harness")
++                            } else {
++                                (!sneaking).then_some("ride")
++                            }
++                        }
++                        // Mojang's nautilus.json / zombie_nautilus.json: tamed adults
++                        // are ridden; a saddle goes on and shears take it off.
++                        "nautilus" | "zombie_nautilus" => {
++                            if sneaking || baby || !e.tame {
++                                None
++                            } else if held == "saddle" && !e.saddled {
++                                Some("saddle")
++                            } else if held == "shears" && e.saddled {
++                                Some("remove_saddle")
 +                            } else {
 +                                Some("ride")
 +                            }
@@ -16675,7 +16946,7 @@ index 3efebf9..e0ffd61 100644
      #[cfg(target_os = "android")]
      pub(super) fn touch_context_use(&self) -> bool {
          if self.touch_entity_accepts_use()
-@@ -599,6 +949,74 @@ impl Game<'_> {
+@@ -599,6 +977,74 @@ impl Game<'_> {
          }
      }
  
@@ -16750,7 +17021,7 @@ index 3efebf9..e0ffd61 100644
      /// A bound action: a vanilla mapping acts as its default key or mouse
      /// button, like a rebound keyboard key.
      fn pad_action(&mut self, action: &str, down: bool) -> Result<()> {
-@@ -610,6 +1028,20 @@ impl Game<'_> {
+@@ -610,6 +1056,20 @@ impl Game<'_> {
                  }
                  Ok(())
              }
@@ -16771,7 +17042,7 @@ index 3efebf9..e0ffd61 100644
              #[cfg(target_os = "android")]
              "key.sprint" => {
                  // The touch button must always land, screen or not.
-@@ -623,11 +1055,61 @@ impl Game<'_> {
+@@ -623,11 +1083,61 @@ impl Game<'_> {
                  }
                  Ok(())
              }
@@ -16835,7 +17106,7 @@ index 3efebf9..e0ffd61 100644
                  // A stick click flips sneaking instead of holding it, as
                  // vanilla's toggle crouch does: a screen opening releases it
                  // and closing restores it (ToggleKeyMapping).
-@@ -766,6 +1248,16 @@ impl Game<'_> {
+@@ -766,6 +1276,16 @@ impl Game<'_> {
          {
              return;
          }
@@ -16881,8 +17152,42 @@ index f19ff35..a66ac4c 100644
              .ok()
              .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
              .and_then(|v| v["values"].as_array().cloned())
+diff --git a/crates/horizon-client/src/game/perspective.rs b/crates/horizon-client/src/game/perspective.rs
+index fbb1287..defde22 100644
+--- a/crates/horizon-client/src/game/perspective.rs
++++ b/crates/horizon-client/src/game/perspective.rs
+@@ -422,6 +422,14 @@ impl Game<'_> {
+         let off = self.offhand.as_ref().map(|s| s.item.clone());
+         let armor = self.armor.clone();
+         let riding = self.riding.is_some();
++        // AbstractBoat.positionRider ends in clampRotation, whose first line
++        // is passenger.setYBodyRot(boat.getYRot()): a boat's passenger keeps
++        // its body along the boat, whatever way the boat drifts. Only the head
++        // turns, within the 105 degrees `turn_player` keeps the view to.
++        let boat_facing = self
++            .riding
++            .and_then(|id| self.boats.iter().find(|b| b.id == id))
++            .map(|b| (b.yaw, b.previous_yaw));
+         let hurt = p.health.hurt_animation_time;
+         let avatar = self.avatar;
+         let previous_position = self.previous_position;
+@@ -469,6 +477,14 @@ impl Game<'_> {
+         if diff.abs() > 50.0 {
+             m.body_yaw += diff - diff.signum() * 50.0;
+         }
++        // rideTick runs positionRider after LivingEntity.tick, so in a boat
++        // the walk-direction turn above never shows: the body is the boat's
++        // yaw on both ends of the tick (a minecart has no such clamp, and
++        // there the body does turn with the travel direction).
++        if let Some((boat_yaw, boat_previous_yaw)) = boat_facing {
++            m.body_yaw = boat_yaw;
++            m.previous_body_yaw = boat_previous_yaw;
++        }
+         // WalkAnimationState.update(min(distance * 4, 1), 0.4).
+         m.previous_limb_speed = m.limb_speed;
+         m.limb_speed += ((walked * 4.0).min(1.0) - m.limb_speed) * 0.4;
 diff --git a/crates/horizon-client/src/game/remote.rs b/crates/horizon-client/src/game/remote.rs
-index ade68e8..1bbbafe 100644
+index ade68e8..04e10bf 100644
 --- a/crates/horizon-client/src/game/remote.rs
 +++ b/crates/horizon-client/src/game/remote.rs
 @@ -638,6 +638,36 @@ pub(super) struct Remote {
@@ -16960,7 +17265,7 @@ index ade68e8..1bbbafe 100644
              status: lang
                  .get("connect.connecting")
                  .cloned()
-@@ -1056,11 +1093,26 @@ impl Game<'_> {
+@@ -1056,15 +1093,37 @@ impl Game<'_> {
          // The player's advancements and statistics are the server's.
          self.adv = Default::default();
          self.stats = Default::default();
@@ -16987,7 +17292,31 @@ index ade68e8..1bbbafe 100644
          if reason.is_none() && self.integrated.as_ref().is_some_and(|s| !s.stopped()) {
              return self.begin_closing_save(false);
          }
-@@ -1101,6 +1153,19 @@ impl Game<'_> {
++        // ZaRust speed study (S3): one line per step of the way back to the title.
++        #[cfg(target_os = "android")]
++        let leave_started = std::time::Instant::now();
++        #[cfg(target_os = "android")]
++        let mut leave_at = leave_started;
+         self.finish_perf();
++        #[cfg(target_os = "android")]
++        leave_phase("performance report closed", &mut leave_at);
+         if reason.is_none() {
+             // Leaving on purpose: nothing for auto-reconnect to retry.
+             self.extras_left();
+@@ -1085,8 +1144,12 @@ impl Game<'_> {
+             r.session.disconnect();
+         }
+         super::lan::forget_sync_data();
++        #[cfg(target_os = "android")]
++        leave_phase("connection closed, HUD and waypoints cleared", &mut leave_at);
+         self.gui.atlas.object_skins.clear();
+         self.server_packs_disconnect();
++        #[cfg(target_os = "android")]
++        leave_phase("server resource packs dropped", &mut leave_at);
+         self.code_of_conduct = None;
+         self.reset_tutorial();
+         self.close_dialogs();
+@@ -1101,11 +1164,26 @@ impl Game<'_> {
          // Single player's server thread saves the world before the title shows.
          let single_player = match self.integrated.take() {
              Some(server) => {
@@ -17007,7 +17336,56 @@ index ade68e8..1bbbafe 100644
                  server.stop()?;
                  true
              }
-@@ -1719,12 +1784,17 @@ impl Game<'_> {
+             None => false,
+         };
++        #[cfg(target_os = "android")]
++        leave_phase("integrated server joined (none for a remote server)", &mut leave_at);
+         // A splitscreen player leaving says nothing of where P1 plays.
+         if !self.options.split_guest {
+             horizon_client::crash::clear_detail("Server");
+@@ -1116,7 +1194,11 @@ impl Game<'_> {
+         self.score.board = Default::default();
+         self.streaming = Streaming::new(Arc::new(NoTerrain), self.pack.context.clone(), 1);
+         self.streaming.paused = true;
++        #[cfg(target_os = "android")]
++        leave_phase("chunk streaming replaced (old workers and queues dropped)", &mut leave_at);
+         self.world = World::new(self.res.facts().air, 0);
++        #[cfg(target_os = "android")]
++        leave_phase("world replaced (loaded chunks freed)", &mut leave_at);
+         self.player = None;
+         self.potions = Default::default();
+         // The vehicle went with the level: an id kept here would seat the
+@@ -1136,16 +1218,29 @@ impl Game<'_> {
+         self.border = Default::default();
+         self.screen = Screen::Playing;
+         self.container = None;
++        #[cfg(target_os = "android")]
++        leave_phase("entities, scoreboard and tab list cleared", &mut leave_at);
+         self.clear_lod();
++        #[cfg(target_os = "android")]
++        leave_phase("distant terrain (LOD) cleared", &mut leave_at);
+         self.pending_uploads.clear();
+         if let Some(r) = self.renderer.as_mut() {
+             r.clear_sections(self.world.layout());
+         }
++        #[cfg(target_os = "android")]
++        leave_phase("renderer sections cleared (GPU buffers)", &mut leave_at);
+         let saves = std::env::current_dir()?.join("saves");
+         let mut title = horizon_client::title::Title::new(saves.clone(), &self.options.resources)
+             .with_user(|| self.options.player_name());
+         title.last_server = self.settings.file.string("lastServer");
+         title.skip_multiplayer_warning = self.settings.file.bool("skipMultiplayerWarning");
++        #[cfg(target_os = "android")]
++        leave_phase("title screen built", &mut leave_at);
++        #[cfg(target_os = "android")]
++        crate::host::join_event(&format!(
++            "leave: back at the title, the window's own teardown took {} ms in all",
++            leave_started.elapsed().as_millis()
++        ));
+         if single_player && reason.is_none() {
+             self.title = Some(title);
+             self.capture(false);
+@@ -1719,12 +1814,17 @@ impl Game<'_> {
          let overdue = r
              .backlog_since
              .is_some_and(|since| since.elapsed() >= BACKLOG_LIMIT);
@@ -17026,7 +17404,7 @@ index ade68e8..1bbbafe 100644
                  Duration::from_millis(2)
              } else {
                  Duration::from_micros(1200)
-@@ -1760,6 +1830,10 @@ impl Game<'_> {
+@@ -1760,6 +1860,10 @@ impl Game<'_> {
                          }
                      };
                      if let C::LevelChunkWithLight(p) = *packet {
@@ -17037,7 +17415,7 @@ index ade68e8..1bbbafe 100644
                          self.remote_chunk(&p, Some((&format, column)));
                      }
                      chunks += started.map_or(Duration::ZERO, |t| t.elapsed());
-@@ -1768,6 +1842,10 @@ impl Game<'_> {
+@@ -1768,6 +1872,10 @@ impl Game<'_> {
              };
              match event {
                  Event::Status(s) => {
@@ -17048,7 +17426,7 @@ index ade68e8..1bbbafe 100644
                      if let Some(r) = self.remote.as_mut() {
                          r.status = s;
                      }
-@@ -1777,6 +1855,10 @@ impl Game<'_> {
+@@ -1777,6 +1885,10 @@ impl Game<'_> {
                      name,
                      uuid,
                  } => {
@@ -17059,7 +17437,7 @@ index ade68e8..1bbbafe 100644
                      self.set_registries(registries);
                      self.extras_joined();
                      // handleLogin: the level loading screen replaces any dialog.
-@@ -2912,6 +2994,7 @@ impl Game<'_> {
+@@ -2912,6 +3024,7 @@ impl Game<'_> {
              C::PongResponse(p) => {
                  let delay = self.debug_millis() - p.time;
                  self.debug_charts.ping.log(delay);
@@ -17067,7 +17445,7 @@ index ade68e8..1bbbafe 100644
              }
              C::Login(p) => {
                  self.test_highlights.clear();
-@@ -3034,8 +3117,19 @@ impl Game<'_> {
+@@ -3034,8 +3147,19 @@ impl Game<'_> {
              }
              C::ChunkBatchFinished(_) => {
                  // ChunkBatchSizeCalculator's ceiling; meshing runs on workers.
@@ -17088,7 +17466,7 @@ index ade68e8..1bbbafe 100644
                  }));
              }
              C::BlockUpdate(p) => self.server_block(p.pos, p.state),
-@@ -3924,7 +4018,16 @@ impl Game<'_> {
+@@ -3924,7 +4048,16 @@ impl Game<'_> {
                      duration: p.duration,
                  };
                  if self.remote.as_ref().is_some_and(|r| r.entity_id == p.id) {
@@ -17106,7 +17484,7 @@ index ade68e8..1bbbafe 100644
                  } else if let Some(m) = self.mobs.iter_mut().find(|m| m.id == p.id as u32) {
                      m.swing_hand_modified(hand == Hand::Off, animation);
                  }
-@@ -4730,6 +4833,12 @@ impl Game<'_> {
+@@ -4730,6 +4863,12 @@ impl Game<'_> {
      /// The player list's view of the connection: the listed players (with
      /// their downloaded skins once ready), online mode, and which players
      /// are in the level with an upside-down name.
@@ -17119,7 +17497,7 @@ index ade68e8..1bbbafe 100644
      pub(super) fn remote_tab_players(
          &mut self,
      ) -> Option<(Vec<horizon_client::tab_list::TabPlayer>, bool, Vec<u128>)> {
-@@ -5430,6 +5539,8 @@ impl Game<'_> {
+@@ -5430,6 +5569,8 @@ impl Game<'_> {
              return;
          }
          r.level_load.finish();
@@ -17128,7 +17506,7 @@ index ade68e8..1bbbafe 100644
          if !r.loaded_sent {
              r.loaded_sent = true;
              self.send(S::PlayerLoaded(Empty));
-@@ -5547,7 +5658,7 @@ impl Game<'_> {
+@@ -5547,7 +5688,7 @@ impl Game<'_> {
          self.tick_client_load();
          let entity_collisions = self.player_entity_collisions();
          let pushed = self.remote_pushes();
@@ -17137,7 +17515,7 @@ index ade68e8..1bbbafe 100644
          let Some(player) = self.player.as_mut() else {
              return Ok(());
          };
-@@ -6917,6 +7028,13 @@ impl Game<'_> {
+@@ -6917,6 +7058,13 @@ impl Game<'_> {
          if self.hands_busy() {
              return;
          }
@@ -17151,7 +17529,7 @@ index ade68e8..1bbbafe 100644
          // Resolve the crosshair once. A passing entity interaction keeps
          // that target and may only fall back to using the item itself.
          let entity = self.entity_targeted();
-@@ -7949,6 +8067,9 @@ impl Game<'_> {
+@@ -7949,6 +8097,9 @@ impl Game<'_> {
                  self.toggles
                      .button(3, pressed, false, self.settings.toggle_use);
                  self.right = self.toggles.is_down(3);
@@ -17161,7 +17539,7 @@ index ade68e8..1bbbafe 100644
                  Some(Button::Use)
              }
              MouseButton::Middle => Some(Button::Pick),
-@@ -9550,7 +9671,15 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
+@@ -9550,7 +9701,15 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
          if self.0.pad.touch_shield {
              return false;
          }
@@ -17178,6 +17556,21 @@ index ade68e8..1bbbafe 100644
      }
      fn use_block(&mut self) -> bool {
          #[cfg(target_os = "android")]
+@@ -10422,3 +10581,14 @@ mod tests {
+         }
+     }
+ }
++
++/// ZaRust speed study (S3): how long one step of leaving a world or server took,
++/// for the host's log, and the clock starts again.
++#[cfg(target_os = "android")]
++fn leave_phase(what: &str, since: &mut std::time::Instant) {
++    crate::host::join_event(&format!(
++        "leave: {what} took {} ms",
++        since.elapsed().as_millis()
++    ));
++    *since = std::time::Instant::now();
++}
 diff --git a/crates/horizon-client/src/game/remote_objects.rs b/crates/horizon-client/src/game/remote_objects.rs
 index b017434..7c0ad02 100644
 --- a/crates/horizon-client/src/game/remote_objects.rs
@@ -17420,6 +17813,23 @@ index f40804f..e6116da 100644
      /// Whether this client moves `m`, the mount the player rides: as its
      /// first passenger (`AbstractHorse.getControllingPassenger`), on its
      /// saddle (`isLocalInstanceAuthoritative`).
+diff --git a/crates/horizon-client/src/game/saving.rs b/crates/horizon-client/src/game/saving.rs
+index 4513d08..41bf8f6 100644
+--- a/crates/horizon-client/src/game/saving.rs
++++ b/crates/horizon-client/src/game/saving.rs
+@@ -132,6 +132,12 @@ impl Game<'_> {
+                     if !server.stopped() {
+                         return Ok(false);
+                     }
++                    // ZaRust speed study (S3): the save screen's whole wait.
++                    #[cfg(target_os = "android")]
++                    crate::host::join_event(&format!(
++                        "leave: integrated server stopped and world saved {} ms after Save and Quit",
++                        save.started.elapsed().as_millis()
++                    ));
+                     // Drop/join only after completion; leave_server's teardown
+                     // can then run without blocking on the server's writes.
+                     if save.quit {
 diff --git a/crates/horizon-client/src/game/spawner.rs b/crates/horizon-client/src/game/spawner.rs
 index 417fbc1..6b601c9 100644
 --- a/crates/horizon-client/src/game/spawner.rs
@@ -17551,9 +17961,18 @@ index 79d4a50..cb58843 100644
          if let Some(focus) = self.menu.key_focus
              && self.menu.pending.is_none()
 diff --git a/crates/horizon-client/src/game/stations.rs b/crates/horizon-client/src/game/stations.rs
-index 0c2026e..8ae950f 100644
+index 0c2026e..5c95e87 100644
 --- a/crates/horizon-client/src/game/stations.rs
 +++ b/crates/horizon-client/src/game/stations.rs
+@@ -531,7 +531,7 @@ impl Game<'_> {
+     pub(super) fn translate(&self, key: &str, fallback: &str) -> String {
+         horizon_client::lang::get_or(key, fallback)
+     }
+-    fn brewing_open(&self) -> bool {
++    pub(super) fn brewing_open(&self) -> bool {
+         matches!(self.container_kind(), Some(BlockEntity::Brewing(_)))
+     }
+     /// Opens a workstation menu for the block; false when it is not one.
 @@ -1220,6 +1220,22 @@ impl Game<'_> {
          let rows = stonecutter_offscreen_rows(s.stone.recipes.len());
          s.stonecutter_scroll_to(s.scroll - d / rows as f32);
@@ -17777,10 +18196,10 @@ index 0000000..ee79ec5
 +    }
 +}
 diff --git a/crates/horizon-client/src/game/trading.rs b/crates/horizon-client/src/game/trading.rs
-index 8d35326..68fd0e5 100644
+index 8d35326..2a71842 100644
 --- a/crates/horizon-client/src/game/trading.rs
 +++ b/crates/horizon-client/src/game/trading.rs
-@@ -21,6 +21,55 @@ use horizon_client::{
+@@ -21,6 +21,59 @@ use horizon_client::{
  const SHIFT: f32 = -50.0;
  const GREY: u32 = 0xFF40_4040;
  
@@ -17814,6 +18233,10 @@ index 8d35326..68fd0e5 100644
 +pub(super) const CREATIVE_CROSS_AT: (f32, f32) = (179.0, 7.0);
 +/// What a finger may hit there: the same 21 x 16 corner as on the trading screen.
 +pub(super) const CREATIVE_CROSS_HIT: [f32; 4] = [170.0, 1.0, 21.0, 16.0];
++/// The player's own inventory (panel 176 wide): in the title row at the top
++/// right, clear of the "Crafting" title (from 97) and of the result slot (from 28 down).
++pub(super) const INVENTORY_CROSS_AT: (f32, f32) = (163.0, 7.0);
++pub(super) const INVENTORY_CROSS_HIT: [f32; 4] = [154.0, 1.0, 21.0, 16.0];
 +/// Whether `local` (panel pixels) is inside `r`.
 +pub(super) fn cross_hit(local: (f32, f32), r: [f32; 4]) -> bool {
 +    local.0 >= r[0] && local.0 < r[0] + r[2] && local.1 >= r[1] && local.1 < r[1] + r[3]
@@ -17836,7 +18259,7 @@ index 8d35326..68fd0e5 100644
  pub(super) struct MerchantState {
      /// The merchant's side of the menu: offers, experience, level, the
      /// selection hint and active offer (`horizon_client::merchant::Session`).
-@@ -31,6 +80,9 @@ pub(super) struct MerchantState {
+@@ -31,6 +84,9 @@ pub(super) struct MerchantState {
      pub(super) dragging: bool,
      /// The offer button that keeps focus after a click (drawn highlighted).
      pub(super) focused: Option<usize>,
@@ -17846,7 +18269,7 @@ index 8d35326..68fd0e5 100644
      /// The trading mob (its offers and experience are written back on
      /// close) and its custom name.
      pub(super) mob: Option<u32>,
-@@ -309,6 +361,7 @@ impl Game<'_> {
+@@ -309,6 +365,7 @@ impl Game<'_> {
              scroll: 0,
              dragging: false,
              focused: None,
@@ -17854,7 +18277,7 @@ index 8d35326..68fd0e5 100644
              mob: Some(id),
              name,
          });
-@@ -364,6 +417,7 @@ impl Game<'_> {
+@@ -364,6 +421,7 @@ impl Game<'_> {
              scroll: 0,
              dragging: false,
              focused: None,
@@ -17862,7 +18285,7 @@ index 8d35326..68fd0e5 100644
              mob: None,
              name: None,
          });
-@@ -379,6 +433,7 @@ impl Game<'_> {
+@@ -379,6 +437,7 @@ impl Game<'_> {
              scroll: 0,
              dragging: false,
              focused: None,
@@ -17870,7 +18293,7 @@ index 8d35326..68fd0e5 100644
              mob: None,
              name,
          });
-@@ -547,6 +602,22 @@ impl Game<'_> {
+@@ -547,6 +606,22 @@ impl Game<'_> {
      /// Clicks on the offer list; true when one was hit. A press on the
      /// scroller holds it (`MerchantScreen.mouseClicked`).
      pub(super) fn merchant_click(&mut self, local: (f32, f32)) -> bool {
@@ -17893,7 +18316,7 @@ index 8d35326..68fd0e5 100644
          let Some(m) = self.station.as_mut().and_then(|s| s.merchant.as_mut()) else {
              return false;
          };
-@@ -574,6 +645,125 @@ impl Game<'_> {
+@@ -574,6 +649,125 @@ impl Game<'_> {
          }
          false
      }
@@ -18019,7 +18442,7 @@ index 8d35326..68fd0e5 100644
      /// `AbstractButton.keyPressed` on the focused offer button: Enter or
      /// Space presses it again, key repeats included, so holding Space
      /// refills the payment slots after every trade. Focus stays on the
-@@ -626,6 +816,18 @@ impl Game<'_> {
+@@ -626,6 +820,18 @@ impl Game<'_> {
              m.scroll = drag_scroll(y, m.session.offers.len());
          }
      }
@@ -18038,7 +18461,7 @@ index 8d35326..68fd0e5 100644
      pub(super) fn merchant_scroll(&mut self, d: f32) {
          let Some(m) = self.station.as_mut().and_then(|s| s.merchant.as_mut()) else {
              return;
-@@ -869,6 +1071,9 @@ impl Game<'_> {
+@@ -869,6 +1075,9 @@ impl Game<'_> {
                  };
              }
          }
@@ -18048,7 +18471,7 @@ index 8d35326..68fd0e5 100644
          // Slots, hover highlight, carried stack, tooltip.
          let slots: Vec<usize> = (0..36).chain([INPUT, INPUT + 1, RESULT]).collect();
          let drag = self.drag_view();
-@@ -892,6 +1097,10 @@ impl Game<'_> {
+@@ -892,6 +1101,10 @@ impl Game<'_> {
              && local.0 < 186.0 + SHIFT + 22.0 + 1.0
              && local.1 >= 35.0 - 1.0
              && local.1 < 35.0 + 21.0 + 1.0;
@@ -18060,10 +18483,42 @@ index 8d35326..68fd0e5 100644
              self.draw_carried(batch);
              if let Some(stack) = tooltip.filter(|s| self.tooltip_with_carried(s)) {
 diff --git a/crates/horizon-client/src/game/world_loading.rs b/crates/horizon-client/src/game/world_loading.rs
-index a401f80..0f95cd7 100644
+index a401f80..b49e0ff 100644
 --- a/crates/horizon-client/src/game/world_loading.rs
 +++ b/crates/horizon-client/src/game/world_loading.rs
-@@ -372,6 +372,13 @@ pub(super) fn preload_world_data(
+@@ -346,6 +346,7 @@ pub(super) fn preload_world_data(
+                 .name("World data preload".into())
+                 .spawn(move || {
+                     horizon_threads::behind_server();
++                    let started = std::time::Instant::now();
+                     // Errors are left for the world opening to report.
+                     if let Ok(data) = horizon_client::vanillagen::shared_data(
+                         &resources.join("worldgen"),
+@@ -355,14 +356,23 @@ pub(super) fn preload_world_data(
+                         // seed shares: about 140 ms off opening the world.
+                         let _ = data.prepare_decoration("minecraft:normal", "minecraft:overworld");
+                     }
++                    let worldgen = started.elapsed().as_millis();
+                     // The preload is the game's own data; the world's packs'
+                     // tables are built when it opens (finish_open_world).
+                     let _ = horizon_client::structure_blocks::loot_data(
+                         &resources,
+                         &horizon_world::loot::PackOverlay::NONE,
+                     );
++                    let loot = started.elapsed().as_millis();
+                     let _ =
+                         super::lan::sync_data(&resources, &horizon_world::loot::PackOverlay::NONE);
++                    // ZaRust speed study: one line, how long the world data took.
++                    super::stage_line(format!(
++                        "Horizon: world data preload done in {} ms (worldgen and decoration {worldgen} ms, loot tables {} ms, synchronized registries {} ms)",
++                        started.elapsed().as_millis(),
++                        loot - worldgen,
++                        started.elapsed().as_millis() - loot
++                    ));
+                 });
+             match spawned {
+                 Ok(thread) => *preload = Preload::Started { thread, left: None },
+@@ -372,6 +382,13 @@ pub(super) fn preload_world_data(
          Preload::Idle => {}
          Preload::Started { left, .. } if on_world_screens => *left = None,
          Preload::Started { thread, left } => {
@@ -18190,6 +18645,75 @@ index fe14bee..1a4fe16 100644
                  continue;
              }
              let mut files = BTreeMap::new();
+diff --git a/crates/horizon-client/src/lan/mod.rs b/crates/horizon-client/src/lan/mod.rs
+index b85290d..6014fa8 100644
+--- a/crates/horizon-client/src/lan/mod.rs
++++ b/crates/horizon-client/src/lan/mod.rs
+@@ -103,7 +103,42 @@ pub struct OnlineMode {
+     pub prevent_proxy: bool,
+ }
+ 
++/// ZaRust (speed-r13): a key pair made ahead for the next world of a signed-in
++/// account. Making one (1024-bit RSA) is the only work a signed-in account adds
++/// to opening a singleplayer world.
++static WARM_KEY: std::sync::Mutex<Option<Arc<OnlineMode>>> = std::sync::Mutex::new(None);
++static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
+ impl OnlineMode {
++    /// Make the next world's key pair on a thread of its own, once, when an
++    /// account is signed in. Cheap to call every frame.
++    pub fn prewarm() {
++        use std::sync::atomic::Ordering;
++        if WARMING.load(Ordering::Acquire) || crate::auth::current().is_none() {
++            return;
++        }
++        if WARMING.swap(true, Ordering::AcqRel) {
++            return;
++        }
++        let spawned = std::thread::Builder::new()
++            .name("Online key prewarm".into())
++            .spawn(|| {
++                let started = std::time::Instant::now();
++                match Self::generate(false) {
++                    Ok(key) => {
++                        log::info!(
++                            "Horizon: online-mode key pair made ahead in {} ms",
++                            started.elapsed().as_millis()
++                        );
++                        *WARM_KEY.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(key));
++                    }
++                    Err(e) => log::warn!("Horizon: key pair prewarm: {e}"),
++                }
++            });
++        if spawned.is_err() {
++            WARMING.store(false, Ordering::Release);
++        }
++    }
+     /// MinecraftServer.initializeKeyPair.
+     pub fn generate(prevent_proxy: bool) -> Result<Self, String> {
+         let key = horizon_protocol::rsa::RsaPrivateKey::generate(1024)
+@@ -119,7 +154,20 @@ impl OnlineMode {
+     /// an offline name hosts in offline mode.
+     pub fn lan() -> Option<Arc<Self>> {
+         crate::auth::current()?;
+-        Self::generate(false)
++        // ZaRust (speed-r13): the pair made ahead at the title (`prewarm`), if any.
++        // Each is used for one server only, as before.
++        if let Some(ready) = WARM_KEY.lock().unwrap_or_else(|e| e.into_inner()).take() {
++            WARMING.store(false, std::sync::atomic::Ordering::Release);
++            return Some(ready);
++        }
++        WARMING.store(false, std::sync::atomic::Ordering::Release);
++        let started = std::time::Instant::now();
++        let made = Self::generate(false);
++        log::info!(
++            "Horizon: online-mode key pair made while opening the world in {} ms",
++            started.elapsed().as_millis()
++        );
++        made
+             .map_err(|e| log::warn!("LAN stays in offline mode: {e}"))
+             .ok()
+             .map(Arc::new)
 diff --git a/crates/horizon-client/src/lan/recipes.rs b/crates/horizon-client/src/lan/recipes.rs
 index 4e8b7b4..18dd54f 100644
 --- a/crates/horizon-client/src/lan/recipes.rs
@@ -18572,10 +19096,21 @@ index 97b0e76..9227fe7 100644
                  })
                  .collect()
 diff --git a/crates/horizon-client/src/official_install.rs b/crates/horizon-client/src/official_install.rs
-index 69ff64c..5da7281 100644
+index 69ff64c..705c6f5 100644
 --- a/crates/horizon-client/src/official_install.rs
 +++ b/crates/horizon-client/src/official_install.rs
-@@ -20,6 +20,62 @@ const CATALOG: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v
+@@ -9,8 +9,9 @@ use std::{
+     path::{Component, Path, PathBuf},
+     sync::{
+         Mutex, OnceLock,
+-        atomic::{AtomicU64, AtomicUsize, Ordering},
++        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+     },
++    time::{Duration, Instant},
+ };
+ 
+ #[path = "official_install_cache.rs"]
+@@ -20,6 +21,62 @@ const CATALOG: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v
  const LOCK: &str = include_str!("../../../research-lock.json");
  static INSTALLATION: Mutex<()> = Mutex::new(());
  static DOWNLOAD_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -18638,7 +19173,7 @@ index 69ff64c..5da7281 100644
  
  /// Android supplies Context.getCacheDir(), keeping temporary downloads out of files/.
  pub fn configure_download_cache_dir(directory: PathBuf) {
-@@ -37,12 +93,7 @@ fn download_cache(home: &Path) -> PathBuf {
+@@ -37,12 +94,7 @@ fn download_cache(home: &Path) -> PathBuf {
  /// Earlier Android packages installed textures only. An audio-capable APK must
  /// upgrade those resources before entering the game, not silently stay mute.
  pub fn ready(home: &Path) -> bool {
@@ -18652,19 +19187,386 @@ index 69ff64c..5da7281 100644
  }
  
  /// Discard redundant installer inputs only after the prepared installation is complete.
-@@ -134,6 +185,11 @@ fn agent() -> ureq::Agent {
+@@ -134,37 +186,318 @@ fn agent() -> ureq::Agent {
          .get_or_init(|| {
              ureq::AgentBuilder::new()
                  .redirects(0)
+-                .timeout_connect(std::time::Duration::from_secs(30))
+-                .timeout_read(std::time::Duration::from_secs(120))
 +                // ureq keeps one idle connection per host unless told otherwise;
 +                // every parallel worker must get its connection back, or nearly
 +                // each of the thousands of small files pays a new TLS handshake.
 +                .max_idle_connections(64)
 +                .max_idle_connections_per_host(32)
-                 .timeout_connect(std::time::Duration::from_secs(30))
-                 .timeout_read(std::time::Duration::from_secs(120))
++                // A connection that went away with the network is noticed within
++                // this long (each read, not the whole file), not after two minutes.
++                .timeout_connect(Duration::from_secs(15))
++                .timeout_read(Duration::from_secs(30))
                  .build()
-@@ -437,9 +493,17 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
+         })
+         .clone()
+ }
+ 
++/// Why one request did not deliver its file.
++pub(crate) enum Failure {
++    /// No answer, or the connection went away: the network, not the file.
++    Network(String),
++    /// The server answered with something that is not the file.
++    Refused(String),
++}
++
++/// What a transfer tells whoever shows it. The defaults are a caller that shows
++/// nothing and gives up after three tries, as the installer always did.
++pub(crate) trait Watch: Sync {
++    /// Bytes that arrived; negative when a failed try's bytes are taken back.
++    fn bytes(&self, _delta: i64) {}
++    /// A request has no network (`Some(reason)`), or has it again (`None`).
++    fn waiting(&self, _reason: Option<&str>) {}
++    /// Wait for the network to return for as long as it takes.
++    fn patient(&self) -> bool {
++        false
++    }
++    /// Another part of the same transfer failed for good: stop waiting.
++    fn stopped(&self) -> bool {
++        false
++    }
++    fn stop(&self) {}
++}
++pub(crate) struct Quiet;
++impl Watch for Quiet {}
++
++/// The reason given by a request that ended because another one failed for good.
++const STOPPED: &str = "another file of this download failed";
++
++/// The pause before try `tries + 1` while the network is away.
++fn network_pause(tries: u32) -> Duration {
++    if cfg!(test) {
++        return Duration::from_millis(1);
++    }
++    Duration::from_secs([1, 2, 3, 5, 8][tries.min(4) as usize])
++}
++
++/// One GET, read into memory as it arrives (`watch` is told every piece).
++/// `exact` is the size the file must have; without it at most `limit` bytes are read.
++pub(crate) fn receive(
++    agent: &ureq::Agent,
++    url: &str,
++    limit: u64,
++    exact: Option<u64>,
++    watch: &dyn Watch,
++) -> std::result::Result<Vec<u8>, Failure> {
++    let response = match agent.get(url).call() {
++        Ok(response) => response,
++        Err(ureq::Error::Status(code, _)) => return Err(Failure::Refused(format!("HTTP {code}"))),
++        Err(error) => return Err(Failure::Network(error.to_string())),
++    };
++    if response.status() != 200 {
++        return Err(Failure::Refused(format!("HTTP {}", response.status())));
++    }
++    let mut reader = response.into_reader().take(exact.map_or(limit, |size| size + 1));
++    let mut bytes = Vec::with_capacity(exact.unwrap_or(0).min(64 * 1024 * 1024) as usize);
++    let mut buffer = [0u8; 16 * 1024];
++    loop {
++        match reader.read(&mut buffer) {
++            Ok(0) => break,
++            Ok(count) => {
++                bytes.extend_from_slice(&buffer[..count]);
++                watch.bytes(count as i64);
++            }
++            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
++            Err(error) => {
++                watch.bytes(-(bytes.len() as i64));
++                return Err(Failure::Network(error.to_string()));
++            }
++        }
++    }
++    if let Some(size) = exact
++        && bytes.len() as u64 != size
++    {
++        watch.bytes(-(bytes.len() as i64));
++        // Cut short is the connection; too long is not the file that was asked for.
++        return Err(if (bytes.len() as u64) < size {
++            Failure::Network(format!(
++                "the connection closed after {} of {size} bytes",
++                bytes.len()
++            ))
++        } else {
++            Failure::Refused("size mismatch".into())
++        });
++    }
++    Ok(bytes)
++}
++
++/// Runs `attempt` until it delivers. Something that is not the file is tried
++/// three times, as before. A lost network is waited out (with growing pauses)
++/// when the caller is `patient`, else it also counts as one of the three tries.
++pub(crate) fn patiently<T>(
++    what: &str,
++    watch: &dyn Watch,
++    mut attempt: impl FnMut() -> std::result::Result<T, Failure>,
++) -> Result<T> {
++    let mut refused = 0u32;
++    let mut away = 0u32;
++    let mut waiting = false;
++    let failure = loop {
++        if watch.stopped() {
++            break STOPPED.to_owned();
++        }
++        match attempt() {
++            Ok(value) => {
++                if waiting {
++                    watch.waiting(None);
++                }
++                return Ok(value);
++            }
++            Err(Failure::Network(reason)) if watch.patient() => {
++                if !waiting {
++                    waiting = true;
++                    watch.waiting(Some(&reason));
++                }
++                std::thread::sleep(network_pause(away));
++                away += 1;
++            }
++            Err(Failure::Network(reason) | Failure::Refused(reason)) => {
++                refused += 1;
++                if refused >= 3 {
++                    break reason;
++                }
++                std::thread::sleep(if cfg!(test) {
++                    Duration::from_millis(1)
++                } else {
++                    Duration::from_millis(500 * u64::from(refused))
++                });
++            }
++        }
++    };
++    if waiting {
++        watch.waiting(None);
++    }
++    watch.stop();
++    Err(format!("Could not download {what}: {failure}").into())
++}
++
++/// The progress of one network step of the installer, as it really is: bytes
++/// are counted while they arrive (and taken back when a try fails), and the
++/// step says so when nothing arrives because the network is away.
++pub(crate) struct Transfer<'a> {
++    stage: InstallStage,
++    /// `done` and `total` are bytes, fed by the downloads themselves.
++    counts_bytes: bool,
++    done: AtomicU64,
++    total: AtomicU64,
++    waiting: AtomicUsize,
++    began: Instant,
++    /// Milliseconds after `began` at which data last arrived.
++    last_data: AtomicU64,
++    told: AtomicBool,
++    stopped: AtomicBool,
++    report: &'a (dyn Fn(InstallStage, u64, u64) + Sync),
++    note: &'a (dyn Fn(&str) + Sync),
++}
++impl<'a> Transfer<'a> {
++    fn new(
++        stage: InstallStage,
++        counts_bytes: bool,
++        done: u64,
++        total: u64,
++        report: &'a (dyn Fn(InstallStage, u64, u64) + Sync),
++        note: &'a (dyn Fn(&str) + Sync),
++    ) -> Self {
++        Self {
++            stage,
++            counts_bytes,
++            done: AtomicU64::new(done),
++            total: AtomicU64::new(total),
++            waiting: AtomicUsize::new(0),
++            began: Instant::now(),
++            last_data: AtomicU64::new(0),
++            told: AtomicBool::new(false),
++            stopped: AtomicBool::new(false),
++            report,
++            note,
++        }
++    }
++    fn touch(&self) {
++        self.last_data
++            .store(self.began.elapsed().as_millis() as u64, Ordering::Relaxed);
++    }
++    /// A step counted in something else than bytes moved on.
++    fn set(&self, done: u64, total: u64) {
++        self.total.store(total, Ordering::Relaxed);
++        self.done.store(done, Ordering::Relaxed);
++        self.touch();
++        self.show();
++    }
++    /// What is shown after `idle` ms without data with `waiting` requests that
++    /// have no network: the step itself while data arrives, else the wait.
++    fn stage_after(&self, idle: u64, waiting: usize) -> InstallStage {
++        if (waiting > 0 && idle >= 1500) || idle >= 8000 {
++            InstallStage::Waiting
++        } else {
++            self.stage
++        }
++    }
++    fn show(&self) {
++        let idle = (self.began.elapsed().as_millis() as u64)
++            .saturating_sub(self.last_data.load(Ordering::Relaxed));
++        let stage = self.stage_after(idle, self.waiting.load(Ordering::Relaxed));
++        let total = self.total.load(Ordering::Relaxed);
++        let done = self.done.load(Ordering::Relaxed).min(total);
++        if stage == InstallStage::Waiting && !self.counts_bytes {
++            // The wait's line gives megabytes, which this step does not count.
++            (self.report)(stage, 0, 0);
++        } else {
++            (self.report)(stage, done, total);
++        }
++    }
++    /// Runs `work` while a second thread keeps the shown state true when no
++    /// data arrives (nothing else would say that the step is waiting).
++    fn watched<T>(&self, work: impl FnOnce() -> T) -> T {
++        struct Done<'s>(&'s AtomicBool);
++        impl Drop for Done<'_> {
++            fn drop(&mut self) {
++                self.0.store(true, Ordering::Release);
++            }
++        }
++        let over = AtomicBool::new(false);
++        self.touch();
++        std::thread::scope(|scope| {
++            scope.spawn(|| {
++                while !over.load(Ordering::Acquire) {
++                    std::thread::sleep(Duration::from_millis(250));
++                    if !over.load(Ordering::Acquire) {
++                        self.show();
++                    }
++                }
++            });
++            let _done = Done(&over);
++            work()
++        })
++    }
++}
++impl Watch for Transfer<'_> {
++    fn bytes(&self, delta: i64) {
++        if self.counts_bytes {
++            if delta >= 0 {
++                self.done.fetch_add(delta as u64, Ordering::Relaxed);
++            } else {
++                let back = delta.unsigned_abs();
++                let _ = self
++                    .done
++                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |done| {
++                        Some(done.saturating_sub(back))
++                    });
++            }
++        }
++        if delta > 0 {
++            self.touch();
++        }
++        self.show();
++    }
++    fn waiting(&self, reason: Option<&str>) {
++        match reason {
++            Some(reason) => {
++                self.waiting.fetch_add(1, Ordering::Relaxed);
++                if !self.told.swap(true, Ordering::Relaxed) {
++                    (self.note)(&format!(
++                        "no network ({reason}): waiting for it to return, the files already here are kept"
++                    ));
++                }
++            }
++            None => {
++                let left = self.waiting.fetch_sub(1, Ordering::Relaxed) - 1;
++                if left == 0 && self.told.swap(false, Ordering::Relaxed) {
++                    (self.note)("the network is back: continuing");
++                }
++            }
++        }
++        self.show();
++    }
++    fn patient(&self) -> bool {
++        true
++    }
++    fn stopped(&self) -> bool {
++        self.stopped.load(Ordering::Relaxed)
++    }
++    fn stop(&self) {
++        self.stopped.store(true, Ordering::Relaxed);
++    }
++}
++
+ // Metadata requests need the same transient-network recovery as asset files.
+ // Retry on the installer worker, retaining completed files for the next attempt.
+-fn metadata_bytes(url: &str) -> Result<Vec<u8>> {
++fn metadata_bytes(url: &str, watch: &dyn Watch) -> Result<Vec<u8>> {
+     official_url(url)?;
+-    for attempt in 0..3 {
+-        let result = (|| -> Result<Vec<u8>> {
+-            let mut bytes = Vec::new();
+-            agent()
+-                .get(url)
+-                .call()?
+-                .into_reader()
+-                .take(16 * 1024 * 1024)
+-                .read_to_end(&mut bytes)?;
+-            Ok(bytes)
+-        })();
+-        if result.is_ok() || attempt == 2 {
+-            return result;
+-        }
+-        std::thread::sleep(std::time::Duration::from_millis(500 * (attempt + 1)));
+-    }
+-    unreachable!()
++    patiently("the Minecraft version list", watch, || {
++        receive(&agent(), url, 16 * 1024 * 1024, None, watch)
++    })
+ }
+-fn json(url: &str) -> Result<Value> {
+-    Ok(serde_json::from_slice(&metadata_bytes(url)?)?)
++fn json(url: &str, watch: &dyn Watch) -> Result<Value> {
++    Ok(serde_json::from_slice(&metadata_bytes(url, watch)?)?)
+ }
+ 
+ fn hash(mut file: impl Read) -> Result<String> {
+@@ -288,6 +621,10 @@ pub enum InstallStage {
+     WorldData,
+     Controls,
+     Finalize,
++    /// An interrupted download continues: the files already here are checked.
++    Verify,
++    /// A download step that gets no data: the network is away.
++    Waiting,
+ }
+ impl InstallStage {
+     pub const ALL: [Self; 6] = [
+@@ -306,6 +643,8 @@ impl InstallStage {
+             Self::WorldData => "Preparing worlds and registries",
+             Self::Controls => "Downloading touch controls",
+             Self::Finalize => "Finishing installation",
++            Self::Verify => "Checking downloaded files",
++            Self::Waiting => "Waiting for network",
+         }
+     }
+ }
+@@ -358,7 +697,7 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
+     fs::create_dir_all(&cache)?;
+     let pins: Value = serde_json::from_str(LOCK)?;
+     let pins = &pins["minecraft"];
+-    let catalog = json(CATALOG)?;
++    let catalog = json(CATALOG, &Quiet)?;
+     let entry = catalog["versions"]
+         .as_array()
+         .and_then(|vs| vs.iter().find(|v| v["id"] == version))
+@@ -373,7 +712,7 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
+         .as_str()
+         .ok_or("Missing version metadata URL")?;
+     official_url(manifest_url)?;
+-    let bytes = metadata_bytes(manifest_url)?;
++    let bytes = metadata_bytes(manifest_url, &Quiet)?;
+     let manifest = validate_manifest(&bytes, checksum, version, pins)?;
+     let index = Download::from(&manifest["assetIndex"], cache.join("asset-index.json"))?;
+     index.get()?;
+@@ -437,9 +776,17 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
      if let Some(error) = error.into_inner().unwrap() {
          return Err(error.into());
      }
@@ -18684,7 +19586,7 @@ index 69ff64c..5da7281 100644
      if stage.exists() {
          fs::remove_dir_all(&stage)?;
      }
-@@ -495,8 +559,8 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
+@@ -495,8 +842,8 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
          if cfg!(feature = "audio") {
              fs::write(stage.join("audio-complete.json"), b"{}")?;
          }
@@ -18695,15 +19597,22 @@ index 69ff64c..5da7281 100644
          if backup.exists() && !destination.exists() {
              fs::rename(&backup, &destination)?;
          }
-@@ -534,6 +598,1331 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
+@@ -534,145 +881,1635 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
      result
  }
  
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
 +/// Parallel connections of the direct installer; each also writes its own files.
 +const DIRECT_DOWNLOADS: usize = 16;
 +/// Parallel writers when unpacking or copying many small files.
 +pub(crate) const DIRECT_WRITERS: usize = 8;
-+
+ 
+-    struct CacheHome(PathBuf);
+-    impl CacheHome {
+-        fn path(&self) -> &Path {
+-            &self.0
 +/// Runs `work` over `items` on up to `threads` threads; the first error stops the rest.
 +pub(crate) fn parallel<T: Sync>(
 +    items: &[T],
@@ -18729,12 +19638,15 @@ index 69ff64c..5da7281 100644
 +                    }
 +                }
 +            });
-+        }
+         }
 +    });
 +    match error.into_inner().unwrap_or_else(|e| e.into_inner()) {
 +        Some(failure) => Err(failure.into()),
 +        None => Ok(()),
-+    }
+     }
+-    impl Drop for CacheHome {
+-        fn drop(&mut self) {
+-            let _ = fs::remove_dir_all(&self.0);
 +}
 +
 +/// Remembers the folders already created, so thousands of files in the same few
@@ -18751,65 +19663,106 @@ index 69ff64c..5da7281 100644
 +            .contains(parent)
 +        {
 +            return Ok(());
-+        }
+         }
 +        fs::create_dir_all(parent)?;
 +        self.0
 +            .lock()
 +            .unwrap_or_else(|e| e.into_inner())
 +            .insert(parent.to_path_buf());
 +        Ok(())
-+    }
+     }
+-    fn cache_home() -> CacheHome {
+-        let stamp = std::time::SystemTime::now()
+-            .duration_since(std::time::UNIX_EPOCH)
+-            .unwrap()
+-            .as_nanos();
+-        let base = fs::canonicalize(std::env::temp_dir()).unwrap();
+-        let path = base.join(format!(
+-            "horizon-installer-cache-test-{}-{stamp}",
+-            std::process::id()
+-        ));
+-        fs::create_dir(&path).unwrap();
+-        let home = CacheHome(path);
+-        let cache = home
+-            .path()
+-            .join(".local/downloads")
+-            .join(horizon_core::VANILLA_VERSION);
+-        fs::create_dir_all(&cache).unwrap();
+-        fs::write(cache.join("client.jar"), b"download input").unwrap();
+-        fs::create_dir_all(home.path().join("saves")).unwrap();
+-        fs::write(home.path().join("saves/keep"), b"player world").unwrap();
+-        home
 +    /// One create, one write, one close: no temporary file and no rename.
 +    pub(crate) fn put(&self, file: &Path, bytes: &[u8]) -> Result<()> {
 +        self.ensure(file)?;
 +        fs::write(file, bytes)
 +            .map_err(|error| format!("Could not write {}: {error}", file.display()).into())
+     }
++    /// For a downloaded file: written beside its place as `<name>.partial` and
++    /// renamed, so its name never stands for a file that is only half there
++    /// (the process can be closed at any moment of a long download).
++    pub(crate) fn put_whole(&self, file: &Path, bytes: &[u8]) -> Result<()> {
++        self.ensure(file)?;
++        let part = sibling(file, ".partial");
++        fs::write(&part, bytes)
++            .and_then(|()| fs::rename(&part, file))
++            .map_err(|error| {
++                let _ = fs::remove_file(&part);
++                format!("Could not write {}: {error}", file.display()).into()
++            })
 +    }
 +}
-+
+ 
+-    fn mark_cache_install_ready(home: &Path) {
+-        let root = home
+-            .join(".local/horizon-client")
+-            .join(horizon_core::VANILLA_VERSION);
+-        fs::create_dir_all(&root).unwrap();
+-        for marker in [
+-            "horizon-resources.json",
+-            "android-downloads-v2.json",
+-            "audio-complete.json",
+-        ] {
+-            fs::write(root.join(marker), b"{}").unwrap();
 +/// Downloads one file into memory and verifies it there: nothing is written to
-+/// a cache first and nothing is read back for hashing.
-+fn fetch(url: &str, sha1: &str, size: u64) -> Result<Vec<u8>> {
++/// a cache first and nothing is read back for hashing. `watch` sees the bytes
++/// as they arrive; a try that fails takes its bytes back.
++fn fetch(url: &str, sha1: &str, size: u64, watch: &dyn Watch) -> Result<Vec<u8>> {
 +    official_url(url)?;
 +    if size > 512 * 1024 * 1024 {
 +        return Err("Invalid Mojang download metadata".into());
 +    }
-+    let mut failure = String::new();
-+    for attempt in 0..3u64 {
-+        let result = (|| -> Result<Vec<u8>> {
-+            let mut bytes = Vec::with_capacity(size as usize);
-+            agent()
-+                .get(url)
-+                .call()?
-+                .into_reader()
-+                .take(size + 1)
-+                .read_to_end(&mut bytes)?;
-+            if bytes.len() as u64 != size || format!("{:x}", Sha1::digest(&bytes)) != sha1 {
-+                return Err("Mojang file checksum or size mismatch".into());
-+            }
-+            Ok(bytes)
-+        })();
-+        match result {
-+            Ok(bytes) => return Ok(bytes),
-+            Err(error) => failure = error.to_string(),
-+        }
-+        if attempt < 2 {
-+            std::thread::sleep(std::time::Duration::from_millis(500 * (attempt + 1)));
-+        }
-+    }
-+    Err(format!("Could not download Minecraft file {url}: {failure}").into())
++    patiently(&format!("Minecraft file {url}"), watch, || {
++        let bytes = receive(&agent(), url, size + 1, Some(size), watch)?;
++        if format!("{:x}", Sha1::digest(&bytes)) != sha1 {
++            watch.bytes(-(bytes.len() as i64));
++            return Err(Failure::Refused("Mojang file checksum mismatch".into()));
+         }
+-        fs::write(root.join("prepared-data"), b"runtime data").unwrap();
++        Ok(bytes)
++    })
 +}
 +
-+fn fetch_described(value: &Value) -> Result<Vec<u8>> {
++fn fetch_described(value: &Value, watch: &dyn Watch) -> Result<Vec<u8>> {
 +    let url = value["url"].as_str().ok_or("Missing download URL")?;
 +    let sha1 = value["sha1"].as_str().ok_or("Missing download hash")?;
 +    let size = value["size"].as_u64().ok_or("Missing download size")?;
 +    if sha1.len() != 40 || !sha1.bytes().all(|c| c.is_ascii_hexdigit()) {
 +        return Err("Invalid Mojang download metadata".into());
-+    }
-+    fetch(url, sha1, size)
+     }
++    fetch(url, sha1, size, watch)
 +}
-+
+ 
+-    #[test]
+-    fn cleanup_waits_until_installation_releases_its_inputs() {
+-        let home = cache_home();
+-        mark_cache_install_ready(home.path());
+-        let guard = INSTALLATION.lock().unwrap();
+-        let path = home.path().to_owned();
+-        let (tx, rx) = std::sync::mpsc::channel();
+-        let worker = std::thread::spawn(move || {
+-            let result = cleanup_completed_downloads(&path).map_err(|e| e.to_string());
+-            tx.send(result).unwrap();
 +/// One asset object and every place it is stored (several names can share a hash).
 +struct Object {
 +    checksum: String,
@@ -18824,26 +19777,175 @@ index 69ff64c..5da7281 100644
 +    )
 +}
 +
-+/// Downloads asset objects straight to their final places. `resume` skips
-+/// objects whose files already have the right size (an interrupted install).
-+fn fetch_objects(
-+    objects: &[Object],
-+    folders: &Folders,
-+    resume: bool,
-+    progress: impl Fn(u64) + Sync,
-+) -> Result<()> {
++/// Downloads asset objects straight to their final places; `watch` counts the
++/// bytes while they arrive.
++fn fetch_objects(objects: &[&Object], folders: &Folders, watch: &dyn Watch) -> Result<()> {
 +    parallel(objects, DIRECT_DOWNLOADS, |object| {
-+        if !(resume && object.targets.iter().all(|path| sized(path, object.size))) {
-+            let bytes = fetch(&object_url(&object.checksum), &object.checksum, object.size)?;
-+            for path in &object.targets {
-+                folders.put(path, &bytes)?;
-+            }
++        let bytes = fetch(
++            &object_url(&object.checksum),
++            &object.checksum,
++            object.size,
++            watch,
++        )?;
++        for path in &object.targets {
++            folders.put_whole(path, &bytes)?;
 +        }
-+        progress(object.size);
 +        Ok(())
 +    })
 +}
 +
++/// An interrupted install continues: which of `objects` are already here. Only
++/// a file with the object's size and its SHA-1 counts (never the size alone: a
++/// file that was being written when the device went down can have the size and
++/// not the content). `tick` is told how many objects were checked so far.
++fn present(objects: &[Object], tick: &(dyn Fn(u64, u64) + Sync)) -> Vec<bool> {
++    let found: Vec<AtomicBool> = objects.iter().map(|_| AtomicBool::new(false)).collect();
++    let places: Vec<usize> = (0..objects.len()).collect();
++    let total = objects.len() as u64;
++    let checked = AtomicU64::new(0);
++    let _ = parallel(&places, DIRECT_WRITERS, |&at| {
++        let object = &objects[at];
++        let intact = object.targets.iter().all(|path| {
++            sized(path, object.size)
++                && fs::File::open(path)
++                    .ok()
++                    .and_then(|file| hash(file).ok())
++                    .is_some_and(|sum| sum == object.checksum)
+         });
+-        assert!(
+-            rx.recv_timeout(std::time::Duration::from_millis(30))
+-                .is_err()
+-        );
+-        assert!(
+-            home.path()
+-                .join(".local/downloads")
+-                .join(horizon_core::VANILLA_VERSION)
+-                .join("client.jar")
+-                .is_file()
+-        );
+-        drop(guard);
+-        rx.recv_timeout(std::time::Duration::from_secs(5))
+-            .unwrap()
+-            .unwrap();
+-        worker.join().unwrap();
+-        assert!(home.path().join("saves/keep").is_file());
++        found[at].store(intact, Ordering::Relaxed);
++        tick(checked.fetch_add(1, Ordering::Relaxed) + 1, total);
++        Ok(())
++    });
++    found.into_iter().map(AtomicBool::into_inner).collect()
++}
++
++/// The official client archive of an interrupted install, kept in its folder
++/// so that the next start does not download it again. The name ends in
++/// `.partial`: such files are never listed as game data.
++const CLIENT_KEPT: &str = "client-archive.partial";
++
++/// The kept client archive, when it is whole (size and SHA-1).
++fn kept_client(stage: &Path, client: &Value) -> Option<Vec<u8>> {
++    let size = client["size"].as_u64()?;
++    let sha1 = client["sha1"].as_str()?;
++    let path = stage.join(CLIENT_KEPT);
++    if !sized(&path, size) {
++        return None;
+     }
++    let bytes = fs::read(&path).ok()?;
++    (bytes.len() as u64 == size && format!("{:x}", Sha1::digest(&bytes)) == sha1).then_some(bytes)
++}
+ 
+-    #[test]
+-    fn completed_install_discards_only_its_download_cache() {
+-        let home = cache_home();
+-        mark_cache_install_ready(home.path());
+-        cleanup_download_cache(home.path()).unwrap();
+-        assert!(
+-            !home
+-                .path()
+-                .join(".local/downloads")
+-                .join(horizon_core::VANILLA_VERSION)
+-                .exists()
+-        );
+-        assert!(home.path().join("saves/keep").is_file());
+-        assert!(
+-            home.path()
+-                .join(".local/horizon-client")
+-                .join(horizon_core::VANILLA_VERSION)
+-                .join("prepared-data")
+-                .is_file()
+-        );
+-        cleanup_download_cache(home.path()).unwrap();
++/// Keeps the downloaded client archive for a later start. Not being able to
++/// keep it only costs that start a second download.
++fn keep_client(stage: &Path, bytes: &[u8]) {
++    let part = stage.join("client-archive.download.partial");
++    if fs::write(&part, bytes)
++        .and_then(|()| fs::rename(&part, stage.join(CLIENT_KEPT)))
++        .is_err()
++    {
++        let _ = fs::remove_file(&part);
+     }
++}
+ 
+-    #[test]
+-    fn interrupted_install_keeps_inputs_for_retry() {
+-        let home = cache_home();
+-        cleanup_download_cache(home.path()).unwrap();
+-        assert!(
+-            home.path()
+-                .join(".local/downloads")
+-                .join(horizon_core::VANILLA_VERSION)
+-                .join("client.jar")
+-                .is_file()
+-        );
++/// ZaRust host: the loading screen of the launcher shows the Mojang logo from
++/// this file. It is written as soon as the client archive is on hand, long before
++/// the archive is unpacked, so the first download shows the logo too. Not being
++/// able to write it only costs the logo; unpacking writes the file again later.
++fn early_logo(stage: &Path, jar: &[u8]) {
++    const LOGO: &str = "assets/minecraft/textures/gui/title/mojangstudios.png";
++    let path = stage.join(LOGO);
++    if path.is_file() {
++        return;
++    }
++    let read = || -> Option<Vec<u8>> {
++        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(jar)).ok()?;
++        let mut entry = zip.by_name(LOGO).ok()?;
++        let mut bytes = Vec::new();
++        entry.read_to_end(&mut bytes).ok()?;
++        Some(bytes)
++    };
++    let Some(bytes) = read() else { return };
++    let part = sibling(&path, ".early");
++    let written = path
++        .parent()
++        .map_or(Ok(()), fs::create_dir_all)
++        .and_then(|()| fs::write(&part, &bytes))
++        .and_then(|()| fs::rename(&part, &path));
++    if written.is_err() {
++        let _ = fs::remove_file(&part);
+     }
++}
+ 
+-    #[test]
+-    fn android_cache_location_is_disposable_after_preparation() {
+-        let home = cache_home();
+-        let android_cache = home.path().join("android-cache");
+-        configure_download_cache_dir(android_cache.clone());
+-        let cache = download_cache(home.path());
+-        assert_eq!(
+-            cache,
+-            android_cache
+-                .join("minecraft-downloads")
+-                .join(horizon_core::VANILLA_VERSION)
+-        );
+-        fs::create_dir_all(&cache).unwrap();
+-        fs::write(cache.join("client.jar"), b"download").unwrap();
+-        cleanup_completed_downloads(home.path()).unwrap();
+-        assert!(cache.is_dir());
+-        mark_cache_install_ready(home.path());
+-        cleanup_completed_downloads(home.path()).unwrap();
+-        assert!(!cache.exists());
+-        assert!(
 +/// Unpacks `assets/` and `data/` of the official client archive, held in memory,
 +/// with several writers. Entries the asset index replaces are not written at all.
 +fn unpack_client(
@@ -18891,13 +19993,28 @@ index 69ff64c..5da7281 100644
 +/// once, directly where it stays: downloads are verified in memory and stored by
 +/// the worker that fetched them, the client archive is unpacked from memory, and
 +/// an interrupted run continues with the files it already has.
-+fn install_direct(home: &Path, progress: &(impl Fn(InstallProgress) + Sync)) -> Result<()> {
++fn install_direct(
++    home: &Path,
++    note: &(dyn Fn(&str) + Sync),
++    progress: &(impl Fn(InstallProgress) + Sync),
++) -> Result<()> {
 +    let _guard = INSTALLATION.lock().unwrap_or_else(|e| e.into_inner());
-+    let report = |stage, done, total| progress(InstallProgress { stage, done, total });
-+    report(InstallStage::Metadata, 0, 0);
++    let report = |stage: InstallStage, done: u64, total: u64| {
++        progress(InstallProgress { stage, done, total })
++    };
 +    let version = horizon_core::VANILLA_VERSION;
-+    let manifest = version_manifest()?;
-+    let index: Value = serde_json::from_slice(&fetch_described(&manifest["assetIndex"])?)?;
++    // Two requests: the version's metadata, then its asset index. Without a
++    // network this step waits for it; it does not end the start.
++    let link = Transfer::new(InstallStage::Metadata, false, 0, 2, &report, note);
++    report(InstallStage::Metadata, 0, 2);
++    let (manifest, index) = link.watched(|| -> Result<(Value, Value)> {
++        let manifest = version_manifest(&link)?;
++        link.set(1, 2);
++        let index: Value =
++            serde_json::from_slice(&fetch_described(&manifest["assetIndex"], &link)?)?;
++        link.set(2, 2);
++        Ok((manifest, index))
++    })?;
 +    let listed = index["objects"]
 +        .as_object()
 +        .ok_or("Missing asset objects")?;
@@ -18935,34 +20052,90 @@ index 69ff64c..5da7281 100644
 +    let client = &manifest["downloads"]["client"];
 +    let client_size = client["size"].as_u64().ok_or("Missing download size")?;
 +    let total: u64 = client_size + order.iter().map(|object| object.size).sum::<u64>();
++    // An interrupted run left files: they are checked (their own count on the
++    // screen) before anything is said about the download, which then starts
++    // from what is really here, not from zero.
++    let (have, kept) = if resume {
++        let files = order.len() as u64 + 1;
++        report(InstallStage::Verify, 0, files);
++        let kept = kept_client(&stage, client);
++        report(InstallStage::Verify, 1, files);
++        let have = present(&order, &|done, _| report(InstallStage::Verify, done + 1, files));
++        (have, kept)
++    } else {
++        (vec![false; order.len()], None)
++    };
++    let missing: Vec<&Object> = order
++        .iter()
++        .zip(&have)
++        .filter(|(_, have)| !**have)
++        .map(|(object, _)| object)
++        .collect();
++    let here: u64 = order
++        .iter()
++        .zip(&have)
++        .filter(|(_, have)| **have)
++        .map(|(object, _)| object.size)
++        .sum::<u64>()
++        + if kept.is_some() { client_size } else { 0 };
++    if resume {
++        note(&format!(
++            "continuing the interrupted download: {} of {} files ({} of {} MiB) are already here and intact",
++            order.len() - missing.len() + usize::from(kept.is_some()),
++            order.len() + 1,
++            here / 1048576,
++            total / 1048576
++        ));
++    }
 +    log::info!(
 +        "Minecraft {version}: downloading {} files directly from Mojang ({} MiB)",
-+        order.len() + 1,
-+        total / 1048576
++        missing.len() + usize::from(kept.is_none()),
++        (total - here) / 1048576
 +    );
-+    report(InstallStage::Download, 0, total);
 +    let folders = Folders::default();
-+    let done = AtomicU64::new(0);
-+    let advance = |size: u64| {
-+        report(
-+            InstallStage::Download,
-+            done.fetch_add(size, Ordering::Relaxed) + size,
-+            total,
-+        )
-+    };
++    let transfer = Transfer::new(InstallStage::Download, true, here, total, &report, note);
++    report(InstallStage::Download, here, total);
 +    // The client archive downloads next to the asset objects and stays in memory.
-+    let (jar, objects) = std::thread::scope(|scope| {
-+        let jar = scope.spawn(|| {
-+            // The crate's error type is not `Send`; hand the failure over as text.
-+            let bytes = fetch_described(client).map_err(|error| error.to_string());
-+            advance(client_size);
-+            bytes
-+        });
-+        let objects = fetch_objects(&order, &folders, resume, &advance);
-+        (jar.join(), objects)
++    let (jar, objects) = transfer.watched(|| {
++        std::thread::scope(|scope| {
++            let jar = scope.spawn(|| {
++                let jar = match kept {
++                    Some(bytes) => Ok(bytes),
++                    // The crate's error type is not `Send`; hand the failure over as text.
++                    None => fetch_described(client, &transfer)
++                        .map(|bytes| {
++                            keep_client(&stage, &bytes);
++                            bytes
++                        })
++                        .map_err(|error| error.to_string()),
++                };
++                if let Ok(bytes) = &jar {
++                    early_logo(&stage, bytes);
++                }
++                jar
++            });
++            let objects = fetch_objects(&missing, &folders, &transfer);
++            if objects.is_err() {
++                // The archive's download must not wait for a network any more.
++                transfer.stop();
++            }
++            (jar.join(), objects)
++        })
 +    });
-+    objects?;
-+    let jar = jar.map_err(|_| "The client archive download stopped unexpectedly")??;
++    let jar = jar.map_err(|_| "The client archive download stopped unexpectedly")?;
++    // Whichever failed first stopped the other: its error is the one to report.
++    let jar = match (jar, objects) {
++        (Ok(jar), Ok(())) => jar,
++        (Err(error), Ok(())) => return Err(error.into()),
++        (Ok(_), Err(error)) => return Err(error),
++        (Err(jar), Err(objects)) => {
++            return Err(if objects.to_string().contains(STOPPED) {
++                jar.into()
++            } else {
++                objects
++            });
++        }
++    };
 +    report(InstallStage::Extract, 0, 0);
 +    unpack_client(&jar, &stage, listed, &folders, |done, total| {
 +        report(InstallStage::Extract, done, total)
@@ -18984,9 +20157,16 @@ index 69ff64c..5da7281 100644
 +        })?;
 +    }
 +    report(InstallStage::Controls, 0, 0);
-+    crate::android_resources::controls_with_progress(&stage, |done, total| {
-+        report(InstallStage::Controls, done, total)
-+    })?;
++    {
++        let controls = Transfer::new(InstallStage::Controls, false, 0, 0, &report, note);
++        controls.watched(|| {
++            crate::android_resources::controls_watched(
++                &stage,
++                |done, total| controls.set(done, total),
++                &controls,
++            )
++        })?;
++    }
 +    report(InstallStage::Finalize, 0, 0);
 +    fs::write(stage.join("android-downloads-v2.json"), b"{\"schema\":2}")?;
 +    fs::write(stage.join("asset-index.json"), serde_json::to_vec(&index)?)
@@ -18997,6 +20177,8 @@ index 69ff64c..5da7281 100644
 +    if cfg!(feature = "audio") {
 +        fs::write(stage.join("audio-complete.json"), b"{}")?;
 +    }
++    // Everything it was kept for is unpacked: the archive is not game data.
++    let _ = fs::remove_file(stage.join(CLIENT_KEPT));
 +    write_data_manifest_with(&stage, &engine, Some(listed), &|count| {
 +        report(InstallStage::Finalize, count, 0)
 +    })?;
@@ -19656,11 +20838,11 @@ index 69ff64c..5da7281 100644
 +}
 +
 +/// Pinned and checksum-verified version metadata, as `install_with_progress` reads it.
-+fn version_manifest() -> Result<Value> {
++fn version_manifest(watch: &dyn Watch) -> Result<Value> {
 +    let version = horizon_core::VANILLA_VERSION;
 +    let pins: Value = serde_json::from_str(LOCK)?;
 +    let pins = &pins["minecraft"];
-+    let catalog = json(CATALOG)?;
++    let catalog = json(CATALOG, watch)?;
 +    let entry = catalog["versions"]
 +        .as_array()
 +        .and_then(|vs| vs.iter().find(|v| v["id"] == version))
@@ -19672,7 +20854,7 @@ index 69ff64c..5da7281 100644
 +        .as_str()
 +        .ok_or("Missing version metadata URL")?;
 +    official_url(manifest_url)?;
-+    let bytes = metadata_bytes(manifest_url)?;
++    let bytes = metadata_bytes(manifest_url, watch)?;
 +    validate_manifest(&bytes, checksum, version, pins)
 +}
 +
@@ -19685,10 +20867,13 @@ index 69ff64c..5da7281 100644
 +    home: &Path,
 +    root: &Path,
 +    damage: &Damage,
++    note: &(dyn Fn(&str) + Sync),
 +    progress: &(impl Fn(InstallProgress) + Sync),
 +) -> Result<bool> {
 +    let _guard = INSTALLATION.lock().unwrap_or_else(|e| e.into_inner());
-+    let report = |stage, done, total| progress(InstallProgress { stage, done, total });
++    let report = |stage: InstallStage, done: u64, total: u64| {
++        progress(InstallProgress { stage, done, total })
++    };
 +    let folders = Folders::default();
 +    let engine = home.join("engine-data.zip");
 +    let entries = engine_entries(&engine).ok_or("This APK has no readable engine data")?;
@@ -19706,8 +20891,10 @@ index 69ff64c..5da7281 100644
 +        .as_object()
 +        .ok_or("Missing asset objects")?;
 +    let client = if damage.client {
-+        report(InstallStage::Metadata, 0, 0);
-+        Some(version_manifest()?["downloads"]["client"].clone())
++        let link = Transfer::new(InstallStage::Metadata, false, 0, 1, &report, note);
++        report(InstallStage::Metadata, 0, 1);
++        let manifest = link.watched(|| version_manifest(&link))?;
++        Some(manifest["downloads"]["client"].clone())
 +    } else {
 +        None
 +    };
@@ -19741,20 +20928,17 @@ index 69ff64c..5da7281 100644
 +            total / 1048576
 +        );
 +        report(InstallStage::Download, 0, total);
-+        let done = AtomicU64::new(0);
-+        let advance = |size: u64| {
-+            report(
-+                InstallStage::Download,
-+                done.fetch_add(size, Ordering::Relaxed) + size,
-+                total,
-+            )
-+        };
-+        if let Some(client) = &client {
-+            jar = Some(fetch_described(client)?);
-+            advance(client_size);
-+        }
-+        // The damaged files are replaced whole; none of them is trusted as is.
-+        fetch_objects(&order, &folders, false, &advance)?;
++        let transfer = Transfer::new(InstallStage::Download, true, 0, total, &report, note);
++        let wanted: Vec<&Object> = order.iter().collect();
++        jar = transfer.watched(|| -> Result<Option<Vec<u8>>> {
++            let jar = match &client {
++                Some(client) => Some(fetch_described(client, &transfer)?),
++                None => None,
++            };
++            // The damaged files are replaced whole; none of them is trusted as is.
++            fetch_objects(&wanted, &folders, &transfer)?;
++            Ok(jar)
++        })?;
 +    }
 +    if let Some(jar) = jar {
 +        report(InstallStage::Extract, 0, 0);
@@ -19825,8 +21009,13 @@ index 69ff64c..5da7281 100644
 +    }
 +    if damage.controls {
 +        report(InstallStage::Controls, 0, 0);
-+        crate::android_resources::controls_with_progress(root, |done, total| {
-+            report(InstallStage::Controls, done, total)
++        let controls = Transfer::new(InstallStage::Controls, false, 0, 0, &report, note);
++        controls.watched(|| {
++            crate::android_resources::controls_watched(
++                root,
++                |done, total| controls.set(done, total),
++                &controls,
++            )
 +        })?;
 +    }
 +    report(InstallStage::Finalize, 0, 0);
@@ -19888,7 +21077,7 @@ index 69ff64c..5da7281 100644
 +                    engine: true,
 +                    ..Damage::default()
 +                };
-+                usable = matches!(repair(home, &root, &damage, &|_| {}), Ok(false));
++                usable = matches!(repair(home, &root, &damage, &note, &|_| {}), Ok(false));
 +            }
 +        }
 +        if usable {
@@ -19948,7 +21137,7 @@ index 69ff64c..5da7281 100644
 +            note(&format!(
 +                "Minecraft {version} resources are not installed yet ({reason}). Downloading them from Mojang (about 500 MiB)."
 +            ));
-+            install_direct(home, &progress)?;
++            install_direct(home, &note, &progress)?;
 +            // Every file was written and verified by this run just now.
 +            false
 +        }
@@ -19956,14 +21145,14 @@ index 69ff64c..5da7281 100644
 +            // A few dozen small files copied out of the APK: about a second, no
 +            // download, nothing regenerated. Not announced as a repair.
 +            note("updating the engine tables for this build (copied from the APK, no download)");
-+            repair(home, &root, &damage, &|_| {})?
++            repair(home, &root, &damage, &note, &|_| {})?
 +        }
 +        Inspection::Damaged(damage) => {
 +            note(&format!(
 +                "Minecraft {version} resources need repair: {}. Only these are fetched or rebuilt.",
 +                damage.describe()
 +            ));
-+            repair(home, &root, &damage, &progress)?
++            repair(home, &root, &damage, &note, &progress)?
 +        }
 +    };
 +    if changed {
@@ -20024,9 +21213,368 @@ index 69ff64c..5da7281 100644
 +    *VERIFIED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 +}
 +
- #[cfg(test)]
- mod tests {
-     use super::*;
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    struct CacheHome(PathBuf);
++    impl CacheHome {
++        fn path(&self) -> &Path {
++            &self.0
++        }
++    }
++    impl Drop for CacheHome {
++        fn drop(&mut self) {
++            let _ = fs::remove_dir_all(&self.0);
++        }
++    }
++    fn cache_home() -> CacheHome {
++        let stamp = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .unwrap()
++            .as_nanos();
++        let base = fs::canonicalize(std::env::temp_dir()).unwrap();
++        let path = base.join(format!(
++            "horizon-installer-cache-test-{}-{stamp}",
++            std::process::id()
++        ));
++        fs::create_dir(&path).unwrap();
++        let home = CacheHome(path);
++        let cache = home
++            .path()
++            .join(".local/downloads")
++            .join(horizon_core::VANILLA_VERSION);
++        fs::create_dir_all(&cache).unwrap();
++        fs::write(cache.join("client.jar"), b"download input").unwrap();
++        fs::create_dir_all(home.path().join("saves")).unwrap();
++        fs::write(home.path().join("saves/keep"), b"player world").unwrap();
++        home
++    }
++
++    fn mark_cache_install_ready(home: &Path) {
++        let root = home
++            .join(".local/horizon-client")
++            .join(horizon_core::VANILLA_VERSION);
++        fs::create_dir_all(&root).unwrap();
++        for marker in [
++            "horizon-resources.json",
++            "android-downloads-v2.json",
++            "audio-complete.json",
++        ] {
++            fs::write(root.join(marker), b"{}").unwrap();
++        }
++        fs::write(root.join("prepared-data"), b"runtime data").unwrap();
++    }
++
++    #[test]
++    fn cleanup_waits_until_installation_releases_its_inputs() {
++        let home = cache_home();
++        mark_cache_install_ready(home.path());
++        let guard = INSTALLATION.lock().unwrap();
++        let path = home.path().to_owned();
++        let (tx, rx) = std::sync::mpsc::channel();
++        let worker = std::thread::spawn(move || {
++            let result = cleanup_completed_downloads(&path).map_err(|e| e.to_string());
++            tx.send(result).unwrap();
++        });
++        assert!(
++            rx.recv_timeout(std::time::Duration::from_millis(30))
++                .is_err()
++        );
++        assert!(
++            home.path()
++                .join(".local/downloads")
++                .join(horizon_core::VANILLA_VERSION)
++                .join("client.jar")
++                .is_file()
++        );
++        drop(guard);
++        rx.recv_timeout(std::time::Duration::from_secs(5))
++            .unwrap()
++            .unwrap();
++        worker.join().unwrap();
++        assert!(home.path().join("saves/keep").is_file());
++    }
++
++    #[test]
++    fn completed_install_discards_only_its_download_cache() {
++        let home = cache_home();
++        mark_cache_install_ready(home.path());
++        cleanup_download_cache(home.path()).unwrap();
++        assert!(
++            !home
++                .path()
++                .join(".local/downloads")
++                .join(horizon_core::VANILLA_VERSION)
++                .exists()
++        );
++        assert!(home.path().join("saves/keep").is_file());
++        assert!(
++            home.path()
++                .join(".local/horizon-client")
++                .join(horizon_core::VANILLA_VERSION)
++                .join("prepared-data")
++                .is_file()
++        );
++        cleanup_download_cache(home.path()).unwrap();
++    }
++
++    #[test]
++    fn interrupted_install_keeps_inputs_for_retry() {
++        let home = cache_home();
++        cleanup_download_cache(home.path()).unwrap();
++        assert!(
++            home.path()
++                .join(".local/downloads")
++                .join(horizon_core::VANILLA_VERSION)
++                .join("client.jar")
++                .is_file()
++        );
++    }
++
++    #[test]
++    fn android_cache_location_is_disposable_after_preparation() {
++        let home = cache_home();
++        let android_cache = home.path().join("android-cache");
++        configure_download_cache_dir(android_cache.clone());
++        let cache = download_cache(home.path());
++        assert_eq!(
++            cache,
++            android_cache
++                .join("minecraft-downloads")
++                .join(horizon_core::VANILLA_VERSION)
++        );
++        fs::create_dir_all(&cache).unwrap();
++        fs::write(cache.join("client.jar"), b"download").unwrap();
++        cleanup_completed_downloads(home.path()).unwrap();
++        assert!(cache.is_dir());
++        mark_cache_install_ready(home.path());
++        cleanup_completed_downloads(home.path()).unwrap();
++        assert!(!cache.exists());
++        assert!(
+             !home
+                 .path()
+                 .join(".local/downloads")
+@@ -760,6 +2597,219 @@ mod tests {
+             assert!(official_url(url).is_err());
+         }
+     }
++    /// Records what a transfer is told.
++    #[derive(Default)]
++    struct Seen {
++        bytes: std::sync::atomic::AtomicI64,
++        waits: Mutex<Vec<bool>>,
++        patient: bool,
++    }
++    impl Watch for Seen {
++        fn bytes(&self, delta: i64) {
++            self.bytes.fetch_add(delta, Ordering::Relaxed);
++        }
++        fn waiting(&self, reason: Option<&str>) {
++            self.waits.lock().unwrap().push(reason.is_some());
++        }
++        fn patient(&self) -> bool {
++            self.patient
++        }
++    }
++
++    #[test]
++    fn lost_network_is_waited_out_only_by_a_patient_caller() {
++        let patient = Seen {
++            patient: true,
++            ..Seen::default()
++        };
++        let tries = AtomicUsize::new(0);
++        let result = patiently("x", &patient, || {
++            if tries.fetch_add(1, Ordering::Relaxed) < 7 {
++                Err(Failure::Network("no route".into()))
++            } else {
++                Ok(5)
++            }
++        });
++        assert_eq!(result.unwrap(), 5);
++        assert_eq!(tries.load(Ordering::Relaxed), 8);
++        // Said once that it waits, and once that it no longer does.
++        assert_eq!(*patient.waits.lock().unwrap(), [true, false]);
++
++        let hasty = Seen::default();
++        let tries = AtomicUsize::new(0);
++        let result: Result<u8> = patiently("x", &hasty, || {
++            tries.fetch_add(1, Ordering::Relaxed);
++            Err(Failure::Network("no route".into()))
++        });
++        assert!(result.unwrap_err().to_string().contains("no route"));
++        assert_eq!(tries.load(Ordering::Relaxed), 3);
++
++        // Not the file: three tries even for a patient caller.
++        let tries = AtomicUsize::new(0);
++        let result: Result<u8> = patiently("x", &patient, || {
++            tries.fetch_add(1, Ordering::Relaxed);
++            Err(Failure::Refused("HTTP 404".into()))
++        });
++        assert!(result.is_err());
++        assert_eq!(tries.load(Ordering::Relaxed), 3);
++    }
++
++    /// Answers one request with `head` and `body`, then closes.
++    fn serve_once(head: &'static str, body: &'static [u8]) -> (String, std::thread::JoinHandle<()>) {
++        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let url = format!("http://{}/file", listener.local_addr().unwrap());
++        let server = std::thread::spawn(move || {
++            let (mut stream, _) = listener.accept().unwrap();
++            let mut request = [0u8; 2048];
++            let _ = stream.read(&mut request);
++            stream.write_all(head.as_bytes()).unwrap();
++            stream.write_all(body).unwrap();
++        });
++        (url, server)
++    }
++
++    #[test]
++    fn a_connection_cut_mid_file_counts_nothing_and_is_the_network() {
++        let agent = ureq::AgentBuilder::new().build();
++        let (url, server) = serve_once(
++            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n",
++            b"0123",
++        );
++        let seen = Seen::default();
++        let result = receive(&agent, &url, 11, Some(10), &seen);
++        server.join().unwrap();
++        assert!(matches!(result, Err(Failure::Network(_))));
++        // The four bytes that arrived were shown and then taken back.
++        assert_eq!(seen.bytes.load(Ordering::Relaxed), 0);
++
++        let (url, server) = serve_once(
++            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n",
++            b"0123456789",
++        );
++        let seen = Seen::default();
++        let bytes = receive(&agent, &url, 11, Some(10), &seen).ok().unwrap();
++        server.join().unwrap();
++        assert_eq!(bytes, b"0123456789");
++        assert_eq!(seen.bytes.load(Ordering::Relaxed), 10);
++
++        let (url, server) = serve_once(
++            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
++            b"",
++        );
++        let result = receive(&agent, &url, 11, Some(10), &Seen::default());
++        server.join().unwrap();
++        assert!(matches!(result, Err(Failure::Refused(_))));
++    }
++
++    #[test]
++    fn nobody_listening_is_the_network() {
++        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let url = format!("http://{}/file", listener.local_addr().unwrap());
++        drop(listener);
++        let agent = ureq::AgentBuilder::new().build();
++        assert!(matches!(
++            receive(&agent, &url, 11, Some(10), &Quiet),
++            Err(Failure::Network(_))
++        ));
++    }
++
++    #[test]
++    fn transfer_shows_bytes_as_they_come_and_go() {
++        let lines: Mutex<Vec<(InstallStage, u64, u64)>> = Mutex::new(Vec::new());
++        let notes: Mutex<Vec<String>> = Mutex::new(Vec::new());
++        let report = |stage: InstallStage, done: u64, total: u64| {
++            lines.lock().unwrap().push((stage, done, total))
++        };
++        let note = |text: &str| notes.lock().unwrap().push(text.to_owned());
++        // 700 of 1000 bytes were found on disk before the download began.
++        let transfer = Transfer::new(InstallStage::Download, true, 700, 1000, &report, &note);
++        transfer.touch();
++        transfer.bytes(100);
++        assert_eq!(
++            lines.lock().unwrap().last(),
++            Some(&(InstallStage::Download, 800, 1000))
++        );
++        // The try that brought them failed: they are not on disk.
++        transfer.bytes(-100);
++        assert_eq!(
++            lines.lock().unwrap().last(),
++            Some(&(InstallStage::Download, 700, 1000))
++        );
++        transfer.waiting(Some("no route"));
++        transfer.waiting(Some("no route"));
++        assert_eq!(notes.lock().unwrap().len(), 1);
++        transfer.waiting(None);
++        assert_eq!(notes.lock().unwrap().len(), 1);
++        transfer.waiting(None);
++        assert_eq!(notes.lock().unwrap().len(), 2);
++        // Data within the last moments: the download. None for a while with a
++        // request that has no network, or none for long: the wait.
++        assert_eq!(transfer.stage_after(200, 3), InstallStage::Download);
++        assert_eq!(transfer.stage_after(2000, 0), InstallStage::Download);
++        assert_eq!(transfer.stage_after(2000, 1), InstallStage::Waiting);
++        assert_eq!(transfer.stage_after(9000, 0), InstallStage::Waiting);
++    }
++
++    #[test]
++    fn resume_counts_only_files_that_are_whole() {
++        let home = cache_home();
++        let folders = Folders::default();
++        let content = b"a sound of the game";
++        let checksum = format!("{:x}", Sha1::digest(content));
++        let object = |name: &str, extra: Option<&str>| Object {
++            checksum: checksum.clone(),
++            size: content.len() as u64,
++            targets: std::iter::once(name)
++                .chain(extra)
++                .map(|name| home.path().join("assets").join(name))
++                .collect(),
++        };
++        let objects = [
++            object("whole.ogg", None),
++            object("cut.ogg", None),
++            object("same-size-other-bytes.ogg", None),
++            object("missing.ogg", None),
++            object("two-places-a.ogg", Some("two-places-b.ogg")),
++            object("two-places-c.ogg", Some("two-places-d.ogg")),
++        ];
++        folders.put_whole(&objects[0].targets[0], content).unwrap();
++        folders.put(&objects[1].targets[0], &content[..7]).unwrap();
++        folders
++            .put(&objects[2].targets[0], &vec![0u8; content.len()])
++            .unwrap();
++        folders.put_whole(&objects[4].targets[0], content).unwrap();
++        folders.put_whole(&objects[4].targets[1], content).unwrap();
++        // Only one of the two places was written before the stop.
++        folders.put_whole(&objects[5].targets[0], content).unwrap();
++        let ticks = AtomicU64::new(0);
++        let have = present(&objects, &|_, total| {
++            assert_eq!(total, 6);
++            ticks.fetch_add(1, Ordering::Relaxed);
++        });
++        assert_eq!(have, [true, false, false, false, true, false]);
++        assert_eq!(ticks.load(Ordering::Relaxed), 6);
++        // A whole file leaves no temporary name behind.
++        assert!(!sibling(&objects[0].targets[0], ".partial").exists());
++    }
++
++    #[test]
++    fn kept_client_archive_is_used_only_when_whole() {
++        let home = cache_home();
++        let jar = b"the client archive";
++        let client = serde_json::json!({
++            "size": jar.len(),
++            "sha1": format!("{:x}", Sha1::digest(jar)),
++        });
++        assert!(kept_client(home.path(), &client).is_none());
++        fs::write(home.path().join(CLIENT_KEPT), &jar[..5]).unwrap();
++        assert!(kept_client(home.path(), &client).is_none());
++        fs::write(home.path().join(CLIENT_KEPT), vec![1u8; jar.len()]).unwrap();
++        assert!(kept_client(home.path(), &client).is_none());
++        keep_client(home.path(), jar);
++        assert_eq!(kept_client(home.path(), &client).as_deref(), Some(&jar[..]));
++        assert!(!home.path().join("client-archive.download.partial").exists());
++    }
++
+     #[test]
+     fn asset_paths_cannot_escape_installation() {
+         assert!(relative("minecraft/lang/en_us.json").is_ok());
 diff --git a/crates/horizon-client/src/patrol.rs b/crates/horizon-client/src/patrol.rs
 index 59c7539..6bea441 100644
 --- a/crates/horizon-client/src/patrol.rs
@@ -25095,10 +26643,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..f90dca7
+index 0000000..d4802bc
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,15481 @@
+@@ -0,0 +1,15582 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +index 8d067e6..7d9c325 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
@@ -25713,10 +27261,10 @@ index 0000000..f90dca7
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
 +new file mode 100644
-+index 0000000..b36b787
++index 0000000..8e0f8ed
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
-+@@ -0,0 +1,901 @@
++@@ -0,0 +1,911 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -25794,6 +27342,8 @@ index 0000000..f90dca7
 ++    private const val EVENT_MCPE_VISIBLE = 6
 ++    /** A game screen without a control of its own to leave it opened or closed (value 1 / 0). */
 ++    private const val EVENT_BACK = 7
+++    /** The game's chat screen opened or closed (value 1 / 0). */
+++    private const val EVENT_CHAT = 8
 ++
 ++    /**
 ++     * Parts of the engine's log lines that are only written when Minecraft resources
@@ -25847,6 +27397,12 @@ index 0000000..f90dca7
 ++     * credits): the Back button is shown, which sends Escape.
 ++     */
 ++    val backNeeded = mutableStateOf(false)
+++    /**
+++     * The game's chat screen is open. The zoomed preview above the soft keyboard is
+++     * shown for the chat only; every other text field of the game is typed into
+++     * without it.
+++     */
+++    val chatOpen = mutableStateOf(false)
 ++    private var fpsFrames = 0
 ++    private var fpsAt = 0L
 ++
@@ -26173,6 +27729,7 @@ index 0000000..f90dca7
 ++        mcpeMode = ControlSettings.mcpeControlMode.getValue()
 ++        mcpeControlsVisible.value = false
 ++        backNeeded.value = false
+++        chatOpen.value = false
 ++        fpsAt = 0L
 ++        engaged = true
 ++        dataPreparingSeen = false
@@ -26472,6 +28029,7 @@ index 0000000..f90dca7
 ++            }
 ++            EVENT_MCPE_VISIBLE -> mcpeControlsVisible.value = value != 0
 ++            EVENT_BACK -> backNeeded.value = value != 0
+++            EVENT_CHAT -> chatOpen.value = value != 0
 ++            EVENT_FIRST_FRAME -> {
 ++                bootDone = true
 ++                CallbackBridge.horizonGraphicOutput()
@@ -26882,10 +28440,10 @@ index 0000000..f90dca7
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt
 +new file mode 100644
-+index 0000000..f71ddbb
++index 0000000..10079a1
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt
-+@@ -0,0 +1,353 @@
++@@ -0,0 +1,354 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -26967,7 +28525,8 @@ index 0000000..f90dca7
 ++
 ++    const val MIN_RING = 16f
 ++    const val MAX_RING = 64f
-++    const val DEFAULT_RING = 32f
+++    //ZaRust: the touch ring starts at its largest size
+++    const val DEFAULT_RING = 64f
 ++
 ++    /**
 ++     * Easy sprint: sprint when the joystick is pushed fully; the sprint button is not
@@ -27395,7 +28954,7 @@ index 0000000..f90dca7
 + 
 +         try {
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/handler/GameHandler.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/handler/GameHandler.kt
-+index a2daf17..2eaa023 100644
++index a2daf17..a2171a2 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/handler/GameHandler.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/handler/GameHandler.kt
 +@@ -28,6 +28,7 @@ import androidx.compose.runtime.setValue
@@ -27406,7 +28965,7 @@ index 0000000..f90dca7
 + import com.movtery.zalithlauncher.bridge.ZLBridge
 + import com.movtery.zalithlauncher.game.control.ControlManager
 + import com.movtery.zalithlauncher.game.input.EfficientAndroidLWJGLKeycode
-+@@ -80,18 +81,39 @@ class GameHandler(
++@@ -80,18 +81,34 @@ class GameHandler(
 +     override val inputArea = _inputArea.asStateFlow()
 + 
 +     private var isGameRendering = false
@@ -27431,15 +28990,10 @@ index 0000000..f90dca7
 ++        if (HorizonBridge.isEngine(version.getVersionPath())) {
 ++            // Rust engine: it takes the surface directly and has no options.txt to prepare
 ++            HorizonBridge.attachSurface(surface)
-++            // The engine has to download or unpack its data first: open the launcher's log
-++            // view so the progress is visible. SHOW_BEFORE_LOADING is the launcher's own
-++            // "show until the game renders" state, closed again in onGraphicOutput unless
-++            // the user changed the log view in the meantime.
-++            HorizonBridge.setDataPreparingListener {
-++                if (!isGameRendering && !logChangedByUser && logState == LogState.CLOSE) {
-++                    logState = LogState.SHOW_BEFORE_LOADING
-++                }
-++            }
+++            // The engine has to download or unpack its data first: that is shown on the
+++            // Mojang loading screen itself (logo, bar and the step's line). The launcher's
+++            // log view is not opened for it (the launcher's own "show the log
+++            // automatically" setting still applies, as for every start).
 ++            super.execute(surface, screenSize, scope)
 ++            return
 ++        }
@@ -27447,7 +29001,7 @@ index 0000000..f90dca7
 +         ZLBridge.setupBridgeWindow(surface)
 + 
 +         MCOptions.setup(activity, version)
-+@@ -143,6 +165,7 @@ class GameHandler(
++@@ -143,6 +160,7 @@ class GameHandler(
 +     }
 + 
 +     override fun onDestroy() {
@@ -27455,7 +29009,7 @@ index 0000000..f90dca7
 +         Terracotta.setWaiting(false)
 +     }
 + 
-+@@ -239,7 +262,10 @@ class GameHandler(
++@@ -239,7 +257,10 @@ class GameHandler(
 +             showGameInfo = showGameInfo,
 +             onInfoBoxClose = { showGameInfo = false },
 +             logState = logState,
@@ -29186,7 +30740,7 @@ index 0000000..f90dca7
 + 
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
-+index f97b65f..d27f7d7 100644
++index f97b65f..c61dc56 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
 +@@ -32,6 +32,7 @@ import android.os.SystemClock
@@ -29344,7 +30898,7 @@ index 0000000..f90dca7
 +                     refreshData()
 + 
 +                     val session = vmViewModel.createSession(
-+@@ -677,6 +735,18 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -677,6 +735,19 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +             // LoggerBridge 的初始化必须保持在主线程
 +             withContext(Dispatchers.Main) {
 +                 LoggerBridge.start(logFile.absolutePath)
@@ -29359,12 +30913,41 @@ index 0000000..f90dca7
 ++                        LoggerBridge.append("startup timing: play tap -> game screen created ${created - tap} ms")
 ++                    }
 ++                    LoggerBridge.append("startup timing: game screen created -> session ready ${now - created} ms")
+++                    logSystemBars("session ready")
 ++                }
 +             }
 + 
 +             val layout = vmViewModel.publishSession(session)
-+@@ -686,6 +756,15 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -684,8 +755,44 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++         }
++     }
 + 
+++    /**
+++     * ZaRust, Rust engine start only: one log line with what the system reports about
+++     * its own bars on this screen (navigation mode, whether the navigation bar and the
+++     * keyboard are visible, the size of the bar and gesture areas). It tells whether a
+++     * mark at the screen's bottom edge during the loading screen comes from the system
+++     * or from this app.
+++     */
+++    private fun logSystemBars(moment: String) {
+++        runCatching {
+++            val mode = runCatching {
+++                android.provider.Settings.Secure.getInt(contentResolver, "navigation_mode")
+++            }.getOrDefault(-1)
+++            val insets = window?.decorView?.let { androidx.core.view.ViewCompat.getRootWindowInsets(it) }
+++            val text = if (insets == null) "insets unknown" else {
+++                val nav = insets.getInsetsIgnoringVisibility(androidx.core.view.WindowInsetsCompat.Type.navigationBars())
+++                val gestures = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemGestures())
+++                "navigation bar visible=${insets.isVisible(androidx.core.view.WindowInsetsCompat.Type.navigationBars())} " +
+++                        "status bar visible=${insets.isVisible(androidx.core.view.WindowInsetsCompat.Type.statusBars())} " +
+++                        "keyboard visible=${insets.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime())} " +
+++                        "navigation bar size l=${nav.left} t=${nav.top} r=${nav.right} b=${nav.bottom} " +
+++                        "gesture area l=${gestures.left} t=${gestures.top} r=${gestures.right} b=${gestures.bottom}"
+++            }
+++            LoggerBridge.append("system bars ($moment): navigation_mode=$mode (0 = three buttons, 2 = gestures) $text")
+++        }
+++    }
+++
 +     private fun configureSessionCallbacks(session: LaunchSession) {
 +         CallbackBridge.setGraphicOutputListener {
 ++            if (!vmViewModel.engineFrameShown) {
@@ -29374,12 +30957,13 @@ index 0000000..f90dca7
 ++                    runCatching {
 ++                        LoggerBridge.append("startup timing: game screen created -> first engine frame ${SystemClock.uptimeMillis() - created} ms")
 ++                    }
+++                    runOnUiThread { logSystemBars("first engine frame") }
 ++                }
 ++            }
 +             session.handler.onGraphicOutput()
 +         }
 +         CallbackBridge.setDirectGamepadEnableHandler {
-+@@ -709,10 +788,53 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -709,10 +816,53 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         if (vmViewModel.currentLayout == null) return
 +         CallbackBridge.nativeSetWindowAttrib(LwjglGlfwKeycode.GLFW_FOCUSED, nativeWindowFocused)
 +         CallbackBridge.nativeSetWindowAttrib(LwjglGlfwKeycode.GLFW_HOVERED, nativeWindowHovered)
@@ -29433,7 +31017,18 @@ index 0000000..f90dca7
 +         if (exitCode != 0) {
 +             val session = vmViewModel.currentLayout?.session
 +                 ?: error("LaunchSession not initialized")
-+@@ -767,6 +889,8 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -722,6 +872,10 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++                 isSignal,
++                 session.launcher.getLogFile().absolutePath
++             )
+++            //ZaRust: the Rust engine can start only once in a process. This game process
+++            //must not stay behind the error screen: the next start would land in it and
+++            //fail at once ("the engine is already running in this process"), every time
+++            if (HorizonBridge.isActive()) killProgress()
++         } else {
++             //重启启动器
++             ProcessPhoenix.triggerRebirth(this@VMActivity)
++@@ -767,6 +921,8 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 + 
 +     override fun onWindowFocusChanged(hasFocus: Boolean) {
 +         super.onWindowFocusChanged(hasFocus)
@@ -29442,7 +31037,7 @@ index 0000000..f90dca7
 +         nativeWindowFocused = if (hasFocus) 1 else 0
 +         if (!hasFocus && vmViewModel.currentLayout != null) {
 +             CallbackBridge.resetInputState()
-+@@ -906,6 +1030,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -906,6 +1062,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +     }
 + 
 +     override fun onDestroy() {
@@ -29454,7 +31049,7 @@ index 0000000..f90dca7
 +         cancelPendingSurfaceLaunch()
 +         availableSurfaceTexture = null
 +         surfaceGeneration++
-+@@ -915,6 +1044,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -915,6 +1076,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         SdlBridge.reset()
 +         FliteTts.shutdown()
 +         super.onDestroy()
@@ -29462,7 +31057,7 @@ index 0000000..f90dca7
 +     }
 + 
 +     private fun stopAllService() {
-+@@ -1072,7 +1202,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1072,7 +1234,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         val layout = vmViewModel.currentLayout
 +         if (vmViewModel.isRunning) {
 +             val runningLayout = layout ?: error("Running game without a launch session")
@@ -29475,7 +31070,7 @@ index 0000000..f90dca7
 +             // surface 重建后新 SurfaceTexture 的渲染 buffer 回落视图尺寸，须重新恢复渲染状态；
 +             // 复用分支若不重置销毁标记，后续尺寸回调会被持续阻塞，错位状态将无法自愈
 +             runningLayout.session.handler.mIsSurfaceDestroyed = false
-+@@ -1103,6 +1237,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1103,6 +1269,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +             SdlBridge.unregisterSurface(nativeSurface)
 +         }
 +         vmViewModel.currentLayout?.session?.handler?.mIsSurfaceDestroyed = true
@@ -29483,7 +31078,7 @@ index 0000000..f90dca7
 +         return true
 +     }
 + 
-+@@ -1175,15 +1310,39 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1175,15 +1342,39 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +                         }
 +                     }.also { texture ->
 +                         gameTextureView = texture
@@ -29526,7 +31121,20 @@ index 0000000..f90dca7
 +                 }
 +                 is VMOperation.Layout -> {
 +                     content(operation)
-+@@ -1302,6 +1461,7 @@ fun runGame(
++@@ -1191,7 +1382,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++             }
++ 
++             InputMagnifier(
++-                inputEnabled = vmViewModel.textInputMode == TextInputMode.ENABLE,
+++                //ZaRust: with the Rust engine the preview belongs to the in-game chat only;
+++                //other text fields (server address, world name, sign, search...) are typed
+++                //into without it
+++                inputEnabled = vmViewModel.textInputMode == TextInputMode.ENABLE &&
+++                        (!vmViewModel.rustBoot || HorizonBridge.chatOpen.value),
++                 state = vmViewModel.inputMagnifierState,
++                 frame = { magnifierFrame },
++                 frameVersion = { magnifierFrameVersion },
++@@ -1302,6 +1497,7 @@ fun runGame(
 +     val intent = Intent(context, VMActivity::class.java).apply {
 +         putExtra(INTENT_RUN_GAME, true)
 +         putExtra(INTENT_GAME_CONFIG, LaunchConfig(version, account))
@@ -30531,7 +32139,7 @@ index 0000000..f90dca7
 + 
 +             Row(
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
-+index 3d0dcf1..dff5fef 100644
++index 3d0dcf1..4208914 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
 +@@ -18,6 +18,9 @@
@@ -30793,14 +32401,17 @@ index 0000000..f90dca7
 +                     exit = {
 +                         viewModel.exitControlEditor()
 +                     },
-+@@ -861,6 +1014,28 @@ fun GameScreen(
++@@ -861,6 +1014,31 @@ fun GameScreen(
 +                 )
 +             }
 +         }
 ++
 ++        //ZaRust: the Back button, only while a game screen without a control of its own
 ++        //to leave it is open (the chat, the credits); it sends what Escape sends
-++        if (HorizonBridge.backNeeded.value && !viewModel.isEditingLayout) {
+++        //MCPE control style only: never with the launcher's Default controls
+++        if (HorizonBridge.backNeeded.value && !viewModel.isEditingLayout &&
+++            ControlSettings.mcpeControlMode.state != 0
+++        ) {
 ++            McpeBackButton(
 ++                ball = GameUiSettings.menuBallPos.state.takeIf { GameUiSettings.showMenuBall.state },
 ++                onBack = { HorizonBridge.pressBack() }
@@ -30822,7 +32433,7 @@ index 0000000..f90dca7
 +     }
 + 
 +     LaunchedEffect(Unit) {
-+@@ -869,7 +1044,10 @@ fun GameScreen(
++@@ -869,7 +1047,10 @@ fun GameScreen(
 +             .collect { event ->
 +                 when (event) {
 +                     is EventViewModel.Event.Game.OnBack -> {
@@ -31057,10 +32668,10 @@ index 0000000..f90dca7
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/MojangBootScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/MojangBootScreen.kt
 +new file mode 100644
-+index 0000000..840e21a
++index 0000000..9e15450
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/MojangBootScreen.kt
-+@@ -0,0 +1,255 @@
++@@ -0,0 +1,293 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -31114,7 +32725,9 @@ index 0000000..f90dca7
 ++import androidx.compose.ui.unit.IntSize
 ++import com.movtery.zalithlauncher.bridge.HorizonBridge
 ++import java.io.File
+++import kotlinx.coroutines.Dispatchers
 ++import kotlinx.coroutines.delay
+++import kotlinx.coroutines.withContext
 ++import kotlin.math.ceil
 ++import kotlin.math.max
 ++import kotlin.math.min
@@ -31175,10 +32788,41 @@ index 0000000..f90dca7
 ++     * the game screen is drawn so that no frame is without it.
 ++     */
 ++    fun loadLogo(resourcesDir: File) {
+++        this.resourcesDir = resourcesDir
 ++        runCatching {
-++            val file = File(resourcesDir, LOGO_PATH)
-++            if (!file.isFile) return
-++            logo = BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap()
+++            decodeLogo()?.let { logo = it }
+++        }
+++    }
+++
+++    private var resourcesDir: File? = null
+++
+++    /**
+++     * The installed resources, or - while they are still being downloaded - the
+++     * folder they are prepared in (`<resources>.partial`): the engine puts the logo
+++     * there as soon as the client archive has arrived, long before the rest is done.
+++     */
+++    private fun decodeLogo(): ImageBitmap? {
+++        val dir = resourcesDir ?: return null
+++        for (root in listOf(dir, File(dir.path + PARTIAL_SUFFIX))) {
+++            val file = File(root, LOGO_PATH)
+++            if (!file.isFile) continue
+++            BitmapFactory.decodeFile(file.absolutePath)?.let { return it.asImageBitmap() }
+++        }
+++        return null
+++    }
+++
+++    /**
+++     * First run or repair: the logo was not on the device when this screen started.
+++     * Looks for it again (a file check, twice a second) until it is there.
+++     */
+++    suspend fun awaitLogo() {
+++        while (logo == null) {
+++            val found = withContext(Dispatchers.IO) { runCatching { decodeLogo() }.getOrNull() }
+++            if (found != null) {
+++                logo = found
+++                return
+++            }
+++            delay(500)
 ++        }
 ++    }
 ++
@@ -31187,6 +32831,7 @@ index 0000000..f90dca7
 ++        const val BACKGROUND = 0xFFEF323D.toInt()
 ++        const val BACKGROUND_DARK = 0xFF000000.toInt()
 ++        private const val LOGO_PATH = "assets/minecraft/textures/gui/title/mojangstudios.png"
+++        private const val PARTIAL_SUFFIX = ".partial"
 ++    }
 ++}
 ++
@@ -31223,6 +32868,10 @@ index 0000000..f90dca7
 ++            engineProgress.floatValue = HorizonBridge.bootFraction()
 ++            delay(33)
 ++        }
+++    }
+++    // The logo is not on the device yet on a first run: it joins as soon as it is.
+++    LaunchedEffect(state) {
+++        state.awaitLogo()
 ++    }
 ++    // A step that prepares the resources counts its own work; else the engine's bar.
 ++    val shown = if (stage.isNotEmpty()) progress else engineProgress.floatValue

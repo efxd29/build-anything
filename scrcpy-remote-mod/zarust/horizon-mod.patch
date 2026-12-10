@@ -1241,6 +1241,304 @@ index 41e9645..fef682f 100644
              .map(|t| Self::parse(&t))
              .unwrap_or_default()
      }
+diff --git a/crates/horizon-client-render/src/far_rd.rs b/crates/horizon-client-render/src/far_rd.rs
+new file mode 100644
+index 0000000..39d55bc
+--- /dev/null
++++ b/crates/horizon-client-render/src/far_rd.rs
+@@ -0,0 +1,292 @@
++//! ZaRust far render distance (R29): what a long view costs, and the switches
++//! that trade the terrain's draw calls for batched ones.
++//!
++//! Two things live here, both off the hot path unless a host asks:
++//!
++//! * the render thread's own split of a world frame (`lap`) and the terrain it
++//!   drew (`terrain`), summed over a few seconds for the host's `world cost`
++//!   log line. Off (a relaxed load per call) until `measure(true)`.
++//! * the switches. Every one is OFF by default: the picture, the draw path and
++//!   the device features asked for are exactly as before unless a switch is set
++//!   (the consts below, or the words a host passes to `configure`).
++//!
++//! `MULTI_DRAW_ON_ANDROID` and `FLAT_DRAWS_ON_ANDROID` draw the same triangles
++//! from the same vertices in the same order as the per-section draws; they
++//! change how the draws reach the driver, not the look. They stay off because
++//! this engine's own Android notes (docs/android-performance.md) measured
++//! batched terrain slower on an Adreno GPU than the direct draws, and name
++//! chunk displacement as the reason the direct draws are the default: a phone
++//! has to show the gain first.
++use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
++use std::time::Instant;
++
++/// Android Vulkan: terrain sections through `multi_draw_indexed_indirect`
++/// (one call per run of sections in an arena page) instead of one
++/// `draw_indexed` per section part. Needs the device's
++/// `INDIRECT_FIRST_INSTANCE`; without it the direct draws stay.
++pub const MULTI_DRAW_ON_ANDROID: bool = false;
++/// Android Vulkan: the flat-index terrain path (`gfx::flat`) for ordinary
++/// terrain past `gfx::flat::MIN_SECTIONS` visible sections, as the engine's
++/// "GPU batching" mode did.
++pub const FLAT_DRAWS_ON_ANDROID: bool = false;
++
++const MULTI_DRAW: u8 = 1;
++const FLAT: u8 = 2;
++static SWITCHES: AtomicU8 = AtomicU8::new(
++    (if MULTI_DRAW_ON_ANDROID { MULTI_DRAW } else { 0 })
++        | (if FLAT_DRAWS_ON_ANDROID { FLAT } else { 0 }),
++);
++
++/// The switches a text names: words `multidraw` and `flat`, separated by
++/// anything that is not a letter. Unknown words are ignored.
++pub fn parse(text: &str) -> u8 {
++    text.split(|c: char| !c.is_ascii_alphabetic())
++        .fold(0, |bits, word| match word.to_ascii_lowercase().as_str() {
++            "multidraw" => bits | MULTI_DRAW,
++            "flat" => bits | FLAT,
++            _ => bits,
++        })
++}
++/// A host's switches, before the renderer is created: added to the consts.
++pub fn configure(text: &str) {
++    SWITCHES.fetch_or(parse(text), Ordering::Relaxed);
++}
++pub fn multi_draw() -> bool {
++    SWITCHES.load(Ordering::Relaxed) & MULTI_DRAW != 0
++}
++pub fn flat_draws() -> bool {
++    SWITCHES.load(Ordering::Relaxed) & FLAT != 0
++}
++/// The switches set, for the log: "none", "multidraw", "flat" or "multidraw+flat".
++pub fn switches() -> &'static str {
++    match SWITCHES.load(Ordering::Relaxed) & (MULTI_DRAW | FLAT) {
++        0 => "none",
++        MULTI_DRAW => "multidraw",
++        FLAT => "flat",
++        _ => "multidraw+flat",
++    }
++}
++
++/// The parts of the renderer's work on a world frame, in the order they run.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Stage {
++    /// From the frame's start to the cave-culling search: the surface, the
++    /// frame's uniforms.
++    Begin,
++    /// The cave-culling search's update.
++    Occlusion,
++    /// The frustum walk over the resident sections, and its sort.
++    Visibility,
++    /// Between the walk and the draw lists: shadow visibility, lights, animated
++    /// textures.
++    Prepare,
++    /// Section origins, the terrain draw lists, translucent sorting.
++    Lists,
++    /// Recording every pass (terrain, entities, particles, sky, HUD) and wgpu
++    /// replaying them into the driver as each pass ends.
++    Record,
++    /// `CommandEncoder::finish`.
++    Finish,
++    /// `Queue::submit`.
++    Submit,
++}
++const STAGES: usize = 8;
++const NAMES: [&str; STAGES] = [
++    "begin",
++    "occlusion",
++    "visibility",
++    "prepare",
++    "lists",
++    "record",
++    "finish",
++    "submit",
++];
++
++static MEASURE: AtomicBool = AtomicBool::new(false);
++static STAGE_NS: [AtomicU64; STAGES] = [const { AtomicU64::new(0) }; STAGES];
++/// Inside `Record`: the time in the terrain's own draw calls (recording only).
++static TERRAIN_CALLS_NS: AtomicU64 = AtomicU64::new(0);
++static FRAMES: AtomicU64 = AtomicU64::new(0);
++static VISIBLE: AtomicU64 = AtomicU64::new(0);
++static RESIDENT: AtomicU64 = AtomicU64::new(0);
++static DRAWS: AtomicU64 = AtomicU64::new(0);
++static CALLS: AtomicU64 = AtomicU64::new(0);
++static TRANSLUCENT: AtomicU64 = AtomicU64::new(0);
++static TRIANGLES: AtomicU64 = AtomicU64::new(0);
++thread_local! {
++    static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
++}
++
++/// Turns the measurement on or off (a host, once).
++pub fn measure(on: bool) {
++    MEASURE.store(on, Ordering::Relaxed);
++}
++#[inline]
++pub fn measuring() -> bool {
++    MEASURE.load(Ordering::Relaxed)
++}
++/// The frame starts here: the next `lap` counts from now.
++#[inline]
++pub fn begin() {
++    if measuring() {
++        LAST.with(|l| l.set(Some(Instant::now())));
++    }
++}
++/// The time since `begin` or the last `lap` goes to `stage`.
++#[inline]
++pub fn lap(stage: Stage) {
++    if !measuring() {
++        return;
++    }
++    let now = Instant::now();
++    if let Some(last) = LAST.with(|l| l.replace(Some(now))) {
++        STAGE_NS[stage as usize].fetch_add((now - last).as_nanos() as u64, Ordering::Relaxed);
++    }
++}
++/// A timer for the terrain's draw calls; `None` when not measuring.
++#[inline]
++pub fn terrain_calls_start() -> Option<Instant> {
++    measuring().then(Instant::now)
++}
++#[inline]
++pub fn terrain_calls_end(started: Option<Instant>) {
++    if let Some(started) = started {
++        TERRAIN_CALLS_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
++    }
++}
++/// The terrain a world frame draws: sections in view and resident, draw list
++/// entries, the calls they take, the translucent ones among the entries, and
++/// the triangles of all of them.
++pub fn terrain(
++    visible: usize,
++    resident: usize,
++    draws: usize,
++    calls: usize,
++    translucent: usize,
++    triangles: u64,
++) {
++    if !measuring() {
++        return;
++    }
++    FRAMES.fetch_add(1, Ordering::Relaxed);
++    VISIBLE.fetch_add(visible as u64, Ordering::Relaxed);
++    RESIDENT.fetch_add(resident as u64, Ordering::Relaxed);
++    DRAWS.fetch_add(draws as u64, Ordering::Relaxed);
++    CALLS.fetch_add(calls as u64, Ordering::Relaxed);
++    TRANSLUCENT.fetch_add(translucent as u64, Ordering::Relaxed);
++    TRIANGLES.fetch_add(triangles, Ordering::Relaxed);
++}
++
++/// What was summed since the last `take`.
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct Window {
++    pub frames: u64,
++    pub stage_ms: [f64; STAGES],
++    pub terrain_calls_ms: f64,
++    pub visible: u64,
++    pub resident: u64,
++    pub draws: u64,
++    pub calls: u64,
++    pub translucent: u64,
++    pub triangles: u64,
++}
++/// The sums since the last call; clears them.
++pub fn take() -> Window {
++    let ms = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / 1.0e6;
++    let n = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
++    let mut stage_ms = [0.0; STAGES];
++    for (out, sum) in stage_ms.iter_mut().zip(&STAGE_NS) {
++        *out = ms(sum);
++    }
++    Window {
++        frames: n(&FRAMES),
++        stage_ms,
++        terrain_calls_ms: ms(&TERRAIN_CALLS_NS),
++        visible: n(&VISIBLE),
++        resident: n(&RESIDENT),
++        draws: n(&DRAWS),
++        calls: n(&CALLS),
++        translucent: n(&TRANSLUCENT),
++        triangles: n(&TRIANGLES),
++    }
++}
++impl Window {
++    /// Per frame: "render begin 0.1 occlusion 0.2 ... submit 0.3 (terrain calls
++    /// 1.2); terrain 812 of 3400 sections in view, 1650 draws in 1650 calls
++    /// (40 translucent), 310k triangles".
++    pub fn describe(&self) -> String {
++        let frames = self.frames.max(1) as f64;
++        let mut text = String::from("render");
++        for (name, sum) in NAMES.iter().zip(self.stage_ms) {
++            text.push_str(&format!(" {name} {:.1}", sum / frames));
++        }
++        let per = |sum: u64| (sum as f64 / frames).round() as u64;
++        text.push_str(&format!(
++            " (terrain calls {:.1}); terrain {} of {} sections in view, {} draws in {} calls \
++             ({} translucent), {}k triangles",
++            self.terrain_calls_ms / frames,
++            per(self.visible),
++            per(self.resident),
++            per(self.draws),
++            per(self.calls),
++            per(self.translucent),
++            per(self.triangles) / 1000,
++        ));
++        text
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_text_sets_only_the_switches_it_names() {
++        assert_eq!(parse(""), 0);
++        assert_eq!(parse("# nothing here\n"), 0);
++        assert_eq!(parse("multidraw"), MULTI_DRAW);
++        assert_eq!(parse("Flat\n"), FLAT);
++        assert_eq!(parse("multidraw, flat"), MULTI_DRAW | FLAT);
++        assert_eq!(parse("multi draw lod"), 0);
++    }
++
++    #[test]
++    fn a_window_is_described_per_frame() {
++        let mut stage_ms = [0.0; STAGES];
++        stage_ms[Stage::Record as usize] = 50.0;
++        stage_ms[Stage::Visibility as usize] = 5.0;
++        let window = Window {
++            frames: 10,
++            stage_ms,
++            terrain_calls_ms: 12.0,
++            visible: 8_000,
++            resident: 30_000,
++            draws: 16_000,
++            calls: 16_000,
++            translucent: 400,
++            triangles: 3_000_000,
++        };
++        let text = window.describe();
++        assert!(text.contains("visibility 0.5"), "{text}");
++        assert!(text.contains("record 5.0"), "{text}");
++        assert!(text.contains("(terrain calls 1.2)"), "{text}");
++        assert!(
++            text.contains("terrain 800 of 3000 sections in view, 1600 draws in 1600 calls"),
++            "{text}"
++        );
++        assert!(text.contains("(40 translucent), 300k triangles"), "{text}");
++        // No frames: no division by zero.
++        assert!(Window::default().describe().contains("begin 0.0"));
++    }
++
++    #[test]
++    fn nothing_is_summed_until_measuring() {
++        // Other tests of this crate never turn the measurement on.
++        assert!(!measuring());
++        begin();
++        lap(Stage::Begin);
++        terrain(1, 2, 3, 4, 5, 6);
++        assert!(terrain_calls_start().is_none());
++        assert_eq!(take(), Window::default());
++    }
++}
 diff --git a/crates/horizon-client-render/src/fog.rs b/crates/horizon-client-render/src/fog.rs
 index 1bd7690..bcdaab4 100644
 --- a/crates/horizon-client-render/src/fog.rs
@@ -1299,7 +1597,7 @@ index bc0fa4c..ae5d177 100644
          .flatten()
          .flatten()
 diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
-index fa98329..c13624b 100644
+index fa98329..3757617 100644
 --- a/crates/horizon-client-render/src/gfx.rs
 +++ b/crates/horizon-client-render/src/gfx.rs
 @@ -246,6 +246,7 @@ pub mod pack_uniforms;
@@ -1333,7 +1631,19 @@ index fa98329..c13624b 100644
      /// `post_effect` chains, made on first use.
      post_effects: Option<crate::post_chain::PostEffects>,
      /// Where a screenshot's frame is drawn when the swapchain cannot be read back.
-@@ -1635,7 +1645,9 @@ async fn open_backend(
+@@ -1620,7 +1630,10 @@ async fn open_backend(
+         }
+         | oit::features(&adapter)
+         | (adapter.features()
+-            & (if compatibility || mobile {
++            & (if far_rd_multi_draw(&info) {
++                // ZaRust far render distance (R29), switch off by default.
++                wgpu::Features::INDIRECT_FIRST_INSTANCE
++            } else if compatibility || mobile {
+                 wgpu::Features::empty()
+             } else {
+                 wgpu::Features::INDIRECT_FIRST_INSTANCE
+@@ -1635,7 +1648,9 @@ async fn open_backend(
                  | wgpu::Features::SUBGROUP
                  | wgpu::Features::VERTEX_WRITABLE_STORAGE
                  | wgpu::Features::CLEAR_TEXTURE
@@ -1344,7 +1654,7 @@ index fa98329..c13624b 100644
      let driver = format!("{} {}", info.driver, info.driver_info);
      startup_step(format_args!(
          "requesting the device (driver {}) with features [{features}] and the adapter's \
-@@ -1687,6 +1699,8 @@ async fn open_backend(
+@@ -1687,6 +1702,8 @@ async fn open_backend(
                  );
                  lost.store(true, std::sync::atomic::Ordering::Relaxed);
              });
@@ -1353,7 +1663,22 @@ index fa98329..c13624b 100644
              Ok(Opened {
                  instance,
                  surface,
-@@ -1718,6 +1732,66 @@ const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon
+@@ -1699,6 +1716,14 @@ async fn open_backend(
+         Err(e) => Err(NoDevice::Failed(format!("{name} device: {e}"))),
+     }
+ }
++/// ZaRust far render distance (R29): whether Android's Vulkan terrain is asked to
++/// go through indirect multi-draws (`far_rd::MULTI_DRAW_ON_ANDROID` or a host's
++/// switch; off by default). Never on OpenGL ES, never off Android.
++fn far_rd_multi_draw(info: &wgpu::AdapterInfo) -> bool {
++    cfg!(target_os = "android")
++        && info.backend == wgpu::Backend::Vulkan
++        && crate::far_rd::multi_draw()
++}
+ /// What to tell a player whose system offers no usable graphics adapter.
+ /// Vulkan is loaded at run time (the game links no graphics library), so a
+ /// missing driver shows here rather than as a missing-DLL dialog.
+@@ -1718,6 +1743,66 @@ const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon
  fn startup_step(step: std::fmt::Arguments) {
      log::info!("Horizon renderer: {step}");
      log::logger().flush();
@@ -1420,7 +1745,7 @@ index fa98329..c13624b 100644
  }
  /// How far the first frame on a new device got, for `startup_step`.
  #[derive(Clone, Copy, PartialEq, Eq)]
-@@ -2143,7 +2217,7 @@ impl Renderer {
+@@ -2143,7 +2228,7 @@ impl Renderer {
                      })],
                  }),
                  multiview_mask: None,
@@ -1429,7 +1754,7 @@ index fa98329..c13624b 100644
              })
          };
          let pipeline_in = |layout: &wgpu::PipelineLayout,
-@@ -2724,6 +2798,7 @@ impl Renderer {
+@@ -2724,6 +2809,7 @@ impl Renderer {
          } else {
              entity_source
          };
@@ -1437,7 +1762,7 @@ index fa98329..c13624b 100644
          let entity_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
              label: Some("Horizon entities"),
              source: wgpu::ShaderSource::Wgsl(entity_source.into()),
-@@ -2973,7 +3048,7 @@ impl Renderer {
+@@ -2973,7 +3059,7 @@ impl Renderer {
                      })],
                  }),
                  multiview_mask: None,
@@ -1446,7 +1771,7 @@ index fa98329..c13624b 100644
              })
          };
          let entity_pipeline = |label, cull_mode, depth_write, compare, bias, blend, clouds| {
-@@ -3186,7 +3261,7 @@ impl Renderer {
+@@ -3186,7 +3272,7 @@ impl Renderer {
                  })],
              }),
              multiview_mask: None,
@@ -1455,7 +1780,7 @@ index fa98329..c13624b 100644
          };
          let additive_pipeline = device.create_render_pipeline(&additive_descriptor);
          // HDR output's mark on lightning bolts: fs_hdr_mark over the bolts' own vertex layout,
-@@ -3268,7 +3343,7 @@ impl Renderer {
+@@ -3268,7 +3354,7 @@ impl Renderer {
                  })],
              }),
              multiview_mask: None,
@@ -1464,7 +1789,7 @@ index fa98329..c13624b 100644
          };
          let celestial_pipeline = device.create_render_pipeline(&celestial_descriptor);
          let mut late_sky = opaque_terrain.as_ref().and_then(|_| {
-@@ -3429,6 +3504,7 @@ impl Renderer {
+@@ -3429,6 +3515,7 @@ impl Renderer {
              bind_group_layouts: &[Some(&border_bindings)],
              ..Default::default()
          });
@@ -1472,7 +1797,7 @@ index fa98329..c13624b 100644
          let border_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
              label: Some("Horizon world border"),
              source: wgpu::ShaderSource::Wgsl(include_str!("border.wgsl").into()),
-@@ -3487,8 +3563,9 @@ impl Renderer {
+@@ -3487,8 +3574,9 @@ impl Renderer {
                  })],
              }),
              multiview_mask: None,
@@ -1483,7 +1808,7 @@ index fa98329..c13624b 100644
          let screen_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
              label: Some("Horizon screen effects"),
              source: wgpu::ShaderSource::Wgsl(include_str!("screen.wgsl").into()),
-@@ -3554,7 +3631,7 @@ impl Renderer {
+@@ -3554,7 +3642,7 @@ impl Renderer {
                      })],
                  }),
                  multiview_mask: None,
@@ -1492,7 +1817,16 @@ index fa98329..c13624b 100644
              })
          });
          let screen_capacity = 64;
-@@ -3901,6 +3978,9 @@ impl Renderer {
+@@ -3630,7 +3718,7 @@ impl Renderer {
+             .get_downlevel_capabilities()
+             .flags
+             .contains(wgpu::DownlevelFlags::BASE_VERTEX);
+-        let multi_draw = !cfg!(target_os = "android")
++        let multi_draw = (!cfg!(target_os = "android") || far_rd_multi_draw(&adapter.get_info()))
+             && device
+                 .features()
+                 .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
+@@ -3901,6 +3989,9 @@ impl Renderer {
              pack_terrain_flat: false,
              hud,
              menu_blur: None,
@@ -1502,7 +1836,23 @@ index fa98329..c13624b 100644
              post_effects: None,
              readback: readback::Readback::default(),
              info,
-@@ -5799,38 +5879,18 @@ impl Renderer {
+@@ -4917,6 +5008,7 @@ impl Renderer {
+     ) {
+         let (draws, pages) = (&self.draws[..], &self.draw_pages[..]);
+         let (mut i, end) = (first as usize, (first + count) as usize);
++        let far_rd_timer = crate::far_rd::terrain_calls_start();
+         while i < end {
+             let (page, index_page) = pages[i];
+             let run = pages[i..end]
+@@ -4944,6 +5036,7 @@ impl Renderer {
+             }
+             i += run;
+         }
++        crate::far_rd::terrain_calls_end(far_rd_timer);
+         if pages[first as usize..end]
+             .iter()
+             .any(|(_, sorted)| sorted.is_some())
+@@ -5799,38 +5892,18 @@ impl Renderer {
          flicker: f32,
          boss_darken: f32,
      ) {
@@ -1553,7 +1903,7 @@ index fa98329..c13624b 100644
          if self.fullbright {
              pixels.fill(255);
          }
-@@ -5866,6 +5926,11 @@ impl Renderer {
+@@ -5866,6 +5939,11 @@ impl Renderer {
              );
          }
      }
@@ -1565,7 +1915,64 @@ index fa98329..c13624b 100644
      pub fn render(&mut self, frame: &Frame) -> Result<bool> {
          let scaled = self.screenshot_size();
          let rendered = match scaled {
-@@ -7036,6 +7101,8 @@ impl Renderer {
+@@ -5990,6 +6068,7 @@ impl Renderer {
+             }
+         }
+         let started = Instant::now();
++        crate::far_rd::begin();
+         if self.first_frame == FirstFrame::Acquire {
+             // Once: a minimized window acquires nothing for a while.
+             startup_step(format_args!("acquiring the first frame"));
+@@ -6424,11 +6503,13 @@ impl Renderer {
+         // The occlusion search keeps the full radius: its graph answers `false` beyond the
+         // radius it searched, so a radius that follows the fog would hide sections for the
+         // frames a new search takes whenever the fog widens.
++        crate::far_rd::lap(crate::far_rd::Stage::Begin);
+         if culling {
+             crate::spans::time("occlusion", || {
+                 self.start_occlusion(camera, frame.detail_distance)
+             });
+         }
++        crate::far_rd::lap(crate::far_rd::Stage::Occlusion);
+         let reachable = &self.occlusion;
+         let cutout = &self.lod_cutout;
+         // Sections fading out (`leave_section`) are past the render distance:
+@@ -6453,6 +6534,7 @@ impl Renderer {
+                 &mut visible,
+             )
+         });
++        crate::far_rd::lap(crate::far_rd::Stage::Visibility);
+         let now = std::time::Instant::now();
+         let mut visible_lods = std::mem::take(&mut self.visible_lods);
+         visible_lods.clear();
+@@ -6568,6 +6650,7 @@ impl Renderer {
+                 self.animate(&mut encoder, frame.ticks, !frame.title);
+             }
+         }
++        crate::far_rd::lap(crate::far_rd::Stage::Prepare);
+         self.drawn_sections = visible.len() + visible_lods.len();
+         let instances = self.drawn_sections + shadow_visible.len();
+         if instances as u64 > self.instance_capacity {
+@@ -7002,6 +7085,18 @@ impl Renderer {
+         } else {
+             self.section_draws
+         };
++        // ZaRust far render distance (R29): the camera's terrain, for `world cost`.
++        let far_rd_triangles = if crate::far_rd::measuring() && !frame.title {
++            Some(
++                self.draws[..self.section_draws]
++                    .iter()
++                    .map(|d| u64::from(d[0] / 3) * u64::from(d[1]))
++                    .sum::<u64>(),
++            )
++        } else {
++            None
++        };
++        crate::far_rd::lap(crate::far_rd::Stage::Lists);
+         let debug_depth = frame.debug_lines.len() as u32;
+         let debug_top = frame.debug_lines_on_top.len() as u32;
+         let crosshair = frame.debug_crosshair.len() as u32;
+@@ -7036,6 +7131,8 @@ impl Renderer {
              &mut self.uploads,
              frame.weather,
              frame.weather_time,
@@ -1574,7 +1981,7 @@ index fa98329..c13624b 100644
          );
          let outline_edges = frame.outline.len().min(MAX_OUTLINE_EDGES as usize);
          if outline_edges > 0 {
-@@ -8630,6 +8697,22 @@ impl Renderer {
+@@ -8630,6 +8727,22 @@ impl Renderer {
          if let Some(hdr) = &self.hdr {
              hdr.keep_world(&mut encoder);
          }
@@ -1597,7 +2004,7 @@ index fa98329..c13624b 100644
          if hand_quads > 0 && !pack_draws_hand {
              let attachments = [Some(wgpu::RenderPassColorAttachment {
                  view: &view_target,
-@@ -8662,6 +8745,13 @@ impl Renderer {
+@@ -8662,6 +8775,13 @@ impl Renderer {
                  ((world_quads + additive_quads) * 4) as i32,
                  0..1,
              );
@@ -1611,7 +2018,7 @@ index fa98329..c13624b 100644
              drop(pass);
              if let Some(hdr) = &self.hdr {
                  hdr.mark_hand(&mut encoder);
-@@ -8732,7 +8822,7 @@ impl Renderer {
+@@ -8732,7 +8852,7 @@ impl Renderer {
          }
          // GameRenderer.render3dHud: the debug crosshair after the hand and
          // the screen effects.
@@ -1620,7 +2027,7 @@ index fa98329..c13624b 100644
              let attachments = [Some(wgpu::RenderPassColorAttachment {
                  view: &view_target,
                  resolve_target: None,
-@@ -8762,6 +8852,11 @@ impl Renderer {
+@@ -8762,6 +8882,11 @@ impl Renderer {
              pass.draw(0..4, first..first + crosshair);
          }
          let blur_at = menu_blur.map_or(0, |_| frame.hud.blur_at);
@@ -1632,7 +2039,7 @@ index fa98329..c13624b 100644
          self.hud.draw_range(
              &mut encoder,
              &view_target,
-@@ -8783,6 +8878,8 @@ impl Renderer {
+@@ -8783,6 +8908,8 @@ impl Renderer {
                      &view_target,
                      [self.config.width, self.config.height],
                      radius,
@@ -1641,7 +2048,34 @@ index fa98329..c13624b 100644
                  );
          }
          self.hud.draw_range(
-@@ -9857,7 +9954,7 @@ mod tests {
+@@ -8856,13 +8983,26 @@ impl Renderer {
+                 let size = [self.config.width, self.config.height];
+                 Some(copy_frame(&self.device, &mut encoder, &texture, size))
+             });
++        crate::far_rd::lap(crate::far_rd::Stage::Record);
++        if let Some(triangles) = far_rd_triangles {
++            crate::far_rd::terrain(
++                self.drawn_sections,
++                self.resident_sections(),
++                self.section_draws,
++                self.section_draw_calls,
++                translucent_draws as usize,
++                triangles,
++            );
++        }
+         let commands = crate::spans::time("encode", || encoder.finish());
++        crate::far_rd::lap(crate::far_rd::Stage::Finish);
+         let first_frame = self.first_frame == FirstFrame::Submit;
+         if first_frame {
+             startup_step(format_args!("submitting the first frame"));
+             self.first_frame = FirstFrame::Drawn;
+         }
+         let submission = crate::spans::time("submit", || self.queue.submit([commands]));
++        crate::far_rd::lap(crate::far_rd::Stage::Submit);
+         #[cfg(target_os = "android")]
+         // Reused devices start with FirstFrame::Drawn too; their new renderer
+         // still has a startup marker that must complete after its first submit.
+@@ -9857,7 +9997,7 @@ mod tests {
          // Improved transparency's files are appended to terrain.wgsl and entity.wgsl.
          let mut sources: Vec<(std::path::PathBuf, String)> = Vec::new();
          for path in files {
@@ -1710,10 +2144,37 @@ index 7486220..f179507 100644
      pub(super) fn draw(
          &self,
 diff --git a/crates/horizon-client-render/src/gfx/flat.rs b/crates/horizon-client-render/src/gfx/flat.rs
-index 03be33d..2d13f48 100644
+index 03be33d..19ac155 100644
 --- a/crates/horizon-client-render/src/gfx/flat.rs
 +++ b/crates/horizon-client-render/src/gfx/flat.rs
-@@ -369,7 +369,7 @@ impl Flat {
+@@ -145,7 +145,8 @@ pub fn wanted(adapter: &wgpu::Adapter, device: &wgpu::Device) -> bool {
+         || is_broken_intel_vulkan(&info)
+         || (cfg!(target_os = "android")
+             && info.backend == wgpu::Backend::Vulkan
+-            && std::env::var("HORIZON_FLAT_DRAWS").as_deref() == Ok("1")))
++            && std::env::var("HORIZON_FLAT_DRAWS").as_deref() == Ok("1"))
++        || far_rd(&info))
+         && supported(adapter, device)
+ }
+ 
+@@ -157,6 +158,16 @@ pub fn for_vanilla(info: &wgpu::AdapterInfo) -> bool {
+     std::env::var("HORIZON_FLAT_DRAWS").as_deref() == Ok("1")
+         || info.backend == wgpu::Backend::Metal
+         || is_broken_intel_vulkan(info)
++        || far_rd(info)
++}
++
++/// ZaRust far render distance (R29): Android Vulkan with the flat-draws switch
++/// (`far_rd::FLAT_DRAWS_ON_ANDROID` or a host's; off by default). Ordinary
++/// terrain then draws flat past `MIN_SECTIONS` visible sections.
++fn far_rd(info: &wgpu::AdapterInfo) -> bool {
++    cfg!(target_os = "android")
++        && info.backend == wgpu::Backend::Vulkan
++        && crate::far_rd::flat_draws()
+ }
+ 
+ /// Intel Gen11 (Ice Lake) and Gen12 (Tiger Lake, Rocket Lake, Alder Lake,
+@@ -369,7 +380,7 @@ impl Flat {
                  module: &module,
                  entry_point: Some(entry),
                  compilation_options: Default::default(),
@@ -4266,10 +4727,10 @@ index 5c13bc7..decf53d 100644
  /// like `LevelLoadingScreen`'s text and bar.
  pub fn draw_progress(batch: &mut HudBatch, atlas: &HudAtlas, line: &str, progress: f32) {
 diff --git a/crates/horizon-client-render/src/lib.rs b/crates/horizon-client-render/src/lib.rs
-index 446dcfa..db36596 100644
+index 446dcfa..13244da 100644
 --- a/crates/horizon-client-render/src/lib.rs
 +++ b/crates/horizon-client-render/src/lib.rs
-@@ -27,6 +27,7 @@ pub mod containers;
+@@ -27,9 +27,11 @@ pub mod containers;
  pub mod crash;
  pub mod datapack;
  pub mod dynamic_light;
@@ -4277,6 +4738,10 @@ index 446dcfa..db36596 100644
  pub mod effects;
  pub mod environment;
  pub mod extras;
++pub mod far_rd;
+ pub mod fast_hash;
+ pub mod file_lock;
+ pub mod fog;
 diff --git a/crates/horizon-client-render/src/light.rs b/crates/horizon-client-render/src/light.rs
 index b6d47b0..546cc92 100644
 --- a/crates/horizon-client-render/src/light.rs
@@ -16063,10 +16528,10 @@ index 0282883..f6887a3 100644
      }
 diff --git a/crates/horizon-client/src/android/host.rs b/crates/horizon-client/src/android/host.rs
 new file mode 100644
-index 0000000..4ed8121
+index 0000000..c578056
 --- /dev/null
 +++ b/crates/horizon-client/src/android/host.rs
-@@ -0,0 +1,1823 @@
+@@ -0,0 +1,1834 @@
 +//! Host mode: the engine runs inside another launcher's Activity.
 +//!
 +//! The embedding launcher (a Kotlin/Java app) owns the Activity, the surface, every
@@ -16986,6 +17451,17 @@ index 0000000..4ed8121
 +    crate::device_runtime::configure(settings.device);
 +    settings.apply_experimental_to_game(&home);
 +    apply_host_frame_defaults(&config.game_dir);
++    // ZaRust far render distance (R29): the `world cost` log line's measurement, and
++    // the terrain draw switches. Every switch is off unless `far-rd.txt` in the game
++    // folder names it (`multidraw`, `flat`): without the file nothing changes.
++    horizon_client::far_rd::measure(true);
++    if let Ok(text) = std::fs::read_to_string(config.game_dir.join("far-rd.txt")) {
++        horizon_client::far_rd::configure(&text);
++        log(&format!(
++            "Horizon engine: far-rd.txt read: terrain draw switches {}.",
++            horizon_client::far_rd::switches()
++        ));
++    }
 +    // The pacing really in effect, for the log (the options file may have been changed
 +    // since the one-time defaults were written).
 +    {
@@ -18601,7 +19077,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..ba62154 100644
+index d45b62a..088565f 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -55,6 +55,7 @@ mod agent;
@@ -18657,7 +19133,17 @@ index d45b62a..ba62154 100644
  mod trading;
  mod transient_blocks;
  mod trial_spawner;
-@@ -409,6 +423,9 @@ use winit::{
+@@ -328,6 +342,9 @@ mod wandering_trader;
+ mod win;
+ mod wind;
+ mod wither;
++// ZaRust far render distance (R29): the plain world's frame cost, a log line now and then.
++#[cfg(any(target_os = "android", test))]
++mod world_cost;
+ mod world_loading;
+ mod zombie_reinforcements;
+ mod zombie_villagers;
+@@ -409,6 +426,9 @@ use winit::{
  
  /// The time a frame spends uploading chunk meshes when the player set no
  /// Chunk Updates or Upload Budget: a burst past it waits for the next frames.
@@ -18667,7 +19153,7 @@ index d45b62a..ba62154 100644
  /// A frame's finished meshes up to this many upload at once, unqueued.
  const AUTO_UPLOADS_AT_ONCE: usize = 8;
  
-@@ -2132,6 +2149,9 @@ struct Game<'a> {
+@@ -2132,6 +2152,9 @@ struct Game<'a> {
      res: Arc<Resources>,
      rest_loader: Option<WorldRestLoader>,
      pending_entry: Option<PendingWorldEntry>,
@@ -18677,7 +19163,7 @@ index d45b62a..ba62154 100644
      world_loader: Option<world_loading::WorldLoader>,
      /// `DebugEntryChunkGeneration`'s `lastPos` and `result`: F3's `Density` line is sampled
      /// again only when the feet block (or the dimension) changes.
-@@ -2202,6 +2222,15 @@ struct Game<'a> {
+@@ -2202,6 +2225,15 @@ struct Game<'a> {
      craft_table: Option<[i32; 3]>,
      /// A quick craft drag over inventory slots: (button, game slots so far).
      inv_drag: Option<(i32, Vec<usize>)>,
@@ -18693,7 +19179,7 @@ index d45b62a..ba62154 100644
      /// `AbstractContainerScreen`'s quick craft and skip-release state.
      inv_clicks: horizon_client::container_screen::Clicks,
      /// The Mouse Tweaks extra's drag and wheel (`tweaks`).
-@@ -2226,6 +2255,13 @@ struct Game<'a> {
+@@ -2226,6 +2258,13 @@ struct Game<'a> {
      destroying: HashMap<i32, ([i32; 3], u8, i64)>,
      destroy_delay: u32,
      use_delay: u32,
@@ -18707,7 +19193,7 @@ index d45b62a..ba62154 100644
      creative: bool,
      /// The game mode; `creative` mirrors `mode == Creative`.
      mode: horizon_client::command::args::GameMode,
-@@ -2492,6 +2528,10 @@ struct Game<'a> {
+@@ -2492,6 +2531,10 @@ struct Game<'a> {
      flash: u32,
      /// `ClientLevel.rainSoundTime`: ticks of rain since the last rain sound.
      rain_sound_time: i32,
@@ -18718,7 +19204,7 @@ index d45b62a..ba62154 100644
      /// Bolts that struck here and sky flashes they made, in total (`status`).
      lightning_seen: [u32; 2],
      /// The head of the bed while sleeping; the visual timer also survives waking.
-@@ -2610,6 +2650,8 @@ struct Game<'a> {
+@@ -2610,6 +2653,8 @@ struct Game<'a> {
      /// `ProfileResolver.Cached`: `Dynamic` profiles (name- or id-only heads
      /// and mannequins) resolve through the services in the background.
      skin_profiles: RefCell<horizon_client::skins::Resolver>,
@@ -18727,7 +19213,7 @@ index d45b62a..ba62154 100644
      skin_slots: horizon_client::skins::SkinSlots,
      /// Atlas trim slots in use: (sprite name, slot), least recently drawn first.
      trim_slots: Vec<(String, usize)>,
-@@ -2768,6 +2810,11 @@ struct Game<'a> {
+@@ -2768,6 +2813,11 @@ struct Game<'a> {
      /// The world was saved for the application ending (`save_for_exit`).
      saved_for_exit: bool,
      pending_save: Option<saving::ClosingSave>,
@@ -18739,7 +19225,7 @@ index d45b62a..ba62154 100644
      /// The world list's icon in progress (`GameRenderer.tryTakeScreenshotIfNeeded`):
      /// `None` without a local world, or once the save has its icon.png.
      world_icon: Option<WorldIcon>,
-@@ -3168,7 +3215,13 @@ impl Game<'_> {
+@@ -3168,7 +3218,13 @@ impl Game<'_> {
      fn interaction_direction(&self) -> [f64; 3] {
          let forward = view_vector(self.yaw, self.pitch);
          #[cfg(target_os = "android")]
@@ -18754,7 +19240,7 @@ index d45b62a..ba62154 100644
              let fov = self.locator_camera.map_or(70.0, |c| c.3);
              let size = self.window.as_ref().map(|w| w.inner_size());
              let aspect = size.map_or(16.0 / 9.0, |s| s.width as f64 / s.height.max(1) as f64);
-@@ -6848,6 +6901,7 @@ impl Game<'_> {
+@@ -6848,6 +6904,7 @@ impl Game<'_> {
          self.block_reach = self.interaction_range("minecraft:block_interaction_range", 4.5, 5.0);
          self.tick_debug_keys()?;
          self.tick_debug_charts();
@@ -18762,7 +19248,7 @@ index d45b62a..ba62154 100644
          self.tick_tutorial();
          if self.screen == Screen::Creative {
              self.refresh_creative_tabs();
-@@ -6952,14 +7006,14 @@ impl Game<'_> {
+@@ -6952,14 +7009,14 @@ impl Game<'_> {
          let riding = self.riding.is_some();
          let entity_collisions = self.player_entity_collisions();
          let spin_targets = self.spin_targets();
@@ -18779,7 +19265,7 @@ index d45b62a..ba62154 100644
              }
              return Ok(());
          };
-@@ -7289,14 +7343,14 @@ impl Game<'_> {
+@@ -7289,14 +7346,14 @@ impl Game<'_> {
                  self.throw_from_eyes(stack, eye, false);
              }
          }
@@ -18796,7 +19282,7 @@ index d45b62a..ba62154 100644
          horizon_client::spans::time("tick_effects", || self.tick_effects(running));
          self.tick_sign_editor();
          // Player.tick's ItemCooldowns.tick for the window's player (a
-@@ -7430,7 +7484,7 @@ impl Game<'_> {
+@@ -7430,7 +7487,7 @@ impl Game<'_> {
      /// screen, which is why the on-screen Sneak and Sprint buttons went dead.
      fn hold_toggle(&mut self, slot: usize, down: bool) -> Result<()> {
          use horizon_client::keymapping::KeyAction;
@@ -18805,7 +19291,7 @@ index d45b62a..ba62154 100644
          let action = if down {
              KeyAction::Press
          } else {
-@@ -7497,7 +7551,7 @@ impl Game<'_> {
+@@ -7497,7 +7554,7 @@ impl Game<'_> {
          }
          for (slot, mapping, needs_toggle) in [
              (0, "key.sneak", self.settings.toggle_crouch),
@@ -18814,7 +19300,7 @@ index d45b62a..ba62154 100644
          ] {
              let held = match horizon_client::keybinds::key_code(self.settings.keys.get(mapping)) {
                  Some(KeyCode::ShiftLeft | KeyCode::ShiftRight) => shift,
-@@ -7525,7 +7579,7 @@ impl Game<'_> {
+@@ -7525,7 +7582,7 @@ impl Game<'_> {
          // behind a screen (KeyboardHandler.keyPress).
          let toggle = match key {
              KeyCode::ShiftLeft => Some((0, self.settings.toggle_crouch)),
@@ -18823,7 +19309,7 @@ index d45b62a..ba62154 100644
              _ => None,
          };
          if let Some((slot, option)) = toggle {
-@@ -7567,7 +7621,7 @@ impl Game<'_> {
+@@ -7567,7 +7624,7 @@ impl Game<'_> {
          self.was_playing = playing;
          let options = [
              self.settings.toggle_crouch,
@@ -18832,7 +19318,7 @@ index d45b62a..ba62154 100644
              self.settings.toggle_attack,
              self.settings.toggle_use,
          ];
-@@ -7672,7 +7726,10 @@ impl Game<'_> {
+@@ -7672,7 +7729,10 @@ impl Game<'_> {
      /// toggles keeps its toggle state (`shouldSetOnIngameFocus`).
      fn restore_held_keys(&mut self) {
          let held: Vec<KeyCode> = self.physical_keys.iter().copied().collect();
@@ -18844,7 +19330,7 @@ index d45b62a..ba62154 100644
          for key in held {
              for mapped in self.settings.keys.translate_all(key) {
                  match mapped {
-@@ -7866,8 +7923,12 @@ impl Game<'_> {
+@@ -7866,8 +7926,12 @@ impl Game<'_> {
      fn draw_item(&self, batch: &mut HudBatch, stack: &ItemStack, x: f32, y: f32) {
          // `GuiGraphics.renderItem`: the resolved item model (tints, foil and
          // special renderers included), then the decorations.
@@ -18857,7 +19343,7 @@ index d45b62a..ba62154 100644
      }
      /// `extractSlot` of slot `slot` holding `stack` at (x, y): during a quick
      /// craft drag a dragged slot shows what it would hold over a white
-@@ -7882,6 +7943,29 @@ impl Game<'_> {
+@@ -7882,6 +7946,29 @@ impl Game<'_> {
          x: f32,
          y: f32,
      ) {
@@ -18887,7 +19373,7 @@ index d45b62a..ba62154 100644
          let carried;
          let (stack, capped) = match drag.and_then(|d| d.slots.get(&slot)) {
              Some(None) => return,
-@@ -7904,6 +7988,7 @@ impl Game<'_> {
+@@ -7904,6 +7991,7 @@ impl Game<'_> {
      /// `extractCarriedItem`: the carried stack at the cursor, showing what a
      /// quick craft drag over several slots leaves in hand.
      fn draw_carried(&mut self, batch: &mut HudBatch) {
@@ -18895,7 +19381,7 @@ index d45b62a..ba62154 100644
          let Some(mut stack) = self.carried.clone() else {
              return;
          };
-@@ -8043,9 +8128,22 @@ impl Game<'_> {
+@@ -8043,9 +8131,22 @@ impl Game<'_> {
                  (b.height * b.scale).round() as u32,
              ];
              self.draw_debug_overlay(b, safe_size);
@@ -18920,7 +19406,7 @@ index d45b62a..ba62154 100644
          self.draw_pad_cursor(&mut batch);
          self.resolve_inline_profiles(&batch.inline_profiles);
          batch
-@@ -8129,6 +8227,20 @@ impl Game<'_> {
+@@ -8129,6 +8230,20 @@ impl Game<'_> {
                  self.poll_native_builds();
                  self.draw_native_builds(&mut batch);
              }
@@ -18941,7 +19427,7 @@ index d45b62a..ba62154 100644
              return batch;
          }
          let atlas_ptr: *const HudAtlas = &self.gui.atlas;
-@@ -8184,9 +8296,16 @@ impl Game<'_> {
+@@ -8184,9 +8299,16 @@ impl Game<'_> {
                  let draws = hud_layout::crosshair(wi, hi, attack, full);
                  hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
              }
@@ -18959,7 +19445,7 @@ index d45b62a..ba62154 100644
                  let partial = self.clock.fraction() as f32;
                  let inputs = hud_layout::HotbarInputs {
                      selected: self.selected as i32,
-@@ -8227,6 +8346,12 @@ impl Game<'_> {
+@@ -8227,6 +8349,12 @@ impl Game<'_> {
                      }
                  }
              }
@@ -18972,7 +19458,7 @@ index d45b62a..ba62154 100644
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_effect_icons(b));
              // Hud: the action bar and titles draw over the hotbar (nextStratum).
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_boss_bars(b));
-@@ -8245,6 +8370,12 @@ impl Game<'_> {
+@@ -8245,6 +8373,12 @@ impl Game<'_> {
                  self.experience_recent(),
              );
              use horizon_client::locator_bar::ContextualBar;
@@ -18985,7 +19471,7 @@ index d45b62a..ba62154 100644
              // The mount's hearts (and the jump bar).
              let vehicle_hearts = if spectator {
                  0
-@@ -8354,8 +8485,46 @@ impl Game<'_> {
+@@ -8354,8 +8488,46 @@ impl Game<'_> {
                  let draws = self.locator_bar_draws(wi, hi);
                  hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
              }
@@ -19033,7 +19519,7 @@ index d45b62a..ba62154 100644
              }
          }
          // Hud.extractSleepOverlay: over all health/food bars, under titles and chat.
-@@ -8377,6 +8546,9 @@ impl Game<'_> {
+@@ -8377,6 +8549,9 @@ impl Game<'_> {
              batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
          }
          self.draw_chat(&mut batch);
@@ -19043,7 +19529,7 @@ index d45b62a..ba62154 100644
          self.draw_tab_list(&mut batch);
          // Screen.extractBlurredBackground blurs the world and HUD, while the
          // screen's background, widgets, toasts and debug overlay stay sharp.
-@@ -8388,6 +8560,8 @@ impl Game<'_> {
+@@ -8388,6 +8563,8 @@ impl Game<'_> {
          } else {
              self.screen
          };
@@ -19052,7 +19538,7 @@ index d45b62a..ba62154 100644
          match screen {
              Screen::Paused if self.pause_menu => self.draw_pause_menu(&mut batch),
              // PauseScreen(false): only its title, at the top.
-@@ -8429,6 +8603,8 @@ impl Game<'_> {
+@@ -8429,6 +8606,8 @@ impl Game<'_> {
              Screen::Mod => self.draw_mod_screen(&mut batch),
              Screen::Playing | Screen::Options | Screen::Win => {}
          }
@@ -19061,7 +19547,7 @@ index d45b62a..ba62154 100644
          self.fire_screen_render_post(&mut batch);
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_saving_indicator(b));
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_toasts(b, !show_hud));
-@@ -8967,6 +9143,15 @@ impl Game<'_> {
+@@ -8967,6 +9146,15 @@ impl Game<'_> {
                      if self.craft_size == 3 {
                          let inventory = self.translate("container.inventory", "Inventory");
                          batch.text(atlas, &inventory, ox + 8.0, oy + 72.0, grey, false);
@@ -19077,7 +19563,7 @@ index d45b62a..ba62154 100644
                      }
                  }
              }
-@@ -8974,6 +9159,9 @@ impl Game<'_> {
+@@ -8974,6 +9162,9 @@ impl Game<'_> {
          if self.container.is_none() && self.craft_size != 3 && !self.mount_active() {
              self.draw_inventory_player(batch, ox, oy);
          }
@@ -19087,7 +19573,7 @@ index d45b62a..ba62154 100644
          self.draw_hovered_slot_highlight(batch, false, ox, oy);
          self.draw_inventory_slots(batch, ox, oy);
          self.draw_hovered_slot_highlight(batch, true, ox, oy);
-@@ -9055,6 +9243,18 @@ impl Game<'_> {
+@@ -9055,6 +9246,18 @@ impl Game<'_> {
          slot: Option<usize>,
          button: i32,
          input: horizon_client::menu::Input,
@@ -19106,7 +19592,7 @@ index d45b62a..ba62154 100644
      ) -> bool {
          if let Some(slot) = slot
              && slot >= Creative::DISPLAY
-@@ -9830,10 +10030,7 @@ impl Game<'_> {
+@@ -9830,10 +10033,7 @@ impl Game<'_> {
              return;
          }
          let (slot, outside) = self.inventory_target();
@@ -19118,7 +19604,7 @@ index d45b62a..ba62154 100644
          let shift = self.has_shift_down();
          let target = Target::of(slot, outside);
          let input = self.inv_clicks.press(
-@@ -10238,7 +10435,62 @@ impl Game<'_> {
+@@ -10238,7 +10438,62 @@ impl Game<'_> {
              self.container_changed(key);
          }
      }
@@ -19181,7 +19667,25 @@ index d45b62a..ba62154 100644
          if self.mod_browser_press(right) || self.mount_click(right) {
              return;
          }
-@@ -11541,15 +11793,25 @@ impl Game<'_> {
+@@ -10862,6 +11117,8 @@ impl Game<'_> {
+         // Particles (ParticleEngine.extract): camera-facing quads.
+         self.mark_stage(out.len(), "PARTICLES");
+         let world = &self.world;
++        // ZaRust: timed for the `rain cost` line (splashes are particles).
++        let (particles_started, particles_from) = (Instant::now(), out.len());
+         self.particles.render(
+             camera,
+             self.yaw,
+@@ -10870,6 +11127,8 @@ impl Game<'_> {
+             &|b| world.light(b[0], b[1], b[2]),
+             &mut out,
+         );
++        self.rain_stats
++            .particle_quads((out.len() - particles_from) / 4, particles_started.elapsed());
+         // Breaking progress overlays (destroy_stage_0..9): ours and the other players'.
+         self.mark_stage(out.len(), "DESTROY");
+         for &(pos, stage) in &cracks {
+@@ -11541,15 +11800,25 @@ impl Game<'_> {
                  use horizon_client::clipboard::Clipboard;
                  self.clipboard.set(&text);
              }
@@ -19209,7 +19713,7 @@ index d45b62a..ba62154 100644
                  self.connect_server_with_options(&address, &self.options.player_name(), None, lan)?
              }
              Action::DataPacks { dir, selected } => {
-@@ -11572,6 +11834,18 @@ impl Game<'_> {
+@@ -11572,6 +11841,18 @@ impl Game<'_> {
          creative: bool,
          create: Option<&horizon_client::title::WorldOptions>,
      ) -> Result<()> {
@@ -19228,7 +19732,7 @@ index d45b62a..ba62154 100644
          // openWorldLoadLevelData: an existing world whose level data does not read opens
          // RecoverWorldDataScreen instead.
          if create.is_none()
-@@ -11591,6 +11865,12 @@ impl Game<'_> {
+@@ -11591,6 +11872,12 @@ impl Game<'_> {
              return Ok(());
          }
          self.join_world_rest()?;
@@ -19241,7 +19745,7 @@ index d45b62a..ba62154 100644
          // Create World's data packs, in the world before it opens.
          if let Some(dir) = create.and_then(|o| o.pack_dir.as_deref()) {
              let world = std::env::current_dir()?.join("saves").join(folder);
-@@ -12103,6 +12383,9 @@ impl Game<'_> {
+@@ -12103,6 +12390,9 @@ impl Game<'_> {
                  std::thread::sleep(Duration::from_millis(1));
              }
          }
@@ -19251,7 +19755,7 @@ index d45b62a..ba62154 100644
          if self.title.is_some() || self.saved_for_exit {
              return Ok(());
          }
-@@ -13589,7 +13872,12 @@ impl Game<'_> {
+@@ -13589,7 +13879,12 @@ impl Game<'_> {
                  self.settings.touch.auto_jump = self.settings.auto_jump;
                  let _ = self.settings.touch.save();
              }
@@ -19265,7 +19769,7 @@ index d45b62a..ba62154 100644
                  let s = self.settings.toggle_sprint || self.settings.touch.sprint_toggle;
                  self.settings.touch.sprint_toggle = s;
                  self.settings.touch.toggle_sprint = s;
-@@ -13701,6 +13989,10 @@ impl Game<'_> {
+@@ -13701,6 +13996,10 @@ impl Game<'_> {
          } else {
              15
          };
@@ -19276,7 +19780,7 @@ index d45b62a..ba62154 100644
          let radius = self.settings.weather_radius.clamp(0, max_radius);
          let side = (radius * 2 + 1).max(0) as usize;
          let eye = camera.to_array();
-@@ -14174,6 +14466,15 @@ impl Game<'_> {
+@@ -14174,6 +14473,15 @@ impl Game<'_> {
              }
              search.draw(batch, atlas, None);
          }
@@ -19292,7 +19796,7 @@ index d45b62a..ba62154 100644
          // The hovered stack, and whether it is a grid slot (`CustomCreativeSlot`).
          let mut hovered: Option<(ItemStack, bool)> = None;
          if tab.inventory {
-@@ -14197,6 +14498,8 @@ impl Game<'_> {
+@@ -14197,6 +14505,8 @@ impl Game<'_> {
                  self.draw_slot_highlight(batch, true, ox + tx, oy + ty);
              }
              self.draw_hovered_slot_highlight(batch, true, ox, oy);
@@ -19301,7 +19805,7 @@ index d45b62a..ba62154 100644
          } else {
              let items = self.creative_screen.items(&self.pack.names);
              let first = self.creative_screen.first_row(&self.pack.names);
-@@ -14372,6 +14675,11 @@ impl Game<'_> {
+@@ -14372,6 +14682,11 @@ impl Game<'_> {
          let batch = HudBatch::new(size);
          let (ox, oy) = Self::creative_origin(&batch);
          let (cx, cy) = self.cursor;
@@ -19313,7 +19817,7 @@ index d45b62a..ba62154 100644
          // NeoForge's page buttons, when mods add tabs.
          if let Some(step) =
              Self::creative_page_button(ox, oy, (cx, cy), self.creative_screen.pages())
-@@ -14387,6 +14695,19 @@ impl Game<'_> {
+@@ -14387,6 +14702,19 @@ impl Game<'_> {
              }
              return;
          }
@@ -19333,7 +19837,7 @@ index d45b62a..ba62154 100644
          let tabs = self.creative_screen.tabs.clone();
          for (i, t) in tabs.iter().enumerate() {
              if !self.creative_screen.on_page(t) {
-@@ -14405,7 +14726,11 @@ impl Game<'_> {
+@@ -14405,7 +14733,11 @@ impl Game<'_> {
          }
          if self.creative_inventory_open() {
              if Self::creative_trash_hovered(&batch, self.cursor) {
@@ -19346,7 +19850,7 @@ index d45b62a..ba62154 100644
                      let before = self.player_equipment();
                      self.inventory.fill(None);
                      self.armor.fill(None);
-@@ -14813,6 +15138,20 @@ impl Game<'_> {
+@@ -14813,6 +15145,20 @@ impl Game<'_> {
                  );
                  return renderer.render(&loading_frame(&hud));
              }
@@ -19367,7 +19871,7 @@ index d45b62a..ba62154 100644
              return Ok(false);
          }
          // A pack reload covers the frame with its progress
-@@ -14838,20 +15177,24 @@ impl Game<'_> {
+@@ -14838,20 +15184,24 @@ impl Game<'_> {
          else {
              return Ok(false);
          };
@@ -19398,7 +19902,7 @@ index d45b62a..ba62154 100644
          #[cfg(not(target_os = "android"))]
          let in_world_stationary_overlay = false;
          let menu_blur = if in_world_stationary_overlay {
-@@ -14859,7 +15202,10 @@ impl Game<'_> {
+@@ -14859,7 +15209,10 @@ impl Game<'_> {
          } else {
              raw_menu_blur
          };
@@ -19410,7 +19914,7 @@ index d45b62a..ba62154 100644
              && !self.shows_panorama()
              && menu_blur.is_some())
              || in_world_stationary_overlay;
-@@ -15091,8 +15437,34 @@ impl Game<'_> {
+@@ -15091,8 +15444,34 @@ impl Game<'_> {
          } else {
              Vec::new()
          };
@@ -19445,7 +19949,7 @@ index d45b62a..ba62154 100644
          {
              self.pad.touch.auxiliary_only =
                  self.settings.keypad.enabled && self.pad.touch.editor.is_none();
-@@ -15131,10 +15503,53 @@ impl Game<'_> {
+@@ -15131,10 +15510,53 @@ impl Game<'_> {
              self.pad.touch.in_menu = hud_in_menu;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -19499,7 +20003,7 @@ index d45b62a..ba62154 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -15147,10 +15562,32 @@ impl Game<'_> {
+@@ -15147,10 +15569,32 @@ impl Game<'_> {
                      self.pad.touch.settings.contextual_interact && self.touch_context_use();
                  self.pad.touch.vertical_movement = self.player.as_ref().is_some_and(|p| p.flying);
                  self.pad.touch.swimming = self.player.as_ref().is_some_and(|p| p.swimming);
@@ -19532,7 +20036,7 @@ index d45b62a..ba62154 100644
                  self.pad.touch.draw(&mut hud, &self.gui.atlas);
              }
              if !self.settings.keypad.enabled && (in_menu || !self.ui.hide_gui) {
-@@ -15245,6 +15682,13 @@ impl Game<'_> {
+@@ -15245,6 +15689,13 @@ impl Game<'_> {
          self.see_through_vertices.clear();
          self.glowing_vertices.get_mut().clear();
          self.shadow_only_vertices.get_mut().clear();
@@ -19546,7 +20050,7 @@ index d45b62a..ba62154 100644
          let skip_world = title || skip_world_for_blur;
          if !skip_world {
              entities = horizon_client::spans::time("entity_geometry", || {
-@@ -15303,10 +15747,19 @@ impl Game<'_> {
+@@ -15303,10 +15754,19 @@ impl Game<'_> {
          }
          let weather = if !skip_world && self.dim == Dim::Overworld && self.settings.horizon.weather
          {
@@ -19567,7 +20071,7 @@ index d45b62a..ba62154 100644
          let border = (!skip_world)
              .then(|| self.border_draw(camera.to_array(), alpha as f32))
              .flatten();
-@@ -15330,6 +15783,7 @@ impl Game<'_> {
+@@ -15330,6 +15790,7 @@ impl Game<'_> {
          let shadow_only = std::mem::take(self.shadow_only_vertices.get_mut());
          let frame = Frame {
              weather: &weather,
@@ -19575,7 +20079,7 @@ index d45b62a..ba62154 100644
              weather_time: horizon_client::weather::Time::new(self.world.game_time, alpha as f32),
              nether_lighting: self.dim == Dim::Nether,
              camera,
-@@ -15483,6 +15937,13 @@ impl Game<'_> {
+@@ -15483,6 +15944,13 @@ impl Game<'_> {
                  self.settings.chunk_fade
              },
          };
@@ -19589,7 +20093,7 @@ index d45b62a..ba62154 100644
          let result = match self.renderer.as_mut() {
              Some(renderer) => {
                  renderer.set_pass_timing(self.debug);
-@@ -15490,6 +15951,8 @@ impl Game<'_> {
+@@ -15490,6 +15958,8 @@ impl Game<'_> {
              }
              None => Err("renderer".into()),
          };
@@ -19598,10 +20102,48 @@ index d45b62a..ba62154 100644
          // Restore storage even when rendering fails (for example, a lost surface).
          self.entity_vertices = entities;
          *self.entity_spans.get_mut() = entity_spans;
-@@ -15587,6 +16050,24 @@ impl Game<'_> {
+@@ -15587,6 +16057,62 @@ impl Game<'_> {
              .chain(self.spectated_post_effect.map(str::to_owned))
              .collect()
      }
++    /// ZaRust far render distance (R29): what the `world cost` line says besides
++    /// the frame times. Read once per line, never per frame.
++    #[cfg(target_os = "android")]
++    fn world_cost_scene(&self) -> world_cost::Scene {
++        let streaming = self
++            .streaming
++            .stages()
++            .into_iter()
++            .filter(|&(_, count)| count > 0)
++            .map(|(stage, count)| format!("{stage} {count}"))
++            .collect::<Vec<_>>()
++            .join(", ");
++        // "processor" is field 39 of the thread's stat line.
++        let core = std::fs::read_to_string("/proc/thread-self/stat")
++            .ok()
++            .and_then(|stat| {
++                let rest = stat.rsplit_once(')')?.1;
++                rest.split_whitespace().nth(36)?.parse::<u32>().ok()
++            });
++        world_cost::Scene {
++            render_distance: self.settings.render_distance,
++            simulation_distance: self.settings.simulation_distance,
++            size: self
++                .renderer
++                .as_ref()
++                .map_or([0; 2], |r| r.world_render_size()),
++            server_tick_ms: self.integrated.as_ref().map(|i| i.smoothed_tick_ms()),
++            chunks: self.world.chunks.len(),
++            pending_uploads: self.pending_uploads.len(),
++            streaming,
++            mobs: self.mobs.len(),
++            particles: self.particles.len(),
++            sched: thread_schedstat(),
++            core,
++            render: horizon_client::far_rd::take().describe(),
++            switches: horizon_client::far_rd::switches(),
++        }
++    }
 +    /// What the `ui cost` log line counts this frame as.
 +    #[cfg(target_os = "android")]
 +    fn ui_cost_kind(&self) -> ui_cost::Kind {
@@ -19623,7 +20165,7 @@ index d45b62a..ba62154 100644
      /// `Screen.extractBlurredBackground` over the panorama or the world and
      /// HUD, when `menuBackgroundBlurriness` is at least 1.
      fn menu_blur(&self) -> Option<f32> {
-@@ -16313,6 +16794,10 @@ impl ApplicationHandler for Game<'_> {
+@@ -16313,6 +16839,10 @@ impl ApplicationHandler for Game<'_> {
          {
              // MouseHandler.onMove with the pointer grabbed; applied once per frame.
              #[cfg(target_os = "android")]
@@ -19634,7 +20176,7 @@ index d45b62a..ba62154 100644
              let (x, y) = {
                  if !horizon_client::android_runtime::note_input(
                      horizon_client::android_gamepad::InputMode::KeyboardMouse,
-@@ -16371,6 +16856,13 @@ impl Game<'_> {
+@@ -16371,6 +16901,13 @@ impl Game<'_> {
          if !ours {
              return;
          }
@@ -19648,7 +20190,7 @@ index d45b62a..ba62154 100644
          #[cfg(target_os = "android")]
          if let WindowEvent::KeyboardInput { event, .. } = &mut event
              && !matches!(event.physical_key, PhysicalKey::Code(_))
-@@ -16494,6 +16986,19 @@ impl Game<'_> {
+@@ -16494,6 +17031,19 @@ impl Game<'_> {
          {
              return;
          }
@@ -19668,7 +20210,7 @@ index d45b62a..ba62154 100644
          #[cfg(target_os = "android")]
          if matches!(&event,WindowEvent::KeyboardInput {event,..} if event.state==ElementState::Pressed && event.logical_key==winit::keyboard::Key::Named(winit::keyboard::NamedKey::BrowserBack))
          {
-@@ -16606,6 +17111,42 @@ impl Game<'_> {
+@@ -16606,6 +17156,42 @@ impl Game<'_> {
              }
          }
          #[cfg(target_os = "android")]
@@ -19711,7 +20253,7 @@ index d45b62a..ba62154 100644
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
              && (self
-@@ -16649,6 +17190,7 @@ impl Game<'_> {
+@@ -16649,6 +17235,7 @@ impl Game<'_> {
          if let WindowEvent::Touch(touch) = &event {
              use winit::event::TouchPhase;
              self.last_input = Instant::now();
@@ -19719,7 +20261,7 @@ index d45b62a..ba62154 100644
              self.pad.menu.keyboard_focus = false;
              let size = if let Some(r) = self.renderer.as_ref() {
                  winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
-@@ -16658,6 +17200,27 @@ impl Game<'_> {
+@@ -16658,6 +17245,27 @@ impl Game<'_> {
                  return;
              };
              self.pad.touch.viewport(size.width, size.height);
@@ -19747,7 +20289,7 @@ index d45b62a..ba62154 100644
              if self.pad.touch.editor.is_some() {
                  let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
                  let mut b = HudBatch::new([size.width, size.height]);
-@@ -16703,6 +17266,9 @@ impl Game<'_> {
+@@ -16703,6 +17311,9 @@ impl Game<'_> {
              self.pad.touch.in_menu = in_menu && !waiting_for_key;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -19757,7 +20299,7 @@ index d45b62a..ba62154 100644
              let touch_controls_hidden = !crate::touch_visible()
                  && self.pad.touch.hud_opacity_scale <= 0.01
                  && self.pad.touch.editor.is_none();
-@@ -16779,6 +17345,17 @@ impl Game<'_> {
+@@ -16779,6 +17390,17 @@ impl Game<'_> {
                  {
                      return;
                  }
@@ -19775,7 +20317,7 @@ index d45b62a..ba62154 100644
                  self.pad.in_use = true;
                  if !self.pad_in_menu() && !self.captured && self.focused {
                      self.capture(true);
-@@ -16791,7 +17368,9 @@ impl Game<'_> {
+@@ -16791,7 +17413,9 @@ impl Game<'_> {
                      ];
                      if let Some(slot) =
                          horizon_client::touch::hotbar_slot(batch.width, batch.height, point)
@@ -19786,7 +20328,7 @@ index d45b62a..ba62154 100644
                              touch.location.x as f32 / size.width.max(1) as f32,
                              touch.location.y as f32 / size.height.max(1) as f32,
                          ])
-@@ -16849,8 +17428,18 @@ impl Game<'_> {
+@@ -16849,8 +17473,18 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -19806,7 +20348,7 @@ index d45b62a..ba62154 100644
                      self.pad.touch.clear();
                      if let Err(error) = self.key_pressed(KeyCode::KeyT) {
                          log::warn!("Touch chat: {error}");
-@@ -16861,19 +17450,34 @@ impl Game<'_> {
+@@ -16861,19 +17495,34 @@ impl Game<'_> {
                      self.audio.play_button_click();
                      self.open_options(false);
                  } else if std::mem::take(&mut self.pad.touch.debug_requested) {
@@ -19843,7 +20385,7 @@ index d45b62a..ba62154 100644
                  if !self.android_inventory_controls() {
                      self.pad.touch.clear_world_gesture();
                  }
-@@ -16886,6 +17490,22 @@ impl Game<'_> {
+@@ -16886,6 +17535,22 @@ impl Game<'_> {
                      self.android_virtual_touch(touch, event_loop, id);
                      return;
                  }
@@ -19866,7 +20408,7 @@ index d45b62a..ba62154 100644
                  self.handle_window_event(
                      event_loop,
                      id,
-@@ -16894,7 +17514,19 @@ impl Game<'_> {
+@@ -16894,7 +17559,19 @@ impl Game<'_> {
                          position: touch.location,
                      },
                  );
@@ -19887,7 +20429,7 @@ index d45b62a..ba62154 100644
                      self.handle_window_event(
                          event_loop,
                          id,
-@@ -16972,7 +17604,10 @@ impl Game<'_> {
+@@ -16972,7 +17649,10 @@ impl Game<'_> {
                  &mut self.physical_keys,
                  &self.settings.keys,
                  &mut self.toggles,
@@ -19899,7 +20441,7 @@ index d45b62a..ba62154 100644
                  [
                      self.pad
                          .holds_action(&self.settings.controller, "key.sneak"),
-@@ -17124,6 +17759,31 @@ impl Game<'_> {
+@@ -17124,6 +17804,31 @@ impl Game<'_> {
          {
              return;
          }
@@ -19931,7 +20473,7 @@ index d45b62a..ba62154 100644
          if self.pending_save.is_some() {
              match event {
                  WindowEvent::CloseRequested => {
-@@ -17322,7 +17982,7 @@ impl Game<'_> {
+@@ -17322,7 +18027,7 @@ impl Game<'_> {
                          // player sneaking or sprinting until the key is tapped.
                          for (slot, needs_toggle) in [
                              self.settings.toggle_crouch,
@@ -19940,7 +20482,7 @@ index d45b62a..ba62154 100644
                              self.settings.toggle_attack,
                              self.settings.toggle_use,
                          ]
-@@ -17481,7 +18141,11 @@ impl Game<'_> {
+@@ -17481,7 +18186,11 @@ impl Game<'_> {
                      let bundle = bundles::takes_bundle_wheel(self.screen)
                          && d != 0.0
                          && self.bundle_scroll(scaled(raw_x), scaled(raw_y));
@@ -19953,7 +20495,7 @@ index d45b62a..ba62154 100644
                          self.creative_screen.wheel(f64::from(d), &self.pack.names);
                      }
                      if self.screen == Screen::Inventory
-@@ -17572,26 +18236,7 @@ impl Game<'_> {
+@@ -17572,26 +18281,7 @@ impl Game<'_> {
                      button: MouseButton::Left,
                      ..
                  } if self.title.is_some() && state == ElementState::Pressed => {
@@ -19981,7 +20523,7 @@ index d45b62a..ba62154 100644
                  }
                  WindowEvent::MouseInput { .. } if self.title.is_some() => {}
                  WindowEvent::MouseInput { state, button, .. } if self.book.is_some() => {
-@@ -18166,12 +18811,25 @@ impl Game<'_> {
+@@ -18166,12 +18856,25 @@ impl Game<'_> {
                      self.mods_frame(elapsed);
                      self.poll_moved_extras();
                      self.extras_retry()?;
@@ -20007,19 +20549,28 @@ index d45b62a..ba62154 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18196,6 +18854,8 @@ impl Game<'_> {
+@@ -18196,6 +18899,10 @@ impl Game<'_> {
                      }
                      #[cfg(target_os = "android")]
                      let mut performance_sample = None;
 +                    #[cfg(target_os = "android")]
 +                    let ui_cost_kind = self.ui_cost_kind();
++                    #[cfg(target_os = "android")]
++                    let mut world_cost_line = false;
                      if let Some(r) = self.renderer.as_mut() {
                          let cpu = now.elapsed().saturating_sub(r.last_wait);
                          if rendered {
-@@ -18218,6 +18878,51 @@ impl Game<'_> {
+@@ -18218,8 +18925,78 @@ impl Game<'_> {
                                  ms(render),
                              ];
                              self.frame_stats.record_phases(phases);
++                            // ZaRust: the same split for the `rain cost` line, with the
++                            // terrain loaded and drawn.
++                            self.rain_stats.phases(
++                                phases,
++                                ms(r.last_wait),
++                                [r.section_count(), r.drawn_sections],
++                            );
 +                            // ZaRust (B15): the frame-time split while a container
 +                            // screen is open, one line every five seconds.
 +                            #[cfg(target_os = "android")]
@@ -20065,10 +20616,42 @@ index d45b62a..ba62154 100644
 +                            {
 +                                crate::host::log(&line);
 +                            }
++                            // ZaRust far render distance (R29): the plain world's own
++                            // cost, a line every ten seconds, later every minute.
++                            #[cfg(target_os = "android")]
++                            let world_cost_due = horizon_client::android_runtime::host_mode()
++                                && world_cost::frame(
++                                    matches!(
++                                        ui_cost_kind,
++                                        ui_cost::Kind::World | ui_cost::Kind::F3
++                                    ),
++                                    world_cost::Frame {
++                                        interval: ms(elapsed),
++                                        cpu: ms(cpu),
++                                        phases,
++                                        wait: ms(r.last_wait),
++                                        gpu: r.gpu_times.last().copied(),
++                                    },
++                                );
                              #[cfg(target_os = "android")]
                              {
++                                world_cost_line = world_cost_due;
                                  performance_sample = crate::performance::record(
-@@ -18277,12 +18982,60 @@ impl Game<'_> {
+                                     ms(elapsed),
+                                     ms(cpu),
+@@ -18235,6 +19012,11 @@ impl Game<'_> {
+                     if let Some(sample) = performance_sample {
+                         crate::performance::submit(sample, self.android_performance_context());
+                     }
++                    #[cfg(target_os = "android")]
++                    if world_cost_line {
++                        let scene = self.world_cost_scene();
++                        crate::host::log(&world_cost::line(&scene));
++                    }
+                     self.limit_frame();
+                     self.pause = self.pauses_game();
+                     if let Some(server) = &self.integrated {
+@@ -18277,12 +19059,63 @@ impl Game<'_> {
                      if !consumed && let Some(Err(error)) = finished {
                          log::warn!("Horizon: couldn't save the world icon: {error}");
                      }
@@ -20079,6 +20662,9 @@ index d45b62a..ba62154 100644
                      if rendered {
                          self.frame_stats.record(elapsed.as_secs_f32() * 1000.0);
 +                        // ZaRust: the cost of rain on this device, every ten seconds of it.
++                        if self.title.is_some() {
++                            self.rain_stats.left_world();
++                        }
 +                        if let Some(line) = self.rain_stats.frame(
 +                            elapsed.as_secs_f32() * 1000.0,
 +                            self.title.is_none() && self.screen == Screen::Playing && !self.pause,
@@ -20129,7 +20715,7 @@ index d45b62a..ba62154 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18360,6 +19113,16 @@ impl Game<'_> {
+@@ -18360,6 +19193,16 @@ impl Game<'_> {
                  return;
              }
          }
@@ -20146,7 +20732,7 @@ index d45b62a..ba62154 100644
          if self.pending_save.is_some() {
              match self.poll_closing_save() {
                  Ok(true) => crate::game::exit_app(event_loop),
-@@ -18379,7 +19142,12 @@ impl Game<'_> {
+@@ -18379,7 +19222,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -20160,7 +20746,7 @@ index d45b62a..ba62154 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18392,12 +19160,23 @@ impl Game<'_> {
+@@ -18392,12 +19240,23 @@ impl Game<'_> {
              event_loop.exit();
              return;
          }
@@ -20185,7 +20771,7 @@ index d45b62a..ba62154 100644
          self.pause_if_inactive();
          if self.options.frames.is_some() && self.started.elapsed() > self.options.timeout {
              self.error = Some("frame-limited run timed out".into());
-@@ -18433,6 +19212,17 @@ impl Game<'_> {
+@@ -18433,6 +19292,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -20203,7 +20789,7 @@ index d45b62a..ba62154 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +19291,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +19371,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -20211,7 +20797,7 @@ index d45b62a..ba62154 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +19336,10 @@ impl<'a> Game<'a> {
+@@ -18545,6 +19416,10 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -20222,7 +20808,7 @@ index d45b62a..ba62154 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -18558,6 +19353,8 @@ impl<'a> Game<'a> {
+@@ -18558,6 +19433,8 @@ impl<'a> Game<'a> {
              destroying: HashMap::new(),
              destroy_delay: 0,
              use_delay: 0,
@@ -20231,7 +20817,7 @@ index d45b62a..ba62154 100644
              creative,
              mode: if creative {
                  horizon_client::command::args::GameMode::Creative
-@@ -18719,6 +19516,8 @@ impl<'a> Game<'a> {
+@@ -18719,6 +19596,8 @@ impl<'a> Game<'a> {
              avatar: Default::default(),
              flash: 0,
              rain_sound_time: 0,
@@ -20240,7 +20826,7 @@ index d45b62a..ba62154 100644
              lightning_seen: [0; 2],
              sleeping: None,
              sleep_timer: 0,
-@@ -18795,6 +19594,11 @@ impl<'a> Game<'a> {
+@@ -18795,6 +19674,11 @@ impl<'a> Game<'a> {
                  downloads
              }),
              skin_profiles: RefCell::new(horizon_client::skins::Resolver::new()),
@@ -20252,7 +20838,7 @@ index d45b62a..ba62154 100644
              skin_slots: horizon_client::skins::SkinSlots::new(horizon_client::hud::SKIN_SLOTS),
              trim_slots: Vec::new(),
              cart_models: prepared.cart_models,
-@@ -18885,6 +19689,8 @@ impl<'a> Game<'a> {
+@@ -18885,6 +19769,8 @@ impl<'a> Game<'a> {
              text_selection: Default::default(),
              saved_for_exit: false,
              pending_save: None,
@@ -20261,7 +20847,7 @@ index d45b62a..ba62154 100644
              world_icon: None,
              forced_hit: None,
              tick_hit: None,
-@@ -19054,10 +19860,111 @@ impl WorldRestLoader {
+@@ -19054,10 +19940,111 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -20374,7 +20960,7 @@ index d45b62a..ba62154 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19071,6 +19978,17 @@ impl Game<'_> {
+@@ -19071,6 +20058,17 @@ impl Game<'_> {
          }
          self.pending_entry = Some(entry);
          log::info!("Horizon: world entry waiting for world resources");
@@ -20392,7 +20978,7 @@ index d45b62a..ba62154 100644
          Ok(true)
      }
  
-@@ -19094,6 +20012,20 @@ impl Game<'_> {
+@@ -19094,6 +20092,20 @@ impl Game<'_> {
                  self.finish_open_world(prepared?)?;
              }
          }
@@ -20413,7 +20999,7 @@ index d45b62a..ba62154 100644
          if self.rest_loader.is_some() {
              return Ok(());
          }
-@@ -19103,6 +20035,12 @@ impl Game<'_> {
+@@ -19103,6 +20115,12 @@ impl Game<'_> {
                  horizon_client::title::Mode::Main | horizon_client::title::Mode::Multiplayer(_)
              )
          });
@@ -20426,7 +21012,7 @@ index d45b62a..ba62154 100644
          world_loading::preload_world_data(
              on_world_screens,
              &self.options.resources,
-@@ -19111,6 +20049,34 @@ impl Game<'_> {
+@@ -19111,6 +20129,34 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -20461,7 +21047,7 @@ index d45b62a..ba62154 100644
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +20126,31 @@ impl Game<'_> {
+@@ -19160,14 +20206,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -20496,7 +21082,7 @@ index d45b62a..ba62154 100644
              return;
          }
          if !self
-@@ -19403,6 +20386,24 @@ impl Progress {
+@@ -19403,6 +20466,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -20521,7 +21107,7 @@ index d45b62a..ba62154 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19487,6 +20488,188 @@ struct GameplayTables {
+@@ -19487,6 +20568,188 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -20710,7 +21296,7 @@ index d45b62a..ba62154 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19495,8 +20678,31 @@ fn load_core(
+@@ -19495,8 +20758,31 @@ fn load_core(
      headless: bool,
      parallel: bool,
      progress: &Progress,
@@ -20743,7 +21329,7 @@ index d45b62a..ba62154 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,16 +20714,25 @@ fn load_core(
+@@ -19508,16 +20794,25 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -20778,7 +21364,7 @@ index d45b62a..ba62154 100644
                  .map_err(|e| e.to_string());
                  Ok((render, item_renderer))
              });
-@@ -19527,18 +20742,22 @@ fn load_core(
+@@ -19527,18 +20822,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -20806,7 +21392,7 @@ index d45b62a..ba62154 100644
              (
                  render.join(),
                  gameplay,
-@@ -19566,21 +20785,57 @@ fn load_core(
+@@ -19566,21 +20865,57 @@ fn load_core(
          render,
      }))
  }
@@ -20871,7 +21457,7 @@ index d45b62a..ba62154 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19589,15 +20844,23 @@ fn gameplay_tables(
+@@ -19589,15 +20924,23 @@ fn gameplay_tables(
      );
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
@@ -20900,7 +21486,7 @@ index d45b62a..ba62154 100644
          motion: motion?,
          behaviour_json,
          facts,
-@@ -19621,6 +20884,33 @@ fn load_resources(
+@@ -19621,6 +20964,33 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -20934,7 +21520,7 @@ index d45b62a..ba62154 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19663,7 +20953,7 @@ fn load_resources(
+@@ -19663,7 +21033,7 @@ fn load_resources(
      let (core, loaded_gui) = loop {
          let (ui, core) = std::thread::scope(|scope| {
              let core = Step::spawn(scope, parallel, || {
@@ -20943,7 +21529,7 @@ index d45b62a..ba62154 100644
              });
              let ui = load_ui(&root).map(|ui| offer(ui, &root));
              (ui, core.join())
-@@ -19746,16 +21036,45 @@ fn load_resources(
+@@ -19746,16 +21116,45 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -20993,7 +21579,7 @@ index d45b62a..ba62154 100644
      if menu {
          log::info!(
              "Horizon: handoff CPU resources prepared on worker in {} ms",
-@@ -19767,7 +21086,14 @@ fn load_resources(
+@@ -19767,7 +21166,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -21009,7 +21595,7 @@ index d45b62a..ba62154 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19793,10 +21119,11 @@ fn load_resources(
+@@ -19793,10 +21199,11 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -21023,7 +21609,7 @@ index d45b62a..ba62154 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +21150,11 @@ fn load_resources(
+@@ -19823,10 +21230,11 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -21037,7 +21623,7 @@ index d45b62a..ba62154 100644
          }
          None
      };
-@@ -19864,49 +21192,62 @@ fn load_world_rest(
+@@ -19864,49 +21272,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -21116,7 +21702,7 @@ index d45b62a..ba62154 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +21287,21 @@ fn load_world_rest(
+@@ -19946,14 +21367,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -21140,7 +21726,7 @@ index d45b62a..ba62154 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -20144,6 +21492,7 @@ fn hwnd(window: &Window) -> Option<isize> {
+@@ -20144,6 +21572,7 @@ fn hwnd(window: &Window) -> Option<isize> {
  pub(crate) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
      Frame {
          weather: &[],
@@ -21148,7 +21734,7 @@ index d45b62a..ba62154 100644
          weather_time: horizon_client::weather::Time::new(0, 0.0),
          camera: glam::DVec3::new(0.5, 100.0, 0.5),
          yaw: 0.0,
-@@ -20527,10 +21876,10 @@ impl Loading {
+@@ -20527,10 +21956,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -21161,7 +21747,7 @@ index d45b62a..ba62154 100644
                      result
                  })?,
          );
-@@ -20583,6 +21932,8 @@ impl Loading {
+@@ -20583,6 +22012,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -21170,7 +21756,7 @@ index d45b62a..ba62154 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20606,6 +21957,12 @@ impl Loading {
+@@ -20606,6 +22037,12 @@ impl Loading {
              stop
          });
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
@@ -21183,7 +21769,7 @@ index d45b62a..ba62154 100644
          match loading_renderer(
              window.clone(),
              offscreen,
-@@ -20616,6 +21973,32 @@ impl Loading {
+@@ -20616,6 +22053,32 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -21216,7 +21802,7 @@ index d45b62a..ba62154 100644
                  self.renderer = Some(r);
              }
              Err(e) => {
-@@ -20663,11 +22046,18 @@ impl Loading {
+@@ -20663,11 +22126,18 @@ impl Loading {
          };
          let bundle = self.gui.as_ref().expect("the menu bundle was just set");
          if let Some(renderer) = &mut self.renderer {
@@ -21235,7 +21821,7 @@ index d45b62a..ba62154 100644
              return;
          }
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-@@ -20716,6 +22106,7 @@ impl Loading {
+@@ -20716,6 +22186,7 @@ impl Loading {
              crate::game::exit_app(event_loop);
              return;
          }
@@ -21243,7 +21829,7 @@ index d45b62a..ba62154 100644
          #[cfg(target_os = "android")]
          if self.shown
              && self
-@@ -20734,6 +22125,25 @@ impl Loading {
+@@ -20734,6 +22205,25 @@ impl Loading {
              ));
              return;
          }
@@ -21269,7 +21855,7 @@ index d45b62a..ba62154 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,6 +22197,13 @@ impl Loading {
+@@ -20787,6 +22277,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -21283,7 +21869,7 @@ index d45b62a..ba62154 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20818,6 +22235,13 @@ impl Loading {
+@@ -20818,6 +22315,13 @@ impl Loading {
      }
      fn finish(&mut self, loaded: Loaded) -> Result<Option<split::Split<'static>>> {
          let handoff_at = Instant::now();
@@ -21297,7 +21883,7 @@ index d45b62a..ba62154 100644
          let mut options = self.options.take().ok_or("loading already finished")?;
          options.resources = loaded.root.clone();
          // StartupMenu owns world selection until it can hand it to Game.
-@@ -20937,6 +22361,11 @@ impl Loading {
+@@ -20937,6 +22441,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -21309,7 +21895,7 @@ index d45b62a..ba62154 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +22465,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +22545,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -21322,7 +21908,7 @@ index d45b62a..ba62154 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +22501,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +22581,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -21333,7 +21919,7 @@ index d45b62a..ba62154 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +22532,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +22612,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -21363,7 +21949,7 @@ index d45b62a..ba62154 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21111,7 +22571,7 @@ fn loading_app(
+@@ -21111,7 +22651,7 @@ fn loading_app(
      let loading = Loading {
          window: None,
          renderer: None,
@@ -21372,7 +21958,7 @@ index d45b62a..ba62154 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21171,7 +22631,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,7 +22711,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -21384,7 +21970,7 @@ index d45b62a..ba62154 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +22753,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +22833,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -21393,7 +21979,7 @@ index d45b62a..ba62154 100644
      if !synchronous_startup(&options) {
          return run_loading(options, early_settings, vanilla_root, None, started);
      }
-@@ -22237,4 +23700,5 @@ fn write_level_for_role(
+@@ -22237,4 +23780,5 @@ fn write_level_for_role(
  #[cfg(target_os = "android")]
  pub(crate) fn android_reset_bundled_mods() {
      android_bundled::reset();
@@ -29408,10 +29994,10 @@ index 0000000..9fe69a6
 +}
 diff --git a/crates/horizon-client/src/game/rain_stats.rs b/crates/horizon-client/src/game/rain_stats.rs
 new file mode 100644
-index 0000000..1a95ec7
+index 0000000..6f040ac
 --- /dev/null
 +++ b/crates/horizon-client/src/game/rain_stats.rs
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,444 @@
 +//! ZaRust: what rain costs on this device, for the host log.
 +//!
 +//! Counts only: nothing here changes what is drawn. While precipitation columns are on
@@ -29497,8 +30083,62 @@ index 0000000..1a95ec7
 +    }
 +}
 +
++/// ZaRust: where a stretch of frames went, the way the `ui cost` line splits them, with
++/// how much terrain was loaded and drawn (a world still streaming in gets slower by
++/// itself, rain or not).
++#[derive(Clone, Copy, Default)]
++struct Split {
++    frames: u32,
++    /// Frame intervals, milliseconds.
++    span: f64,
++    /// World update, tick, frame build, render encode, surface wait; sections loaded and drawn.
++    sums: [f64; 7],
++}
++impl Split {
++    fn add(&mut self, frame_ms: f32, parts: [f32; 7]) {
++        self.frames += 1;
++        self.span += f64::from(frame_ms);
++        for (sum, part) in self.sums.iter_mut().zip(parts) {
++            *sum += f64::from(part);
++        }
++    }
++    fn describe(&self) -> String {
++        let n = f64::from(self.frames.max(1));
++        let m = self.sums.map(|v| v / n);
++        format!(
++            "frame {:.2} ms = world update {:.1} + tick {:.1} + build {:.1} + render encode {:.1} \
++             + surface wait {:.1}; sections loaded {:.0} drawn {:.0}",
++            self.span / n,
++            m[0],
++            m[1],
++            m[2],
++            m[3],
++            m[4],
++            m[5],
++            m[6]
++        )
++    }
++}
++/// Dry frames of the same world are compared over stretches this long.
++const DRY_MS: f64 = 5_000.0;
++
 +#[derive(Default)]
 +pub(super) struct RainStats {
++    /// This frame's particle quads and the microseconds of building them, and their
++    /// series over the frames with rain since the last line.
++    quads_last: Option<(f32, f32)>,
++    particle_quads: Series,
++    particle_build: Series,
++    /// This frame's split, set by `phases` and taken by `frame`.
++    parts: Option<[f32; 7]>,
++    wet_split: Split,
++    /// The dry stretch being gathered, the last finished one of this world and the
++    /// milliseconds of frames since it finished.
++    dry_now: Split,
++    dry_done: Option<Split>,
++    dry_age: f64,
++    /// Rain was on screen in this world and its first dry stretch after it is not out yet.
++    after_rain: bool,
 +    /// The last frame's columns: (quads, vertices, CPU microseconds), set by
 +    /// `weather_geometry` and taken by `frame`.
 +    last: Option<(u32, u32, f32)>,
@@ -29532,6 +30172,31 @@ index 0000000..1a95ec7
 +            took.as_secs_f32() * 1_000_000.0,
 +        ));
 +    }
++    /// The frame statistics' split of the frame being finished (world update, tick, build,
++    /// render encode, in milliseconds), its surface wait and the terrain sections loaded
++    /// and drawn.
++    pub(super) fn phases(&mut self, phases: [f32; 4], wait: f32, sections: [usize; 2]) {
++        self.parts = Some([
++            phases[0],
++            phases[1],
++            phases[2],
++            phases[3],
++            wait,
++            sections[0] as f32,
++            sections[1] as f32,
++        ]);
++    }
++    /// The frame being built turned its particles into `quads` quads in `took`.
++    pub(super) fn particle_quads(&mut self, quads: usize, took: Duration) {
++        self.quads_last = Some((quads as f32, took.as_secs_f32() * 1_000_000.0));
++    }
++    /// The title screen is up: the next world's dry frames compare with nothing yet.
++    pub(super) fn left_world(&mut self) {
++        self.dry_now = Split::default();
++        self.dry_done = None;
++        self.after_rain = false;
++        self.wet_split = Split::default();
++    }
 +    /// One tick of every particle took `took`.
 +    pub(super) fn particle_tick(&mut self, took: Duration) {
 +        let micros = took.as_secs_f32() * 1_000_000.0;
@@ -29556,14 +30221,46 @@ index 0000000..1a95ec7
 +        streaks: [u32; 3],
 +    ) -> Option<String> {
 +        let last = self.last.take().filter(|l| l.1 > 0);
++        let parts = self.parts.take();
++        let quads_last = self.quads_last.take();
++        let was_raining = self.raining;
 +        self.raining = last.is_some();
 +        if !in_world {
 +            return None;
 +        }
++        self.dry_age += f64::from(frame_ms);
 +        let Some((quads, _, micros)) = last else {
 +            self.dry.add(frame_ms);
++            if was_raining {
++                // The rain just left the screen: the next dry stretch is the one to compare.
++                self.dry_now = Split::default();
++                self.after_rain = true;
++            }
++            if let Some(parts) = parts {
++                self.dry_now.add(frame_ms, parts);
++            }
++            if self.dry_now.span >= DRY_MS && self.dry_now.frames >= 30 {
++                let done = std::mem::take(&mut self.dry_now);
++                self.dry_done = Some(done);
++                self.dry_age = 0.0;
++                if std::mem::take(&mut self.after_rain) {
++                    return Some(format!(
++                        "rain cost: the same world right after the rain left the screen, {} \
++                         frames: {}",
++                        done.frames,
++                        done.describe()
++                    ));
++                }
++            }
 +            return None;
 +        };
++        if let Some(parts) = parts {
++            self.wet_split.add(frame_ms, parts);
++        }
++        if let Some((quads, micros)) = quads_last {
++            self.particle_quads.add(quads);
++            self.particle_build.add(micros);
++        }
 +        self.wet.add(frame_ms);
 +        self.build.add(micros);
 +        self.columns.add(quads as f32);
@@ -29583,7 +30280,7 @@ index 0000000..1a95ec7
 +             ({:.0} vertices, {:.0} bytes uploaded per frame); building them on the CPU avg \
 +             {:.0} us max {:.0} us; particles alive avg {:.0} max {:.0}; particle tick avg {:.0} us \
 +             max {:.0} us (without rain avg {:.0} us); splashes and rain sound avg {:.0} us max \
-+             {:.0} us per tick; {}",
++             {:.0} us per tick; {}; particle quads drawn avg {:.0} max {:.0}, built in avg {:.0} us max {:.0} us a frame; with rain: {}; same world without rain: {}",
 +            self.wet.count,
 +            self.wet.avg(),
 +            self.wet.max,
@@ -29617,7 +30314,26 @@ index 0000000..1a95ec7
 +                    "rain quads drawn avg {columns:.0} as whole columns, 0 columns culled"
 +                )
 +            },
++            self.particle_quads.avg(),
++            self.particle_quads.max,
++            self.particle_build.avg(),
++            self.particle_build.max,
++            self.wet_split.describe(),
++            match &self.dry_done {
++                Some(dry) => format!(
++                    "{} ({} frames, measured {:.0} s ago)",
++                    dry.describe(),
++                    dry.frames,
++                    self.dry_age / 1000.0
++                ),
++                None => "no five dry seconds in this world yet (the session figure above \
++                         mixes other worlds and freshly opened ones)"
++                    .to_string(),
++            },
 +        );
++        self.wet_split = Split::default();
++        self.particle_quads = Series::default();
++        self.particle_build = Series::default();
 +        self.streak_columns = Series::default();
 +        self.streak_culled = Series::default();
 +        self.streak_quads = Series::default();
@@ -29669,6 +30385,61 @@ index 0000000..1a95ec7
 +            line.contains("rain quads drawn avg 21600 max 21600 as streaks in 90 columns, 135 columns culled"),
 +            "{line}"
 +        );
++        assert!(line.contains("no five dry seconds in this world yet"), "{line}");
++    }
++
++    #[test]
++    fn rain_is_compared_with_dry_frames_of_the_same_world() {
++        let mut stats = RainStats::default();
++        let dry = |stats: &mut RainStats| {
++            stats.phases([1.0, 1.0, 2.0, 3.0], 3.0, [400, 150]);
++            stats.frame(10.0, true, 0, 80, [0; 3])
++        };
++        let wet = |stats: &mut RainStats| {
++            stats.geometry(196, Duration::from_micros(40));
++            stats.phases([1.0, 1.0, 4.0, 5.0], 9.0, [900, 300]);
++            stats.frame(20.0, true, 500, 80, [22, 27, 3200])
++        };
++        // Six dry seconds: one finished stretch, no line of its own (no rain before it).
++        for _ in 0..600 {
++            assert!(dry(&mut stats).is_none());
++        }
++        assert!(stats.dry_done.is_some());
++        stats.reported = Some(std::time::Instant::now() - Duration::from_secs(6));
++        let mut line = None;
++        for _ in 0..40 {
++            line = line.or(wet(&mut stats));
++        }
++        let line = line.expect("a line after five seconds of rain");
++        assert!(
++            line.contains(
++                "with rain: frame 20.00 ms = world update 1.0 + tick 1.0 + build 4.0 + render \
++                 encode 5.0 + surface wait 9.0; sections loaded 900 drawn 300"
++            ),
++            "{line}"
++        );
++        assert!(
++            line.contains(
++                "same world without rain: frame 10.00 ms = world update 1.0 + tick 1.0 + build \
++                 2.0 + render encode 3.0 + surface wait 3.0; sections loaded 400 drawn 150 (500 \
++                 frames"
++            ),
++            "{line}"
++        );
++        // The rain leaves: five dry seconds later the stretch after it has its own line.
++        let mut after = None;
++        for _ in 0..520 {
++            after = after.or(dry(&mut stats));
++        }
++        let after = after.expect("a line for the dry stretch after the rain");
++        assert!(after.contains("right after the rain left the screen, 500 frames: frame 10.00 ms"), "{after}");
++        // And only one.
++        for _ in 0..600 {
++            assert!(dry(&mut stats).is_none());
++        }
++        // Another world starts from nothing.
++        stats.left_world();
++        assert!(stats.dry_done.is_none());
 +    }
 +}
 diff --git a/crates/horizon-client/src/game/recipe_book.rs b/crates/horizon-client/src/game/recipe_book.rs
@@ -32348,6 +33119,282 @@ index 0000000..0740a0b
 +        assert!(lines[0].contains("f3 crosshair own pass yes"), "{}", lines[0]);
 +    }
 +}
+diff --git a/crates/horizon-client/src/game/world_cost.rs b/crates/horizon-client/src/game/world_cost.rs
+new file mode 100644
+index 0000000..1d5b4ed
+--- /dev/null
++++ b/crates/horizon-client/src/game/world_cost.rs
+@@ -0,0 +1,270 @@
++//! ZaRust far render distance (R29), Android host mode only: what the plain
++//! world costs per frame, as one log line now and then (`world cost`). Nothing
++//! is drawn and nothing is changed: it keeps means of times the game already
++//! measures, plus the renderer's own split (`horizon_client::far_rd`).
++//!
++//! Only frames of the world with no screen open count (F3 may be up). A line
++//! is written every ten seconds of them for the first two minutes, then once a
++//! minute.
++use std::cell::RefCell;
++
++const WINDOW_MS: f64 = 10_000.0;
++const LATER_WINDOW_MS: f64 = 60_000.0;
++/// Lines at the short window before the long one takes over.
++const EARLY_LINES: u32 = 12;
++
++/// One presented frame, in milliseconds.
++#[derive(Clone, Copy, Default, Debug)]
++pub(super) struct Frame {
++    /// Since the frame before.
++    pub interval: f32,
++    /// On the game's thread, the surface wait left out.
++    pub cpu: f32,
++    /// Input and events, the client's ticks, building the frame, the renderer.
++    pub phases: [f32; 4],
++    /// Acquire and present: where a busy GPU shows.
++    pub wait: f32,
++    /// The GPU's own time for a frame, where the driver tells it.
++    pub gpu: Option<f32>,
++}
++
++/// What the line says besides the frame times, read when a line is due.
++#[derive(Clone, Default, Debug)]
++pub(super) struct Scene {
++    pub render_distance: i32,
++    pub simulation_distance: i32,
++    /// The size the world is drawn at (the surface times the resolution scale).
++    pub size: [u32; 2],
++    /// The integrated server's smoothed tick, in single player.
++    pub server_tick_ms: Option<f32>,
++    pub chunks: usize,
++    pub pending_uploads: usize,
++    /// The window's chunk work by stage, the empty ones left out.
++    pub streaming: String,
++    pub mobs: usize,
++    pub particles: usize,
++    /// The game thread's nanoseconds on a core and waiting for one, so far.
++    pub sched: Option<(u64, u64)>,
++    /// The core the game thread is on now.
++    pub core: Option<u32>,
++    /// The renderer's split and terrain counts (`far_rd::Window::describe`).
++    pub render: String,
++    pub switches: &'static str,
++}
++
++#[derive(Default)]
++struct State {
++    frames: u32,
++    interval: f64,
++    worst: f32,
++    cpu: f64,
++    phases: [f64; 4],
++    wait: f64,
++    gpu: (f64, u32),
++    lines: u32,
++    /// `Scene::sched` when the window began.
++    sched: Option<(u64, u64)>,
++    /// The last frame counted was the frame before this one.
++    running: bool,
++}
++impl State {
++    /// Whether a line is due once this frame is counted. `world`: the plain
++    /// world is what is on screen.
++    fn frame(&mut self, world: bool, f: Frame) -> bool {
++        if !world {
++            // A screen was open: its frames, and the window around them, don't count.
++            self.reset();
++            self.running = false;
++            return false;
++        }
++        if !self.running {
++            // The first frame back carries the switch itself.
++            self.running = true;
++            return false;
++        }
++        self.frames += 1;
++        self.interval += f64::from(f.interval);
++        self.worst = self.worst.max(f.interval);
++        self.cpu += f64::from(f.cpu);
++        for (sum, phase) in self.phases.iter_mut().zip(f.phases) {
++            *sum += f64::from(phase);
++        }
++        self.wait += f64::from(f.wait);
++        if let Some(gpu) = f.gpu {
++            self.gpu.0 += f64::from(gpu);
++            self.gpu.1 += 1;
++        }
++        let due = if self.lines < EARLY_LINES {
++            WINDOW_MS
++        } else {
++            LATER_WINDOW_MS
++        };
++        self.interval >= due
++    }
++    fn reset(&mut self) {
++        *self = State {
++            lines: self.lines,
++            running: self.running,
++            ..State::default()
++        };
++    }
++    /// The window's line; starts the next window.
++    fn line(&mut self, scene: &Scene) -> String {
++        let n = f64::from(self.frames.max(1));
++        let frame = self.interval / n;
++        let fps = if frame > 0.0 { 1000.0 / frame } else { 0.0 };
++        let gpu = match self.gpu {
++            (_, 0) => "gpu time not reported".to_owned(),
++            (sum, count) => format!("gpu {:.1} ms", sum / f64::from(count)),
++        };
++        // The thread's share of the window on a core, and its wait for one per frame.
++        let thread = match (self.sched, scene.sched) {
++            (Some((ran0, waited0)), Some((ran, waited))) if self.interval > 0.0 => format!(
++                "game thread on a core {:.0}% of the time, waited for a core {:.1} ms per frame{}",
++                ran.saturating_sub(ran0) as f64 / 1.0e4 / self.interval,
++                waited.saturating_sub(waited0) as f64 / 1.0e6 / n,
++                scene.core.map_or_else(String::new, |c| format!(", now on cpu {c}")),
++            ),
++            _ => "game thread schedule not reported".to_owned(),
++        };
++        let server = scene
++            .server_tick_ms
++            .map_or_else(|| "no integrated server".to_owned(), |ms| {
++                format!("server tick {ms:.1} ms")
++            });
++        let line = format!(
++            "Horizon engine: world cost (render distance {}, simulation {}, world drawn at {}x{}, {} frames over \
++             {:.1} s): frame {frame:.1} ms ({fps:.0} fps, worst {:.0} ms), cpu {:.1} ms: input {:.1} \
++             + tick {:.1} + build {:.1} + encode {:.1}, surface wait {:.1}, {gpu}; {}; {thread}; \
++             {server}; {} chunks, {} mesh uploads waiting, chunk work [{}], {} mobs, {} particles; \
++             far-rd switches {}",
++            scene.render_distance,
++            scene.simulation_distance,
++            scene.size[0],
++            scene.size[1],
++            self.frames,
++            self.interval / 1000.0,
++            self.worst,
++            self.cpu / n,
++            self.phases[0] / n,
++            self.phases[1] / n,
++            self.phases[2] / n,
++            self.phases[3] / n,
++            self.wait / n,
++            scene.render,
++            scene.chunks,
++            scene.pending_uploads,
++            scene.streaming,
++            scene.mobs,
++            scene.particles,
++            scene.switches,
++        );
++        self.lines += 1;
++        self.reset();
++        self.sched = scene.sched;
++        line
++    }
++}
++
++thread_local! {
++    static STATE: RefCell<State> = RefCell::new(State::default());
++}
++
++/// A frame was presented. True when a line is due: read the scene and call `line`.
++pub(super) fn frame(world: bool, frame: Frame) -> bool {
++    STATE.with(|s| s.borrow_mut().frame(world, frame))
++}
++pub(super) fn line(scene: &Scene) -> String {
++    STATE.with(|s| s.borrow_mut().line(scene))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn at(ms: f32) -> Frame {
++        Frame {
++            interval: ms,
++            cpu: ms * 0.75,
++            phases: [0.5, 1.0, 2.0, ms * 0.5],
++            wait: 3.0,
++            gpu: None,
++        }
++    }
++
++    #[test]
++    fn ten_seconds_of_world_make_one_line_of_means() {
++        let mut s = State::default();
++        let mut due = 0;
++        // 40 ms frames: the first only starts the window, 250 more fill it.
++        for _ in 0..251 {
++            due += u32::from(s.frame(true, at(40.0)));
++        }
++        assert_eq!(due, 1);
++        let scene = Scene {
++            render_distance: 12,
++            simulation_distance: 6,
++            size: [2400, 1080],
++            server_tick_ms: Some(9.25),
++            chunks: 625,
++            streaming: "meshing 3".into(),
++            sched: Some((8_000_000_000, 500_000_000)),
++            core: Some(6),
++            render: "render record 9.0".into(),
++            switches: "none",
++            ..Scene::default()
++        };
++        let line = s.line(&scene);
++        assert!(
++            line.contains("world cost (render distance 12, simulation 6, world drawn at 2400x1080, 250 frames over 10.0 s)"),
++            "{line}"
++        );
++        assert!(line.contains("frame 40.0 ms (25 fps, worst 40 ms), cpu 30.0 ms"), "{line}");
++        assert!(
++            line.contains("input 0.5 + tick 1.0 + build 2.0 + encode 20.0, surface wait 3.0, gpu time not reported"),
++            "{line}"
++        );
++        assert!(line.contains("render record 9.0; game thread schedule not reported"), "{line}");
++        assert!(line.contains("server tick 9.2 ms; 625 chunks"), "{line}");
++        assert!(line.contains("chunk work [meshing 3]"), "{line}");
++        assert!(line.contains("far-rd switches none"), "{line}");
++        // The next window knows where the thread's clock stood: 5 of its 10 s on a
++        // core, 1 s waiting over 250 frames.
++        for _ in 0..249 {
++            assert!(!s.frame(true, at(40.0)));
++        }
++        assert!(s.frame(true, at(40.0)));
++        let line = s.line(&Scene {
++            sched: Some((13_000_000_000, 1_500_000_000)),
++            core: Some(2),
++            ..scene
++        });
++        assert!(
++            line.contains("game thread on a core 50% of the time, waited for a core 4.0 ms per frame, now on cpu 2"),
++            "{line}"
++        );
++    }
++
++    #[test]
++    fn an_open_screen_restarts_the_window_and_lines_thin_out() {
++        let mut s = State::default();
++        for _ in 0..200 {
++            assert!(!s.frame(true, at(40.0)));
++        }
++        // A screen opens for a moment: its frames and the eight seconds before are dropped.
++        assert!(!s.frame(false, at(40.0)));
++        for _ in 0..250 {
++            assert!(!s.frame(true, at(40.0)));
++        }
++        assert!(s.frame(true, at(40.0)));
++        let gpu = Frame { gpu: Some(14.0), ..at(40.0) };
++        s.line(&Scene::default());
++        s.lines = EARLY_LINES;
++        // A minute between lines from then on.
++        let due = (0..1500).filter(|_| s.frame(true, gpu)).count();
++        assert_eq!(due, 1);
++        let line = s.line(&Scene::default());
++        assert!(line.contains("gpu 14.0 ms"), "{line}");
++        assert!(line.contains("no integrated server"), "{line}");
++    }
++}
 diff --git a/crates/horizon-client/src/game/world_loading.rs b/crates/horizon-client/src/game/world_loading.rs
 index a401f80..b49e0ff 100644
 --- a/crates/horizon-client/src/game/world_loading.rs
@@ -32680,9 +33727,18 @@ index fa4540f..b126a61 100644
      for (name, d) in raw {
          let float = |key: &str| -> Result<f32> {
 diff --git a/crates/horizon-client/src/lib.rs b/crates/horizon-client/src/lib.rs
-index 0cccc7a..aba360a 100644
+index 0cccc7a..dd33252 100644
 --- a/crates/horizon-client/src/lib.rs
 +++ b/crates/horizon-client/src/lib.rs
+@@ -13,7 +13,7 @@ pub use horizon_client_render::{
+     assets, atlas_sources, audio, auth, ban_notice, bidi, biome, block_entities, block_entity_anim,
+     block_entity_render, border_render, breaking, brewing, camera, chat, chunk, chunk_map, clouds,
+     collisions, command_block, containers, crash, datapack, dynamic_light, effects, environment,
+-    extras, fast_hash, fog, font, gfx, graphics, graphics_style, graphics_ui, hdr_calibration, hud,
++    extras, far_rd, fast_hash, fog, font, gfx, graphics, graphics_style, graphics_ui, hdr_calibration, hud,
+     hud_layout, hud_overlays, inventory_effects, java_text, jigsaw_block, level_loading, light,
+     lod, logging, menu_blur, mesher, minimap, mipmap, mod_browser, mod_list, model_library, models,
+     multiline_edit, native_emissive, options_file, options_fixes, options_ui, overlay, pack_screen,
 @@ -117,6 +117,7 @@ pub mod raid;
  pub mod random_tick_sections;
  pub mod recipe_book;

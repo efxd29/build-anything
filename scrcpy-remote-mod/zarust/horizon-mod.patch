@@ -1,8 +1,8 @@
 diff --git a/crates/horizon-client-render/src/android_runtime.rs b/crates/horizon-client-render/src/android_runtime.rs
-index 97da450..16551fe 100644
+index 97da450..813f514 100644
 --- a/crates/horizon-client-render/src/android_runtime.rs
 +++ b/crates/horizon-client-render/src/android_runtime.rs
-@@ -17,9 +17,252 @@ static INPUT_MODE: std::sync::Mutex<(InputMode, InputMode)> =
+@@ -17,9 +17,253 @@ static INPUT_MODE: std::sync::Mutex<(InputMode, InputMode)> =
      std::sync::Mutex::new((InputMode::Auto, InputMode::Touch));
  static GAMEPADS: std::sync::LazyLock<std::sync::Mutex<Devices>> =
      std::sync::LazyLock::new(|| std::sync::Mutex::new(Devices::default()));
@@ -62,7 +62,8 @@ index 97da450..16551fe 100644
 +        [
 +            value[0].clamp(0.0, 1.0),
 +            value[1].clamp(0.0, 1.0),
-+            value[2].clamp(0.045, 0.45),
++            // Round 22: up to 0.60 (the D-pad's default is 0.50, three keys of 1/6).
++            value[2].clamp(0.045, 0.60),
 +            value[3].clamp(0.0, 1.0),
 +        ]
 +    } else {
@@ -255,7 +256,7 @@ index 97da450..16551fe 100644
  pub fn active_input() -> InputMode {
      INPUT_MODE.lock().unwrap().1
  }
-@@ -190,6 +433,128 @@ pub fn compatibility() -> bool {
+@@ -190,6 +434,128 @@ pub fn compatibility() -> bool {
  
  pub use crate::clipboard::{ClipboardHooks, clipboard_get, clipboard_set, install_clipboard};
  
@@ -3128,10 +3129,10 @@ index afd2dbc..fb57b41 100644
              .and_then(|t| {
                  t.lines()
 diff --git a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-render/src/touch.rs
-index 9a49d22..2a2b521 100644
+index 9a49d22..4cd6a58 100644
 --- a/crates/horizon-client-render/src/touch.rs
 +++ b/crates/horizon-client-render/src/touch.rs
-@@ -32,7 +32,66 @@ pub mod custom;
+@@ -32,7 +32,91 @@ pub mod custom;
  pub mod editor;
  pub use custom::CustomButton;
  pub use editor::{Editor, EditorDragKind, PickerStep};
@@ -3146,9 +3147,34 @@ index 9a49d22..2a2b521 100644
 +/// side, as a fraction of its width.
 +const HOST_MOVE_SIDE: f32 = 0.5;
 +/// Round 19: the D-pad style's jump and descend keys while flying or in water,
-+/// as shares of the screen height, for a jump key of the default size (0.14).
-+const HOST_FLY_JUMP_RISE: f32 = 0.012;
-+const HOST_FLY_SNEAK_DROP: f32 = 0.158;
++/// as shares of the screen height, for a jump key of the default size.
++/// Round 22: that default is the real game's 1/6 of the height (it was 0.14); on the
++/// user's capture the two keys touch (centres 0.737 and 0.902 of the height, 0.749
++/// on foot), so rise + drop is one key.
++const HOST_FLY_JUMP_SIZE: f32 = 1.0 / 6.0;
++const HOST_FLY_JUMP_RISE: f32 = 0.0135;
++const HOST_FLY_SNEAK_DROP: f32 = HOST_FLY_JUMP_SIZE - HOST_FLY_JUMP_RISE;
++/// Round 22, host MCPE D-pad: where the key in column `i`, row `j` (-1, 0, 1) of the
++/// D-pad is drawn, for a D-pad of side `size` at `x`, `y`. As in the real game each
++/// key is a third of the side, drawn at a whole number of screen pixels per texture
++/// pixel (the rule every other MCPE button follows, so a key and a button of the same
++/// size come out the same number of pixels), and neighbours share their one-pixel
++/// outline: the keys are 21 texture pixels apart, not 22. Elsewhere: the plain thirds.
++fn dpad_key_rect(b: &HudBatch, [x, y, size]: [f32; 3], i: i32, j: i32) -> [f32; 4] {
++    let cell = size / 3.0;
++    let (key, pitch) = if crate::android_runtime::host_mcpe() != 0 {
++        let step = (cell / 22.0 * b.scale).round().max(1.0) / b.scale;
++        (step * 22.0, step * 21.0)
++    } else {
++        (cell, cell)
++    };
++    [
++        x + size / 2.0 + pitch * i as f32 - key / 2.0,
++        y + size / 2.0 + pitch * j as f32 - key / 2.0,
++        key,
++        key,
++    ]
++}
 +/// Round 14: Bedrock's boat paddle keys of the D-pad style, as shares of the
 +/// screen height (228.8 px and 40 px of 1080, measured on the real game).
 +const HOST_PADDLE_SIDE: f32 = 228.8 / 1080.0;
@@ -3198,7 +3224,7 @@ index 9a49d22..2a2b521 100644
  pub use layout::{
      Control, ControlStyle, JoystickMoveArea, JoystickStyle, Mode, Placement, PresetMeta, Settings,
  };
-@@ -162,8 +221,14 @@ pub fn screen_direction(
+@@ -162,8 +246,14 @@ pub fn screen_direction(
      ray.map(|v| v / length)
  }
  
@@ -3214,7 +3240,7 @@ index 9a49d22..2a2b521 100644
      (point[1] >= height - 22.0 && point[1] < height && (0.0..180.0).contains(&x))
          .then(|| (x / 20.0) as usize)
  }
-@@ -180,6 +245,10 @@ enum Role {
+@@ -180,6 +270,10 @@ enum Role {
      Ignore,
      Shield,
      Button(Button),
@@ -3225,7 +3251,7 @@ index 9a49d22..2a2b521 100644
  }
  
  pub struct TouchControls {
-@@ -196,6 +265,10 @@ pub struct TouchControls {
+@@ -196,6 +290,10 @@ pub struct TouchControls {
      pub in_menu: bool,
      /// True when an inventory or container screen (`Screen::Inventory | Screen::Creative`) is open.
      pub in_inventory: bool,
@@ -3236,7 +3262,7 @@ index 9a49d22..2a2b521 100644
      /// True when `touch_ui::draw_goy_hud` renders GoyControl with `Ui::mobile` so `TouchControls::draw` skips duplicate boxy drawing.
      pub goy_rendered_by_ui: bool,
      pub inventory_shift: bool,
-@@ -205,6 +278,25 @@ pub struct TouchControls {
+@@ -205,6 +303,25 @@ pub struct TouchControls {
      custom_fingers: BTreeMap<u64, Vec<String>>,
      custom_last_pos: BTreeMap<u64, [f32; 2]>,
      custom_swipe_btn: BTreeMap<u64, usize>,
@@ -3262,7 +3288,7 @@ index 9a49d22..2a2b521 100644
      builtin_swipe_ctrl: BTreeMap<u64, Control>,
      latched_custom: BTreeSet<String>,
      latched_controls: u16,
-@@ -222,7 +314,17 @@ pub struct TouchControls {
+@@ -222,7 +339,17 @@ pub struct TouchControls {
      pub context_use: bool,
      pub vertical_movement: bool,
      pub swimming: bool,
@@ -3280,7 +3306,7 @@ index 9a49d22..2a2b521 100644
      pub sneaking: bool,
      /// Snapshotted by a world gesture; drift cannot turn eating into mining.
      pub hold_uses_item: bool,
-@@ -232,6 +334,20 @@ pub struct TouchControls {
+@@ -232,6 +359,20 @@ pub struct TouchControls {
      last_marker: Option<([f32; 2], Instant)>,
      last_sneak_tap: Option<Instant>,
      sprint_latched: bool,
@@ -3301,7 +3327,7 @@ index 9a49d22..2a2b521 100644
  }
  
  impl Default for TouchControls {
-@@ -247,6 +363,8 @@ impl Default for TouchControls {
+@@ -247,6 +388,8 @@ impl Default for TouchControls {
              inventory_shift: false,
              in_menu: false,
              in_inventory: false,
@@ -3310,7 +3336,7 @@ index 9a49d22..2a2b521 100644
              goy_rendered_by_ui: false,
              editor: None,
              fingers: BTreeMap::new(),
-@@ -254,6 +372,16 @@ impl Default for TouchControls {
+@@ -254,6 +397,16 @@ impl Default for TouchControls {
              custom_fingers: BTreeMap::new(),
              custom_last_pos: BTreeMap::new(),
              custom_swipe_btn: BTreeMap::new(),
@@ -3327,7 +3353,7 @@ index 9a49d22..2a2b521 100644
              builtin_swipe_ctrl: BTreeMap::new(),
              latched_custom: BTreeSet::new(),
              latched_controls: 0,
-@@ -272,6 +400,9 @@ impl Default for TouchControls {
+@@ -272,6 +425,9 @@ impl Default for TouchControls {
              vertical_movement: false,
              swimming: false,
              mounted: false,
@@ -3337,7 +3363,7 @@ index 9a49d22..2a2b521 100644
              sneaking: false,
              hold_uses_item: false,
              holding_use: false,
-@@ -279,6 +410,11 @@ impl Default for TouchControls {
+@@ -279,6 +435,11 @@ impl Default for TouchControls {
              break_progress: 0.0,
              last_marker: None,
              last_sneak_tap: None,
@@ -3349,7 +3375,7 @@ index 9a49d22..2a2b521 100644
              sprint_latched: false,
          }
      }
-@@ -368,7 +504,15 @@ impl TouchControls {
+@@ -368,7 +529,15 @@ impl TouchControls {
      }
      pub fn control_at(&self, point: [f32; 2]) -> Option<Control> {
          Control::ALL.into_iter().rev().find(|c| {
@@ -3366,7 +3392,7 @@ index 9a49d22..2a2b521 100644
                  self.visible(*c)
              } else {
                  self.visible_for_state(*c, self.in_menu)
-@@ -387,28 +531,160 @@ impl TouchControls {
+@@ -387,28 +556,160 @@ impl TouchControls {
                          .any(|(role, _)| matches!(role, Role::Move(_)))
                      && layout::contains(area, point);
              }
@@ -3529,7 +3555,7 @@ index 9a49d22..2a2b521 100644
          self.holding = false;
          self.holding_use = false;
      }
-@@ -452,13 +728,139 @@ impl TouchControls {
+@@ -452,13 +753,140 @@ impl TouchControls {
              .any(|c| self.visible_for_state(c, false))
      }
  
@@ -3602,7 +3628,8 @@ index 9a49d22..2a2b521 100644
 +            return None;
 +        }
 +        let [x, y, w, h] = self.placement(Control::Move).rect(self.aspect());
-+        Some([x + w / 3.0, y, w / 3.0, h / 3.0])
++        // Round 22: where the D-pad's own up key is (keys 21/22 of a key apart).
++        Some([x + w / 3.0, y + h / 3.0 * (1.0 / 22.0), w / 3.0, h / 3.0])
 +    }
 +
 +    /// The gamepad button a control stands for right now.
@@ -3670,7 +3697,7 @@ index 9a49d22..2a2b521 100644
          let p = self.placement(c);
          if in_menu {
              if self.in_inventory
-@@ -510,7 +912,59 @@ impl TouchControls {
+@@ -510,7 +938,59 @@ impl TouchControls {
          if self.editor.is_some() {
              p.opacity.max(0.25)
          } else {
@@ -3731,19 +3758,19 @@ index 9a49d22..2a2b521 100644
          }
      }
      pub fn placement(&self, c: Control) -> layout::Placement {
-@@ -546,6 +1000,32 @@ impl TouchControls {
+@@ -546,6 +1026,32 @@ impl TouchControls {
              }
          }
          let mut p = self.fit_placement(p);
 +        if matches!(c, Control::Jump | Control::Sneak) && self.host_dpad_side_sneak() {
 +            // Round 19: measured on the user's screenshot of the real game (D-pad
-+            // style, flying): the jump key sits 0.012 of the height higher than on
-+            // foot and the descend key right under it, 0.170 between their centres
-+            // (0.737 and 0.907 against 0.749 on foot). Kept relative to the jump
++            // style, flying): the jump key sits a little higher than on foot and the
++            // descend key right under it, touching (centres 0.737 and 0.902 of the
++            // height against 0.749 on foot). Kept relative to the jump
 +            // key's own placement and scaled with its size, so a moved or resized
 +            // jump key takes the pair along and the two never overlap.
 +            let jump = self.fit_placement(self.settings.placement(Control::Jump));
-+            let k = jump.size / 0.14;
++            let k = jump.size / HOST_FLY_JUMP_SIZE;
 +            let mut up = jump.center[1] - HOST_FLY_JUMP_RISE * k;
 +            let mut down = jump.center[1] + HOST_FLY_SNEAK_DROP * k;
 +            let sneak_size = if c == Control::Sneak { p.size } else {
@@ -3764,7 +3791,7 @@ index 9a49d22..2a2b521 100644
          if factory_swap {
              // Keep the factory Swap beside Inventory in physical button units,
              // including portrait displays and the left-handed layout.
-@@ -571,6 +1051,14 @@ impl TouchControls {
+@@ -571,6 +1077,14 @@ impl TouchControls {
          })
      }
      pub fn draw(&self, b: &mut HudBatch, a: &HudAtlas) {
@@ -3779,7 +3806,7 @@ index 9a49d22..2a2b521 100644
          set_current_hud_opacity_scale(if self.editor.is_some() {
              1.0
          } else {
-@@ -583,6 +1071,11 @@ impl TouchControls {
+@@ -583,6 +1097,11 @@ impl TouchControls {
          if self.editor.is_some() {
              self.draw_editor_toolbar(b, a);
          }
@@ -3791,7 +3818,7 @@ index 9a49d22..2a2b521 100644
          let state = self.state();
          for control in Control::ALL {
              if !self.visible_for_state(control, self.in_menu) {
-@@ -641,11 +1134,80 @@ impl TouchControls {
+@@ -641,11 +1160,80 @@ impl TouchControls {
                      } else {
                          self.sneaking
                      })
@@ -3873,10 +3900,11 @@ index 9a49d22..2a2b521 100644
              if control == Control::Move {
                  // When in analog/joystick mode, center the base at the active touch-origin anchor
                  // and return to p.center when released.
-@@ -658,18 +1220,24 @@ impl TouchControls {
+@@ -657,29 +1245,30 @@ impl TouchControls {
+                     _ => (p.center[0] * w - size / 2.0, p.center[1] * h - size / 2.0),
                  };
                  if self.settings.mode == Mode::Dpad {
-                     let cell = size / 3.0;
+-                    let cell = size / 3.0;
 +                    // ZaRust MCPE: on a diagonal only the diagonal key is drawn pressed,
 +                    // not the two arrows beside it.
 +                    let diagonal = crate::android_runtime::host_mcpe() != 0
@@ -3901,10 +3929,22 @@ index 9a49d22..2a2b521 100644
 +                                (-1, 0) => state.left[0] < -0.2,
 +                                _ => state.left[0] > 0.2,
 +                            };
++                        let key = dpad_key_rect(b, [x, y, size], dx, dy);
                          fitted_sprite(
                              b,
                              a,
-@@ -690,12 +1258,19 @@ impl TouchControls {
+                             &format!("controls/{name}{}", if pressed { "_pressed" } else { "" }),
+-                            [
+-                                x + cell * (dx + 1) as f32,
+-                                y + cell * (dy + 1) as f32,
+-                                cell,
+-                                cell,
+-                            ],
++                            key,
+                             color,
+                         );
+                     }
+@@ -690,12 +1279,20 @@ impl TouchControls {
                          } else {
                              (2, "down")
                          };
@@ -3921,13 +3961,19 @@ index 9a49d22..2a2b521 100644
 +                            if one_diagonal && !pressed {
 +                                continue;
 +                            }
++                            let key = dpad_key_rect(b, [x, y, size], dx - 1, dy - 1);
                              sprite(
                                  b,
                                  a,
-@@ -707,6 +1282,28 @@ impl TouchControls {
-                                 color,
-                             );
-                         }
+@@ -703,7 +1300,30 @@ impl TouchControls {
+                                     "controls/{prefix}_{suffix}{}",
+                                     if pressed { "_pressed" } else { "" }
+                                 ),
+-                                [x + cell * dx as f32, y + cell * dy as f32, cell, cell],
++                                key,
++                                color,
++                            );
++                        }
 +                    } else if crate::android_runtime::host_mcpe() != 0
 +                        && state.left[0].abs() > 0.2
 +                    {
@@ -3942,18 +3988,16 @@ index 9a49d22..2a2b521 100644
 +                            (2, "right")
 +                        };
 +                        for (dy, prefix) in [(0, "up"), (2, "down")] {
++                            let key = dpad_key_rect(b, [x, y, size], dx - 1, dy - 1);
 +                            sprite(
 +                                b,
 +                                a,
 +                                &format!("controls/{prefix}_{suffix}"),
-+                                [x + cell * dx as f32, y + cell * dy as f32, cell, cell],
-+                                color,
-+                            );
-+                        }
-                     }
-                 } else {
-                     sprite(b, a, "ui/joystick_frame", [x, y, size, size], color);
-@@ -714,12 +1311,16 @@ impl TouchControls {
++                                key,
+                                 color,
+                             );
+                         }
+@@ -714,12 +1334,16 @@ impl TouchControls {
                          b,
                          a,
                          "ui/joystick_knob",
@@ -3976,7 +4020,7 @@ index 9a49d22..2a2b521 100644
                          color,
                      );
                  }
-@@ -729,6 +1330,16 @@ impl TouchControls {
+@@ -729,6 +1353,16 @@ impl TouchControls {
                          .fingers
                          .values()
                          .any(|(_, point)| layout::contains(p.rect(self.aspect()), *point));
@@ -3993,7 +4037,7 @@ index 9a49d22..2a2b521 100644
                  let themed = match control {
                      Control::Chat => Some("chat"),
                      Control::Pause => Some("pause"),
-@@ -742,14 +1353,30 @@ impl TouchControls {
+@@ -742,14 +1376,30 @@ impl TouchControls {
                  }) {
                      continue;
                  }
@@ -4026,34 +4070,20 @@ index 9a49d22..2a2b521 100644
                      Control::Sneak if self.mounted => "controls/dismount",
                      Control::Jump if self.settings.mode == Mode::Dpad => "controls/jump_dpad",
                      Control::Sneak if self.settings.mode == Mode::Dpad => "controls/sneak_dpad",
-@@ -798,7 +1425,25 @@ impl TouchControls {
+@@ -798,7 +1448,11 @@ impl TouchControls {
                              color,
                          );
                      }
 -                    _ => sprite(
-+                    // Round 19: the D-pad's centre key is drawn exactly as the four
-+                    // arrows around it are (fitted to its cell), so at the same
-+                    // size it is the same number of pixels as they are.
-+                    Control::Sneak
-+                        if self.settings.mode == Mode::Dpad
-+                            && crate::android_runtime::host_mcpe() != 0
-+                            // Under the jump key (flying, in water) it is drawn as
-+                            // the jump key is.
-+                            && !self.host_dpad_side_sneak() =>
-+                    {
-+                        fitted_sprite(
-+                            b,
-+                            a,
-+                            &format!("{name}{}", if held { "_pressed" } else { "" }),
-+                            bounds,
-+                            color,
-+                        )
-+                    }
++                    // Round 22: the D-pad's centre key, its arrows (`dpad_key_rect`)
++                    // and every other MCPE button are drawn by one rule (a whole
++                    // number of screen pixels per texture pixel), so buttons of the
++                    // same size are the same number of pixels.
 +                    _ => host_snapped_sprite(
                          b,
                          a,
                          &format!("{name}{}", if held { "_pressed" } else { "" }),
-@@ -821,6 +1466,68 @@ impl TouchControls {
+@@ -821,6 +1475,68 @@ impl TouchControls {
                  }
              }
          }
@@ -4080,7 +4110,7 @@ index 9a49d22..2a2b521 100644
 +                    .fingers
 +                    .values()
 +                    .any(|(role, _)| matches!(role, Role::CartUp));
-+                fitted_sprite(
++                host_snapped_sprite(
 +                    b,
 +                    a,
 +                    if pressed { "controls/up_pressed" } else { "controls/up" },
@@ -4122,7 +4152,7 @@ index 9a49d22..2a2b521 100644
          self.draw_custom(b, a);
          if self.editor.is_some() {
              self.draw_editor(b, a);
-@@ -831,7 +1538,14 @@ impl TouchControls {
+@@ -831,7 +1547,14 @@ impl TouchControls {
              ring(b, a, center, radius, rgba(255, 255, 255, 210));
              // A complete inner circle expands towards the stationary outer rim.
              // Progress changes its radius, never its angular coverage.
@@ -4138,7 +4168,7 @@ index 9a49d22..2a2b521 100644
              if inner > 0.0
                  && let Some(white) = a.sprites.get("horizon/white")
              {
-@@ -877,9 +1591,37 @@ impl TouchControls {
+@@ -877,9 +1600,37 @@ impl TouchControls {
      }
      /// Coordinates are fractions of the drawable surface. Returns a look delta.
      pub fn update(&mut self, id: u64, point: [f32; 2], started: bool, ended: bool) -> [f32; 2] {
@@ -4176,7 +4206,7 @@ index 9a49d22..2a2b521 100644
          if ended {
              self.passthrough_fingers.remove(&id);
              self.builtin_swipe_ctrl.remove(&id);
-@@ -907,6 +1649,25 @@ impl TouchControls {
+@@ -907,6 +1658,25 @@ impl TouchControls {
              }
              return [0.0; 2];
          }
@@ -4202,7 +4232,7 @@ index 9a49d22..2a2b521 100644
          if started {
              let mut control = self.control_at(point);
              let has_move = self
-@@ -920,7 +1681,14 @@ impl TouchControls {
+@@ -920,7 +1690,14 @@ impl TouchControls {
                  && joy_zone_supported
                  && self.visible_for_state(Control::Move, self.in_menu)
              {
@@ -4218,7 +4248,7 @@ index 9a49d22..2a2b521 100644
                      JoystickMoveArea::MidBottomLeft if point[0] < 0.45 && point[1] > 0.35 => {
                          control = Some(Control::Move);
                      }
-@@ -948,8 +1716,7 @@ impl TouchControls {
+@@ -948,8 +1725,7 @@ impl TouchControls {
                      let anchor = if self.settings.mode != Mode::Dpad
                          && (self.dynamic_joystick()
                              || (joy_zone_supported
@@ -4228,7 +4258,7 @@ index 9a49d22..2a2b521 100644
                      {
                          [point[0].clamp(0.02, 0.98), point[1].clamp(0.02, 0.98)]
                      } else {
-@@ -977,6 +1744,15 @@ impl TouchControls {
+@@ -977,6 +1753,15 @@ impl TouchControls {
                      self.chat_requested = true;
                      Role::Ignore
                  }
@@ -4244,7 +4274,7 @@ index 9a49d22..2a2b521 100644
                  Some(Control::Settings) => {
                      self.settings_requested = true;
                      Role::Ignore
-@@ -991,8 +1767,14 @@ impl TouchControls {
+@@ -991,8 +1776,14 @@ impl TouchControls {
                  }
                  Some(Control::Sneak)
                      if self.settings.mode == Mode::Dpad
@@ -4259,7 +4289,7 @@ index 9a49d22..2a2b521 100644
                          && !self.mounted =>
                  {
                      // The classic D-pad toggles crouching on a double tap.
-@@ -1023,8 +1805,12 @@ impl TouchControls {
+@@ -1023,8 +1814,12 @@ impl TouchControls {
                      if self.placement(c).passthrough {
                          self.passthrough_fingers.insert(id);
                      }
@@ -4273,7 +4303,7 @@ index 9a49d22..2a2b521 100644
                  None => Role::Look {
                      start: point,
                      since: Instant::now(),
-@@ -1179,17 +1965,23 @@ impl TouchControls {
+@@ -1179,17 +1974,23 @@ impl TouchControls {
      pub fn clear(&mut self) {
          self.inventory_shift = false;
          self.clear_custom();
@@ -4298,7 +4328,7 @@ index 9a49d22..2a2b521 100644
          self.holding_use = false;
          self.holding = false;
          self.chat_requested = false;
-@@ -1202,8 +1994,25 @@ impl TouchControls {
+@@ -1202,8 +2003,25 @@ impl TouchControls {
      pub fn take_tap(&mut self) -> Option<bool> {
          self.pending_tap.take()
      }
@@ -4324,7 +4354,7 @@ index 9a49d22..2a2b521 100644
          self.aim = self.tap_aim.take();
          self.holding_use = false;
          self.holding = false;
-@@ -1262,6 +2071,13 @@ impl TouchControls {
+@@ -1262,6 +2080,13 @@ impl TouchControls {
          if (self.settings.sprint_toggle || self.placement(Control::Sprint).toggleable)
              && self.settings.sprint_button
              && self.sprint_latched
@@ -4338,7 +4368,7 @@ index 9a49d22..2a2b521 100644
          {
              state.set(Button::LeftStick, true);
          }
-@@ -1309,6 +2125,33 @@ impl TouchControls {
+@@ -1309,6 +2134,33 @@ impl TouchControls {
                  _ => {}
              }
          }
@@ -4372,7 +4402,7 @@ index 9a49d22..2a2b521 100644
          if !self.inventory_mode && !self.in_menu {
              for token in self.held_custom_tokens() {
                  match token {
-@@ -1592,6 +2435,38 @@ fn nine(
+@@ -1592,6 +2444,38 @@ fn nine(
  fn sprite(b: &mut HudBatch, a: &HudAtlas, name: &str, [x, y, w, h]: [f32; 4], color: u32) {
      fitted_sprite(b, a, name, [x, y, w, h], color);
  }
@@ -4411,7 +4441,7 @@ index 9a49d22..2a2b521 100644
  fn mining_radius(radius: f32, progress: f32) -> f32 {
      if progress.is_finite() {
          (radius - 1.5).max(0.0) * progress.clamp(0.0, 1.0)
-@@ -1672,7 +2547,11 @@ pub fn draw_single_mcpe_control(
+@@ -1672,7 +2556,11 @@ pub fn draw_single_mcpe_control(
                  b,
                  a,
                  "ui/joystick_knob",
@@ -4424,7 +4454,7 @@ index 9a49d22..2a2b521 100644
                  color,
              );
          } else {
-@@ -1722,10 +2601,16 @@ pub fn draw_single_mcpe_control(
+@@ -1722,10 +2610,16 @@ pub fn draw_single_mcpe_control(
          Control::Sprint => "ui/sprint",
          Control::Attack => "ui/attack",
          Control::Use => "ui/interact",
@@ -33418,10 +33448,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..1f9f056
+index 0000000..46a0464
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,21174 @@
+@@ -0,0 +1,21274 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +index 8d067e6..c52d064 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
@@ -37850,10 +37880,10 @@ index 0000000..1f9f056
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt
 +new file mode 100644
-+index 0000000..57cd9cd
++index 0000000..5e60161
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/control/McpeLayoutStore.kt
-+@@ -0,0 +1,376 @@
++@@ -0,0 +1,405 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -37915,7 +37945,19 @@ index 0000000..1f9f056
 ++    const val CONTROL_COUNT = 14
 ++
 ++    const val MIN_SIZE = 0.045f
-++    const val MAX_SIZE = 0.45f
+++    //Round 22: 0.60 (it was 0.45): the D-pad's default is 0.50, three keys of 1/6
+++    const val MAX_SIZE = 0.60f
+++    /**
+++     * Round 22, the real game's default button sizes as shares of the screen height,
+++     * measured on the user's captures of Bedrock on this phone (2048 x 921): in the
+++     * two joystick schemes every button is 128 px (5/36) and the joystick 307 px
+++     * (1/3); in the D-pad scheme every D-pad key, the jump key and the pick block
+++     * button are 153 px (1/6).
+++     */
+++    const val JOYSTICK_SIZE = 1f / 3f
+++    const val BUTTON_SIZE = 5f / 36f
+++    const val DPAD_KEY_SIZE = 1f / 6f
+++    const val DPAD_SIZE = DPAD_KEY_SIZE * 3f
 ++    /**
 ++     * The default of every button except the four of the top row: 70 % (a fresh
 ++     * layout, Reset Default and the reset arrow of one button). Bedrock's own default
@@ -38043,22 +38085,20 @@ index 0000000..1f9f056
 ++    fun defaultPlacement(mode: Int, control: Int): Placement {
 ++        val dpad = mode == MODE_DPAD
 ++        return when (control) {
-++            // Round 18: each D-pad key as large as the D-pad style's jump button
-++            // (3 x 0.14 of the screen height; it was 0.32, keys of 0.1067).
 ++            // Round 19: the centres below are the real game's default places, measured
 ++            // on the user's screenshots of Bedrock on this phone (2048 x 921 captures,
-++            // one per scheme). Only the centres: sizes and opacities are this build's.
+++            // one per scheme). Round 22: so are the sizes (see BUTTON_SIZE above), one
+++            // size for all the buttons of a scheme; opacities are this build's.
 ++            // Joystick schemes: joystick 0.15 / 0.55, sprint 0.825 / 0.50, jump
 ++            // 0.925 / 0.40, crouch 0.925 / 0.60, attack 0.825 / 0.70, use 0.925 / 0.80.
 ++            // D-pad scheme: D-pad (and its centre crouch key) 0.12 / 0.75, jump
-++            // 0.90 / 0.75. Each D-pad key is as large as the D-pad style's jump button
-++            // (Round 18: 3 x 0.14 of the screen height).
-++            MOVE -> if (dpad) Placement(0.12f, 0.75f, 0.42f, DEFAULT_OPACITY) else Placement(0.15f, 0.55f, 0.32f, DEFAULT_OPACITY)
-++            SPRINT -> Placement(0.825f, 0.50f, 0.105f, DEFAULT_OPACITY)
-++            JUMP -> if (dpad) Placement(0.90f, 0.75f, 0.14f, DEFAULT_OPACITY) else Placement(0.925f, 0.40f, 0.16f, DEFAULT_OPACITY)
-++            SNEAK -> if (dpad) Placement(0.12f, 0.75f, 0.14f, DEFAULT_OPACITY) else Placement(0.925f, 0.60f, 0.115f, DEFAULT_OPACITY)
-++            ATTACK -> Placement(0.825f, 0.70f, 0.16f, DEFAULT_OPACITY)
-++            USE -> Placement(0.925f, 0.80f, 0.16f, DEFAULT_OPACITY)
+++            // 0.90 / 0.75; the D-pad is three keys wide.
+++            MOVE -> if (dpad) Placement(0.12f, 0.75f, DPAD_SIZE, DEFAULT_OPACITY) else Placement(0.15f, 0.55f, JOYSTICK_SIZE, DEFAULT_OPACITY)
+++            SPRINT -> Placement(0.825f, 0.50f, BUTTON_SIZE, DEFAULT_OPACITY)
+++            JUMP -> if (dpad) Placement(0.90f, 0.75f, DPAD_KEY_SIZE, DEFAULT_OPACITY) else Placement(0.925f, 0.40f, BUTTON_SIZE, DEFAULT_OPACITY)
+++            SNEAK -> if (dpad) Placement(0.12f, 0.75f, DPAD_KEY_SIZE, DEFAULT_OPACITY) else Placement(0.925f, 0.60f, BUTTON_SIZE, DEFAULT_OPACITY)
+++            ATTACK -> Placement(0.825f, 0.70f, BUTTON_SIZE, DEFAULT_OPACITY)
+++            USE -> Placement(0.925f, 0.80f, BUTTON_SIZE, DEFAULT_OPACITY)
 ++            // Top row as measured on a real Bedrock Android screenshot (2400x1080):
 ++            // buttons 1/15 of the screen height, one GUI pixel (4 px) apart, 4 px
 ++            // from the top edge, the row centred; left to right perspective, F3 (in
@@ -38070,7 +38110,7 @@ index 0000000..1f9f056
 ++            INVENTORY -> Placement(0.73f, 0.95f, 0.075f, DEFAULT_OPACITY)
 ++            // Bedrock's default spot of its pick block button: 0.266 / 0.80 beside the
 ++            // joystick, 0.75 / 0.75 (left of the jump key) in the D-pad scheme.
-++            PICK -> if (dpad) Placement(0.75f, 0.75f, 0.10f, DEFAULT_OPACITY) else Placement(0.266f, 0.80f, 0.10f, DEFAULT_OPACITY)
+++            PICK -> if (dpad) Placement(0.75f, 0.75f, DPAD_KEY_SIZE, DEFAULT_OPACITY) else Placement(0.266f, 0.80f, BUTTON_SIZE, DEFAULT_OPACITY)
 ++            else -> Placement(0.5f, 0.5f, 0.075f, DEFAULT_OPACITY)
 ++        }
 ++    }
@@ -38107,6 +38147,25 @@ index 0000000..1f9f056
 ++    fun reset(mode: Int) {
 ++        ensureLoaded()
 ++        for (control in 0 until CONTROL_COUNT) placements.remove(key(mode, control))
+++    }
+++
+++    /**
+++     * Round 22: "Reset Default" of this scheme would change nothing, i.e. no button of
+++     * it has a saved place, size or opacity that differs from the factory one. (Reset
+++     * Default touches nothing else: not the options, not the launcher-type buttons.)
+++     */
+++    fun isDefault(mode: Int): Boolean {
+++        ensureLoaded()
+++        for (control in 0 until CONTROL_COUNT) {
+++            val saved = placements[key(mode, control)] ?: continue
+++            val factory = defaultPlacement(mode, control)
+++            if (kotlin.math.abs(saved.x - factory.x) > 0.0005f ||
+++                kotlin.math.abs(saved.y - factory.y) > 0.0005f ||
+++                kotlin.math.abs(saved.size - factory.size) > 0.0005f ||
+++                kotlin.math.abs(saved.opacity - factory.opacity) > 0.004f
+++            ) return false
+++        }
+++        return true
 ++    }
 ++
 ++    /** Reads the saved file once, before the options are used. */
@@ -44165,10 +44224,10 @@ index 0000000..1f9f056
 +         }
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/McpeLayoutEditor.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/McpeLayoutEditor.kt
 +new file mode 100644
-+index 0000000..8730b9b
++index 0000000..89d567c
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/McpeLayoutEditor.kt
-+@@ -0,0 +1,794 @@
++@@ -0,0 +1,865 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -44202,6 +44261,7 @@ index 0000000..1f9f056
 ++import androidx.compose.foundation.gestures.detectTapGestures
 ++import androidx.compose.foundation.gestures.drag
 ++import androidx.compose.foundation.interaction.MutableInteractionSource
+++import androidx.compose.foundation.interaction.collectIsPressedAsState
 ++import androidx.compose.foundation.layout.Arrangement
 ++import androidx.compose.foundation.layout.Box
 ++import androidx.compose.foundation.layout.BoxScope
@@ -44226,8 +44286,10 @@ index 0000000..1f9f056
 ++import androidx.compose.runtime.rememberUpdatedState
 ++import androidx.compose.runtime.setValue
 ++import androidx.compose.ui.Alignment
+++import androidx.compose.ui.BiasAlignment
 ++import androidx.compose.ui.Modifier
 ++import androidx.compose.ui.draw.alpha
+++import androidx.compose.ui.draw.drawBehind
 ++import androidx.compose.ui.geometry.Offset
 ++import androidx.compose.ui.geometry.Size
 ++import androidx.compose.ui.graphics.Color
@@ -44257,6 +44319,20 @@ index 0000000..1f9f056
 ++private val ButtonFill = Color(0xFFC6C6C6)
 ++private val ButtonShadow = Color(0xFF58585A)
 ++private val ButtonText = Color(0xFF4C4C4C)
+++//Round 22: the disabled "Reset Default" as on the user's capture of the real editor
+++//(flat face 117, no light or dark edge, text about 70)
+++private val DisabledFill = Color(0xFF757575)
+++private val DisabledText = Color(0xFF464646)
+++//Round 22: a button under a finger, the colours of Mojang's own
+++//textures/ui/button_borderless_lightpressed.png (4 x 4, nine-sliced by 1): dark
+++//top and left edge, light bottom and right edge, green face
+++private val PressedFill = Color(0xFF218306)
+++private val PressedDark = Color(0xFF004E00)
+++private val PressedLight = Color(0xFF17CD07)
+++//Round 22: the check box face and the reset arrow under a finger (no texture of the
+++//real game for these two here: the plain "darker while held" look)
+++private val CheckPressed = Color(0xFF3A3A3C)
+++private val ArrowPressed = Color(0xFFA0A0A0)
 ++private val TrackDone = Color(0xFF808080)
 ++private val TrackRest = Color(0xFF404040)
 ++
@@ -44410,6 +44486,9 @@ index 0000000..1f9f056
 ++                        modifier = Modifier
 ++                            .weight(1f)
 ++                            .height(u(112f)),
+++                        //Round 22: greyed and dead while this scheme's layout is the
+++                        //default one (Reset Default would change nothing)
+++                        enabled = !McpeLayoutStore.isDefault(mode),
 ++                        onClick = {
 ++                            McpeLayoutStore.reset(mode)
 ++                            commit()
@@ -44650,33 +44729,40 @@ index 0000000..1f9f056
 ++                                .size(width = u(1038f), height = u(72f))
 ++                        )
 ++                        //Back to the factory value
+++                        val arrowSource = remember { MutableInteractionSource() }
+++                        val arrowPressed by arrowSource.collectIsPressedAsState()
 ++                        Box(
 ++                            modifier = Modifier
 ++                                .offset(x = u(1106f), y = u(52f))
 ++                                .size(u(72f))
 ++                                .clickable(
 ++                                    indication = null,
-++                                    interactionSource = remember { MutableInteractionSource() }
+++                                    interactionSource = arrowSource
 ++                                ) {
 ++                                    change(if (opacityPanel) factory.opacity else 1f)
 ++                                    commit()
 ++                                },
 ++                            contentAlignment = Alignment.Center
 ++                        ) {
+++                            //Round 22: under a finger it is dimmed and one GUI pixel lower
 ++                            Icon(
 ++                                painter = painterResource(R.drawable.ic_restart_alt),
 ++                                contentDescription = null,
-++                                tint = Color.White,
-++                                modifier = Modifier.size(u(60f))
+++                                tint = if (arrowPressed) ArrowPressed else Color.White,
+++                                modifier = Modifier
+++                                    .offset(y = if (arrowPressed) u(4f) else u(0f))
+++                                    .size(u(60f))
 ++                            )
 ++                        }
 ++                        //"Apply to all buttons"
+++                        val allSource = remember { MutableInteractionSource() }
+++                        val allPressed by allSource.collectIsPressedAsState()
 ++                        Row(
 ++                            modifier = Modifier
 ++                                .offset(x = u(34f), y = u(170f))
 ++                                .clickable(
 ++                                    indication = null,
-++                                    interactionSource = remember { MutableInteractionSource() }
+++                                    interactionSource = allSource
 ++                                ) { applyToAll = !applyToAll },
 ++                            verticalAlignment = Alignment.CenterVertically,
 ++                            horizontalArrangement = Arrangement.spacedBy(u(30f))
@@ -44686,7 +44772,7 @@ index 0000000..1f9f056
 ++                                    .size(u(64f))
 ++                                    .background(Color.Black)
 ++                                    .padding(u(4f))
-++                                    .background(ButtonShadow),
+++                                    .background(if (allPressed) CheckPressed else ButtonShadow),
 ++                                contentAlignment = Alignment.Center
 ++                            ) {
 ++                                if (applyToAll) {
@@ -44722,10 +44808,12 @@ index 0000000..1f9f056
 ++    unit: (Float) -> Dp,
 ++    onToggle: () -> Unit
 ++) {
+++    val source = remember { MutableInteractionSource() }
+++    val pressed by source.collectIsPressedAsState()
 ++    Row(
 ++        modifier = Modifier.clickable(
 ++            indication = null,
-++            interactionSource = remember { MutableInteractionSource() },
+++            interactionSource = source,
 ++            onClick = onToggle
 ++        ),
 ++        verticalAlignment = Alignment.CenterVertically,
@@ -44736,7 +44824,8 @@ index 0000000..1f9f056
 ++                .size(unit(64f))
 ++                .background(Color.Black)
 ++                .padding(unit(4f))
-++                .background(ButtonShadow),
+++                //Round 22: darker under a finger
+++                .background(if (pressed) CheckPressed else ButtonShadow),
 ++            contentAlignment = Alignment.Center
 ++        ) {
 ++            if (checked) {
@@ -44778,7 +44867,13 @@ index 0000000..1f9f056
 ++    )
 ++}
 ++
-++/** Bedrock's light grey button: black outline, white top and left edge, dark bottom edge. */
+++/**
+++ * Bedrock's light grey button: black outline, white top and left edge, dark bottom edge.
+++ * Round 22: under a finger it is the real game's pressed button (green face, dark top
+++ * and left edge, light bottom and right edge, no dark strip under it, so the text sits
+++ * lower; white text); not [enabled] it is the flat grey one with dim text, and a touch
+++ * does nothing (no click, no sound).
+++ */
 ++@Composable
 ++private fun BedrockButton(
 ++    text: String,
@@ -44786,27 +44881,59 @@ index 0000000..1f9f056
 ++    textSize: TextUnit,
 ++    edge: Dp,
 ++    modifier: Modifier,
+++    enabled: Boolean = true,
 ++    onClick: () -> Unit
 ++) {
-++    Box(
-++        modifier = modifier
-++            .clickable(
-++                indication = null,
-++                interactionSource = remember { MutableInteractionSource() },
-++                onClick = onClick
+++    val source = remember { MutableInteractionSource() }
+++    val held by source.collectIsPressedAsState()
+++    val pressed = enabled && held
+++    val outlined = modifier
+++        .clickable(
+++            enabled = enabled,
+++            indication = null,
+++            interactionSource = source,
+++            onClick = onClick
+++        )
+++        .background(Color.Black)
+++        .padding(edge)
+++    val face = when {
+++        !enabled -> outlined.background(DisabledFill)
+++        pressed -> outlined.drawBehind {
+++            //The texture's nine slices: the two corners between the dark and the light
+++            //edge are of the face colour
+++            val e = edge.toPx()
+++            drawRect(color = PressedFill)
+++            drawRect(color = PressedDark, topLeft = Offset.Zero, size = Size(size.width - e, e))
+++            drawRect(color = PressedDark, topLeft = Offset.Zero, size = Size(e, size.height - e))
+++            drawRect(
+++                color = PressedLight,
+++                topLeft = Offset(e, size.height - e),
+++                size = Size(size.width - e, e)
 ++            )
-++            .background(Color.Black)
-++            .padding(edge)
+++            drawRect(
+++                color = PressedLight,
+++                topLeft = Offset(size.width - e, e),
+++                size = Size(e, size.height - e)
+++            )
+++        }
+++        else -> outlined
 ++            .background(ButtonShadow)
 ++            .padding(bottom = edge * 2)
 ++            .background(Color.White)
 ++            .padding(start = edge, top = edge)
-++            .background(ButtonFill),
+++            .background(ButtonFill)
+++    }
+++    Box(
+++        modifier = face,
 ++        contentAlignment = Alignment.Center
 ++    ) {
 ++        Text(
 ++            text = text,
-++            color = ButtonText,
+++            color = when {
+++                !enabled -> DisabledText
+++                pressed -> Color.White
+++                else -> ButtonText
+++            },
 ++            fontFamily = font,
 ++            fontSize = textSize,
 ++            maxLines = 1
@@ -44919,11 +45046,14 @@ index 0000000..1f9f056
 ++    val dpad = mode == 2
 ++    when (control) {
 ++        McpeLayoutStore.MOVE -> if (dpad) {
+++            //Round 22: as the engine draws it and as the real game does, neighbouring
+++            //keys share their one-pixel outline: 21 texture pixels apart, not 22
 ++            val cell = Modifier.fillMaxSize(1f / 3f)
-++            Sprite(R.drawable.mcpe_controls_up, cell.align(Alignment.TopCenter))
-++            Sprite(R.drawable.mcpe_controls_left, cell.align(Alignment.CenterStart))
-++            Sprite(R.drawable.mcpe_controls_right, cell.align(Alignment.CenterEnd))
-++            Sprite(R.drawable.mcpe_controls_down, cell.align(Alignment.BottomCenter))
+++            val near = 21f / 22f
+++            Sprite(R.drawable.mcpe_controls_up, cell.align(BiasAlignment(0f, -near)))
+++            Sprite(R.drawable.mcpe_controls_left, cell.align(BiasAlignment(-near, 0f)))
+++            Sprite(R.drawable.mcpe_controls_right, cell.align(BiasAlignment(near, 0f)))
+++            Sprite(R.drawable.mcpe_controls_down, cell.align(BiasAlignment(0f, near)))
 ++        } else {
 ++            Sprite(R.drawable.mcpe_ui_joystick_frame, Modifier.fillMaxSize())
 ++            //Bedrock's proportion: the knob is half the frame (32 px on 64 px)

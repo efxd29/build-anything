@@ -1,3 +1,13 @@
+diff --git a/crates/horizon-client-render/Cargo.toml b/crates/horizon-client-render/Cargo.toml
+index 777813a..379c2f5 100644
+--- a/crates/horizon-client-render/Cargo.toml
++++ b/crates/horizon-client-render/Cargo.toml
+@@ -71,3 +71,5 @@ workspace = true
+ [dev-dependencies]
+ horizon-items = { path = "../horizon-items", features = ["test-support"] }
+ naga = { version = "30.0.1", features = ["wgsl-in", "hlsl-out", "msl-out", "spv-out"] }
++# ZaRust: wgpu's validation without a GPU, for the render-pass tests of hud.rs and menu_blur.rs.
++wgpu = { version = "30.0.1", default-features = false, features = ["noop"] }
 diff --git a/crates/horizon-client-render/src/android_runtime.rs b/crates/horizon-client-render/src/android_runtime.rs
 index 97da450..7a251e9 100644
 --- a/crates/horizon-client-render/src/android_runtime.rs
@@ -916,11 +926,82 @@ index 7a9cd11..c1b4a18 100644
          assert_eq!(
              saved,
              serde_json::json!({"enabled": selected, "disabled": ["file/off"]})
+diff --git a/crates/horizon-client-render/src/dynamic_light.rs b/crates/horizon-client-render/src/dynamic_light.rs
+index 1733251..56895d0 100644
+--- a/crates/horizon-client-render/src/dynamic_light.rs
++++ b/crates/horizon-client-render/src/dynamic_light.rs
+@@ -104,13 +104,27 @@ pub fn select(sources: &[Source], camera: DVec3, out: &mut Vec<[f32; 4]>) {
+     }));
+ }
+ 
++/// How far a light of the built-in Dynamic Lights mod reaches, whatever its level: the 7.75
++/// blocks of LambDynamicLights (`level * (1 - distance / 7.75)`).
++pub const MOD_RANGE: f32 = 7.75;
++
++/// [`select`] for the built-in Dynamic Lights mod: the same list, with each level negated, which
++/// tells the shaders to fade it over [`MOD_RANGE`] instead of a level per block.
++pub fn select_ranged(sources: &[Source], camera: DVec3, out: &mut Vec<[f32; 4]>) {
++    select(sources, camera, out);
++    for l in out.iter_mut() {
++        l[3] = -l[3];
++    }
++}
++
+ /// The block light a vertex at `pos` (camera-relative) gets from `lights`, 0 to 15: the WGSL
+ /// `dynamic_block_light` in Rust, for tests.
+ pub fn level_at(pos: [f32; 3], lights: &[[f32; 4]]) -> f32 {
+     lights.iter().fold(0.0f32, |level, l| {
+         let d =
+             ((pos[0] - l[0]).powi(2) + (pos[1] - l[1]).powi(2) + (pos[2] - l[2]).powi(2)).sqrt();
+-        level.max(l[3] - d)
++        let slope = if l[3] < 0.0 { -l[3] / MOD_RANGE } else { 1.0 };
++        level.max(l[3].abs() - d * slope)
+     })
+ }
+ 
+@@ -166,6 +180,26 @@ mod tests {
+         assert_eq!(level_at([0.0; 3], &[]), 0.0);
+     }
+ 
++    #[test]
++    fn the_mods_lights_fade_over_their_fixed_range() {
++        let camera = DVec3::ZERO;
++        let mut out = Vec::new();
++        select_ranged(
++            &[Source {
++                at: DVec3::ZERO,
++                level: 14,
++            }],
++            camera,
++            &mut out,
++        );
++        assert_eq!(out, [[0.0, 0.0, 0.0, -14.0]]);
++        assert_eq!(level_at([0.0; 3], &out), 14.0);
++        // 14 * (1 - 3.875 / 7.75) = 7.
++        assert!((level_at([3.875, 0.0, 0.0], &out) - 7.0).abs() < 1e-4);
++        assert!(level_at([7.75, 0.0, 0.0], &out) < 1e-4);
++        assert_eq!(level_at([12.0, 0.0, 0.0], &out), 0.0);
++    }
++
+     #[test]
+     fn item_luminance() {
+         let l = Luminance::from_pairs(&[("minecraft:torch", 14)]);
 diff --git a/crates/horizon-client-render/src/entity.wgsl b/crates/horizon-client-render/src/entity.wgsl
-index 7d75156..d0006b4 100644
+index 7d75156..f9aa582 100644
 --- a/crates/horizon-client-render/src/entity.wgsl
 +++ b/crates/horizon-client-render/src/entity.wgsl
-@@ -511,3 +511,82 @@ fn weather_color(in: Out) -> vec4<f32> {
+@@ -90,7 +90,9 @@ fn dynamic_block_light(pos: vec3<f32>) -> f32 {
+     var level = 0.0;
+     for (var i = 0u; i < count; i++) {
+         let l = globals.dynamic_lights[i];
+-        level = max(level, l.w - distance(pos, l.xyz));
++        // A negative level is the built-in Dynamic Lights mod's: it fades over 7.75 blocks.
++        let slope = select(1.0, -l.w / 7.75, l.w < 0.0);
++        level = max(level, abs(l.w) - distance(pos, l.xyz) * slope);
+     }
+     return level * 16.0;
+ }
+@@ -511,3 +513,82 @@ fn weather_color(in: Out) -> vec4<f32> {
                  linear_fog(in.cylindrical, globals.fog.z, globals.fog.w));
      return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
  }
@@ -1092,7 +1173,7 @@ index bc0fa4c..ae5d177 100644
          .flatten()
          .flatten()
 diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
-index fa98329..4b92025 100644
+index fa98329..c13624b 100644
 --- a/crates/horizon-client-render/src/gfx.rs
 +++ b/crates/horizon-client-render/src/gfx.rs
 @@ -246,6 +246,7 @@ pub mod pack_uniforms;
@@ -1113,7 +1194,20 @@ index fa98329..4b92025 100644
      /// Horizon Extras' dynamic lights, nearest first (`dynamic_light::select`); empty when off.
      pub dynamic_lights: &'a [[f32; 4]],
      pub colored_lights: &'a [crate::dynamic_light::Colored],
-@@ -1635,7 +1639,9 @@ async fn open_backend(
+@@ -927,6 +931,12 @@ pub struct Renderer {
+     pub hud: HudRenderer,
+     /// Vanilla's menu background blur, made on first use.
+     menu_blur: Option<crate::menu_blur::MenuBlur>,
++    /// ZaRust, for the `ui cost` log line: the render passes the HUD took
++    /// last frame, whether the menu blur ran, and whether F3's 3D crosshair
++    /// needed a pass of its own.
++    pub hud_passes: u32,
++    pub blur_ran: bool,
++    pub crosshair_pass: bool,
+     /// `post_effect` chains, made on first use.
+     post_effects: Option<crate::post_chain::PostEffects>,
+     /// Where a screenshot's frame is drawn when the swapchain cannot be read back.
+@@ -1635,7 +1645,9 @@ async fn open_backend(
                  | wgpu::Features::SUBGROUP
                  | wgpu::Features::VERTEX_WRITABLE_STORAGE
                  | wgpu::Features::CLEAR_TEXTURE
@@ -1124,7 +1218,7 @@ index fa98329..4b92025 100644
      let driver = format!("{} {}", info.driver, info.driver_info);
      startup_step(format_args!(
          "requesting the device (driver {}) with features [{features}] and the adapter's \
-@@ -1687,6 +1693,8 @@ async fn open_backend(
+@@ -1687,6 +1699,8 @@ async fn open_backend(
                  );
                  lost.store(true, std::sync::atomic::Ordering::Relaxed);
              });
@@ -1133,7 +1227,7 @@ index fa98329..4b92025 100644
              Ok(Opened {
                  instance,
                  surface,
-@@ -1718,6 +1726,66 @@ const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon
+@@ -1718,6 +1732,66 @@ const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon
  fn startup_step(step: std::fmt::Arguments) {
      log::info!("Horizon renderer: {step}");
      log::logger().flush();
@@ -1200,7 +1294,7 @@ index fa98329..4b92025 100644
  }
  /// How far the first frame on a new device got, for `startup_step`.
  #[derive(Clone, Copy, PartialEq, Eq)]
-@@ -2143,7 +2211,7 @@ impl Renderer {
+@@ -2143,7 +2217,7 @@ impl Renderer {
                      })],
                  }),
                  multiview_mask: None,
@@ -1209,7 +1303,7 @@ index fa98329..4b92025 100644
              })
          };
          let pipeline_in = |layout: &wgpu::PipelineLayout,
-@@ -2724,6 +2792,7 @@ impl Renderer {
+@@ -2724,6 +2798,7 @@ impl Renderer {
          } else {
              entity_source
          };
@@ -1217,7 +1311,7 @@ index fa98329..4b92025 100644
          let entity_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
              label: Some("Horizon entities"),
              source: wgpu::ShaderSource::Wgsl(entity_source.into()),
-@@ -2973,7 +3042,7 @@ impl Renderer {
+@@ -2973,7 +3048,7 @@ impl Renderer {
                      })],
                  }),
                  multiview_mask: None,
@@ -1226,7 +1320,7 @@ index fa98329..4b92025 100644
              })
          };
          let entity_pipeline = |label, cull_mode, depth_write, compare, bias, blend, clouds| {
-@@ -3186,7 +3255,7 @@ impl Renderer {
+@@ -3186,7 +3261,7 @@ impl Renderer {
                  })],
              }),
              multiview_mask: None,
@@ -1235,7 +1329,7 @@ index fa98329..4b92025 100644
          };
          let additive_pipeline = device.create_render_pipeline(&additive_descriptor);
          // HDR output's mark on lightning bolts: fs_hdr_mark over the bolts' own vertex layout,
-@@ -3268,7 +3337,7 @@ impl Renderer {
+@@ -3268,7 +3343,7 @@ impl Renderer {
                  })],
              }),
              multiview_mask: None,
@@ -1244,7 +1338,7 @@ index fa98329..4b92025 100644
          };
          let celestial_pipeline = device.create_render_pipeline(&celestial_descriptor);
          let mut late_sky = opaque_terrain.as_ref().and_then(|_| {
-@@ -3429,6 +3498,7 @@ impl Renderer {
+@@ -3429,6 +3504,7 @@ impl Renderer {
              bind_group_layouts: &[Some(&border_bindings)],
              ..Default::default()
          });
@@ -1252,7 +1346,7 @@ index fa98329..4b92025 100644
          let border_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
              label: Some("Horizon world border"),
              source: wgpu::ShaderSource::Wgsl(include_str!("border.wgsl").into()),
-@@ -3487,8 +3557,9 @@ impl Renderer {
+@@ -3487,8 +3563,9 @@ impl Renderer {
                  })],
              }),
              multiview_mask: None,
@@ -1263,7 +1357,7 @@ index fa98329..4b92025 100644
          let screen_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
              label: Some("Horizon screen effects"),
              source: wgpu::ShaderSource::Wgsl(include_str!("screen.wgsl").into()),
-@@ -3554,7 +3625,7 @@ impl Renderer {
+@@ -3554,7 +3631,7 @@ impl Renderer {
                      })],
                  }),
                  multiview_mask: None,
@@ -1272,7 +1366,68 @@ index fa98329..4b92025 100644
              })
          });
          let screen_capacity = 64;
-@@ -5866,6 +5937,11 @@ impl Renderer {
+@@ -3901,6 +3978,9 @@ impl Renderer {
+             pack_terrain_flat: false,
+             hud,
+             menu_blur: None,
++            hud_passes: 0,
++            blur_ran: false,
++            crosshair_pass: false,
+             post_effects: None,
+             readback: readback::Readback::default(),
+             info,
+@@ -5799,38 +5879,18 @@ impl Renderer {
+         flicker: f32,
+         boss_darken: f32,
+     ) {
+-        // lightmap.fsh: per (block, sky) level.
+-        let brightness = |level: f32| level / (4.0 - 3.0 * level);
+-        let mut pixels = [0u8; 16 * 16 * 4];
+-        for s in 0..16 {
+-            for b in 0..16 {
+-                let block_level = b as f32 / 15.0;
+-                let sky_level = s as f32 / 15.0;
+-                let block_brightness = brightness(block_level) * (1.4 + flicker);
+-                let sky_brightness = brightness(sky_level) * sky.sky_light_factor;
+-                // NightVisionColor defaults to 0x999999.
+-                let mut color =
+-                    Vec3::from(sky.ambient_light_color).max(Vec3::splat(0.6 * night_vision));
+-                color += Vec3::from(sky.sky_light_color) * sky_brightness;
+-                let parabolic = (2.0 * block_level - 1.0).powi(2);
+-                let block_color = Vec3::from(sky.block_light_tint).lerp(Vec3::ONE, 0.9 * parabolic);
+-                color += block_color * block_brightness;
+-                // lightmap.fsh: a boss bar mixes the light toward 70/60/60%.
+-                color = color.lerp(color * Vec3::new(0.7, 0.6, 0.6), boss_darken);
+-                color -= Vec3::splat(darkness);
+-                color = color.clamp(Vec3::ZERO, Vec3::ONE);
+-                let max = color.max_element().max(1e-6);
+-                let inverted = 1.0 - max;
+-                let scaled = 1.0 - inverted.powi(4);
+-                let not_gamma = color * (scaled / max);
+-                color = color.lerp(not_gamma, gamma);
+-                let i = (s * 16 + b) * 4;
+-                pixels[i] = (color.x * 255.0) as u8;
+-                pixels[i + 1] = (color.y * 255.0) as u8;
+-                pixels[i + 2] = (color.z * 255.0) as u8;
+-                pixels[i + 3] = 255;
+-            }
+-        }
++        // lightmap.fsh, per (block, sky) level: `lightmap.rs`.
++        let mut pixels = crate::lightmap::pixels(&crate::lightmap::Inputs {
++            sky_factor: sky.sky_light_factor,
++            block_factor: 1.4 + flicker,
++            night_vision,
++            darkness,
++            boss_darken,
++            brightness: gamma,
++            block_light_tint: sky.block_light_tint,
++            sky_light_color: sky.sky_light_color,
++            ambient: sky.ambient_light_color,
++        });
+         if self.fullbright {
+             pixels.fill(255);
+         }
+@@ -5866,6 +5926,11 @@ impl Renderer {
              );
          }
      }
@@ -1284,7 +1439,7 @@ index fa98329..4b92025 100644
      pub fn render(&mut self, frame: &Frame) -> Result<bool> {
          let scaled = self.screenshot_size();
          let rendered = match scaled {
-@@ -7036,6 +7112,8 @@ impl Renderer {
+@@ -7036,6 +7101,8 @@ impl Renderer {
              &mut self.uploads,
              frame.weather,
              frame.weather_time,
@@ -1293,7 +1448,74 @@ index fa98329..4b92025 100644
          );
          let outline_edges = frame.outline.len().min(MAX_OUTLINE_EDGES as usize);
          if outline_edges > 0 {
-@@ -9857,7 +9935,7 @@ mod tests {
+@@ -8630,6 +8697,22 @@ impl Renderer {
+         if let Some(hdr) = &self.hdr {
+             hdr.keep_world(&mut encoder);
+         }
++        // ZaRust: F3's 3D crosshair is drawn after the hand and the screen
++        // effects, in a pass of its own. When nothing is drawn between the
++        // hand and it (no entity outline, post effect, screen effect, HDR
++        // mark or world-icon grab), it goes at the end of the hand's pass
++        // instead: the same target and depth buffer, a pipeline that neither
++        // tests nor writes depth, so the same pixels, and one full-frame load
++        // and store less on a tile GPU.
++        let crosshair_with_hand = crosshair > 0
++            && hand_quads > 0
++            && !pack_draws_hand
++            && self.hdr.is_none()
++            && self.screenshot.is_none()
++            && !self.entity_outline.draws()
++            && frame.screen.is_empty()
++            && (frame.title || frame.post_effects.effects.is_empty());
++        self.crosshair_pass = crosshair > 0 && !crosshair_with_hand;
+         if hand_quads > 0 && !pack_draws_hand {
+             let attachments = [Some(wgpu::RenderPassColorAttachment {
+                 view: &view_target,
+@@ -8662,6 +8745,13 @@ impl Renderer {
+                 ((world_quads + additive_quads) * 4) as i32,
+                 0..1,
+             );
++            if crosshair_with_hand {
++                pass.set_pipeline(&self.debug_lines_on_top);
++                pass.set_bind_group(0, &self.crosshair_group, &[]);
++                pass.set_vertex_buffer(0, self.debug_line_buffer.slice(..));
++                let first = debug_depth + debug_top;
++                pass.draw(0..4, first..first + crosshair);
++            }
+             drop(pass);
+             if let Some(hdr) = &self.hdr {
+                 hdr.mark_hand(&mut encoder);
+@@ -8732,7 +8822,7 @@ impl Renderer {
+         }
+         // GameRenderer.render3dHud: the debug crosshair after the hand and
+         // the screen effects.
+-        if crosshair > 0 {
++        if crosshair > 0 && !crosshair_with_hand {
+             let attachments = [Some(wgpu::RenderPassColorAttachment {
+                 view: &view_target,
+                 resolve_target: None,
+@@ -8762,6 +8852,11 @@ impl Renderer {
+             pass.draw(0..4, first..first + crosshair);
+         }
+         let blur_at = menu_blur.map_or(0, |_| frame.hud.blur_at);
++        self.hud_passes = self.hud.pass_count(frame.hud, 0..blur_at)
++            + self
++                .hud
++                .pass_count(frame.hud, blur_at..frame.hud.vertices.len() as u32);
++        self.blur_ran = menu_blur.is_some();
+         self.hud.draw_range(
+             &mut encoder,
+             &view_target,
+@@ -8783,6 +8878,8 @@ impl Renderer {
+                     &view_target,
+                     [self.config.width, self.config.height],
+                     radius,
++                    // Kept for `blit_cached` only while the world stands still.
++                    frame.menu_blur_cache,
+                 );
+         }
+         self.hud.draw_range(
+@@ -9857,7 +9954,7 @@ mod tests {
          // Improved transparency's files are appended to terrain.wgsl and entity.wgsl.
          let mut sources: Vec<(std::path::PathBuf, String)> = Vec::new();
          for path in files {
@@ -1329,7 +1551,7 @@ index 612423d..2f76e28 100644
          Self {
              pipeline,
 diff --git a/crates/horizon-client-render/src/gfx/entity_outline.rs b/crates/horizon-client-render/src/gfx/entity_outline.rs
-index 7486220..b53dd09 100644
+index 7486220..f179507 100644
 --- a/crates/horizon-client-render/src/gfx/entity_outline.rs
 +++ b/crates/horizon-client-render/src/gfx/entity_outline.rs
 @@ -65,7 +65,7 @@ impl EntityOutline {
@@ -1350,6 +1572,17 @@ index 7486220..b53dd09 100644
              })
          };
          // BlendFunction.ENTITY_OUTLINE_BLIT over the colour only (write mask 7).
+@@ -251,6 +251,10 @@ impl EntityOutline {
+         });
+     }
+ 
++    /// Whether `draw` will draw anything this frame.
++    pub(super) fn draws(&self) -> bool {
++        self.targets.is_some() && self.quads > 0
++    }
+     /// `LevelRenderer.executeOutline`, the post chain and `blitEntityOutline` onto `frame`.
+     pub(super) fn draw(
+         &self,
 diff --git a/crates/horizon-client-render/src/gfx/flat.rs b/crates/horizon-client-render/src/gfx/flat.rs
 index 03be33d..2d13f48 100644
 --- a/crates/horizon-client-render/src/gfx/flat.rs
@@ -2915,7 +3148,7 @@ index 61d5ef2..1c08daa 100644
                      | H::Pacing
                      | H::PresentMode
 diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
-index 49c8a4d..046c169 100644
+index 49c8a4d..b5966cf 100644
 --- a/crates/horizon-client-render/src/hud.rs
 +++ b/crates/horizon-client-render/src/hud.rs
 @@ -113,7 +113,7 @@ pub const PACK_ICON_SIZE: u32 = 128;
@@ -3060,7 +3293,26 @@ index 49c8a4d..046c169 100644
              Self::slots(&mut images, crate::trims::slot_size(root));
              // MissingTextureAtlasSprite.generateMissingImage: 16x16, magenta
              // and black quarters.
-@@ -1929,7 +1957,7 @@ impl HudRenderer {
+@@ -1781,6 +1809,18 @@ pub struct HudRenderer {
+     depth_pipeline: wgpu::RenderPipeline,
+     vignette_pipeline: wgpu::RenderPipeline,
+     end_portal_pipeline: wgpu::RenderPipeline,
++    /// ZaRust: a batch with `Blend::Depth` runs (the player in the inventory)
++    /// drawn as one render pass that carries the depth buffer throughout,
++    /// instead of a pass per run plus the passes that splits the rest into.
++    /// On a tile GPU every extra pass loads and stores the whole frame.
++    pub merge_depth: bool,
++    /// The pipelines of the merged pass, made when a batch first needs them:
++    /// each blend with a depth state that neither tests nor writes
++    /// (`merged_slot`), and the depth reset between two depth runs.
++    merged: [Option<wgpu::RenderPipeline>; 5],
++    depth_clear: Option<wgpu::RenderPipeline>,
++    shader: wgpu::ShaderModule,
++    pipeline_layout: wgpu::PipelineLayout,
+     group: wgpu::BindGroup,
+     uniform: wgpu::Buffer,
+     buffer: wgpu::Buffer,
+@@ -1929,7 +1969,7 @@ impl HudRenderer {
                      })],
                  }),
                  multiview_mask: None,
@@ -3069,10 +3321,556 @@ index 49c8a4d..046c169 100644
              })
          };
          let pipeline = create("HUD", wgpu::BlendState::ALPHA_BLENDING, "fs_main", false);
-@@ -2282,6 +2310,26 @@ impl HudRenderer {
+@@ -2014,6 +2054,11 @@ impl HudRenderer {
+             depth_pipeline,
+             vignette_pipeline,
+             end_portal_pipeline,
++            merge_depth: cfg!(target_os = "android"),
++            merged: Default::default(),
++            depth_clear: None,
++            shader,
++            pipeline_layout,
+             group,
+             uniform,
+             buffer,
+@@ -2133,6 +2178,7 @@ impl HudRenderer {
+         if batch.vertices.is_empty() || size.contains(&0) {
+             return;
+         }
++        self.prepare_merged(device, batch);
+         let count = batch.vertices.len() as u64;
+         if count > self.capacity {
+             self.capacity = count.next_power_of_two();
+@@ -2167,6 +2213,192 @@ impl HudRenderer {
+             pack_text.prepare(uploads, encoder, batch, size, batch.scale * self.zoom);
+         }
+     }
++    /// The merged pass's pipelines for the blends `batch` uses, once each.
++    fn prepare_merged(&mut self, device: &wgpu::Device, batch: &HudBatch) {
++        if !self.merge_depth
++            || self.pack_text.is_some()
++            || !batch
++                .blends
++                .iter()
++                .any(|(_, blend)| matches!(blend, Blend::Depth(_)))
++        {
++            return;
++        }
++        let never = wgpu::DepthStencilState {
++            format: wgpu::TextureFormat::Depth32Float,
++            depth_write_enabled: Some(false),
++            depth_compare: Some(wgpu::CompareFunction::Always),
++            stencil: Default::default(),
++            bias: Default::default(),
++        };
++        // Alpha fills every gap between the batch's own runs.
++        for blend in std::iter::once(Blend::Alpha).chain(batch.blends.iter().map(|(_, b)| *b)) {
++            let Some(slot) = merged_slot(blend) else {
++                continue;
++            };
++            if self.merged[slot].is_some() {
++                continue;
++            }
++            let (label, state, entry) = merged_blend(blend);
++            self.merged[slot] = Some(self.create_pipeline(
++                device,
++                label,
++                "vs_main",
++                entry,
++                true,
++                Some(state),
++                wgpu::ColorWrites::ALL,
++                never.clone(),
++            ));
++        }
++        if self.depth_clear.is_none() {
++            self.depth_clear = Some(self.create_pipeline(
++                device,
++                "HUD depth reset",
++                "vs_depth_clear",
++                "fs_depth_clear",
++                false,
++                None,
++                wgpu::ColorWrites::empty(),
++                wgpu::DepthStencilState {
++                    depth_write_enabled: Some(true),
++                    ..never
++                },
++            ));
++        }
++    }
++    #[allow(clippy::too_many_arguments)]
++    fn create_pipeline(
++        &self,
++        device: &wgpu::Device,
++        label: &str,
++        vertex_entry: &str,
++        fragment_entry: &str,
++        vertices: bool,
++        blend: Option<wgpu::BlendState>,
++        write_mask: wgpu::ColorWrites,
++        depth_stencil: wgpu::DepthStencilState,
++    ) -> wgpu::RenderPipeline {
++        let attributes =
++            wgpu::vertex_attr_array![0=>Float32x2,1=>Float32x2,2=>Unorm8x4,3=>Float32,4=>Float32x2];
++        let buffers = [Some(wgpu::VertexBufferLayout {
++            array_stride: std::mem::size_of::<HudVertex>() as u64,
++            step_mode: wgpu::VertexStepMode::Vertex,
++            attributes: &attributes,
++        })];
++        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
++            label: Some(label),
++            layout: Some(&self.pipeline_layout),
++            vertex: wgpu::VertexState {
++                module: &self.shader,
++                entry_point: Some(vertex_entry),
++                compilation_options: Default::default(),
++                buffers: if vertices { &buffers } else { &[] },
++            },
++            primitive: Default::default(),
++            depth_stencil: Some(depth_stencil),
++            multisample: Default::default(),
++            fragment: Some(wgpu::FragmentState {
++                module: &self.shader,
++                entry_point: Some(fragment_entry),
++                compilation_options: Default::default(),
++                targets: &[Some(wgpu::ColorTargetState {
++                    format: self.format,
++                    blend,
++                    write_mask,
++                })],
++            }),
++            multiview_mask: None,
++            cache: crate::gfx::pipeline_cache::get(),
++        })
++    }
++    /// How many render passes `draw_range` opens for `vertices` of `batch`
++    /// (for the cost line in the log).
++    pub fn pass_count(&self, batch: &HudBatch, vertices: std::ops::Range<u32>) -> u32 {
++        let runs = batch.runs_in(vertices);
++        if runs.is_empty() {
++            return 0;
++        }
++        if self.merged_ready(&runs) {
++            return 1;
++        }
++        split_pass_count(&runs)
++    }
++    /// Whether `runs` hold a depth run and every pipeline of the merged pass
++    /// they need exists.
++    fn merged_ready(&self, runs: &[(std::ops::Range<u32>, Blend)]) -> bool {
++        self.merge_depth
++            && self.pack_text.is_none()
++            && self.depth_clear.is_some()
++            && runs.iter().any(|(_, b)| matches!(b, Blend::Depth(_)))
++            && runs
++                .iter()
++                .all(|(_, b)| merged_slot(*b).is_none_or(|slot| self.merged[slot].is_some()))
++    }
++    /// `draw_range` for a batch with depth runs, as one render pass: the
++    /// depth buffer is attached throughout, cleared by the pass for the first
++    /// depth run and by a scissored reset for each later one; everything else
++    /// neither tests nor writes it. Pixel for pixel what the split passes
++    /// give.
++    fn draw_merged(
++        &self,
++        encoder: &mut wgpu::CommandEncoder,
++        target: &wgpu::TextureView,
++        depth: &wgpu::TextureView,
++        size: [u32; 2],
++        runs: &[(std::ops::Range<u32>, Blend)],
++    ) {
++        let attachments = [Some(wgpu::RenderPassColorAttachment {
++            view: target,
++            resolve_target: None,
++            depth_slice: None,
++            ops: wgpu::Operations {
++                load: wgpu::LoadOp::Load,
++                store: wgpu::StoreOp::Store,
++            },
++        })];
++        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++            label: Some("HUD"),
++            color_attachments: &attachments,
++            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
++                view: depth,
++                depth_ops: Some(wgpu::Operations {
++                    load: wgpu::LoadOp::Clear(1.0),
++                    store: wgpu::StoreOp::Discard,
++                }),
++                stencil_ops: None,
++            }),
++            ..Default::default()
++        });
++        pass.set_bind_group(0, &self.group, &[]);
++        pass.set_vertex_buffer(0, self.buffer.slice(..));
++        let mut written = false;
++        for (range, blend) in runs {
++            match blend {
++                Blend::Depth(clip) => {
++                    let Some([x, y, w, h]) = depth_scissor(*clip, self.zoom, size) else {
++                        continue;
++                    };
++                    pass.set_scissor_rect(x, y, w, h);
++                    if written && let Some(clear) = &self.depth_clear {
++                        pass.set_pipeline(clear);
++                        pass.draw(0..3, 0..1);
++                    }
++                    written = true;
++                    pass.set_pipeline(&self.depth_pipeline);
++                    pass.draw(range.clone(), 0..1);
++                    pass.set_scissor_rect(0, 0, size[0], size[1]);
++                }
++                _ => {
++                    if let Some(pipeline) = merged_slot(*blend).and_then(|s| self.merged[s].as_ref())
++                    {
++                        pass.set_pipeline(pipeline);
++                        pass.draw(range.clone(), 0..1);
++                    }
++                }
++            }
++        }
++    }
+     /// Draw the batch `prepare` staged.
+     pub fn draw(
+         &self,
+@@ -2208,6 +2440,10 @@ impl HudRenderer {
+             },
+         })];
+         let runs = batch.runs_in(vertices);
++        if self.merged_ready(&runs) {
++            self.draw_merged(encoder, target, depth, size, &runs);
++            return;
++        }
+         let mut at = 0;
+         while at < runs.len() {
+             let clip = match runs[at].1 {
+@@ -2238,13 +2474,10 @@ impl HudRenderer {
+             pass.set_bind_group(0, &self.group, &[]);
+             pass.set_vertex_buffer(0, self.buffer.slice(..));
+             if let Some(clip) = clip {
+-                let [x, y, w, h] = clip.map(|v| (v as f32 * self.zoom) as u32);
+-                let (x, y) = (x.min(size[0]), y.min(size[1]));
+-                let (w, h) = (w.min(size[0] - x), h.min(size[1] - y));
+-                if w == 0 || h == 0 {
++                let Some([x, y, w, h]) = depth_scissor(clip, self.zoom, size) else {
+                     at = end;
+                     continue;
+-                }
++                };
+                 pass.set_scissor_rect(x, y, w, h);
+             }
+             for (range, blend) in &runs[at..end] {
+@@ -2279,9 +2512,332 @@ impl HudRenderer {
+     }
+ }
+ 
++/// A depth run's pixel scissor inside a target of `size`; `None` when
++/// nothing of it is on the target.
++fn depth_scissor(clip: [u32; 4], zoom: f32, size: [u32; 2]) -> Option<[u32; 4]> {
++    let [x, y, w, h] = clip.map(|v| (v as f32 * zoom) as u32);
++    let (x, y) = (x.min(size[0]), y.min(size[1]));
++    let (w, h) = (w.min(size[0] - x), h.min(size[1] - y));
++    (w != 0 && h != 0).then_some([x, y, w, h])
++}
++/// The merged pass's pipeline of a blend; a depth run draws with the depth
++/// pipeline itself.
++fn merged_slot(blend: Blend) -> Option<usize> {
++    match blend {
++        Blend::Alpha => Some(0),
++        Blend::Invert => Some(1),
++        Blend::Additive => Some(2),
++        Blend::Vignette => Some(3),
++        Blend::EndPortal => Some(4),
++        Blend::Depth(_) => None,
++    }
++}
++/// The label, blend state and fragment entry of a blend's pipeline, as
++/// `HudRenderer::new` makes them.
++fn merged_blend(blend: Blend) -> (&'static str, wgpu::BlendState, &'static str) {
++    let add = wgpu::BlendComponent {
++        src_factor: wgpu::BlendFactor::One,
++        dst_factor: wgpu::BlendFactor::One,
++        operation: wgpu::BlendOperation::Add,
++    };
++    match blend {
++        Blend::Alpha | Blend::Depth(_) => (
++            "HUD (depth pass)",
++            wgpu::BlendState::ALPHA_BLENDING,
++            "fs_main",
++        ),
++        Blend::Invert => (
++            "HUD crosshair (depth pass)",
++            wgpu::BlendState {
++                color: wgpu::BlendComponent {
++                    src_factor: wgpu::BlendFactor::OneMinusDst,
++                    dst_factor: wgpu::BlendFactor::OneMinusSrc,
++                    operation: wgpu::BlendOperation::Add,
++                },
++                alpha: wgpu::BlendComponent {
++                    src_factor: wgpu::BlendFactor::One,
++                    dst_factor: wgpu::BlendFactor::Zero,
++                    operation: wgpu::BlendOperation::Add,
++                },
++            },
++            "fs_crosshair",
++        ),
++        Blend::Additive => (
++            "HUD text highlight (depth pass)",
++            wgpu::BlendState {
++                color: add,
++                alpha: add,
++            },
++            "fs_main",
++        ),
++        Blend::Vignette => (
++            "HUD vignette (depth pass)",
++            wgpu::BlendState {
++                color: wgpu::BlendComponent {
++                    src_factor: wgpu::BlendFactor::Zero,
++                    dst_factor: wgpu::BlendFactor::OneMinusSrc,
++                    operation: wgpu::BlendOperation::Add,
++                },
++                alpha: wgpu::BlendComponent {
++                    src_factor: wgpu::BlendFactor::Zero,
++                    dst_factor: wgpu::BlendFactor::One,
++                    operation: wgpu::BlendOperation::Add,
++                },
++            },
++            "fs_main",
++        ),
++        Blend::EndPortal => (
++            "HUD end portal (depth pass)",
++            wgpu::BlendState::REPLACE,
++            "fs_end_portal",
++        ),
++    }
++}
++/// The render passes the split path opens for `runs`: one per depth run and
++/// one per stretch between them.
++fn split_pass_count(runs: &[(std::ops::Range<u32>, Blend)]) -> u32 {
++    let mut passes = 0;
++    let mut open = false;
++    for (_, blend) in runs {
++        if matches!(blend, Blend::Depth(_)) {
++            passes += 1;
++            open = false;
++        } else if !open {
++            passes += 1;
++            open = true;
++        }
++    }
++    passes
++}
++
  #[cfg(test)]
  mod tests {
      use super::*;
++    #[test]
++    fn split_passes_count_each_depth_run_and_each_stretch_between() {
++        let depth = Blend::Depth([0, 0, 8, 8]);
++        let runs = |blends: &[Blend]| -> Vec<(std::ops::Range<u32>, Blend)> {
++            blends
++                .iter()
++                .enumerate()
++                .map(|(i, b)| (i as u32 * 6..i as u32 * 6 + 6, *b))
++                .collect()
++        };
++        // The HUD alone, and with F3 text: one pass.
++        assert_eq!(split_pass_count(&runs(&[Blend::Alpha, Blend::Additive])), 1);
++        // The survival inventory: the screen, the player, the slots.
++        assert_eq!(split_pass_count(&runs(&[Blend::Alpha, depth, Blend::Alpha])), 3);
++        assert_eq!(
++            split_pass_count(&runs(&[Blend::Alpha, depth, depth, Blend::Alpha, Blend::Additive])),
++            4
++        );
++        assert_eq!(split_pass_count(&[]), 0);
++    }
++
++    /// A renderer on wgpu's no-op backend (full validation, no GPU), a colour
++    /// target and a depth buffer of `size`.
++    fn noop_renderer(
++        size: [u32; 2],
++    ) -> (
++        (wgpu::Device, wgpu::Queue),
++        HudRenderer,
++        wgpu::TextureView,
++        wgpu::TextureView,
++    ) {
++        let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
++        let texture = |format, usage| {
++            device
++                .create_texture(&wgpu::TextureDescriptor {
++                    label: None,
++                    size: wgpu::Extent3d {
++                        width: size[0],
++                        height: size[1],
++                        depth_or_array_layers: 1,
++                    },
++                    mip_level_count: 1,
++                    sample_count: 1,
++                    dimension: wgpu::TextureDimension::D2,
++                    format,
++                    usage,
++                    view_formats: &[],
++                })
++                .create_view(&Default::default())
++        };
++        let format = wgpu::TextureFormat::Rgba8Unorm;
++        let atlas = texture(format, wgpu::TextureUsages::TEXTURE_BINDING);
++        let target = texture(format, wgpu::TextureUsages::RENDER_ATTACHMENT);
++        let depth = texture(
++            wgpu::TextureFormat::Depth32Float,
++            wgpu::TextureUsages::RENDER_ATTACHMENT,
++        );
++        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
++            address_mode_u: wgpu::AddressMode::Repeat,
++            address_mode_v: wgpu::AddressMode::Repeat,
++            ..Default::default()
++        });
++        let hud = HudRenderer::new(&device, format, &atlas, &atlas, &sampler).unwrap();
++        // The queue is kept: a device without one makes no encoders.
++        ((device, queue), hud, target, depth)
++    }
++
++    /// The inventory's kind of batch: the screen, the player (a depth run),
++    /// slots with a glint, a second model, text, and every other blend.
++    fn depth_batch() -> HudBatch {
++        let mut batch = HudBatch::new([64, 64]);
++        let quad = [[0.0, 0.0], [8.0, 0.0], [8.0, 8.0], [0.0, 8.0]];
++        for _ in 0..9 {
++            batch.quad(quad, [[0.0; 2]; 4], u32::MAX);
++        }
++        batch.blends = vec![
++            (6..12, Blend::Depth([4, 4, 20, 20])),
++            (18..24, Blend::Additive),
++            (24..30, Blend::Depth([30, 4, 20, 20])),
++            // Wholly off the target: skipped.
++            (30..36, Blend::Depth([500, 500, 20, 20])),
++            (36..42, Blend::Invert),
++            (42..48, Blend::Vignette),
++            (48..54, Blend::EndPortal),
++        ];
++        batch
++    }
++
++    #[test]
++    fn merged_depth_pass_is_valid_and_is_one_pass() {
++        let size = [64, 64];
++        let ((device, _queue), mut hud, target, depth) = noop_renderer(size);
++        let batch = depth_batch();
++        let all = 0..batch.vertices.len() as u32;
++        // As split passes (what every other platform keeps doing).
++        hud.merge_depth = false;
++        assert_eq!(hud.pass_count(&batch, all.clone()), 6);
++        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
++        let mut encoder = device.create_command_encoder(&Default::default());
++        hud.draw_range(&mut encoder, &target, &depth, &batch, size, all.clone());
++        let _ = encoder.finish();
++        assert!(pollster::block_on(scope.pop()).is_none());
++        // Merged: the pipelines are made on the first batch that needs them.
++        hud.merge_depth = true;
++        assert!(!hud.merged_ready(&batch.runs_in(all.clone())));
++        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
++        hud.prepare_merged(&device, &batch);
++        assert!(hud.merged.iter().all(Option::is_some) && hud.depth_clear.is_some());
++        assert!(hud.merged_ready(&batch.runs_in(all.clone())));
++        assert_eq!(hud.pass_count(&batch, all.clone()), 1);
++        let mut encoder = device.create_command_encoder(&Default::default());
++        hud.draw_range(&mut encoder, &target, &depth, &batch, size, all.clone());
++        // A part of the batch, as the menu blur splits it.
++        hud.draw_range(&mut encoder, &target, &depth, &batch, size, 9..27);
++        let _ = encoder.finish();
++        let error = pollster::block_on(scope.pop());
++        assert!(error.is_none(), "{error:?}");
++    }
++
++    /// The check the tests above lean on does catch the mistake the merged
++    /// pass exists to avoid: a pipeline without a depth state in a pass that
++    /// has a depth buffer.
++    #[test]
++    fn the_noop_backend_rejects_a_plain_pipeline_in_a_depth_pass() {
++        let size = [64, 64];
++        let ((device, _queue), hud, target, depth) = noop_renderer(size);
++        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
++        let mut encoder = device.create_command_encoder(&Default::default());
++        {
++            let attachments = [Some(wgpu::RenderPassColorAttachment {
++                view: &target,
++                resolve_target: None,
++                depth_slice: None,
++                ops: wgpu::Operations {
++                    load: wgpu::LoadOp::Load,
++                    store: wgpu::StoreOp::Store,
++                },
++            })];
++            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++                label: None,
++                color_attachments: &attachments,
++                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
++                    view: &depth,
++                    depth_ops: Some(wgpu::Operations {
++                        load: wgpu::LoadOp::Clear(1.0),
++                        store: wgpu::StoreOp::Discard,
++                    }),
++                    stencil_ops: None,
++                }),
++                ..Default::default()
++            });
++            pass.set_bind_group(0, &hud.group, &[]);
++            pass.set_vertex_buffer(0, hud.buffer.slice(..));
++            pass.set_pipeline(&hud.pipeline);
++            pass.draw(0..6, 0..1);
++        }
++        let _ = encoder.finish();
++        assert!(pollster::block_on(scope.pop()).is_some());
++    }
++
++    #[test]
++    fn a_batch_without_depth_runs_keeps_its_plain_pass_and_makes_no_pipelines() {
++        let size = [64, 64];
++        let ((device, _queue), mut hud, target, depth) = noop_renderer(size);
++        hud.merge_depth = true;
++        let mut batch = depth_batch();
++        batch.blends.retain(|(_, b)| !matches!(b, Blend::Depth(_)));
++        let all = 0..batch.vertices.len() as u32;
++        hud.prepare_merged(&device, &batch);
++        assert!(hud.merged.iter().all(Option::is_none) && hud.depth_clear.is_none());
++        assert!(!hud.merged_ready(&batch.runs_in(all.clone())));
++        assert_eq!(hud.pass_count(&batch, all.clone()), 1);
++        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
++        let mut encoder = device.create_command_encoder(&Default::default());
++        hud.draw_range(&mut encoder, &target, &depth, &batch, size, all);
++        let _ = encoder.finish();
++        assert!(pollster::block_on(scope.pop()).is_none());
++    }
++
++    #[test]
++    fn only_the_blends_a_batch_uses_get_a_merged_pipeline() {
++        let ((device, _queue), mut hud, _, _) = noop_renderer([64, 64]);
++        hud.merge_depth = true;
++        let mut batch = depth_batch();
++        batch.blends.truncate(2);
++        hud.prepare_merged(&device, &batch);
++        let made: Vec<bool> = hud.merged.iter().map(Option::is_some).collect();
++        // Alpha and Additive.
++        assert_eq!(made, [true, false, true, false, false]);
++        assert!(hud.merged_ready(&batch.runs()));
++        // A blend that turns up later without its pipeline falls back to split passes.
++        batch.blends.push((36..42, Blend::Invert));
++        assert!(!hud.merged_ready(&batch.runs()));
++        hud.prepare_merged(&device, &batch);
++        assert!(hud.merged_ready(&batch.runs()));
++    }
++
++    #[test]
++    fn depth_scissor_stays_inside_the_target() {
++        assert_eq!(depth_scissor([10, 20, 30, 40], 1.0, [100, 100]), Some([10, 20, 30, 40]));
++        assert_eq!(depth_scissor([90, 20, 30, 40], 1.0, [100, 100]), Some([90, 20, 10, 40]));
++        assert_eq!(depth_scissor([100, 20, 30, 40], 1.0, [100, 100]), None);
++        assert_eq!(depth_scissor([10, 20, 30, 40], 2.0, [100, 100]), Some([20, 40, 60, 60]));
++    }
++
 +    #[test]
 +    fn atlas_without_font_assets_yields_only_the_missing_glyph() {
 +        // The launcher builds its HUD atlas from the installer folder
@@ -3096,6 +3894,24 @@ index 49c8a4d..046c169 100644
      #[test]
      fn inset_only_moves_the_information_overlay_not_controls_or_viewport() {
          let mut batch = HudBatch::new([1280, 720]);
+diff --git a/crates/horizon-client-render/src/hud.wgsl b/crates/horizon-client-render/src/hud.wgsl
+index 435f7f0..ca12347 100644
+--- a/crates/horizon-client-render/src/hud.wgsl
++++ b/crates/horizon-client-render/src/hud.wgsl
+@@ -87,3 +87,13 @@ fn portal_layer(p: vec4<f32>, layer: f32) -> vec4<f32> {
+     }
+     return vec4(c, 1.0);
+ }
++// ZaRust: the depth buffer set back to its far value inside the scissor,
++// between two `Blend::Depth` runs that share one render pass (the pass's own
++// clear serves the first). Writes no colour.
++@vertex fn vs_depth_clear(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
++    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
++    return vec4(p * 2.0 - 1.0, 1.0, 1.0);
++}
++@fragment fn fs_depth_clear() -> @location(0) vec4<f32> {
++    return vec4(0.0);
++}
 diff --git a/crates/horizon-client-render/src/hud/pack_text.rs b/crates/horizon-client-render/src/hud/pack_text.rs
 index 8f5ea2c..2c84ad1 100644
 --- a/crates/horizon-client-render/src/hud/pack_text.rs
@@ -3323,6 +4139,231 @@ index 5c13bc7..decf53d 100644
  /// The startup loading screen: the stage's line and a progress bar, centred
  /// like `LevelLoadingScreen`'s text and bar.
  pub fn draw_progress(batch: &mut HudBatch, atlas: &HudAtlas, line: &str, progress: f32) {
+diff --git a/crates/horizon-client-render/src/lib.rs b/crates/horizon-client-render/src/lib.rs
+index 446dcfa..db36596 100644
+--- a/crates/horizon-client-render/src/lib.rs
++++ b/crates/horizon-client-render/src/lib.rs
+@@ -27,6 +27,7 @@ pub mod containers;
+ pub mod crash;
+ pub mod datapack;
+ pub mod dynamic_light;
++pub mod lightmap;
+ pub mod effects;
+ pub mod environment;
+ pub mod extras;
+diff --git a/crates/horizon-client-render/src/lightmap.rs b/crates/horizon-client-render/src/lightmap.rs
+new file mode 100644
+index 0000000..63834a3
+--- /dev/null
++++ b/crates/horizon-client-render/src/lightmap.rs
+@@ -0,0 +1,174 @@
++//! The 16x16 lightmap, as vanilla 26.3's `shaders/core/lightmap.fsh` computes it (the same file
++//! in 26.4): one colour per (block light, sky light) pair. Kept free of the renderer so the
++//! numbers can be tested against the vanilla formula.
++
++/// `LightmapInfo`, the shader's uniform block.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Inputs {
++    /// `SkyFactor`.
++    pub sky_factor: f32,
++    /// `BlockFactor`: 1.4 plus the torch flicker.
++    pub block_factor: f32,
++    /// `NightVisionFactor`, 0 to 1.
++    pub night_vision: f32,
++    /// `DarknessScale`.
++    pub darkness: f32,
++    /// `BossOverlayWorldDarkeningFactor`.
++    pub boss_darken: f32,
++    /// `BrightnessFactor`: the Brightness option, 0 (Moody) to 1 (Bright), less the Darkness
++    /// effect.
++    pub brightness: f32,
++    /// `BlockLightTint` (`minecraft:visual/block_light_tint`, #FFD88C unless the dimension says
++    /// otherwise: the warm colour of torch light).
++    pub block_light_tint: [f32; 3],
++    /// `SkyLightColor`.
++    pub sky_light_color: [f32; 3],
++    /// `AmbientColor` (`minecraft:visual/ambient_light_color`).
++    pub ambient: [f32; 3],
++}
++
++/// `NightVisionColor` (`minecraft:visual/night_vision_color`): #999999.
++pub const NIGHT_VISION_COLOR: f32 = 0.6;
++
++/// lightmap.fsh `get_brightness`.
++fn brightness(level: f32) -> f32 {
++    level / (4.0 - 3.0 * level)
++}
++
++/// lightmap.fsh `main` for block light `block` and sky light `sky`, each 0 to 15: the colour
++/// before it is stored, each channel 0 to 1.
++pub fn color(i: &Inputs, block: u8, sky: u8) -> [f32; 3] {
++    let block_level = f32::from(block) / 15.0;
++    let sky_level = f32::from(sky) / 15.0;
++    let block_brightness = brightness(block_level) * i.block_factor;
++    let sky_brightness = brightness(sky_level) * i.sky_factor;
++    // parabolicMixFactor: the tint is strongest at the middle levels, white at both ends.
++    let parabolic = (2.0 * block_level - 1.0) * (2.0 * block_level - 1.0);
++    let mut c = [0.0f32; 3];
++    for k in 0..3 {
++        let mut v = i.ambient[k].max(NIGHT_VISION_COLOR * i.night_vision);
++        v += i.sky_light_color[k] * sky_brightness;
++        let tint = i.block_light_tint[k];
++        v += (tint + (1.0 - tint) * 0.9 * parabolic) * block_brightness;
++        c[k] = v;
++    }
++    // A boss bar mixes the light toward 70/60/60%.
++    let boss = [0.7, 0.6, 0.6];
++    for k in 0..3 {
++        c[k] += (c[k] * boss[k] - c[k]) * i.boss_darken;
++        c[k] = (c[k] - i.darkness).clamp(0.0, 1.0);
++    }
++    // notGamma, mixed in by the Brightness option.
++    let max = c[0].max(c[1]).max(c[2]).max(1e-6);
++    let inverted = 1.0 - max;
++    let scaled = 1.0 - inverted * inverted * inverted * inverted;
++    for v in &mut c {
++        let not_gamma = *v * (scaled / max);
++        *v += (not_gamma - *v) * i.brightness;
++    }
++    c
++}
++
++/// The whole texture, RGBA8, row `sky`, column `block`. Rounded to the nearest of 256 steps, as
++/// the GPU stores vanilla's render target.
++pub fn pixels(i: &Inputs) -> [u8; 16 * 16 * 4] {
++    let mut out = [255u8; 16 * 16 * 4];
++    for s in 0..16u8 {
++        for b in 0..16u8 {
++            let c = color(i, b, s);
++            let at = (usize::from(s) * 16 + usize::from(b)) * 4;
++            for k in 0..3 {
++                out[at + k] = (c[k] * 255.0 + 0.5) as u8;
++            }
++        }
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A vanilla overworld cave or night: tint #FFD88C, ambient #0A0A0A, Brightness 50%.
++    fn overworld(sky_factor: f32) -> Inputs {
++        Inputs {
++            sky_factor,
++            block_factor: 1.4,
++            night_vision: 0.0,
++            darkness: 0.0,
++            boss_darken: 0.0,
++            brightness: 0.5,
++            block_light_tint: [1.0, 216.0 / 255.0, 140.0 / 255.0],
++            sky_light_color: [1.0; 3],
++            ambient: [10.0 / 255.0; 3],
++        }
++    }
++    fn rgb(i: &Inputs, block: u8, sky: u8) -> [u8; 3] {
++        let p = pixels(i);
++        let at = (usize::from(sky) * 16 + usize::from(block)) * 4;
++        [p[at], p[at + 1], p[at + 2]]
++    }
++    fn near(got: [u8; 3], want: [u8; 3]) {
++        for k in 0..3 {
++            assert!(
++                (i16::from(got[k]) - i16::from(want[k])).abs() <= 1,
++                "{got:?} is not {want:?}"
++            );
++        }
++    }
++
++    // The expected colours below were computed apart from this file, in double precision,
++    // straight from the text of vanilla's lightmap.fsh (light-r25/scratch/java_lightmap.py).
++    #[test]
++    fn torch_light_in_a_cave_is_vanillas_warm_tint() {
++        let i = overworld(1.0);
++        for (block, want) in JAVA_CAVE {
++            near(rgb(&i, block, 0), want);
++        }
++        // Mid levels are the most yellow; level 14 and up are nearly white, as in Java.
++        let [r, g, b] = rgb(&i, 8, 0);
++        assert!(g < r && b < g);
++        let [r, _, b] = rgb(&i, 14, 0);
++        assert!(r - b <= 10);
++    }
++
++    #[test]
++    fn sky_light_is_neutral_and_adds_to_block_light() {
++        let i = overworld(1.0);
++        for (block, sky, want) in JAVA_DAY {
++            near(rgb(&i, block, sky), want);
++        }
++        let night = overworld(0.2);
++        for (block, sky, want) in JAVA_NIGHT {
++            near(rgb(&night, block, sky), want);
++        }
++    }
++
++    #[test]
++    fn effects_and_brightness_follow_the_shader() {
++        let mut i = overworld(1.0);
++        i.brightness = 0.0;
++        near(rgb(&i, 8, 0), JAVA_MOODY_8);
++        i.brightness = 1.0;
++        near(rgb(&i, 8, 0), JAVA_BRIGHT_8);
++        i.brightness = 0.5;
++        i.night_vision = 1.0;
++        near(rgb(&i, 0, 0), JAVA_NIGHT_VISION_0);
++        i.night_vision = 0.0;
++        i.boss_darken = 1.0;
++        near(rgb(&i, 8, 15), JAVA_BOSS_8_15);
++        i.boss_darken = 0.0;
++        i.darkness = 0.3;
++        near(rgb(&i, 8, 0), JAVA_DARKNESS_8);
++    }
++
++    #[test]
++    fn a_white_tint_gives_grey_light() {
++        let mut i = overworld(1.0);
++        i.block_light_tint = [1.0; 3];
++        let [r, g, b] = rgb(&i, 8, 0);
++        assert!(r == g && g == b);
++    }
++
++    include!("lightmap_java_values.rs");
++}
+diff --git a/crates/horizon-client-render/src/lightmap_java_values.rs b/crates/horizon-client-render/src/lightmap_java_values.rs
+new file mode 100644
+index 0000000..8f53a8a
+--- /dev/null
++++ b/crates/horizon-client-render/src/lightmap_java_values.rs
+@@ -0,0 +1,27 @@
++const JAVA_CAVE: [(u8, [u8; 3]); 8] = [
++    (0, [24, 24, 24]),
++    (2, [52, 50, 45]),
++    (5, [99, 88, 67]),
++    (7, [132, 115, 81]),
++    (8, [149, 129, 90]),
++    (10, [184, 161, 115]),
++    (12, [221, 200, 157]),
++    (14, [255, 255, 247]),
++];
++const JAVA_DAY: [(u8, u8, [u8; 3]); 5] = [
++    (0, 15, [255, 255, 255]),
++    (0, 8, [123, 123, 123]),
++    (8, 8, [196, 180, 148]),
++    (14, 15, [255, 255, 255]),
++    (5, 3, [120, 110, 90]),
++];
++const JAVA_NIGHT: [(u8, u8, [u8; 3]); 3] = [
++    (0, 15, [115, 115, 115]),
++    (8, 15, [192, 176, 144]),
++    (12, 4, [223, 202, 160]),
++];
++const JAVA_MOODY_8: [u8; 3] = [89, 77, 54];
++const JAVA_BRIGHT_8: [u8; 3] = [210, 181, 126];
++const JAVA_NIGHT_VISION_0: [u8; 3] = [201, 201, 201];
++const JAVA_BOSS_8_15: [u8; 3] = [248, 205, 191];
++const JAVA_DARKNESS_8: [u8; 3] = [30, 2, 0];
 diff --git a/crates/horizon-client-render/src/lod.rs b/crates/horizon-client-render/src/lod.rs
 index 8237af3..fb125aa 100644
 --- a/crates/horizon-client-render/src/lod.rs
@@ -3343,10 +4384,151 @@ index 8237af3..fb125aa 100644
              jobs: Mutex::new(VecDeque::new()),
              mesh_jobs: Mutex::new(std::collections::BinaryHeap::new()),
 diff --git a/crates/horizon-client-render/src/menu_blur.rs b/crates/horizon-client-render/src/menu_blur.rs
-index b355fa8..025ae08 100644
+index b355fa8..f4a3448 100644
 --- a/crates/horizon-client-render/src/menu_blur.rs
 +++ b/crates/horizon-client-render/src/menu_blur.rs
-@@ -104,7 +104,7 @@ impl MenuBlur {
+@@ -4,6 +4,20 @@
+ //! framebuffer pixels wide, before the screen is drawn over it. Works in the
+ //! frame's own (gamma) values, as vanilla's main target does, and needs a
+ //! swapchain that can be copied from.
++//!
++//! ZaRust (Android, `fast`): the same blur as three small passes instead of
++//! six full-screen ones. Three rounds of a box `2r + 1` wide are, per axis,
++//! very nearly a Gaussian of variance `r (r + 1)` pixels² (σ ≈ 5.48 px at the
++//! default 5), which holds no detail finer than a few pixels, so it is taken
++//! at a half or a quarter of the resolution: the copied frame is averaged
++//! down (an exact 2×2 or 4×4 box), blurred across with a Gaussian, then
++//! blurred down with the same Gaussian while written to the frame. That last
++//! write also is the bilinear upsample (both are linear, so reading the small
++//! picture bilinearly at each tap equals upsampling the blurred one). The
++//! Gaussian's width is what is left of vanilla's variance after the box and
++//! the upsample took their share, so the result has vanilla's width in both
++//! directions. The tile GPU sees one frame copy, two tiny passes and one
++//! full-screen pass that does not load the frame.
+ 
+ /// `blur.json`: the passes' directions, ping-ponging between the copied
+ /// frame and a swap texture; the last one writes the frame.
+@@ -16,11 +30,88 @@ const PASSES: [[f32; 2]; 6] = [
+     [0.0, 1.0],
+ ];
+ 
++/// The most reads one `fs_taps` pass makes.
++const MAX_TAPS: usize = 16;
++
+ #[repr(C)]
+ #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+ struct Uniform {
+     size_dir: [f32; 4],
+     radius: [f32; 4],
++    taps: [[f32; 4]; MAX_TAPS],
++}
++impl Uniform {
++    /// One of vanilla's box passes (`fs_main`).
++    fn boxed(size: [u32; 2], dir: [f32; 2], radius: f32) -> Self {
++        Self {
++            size_dir: [size[0] as f32, size[1] as f32, dir[0], dir[1]],
++            radius: [radius, 0.0, 0.0, 0.0],
++            taps: [[0.0; 4]; MAX_TAPS],
++        }
++    }
++    /// An `fs_taps` pass.
++    fn taps(size: [u32; 2], taps: &[[f32; 3]]) -> Self {
++        let mut out = Self::boxed(size, [0.0, 0.0], 0.0);
++        let count = taps.len().min(MAX_TAPS);
++        out.radius[1] = count as f32;
++        for (slot, tap) in out.taps.iter_mut().zip(&taps[..count]) {
++            *slot = [tap[0], tap[1], tap[2], 0.0];
++        }
++        out
++    }
++}
++
++/// How much smaller than the frame the fast blur works: a quarter from the
++/// radius where a quarter still leaves the Gaussian something to do, a half
++/// under it.
++pub fn fast_factor(radius: f32) -> u32 {
++    if radius.round() >= 4.0 { 4 } else { 2 }
++}
++
++/// The Gaussian's σ, in small-picture texels, that makes the fast blur as
++/// wide as vanilla's: three boxes of `2r + 1` have variance `r (r + 1)`; the
++/// box downsample by `factor` adds `factor² / 12` and the bilinear upsample
++/// (a tent `2 factor` wide) `factor² / 6`.
++pub fn fast_sigma(radius: f32, factor: u32) -> f32 {
++    let r = radius.round().max(0.0);
++    let f = factor as f32;
++    let left = r * (r + 1.0) - f * f / 12.0 - f * f / 6.0;
++    left.max(0.0).sqrt() / f
++}
++
++/// The reads of one direction of a Gaussian of `sigma` texels: the centre,
++/// then pairs of neighbours taken as one bilinear read each. `step` is one
++/// texel in UV along the direction. The weights sum to one.
++pub fn gaussian_taps(sigma: f32, step: [f32; 2]) -> Vec<[f32; 3]> {
++    if sigma < 0.05 {
++        return vec![[0.0, 0.0, 1.0]];
++    }
++    // 1 + 2 * 7 reads at most.
++    let reach = ((sigma * 3.0).ceil() as usize).clamp(1, MAX_TAPS - 2);
++    let weight = |i: usize| (-((i * i) as f32) / (2.0 * sigma * sigma)).exp();
++    let mut taps = vec![[0.0, 0.0, weight(0)]];
++    let mut i = 1;
++    while i <= reach {
++        let (a, b) = (weight(i), if i < reach { weight(i + 1) } else { 0.0 });
++        let w = a + b;
++        let at = (i as f32 * a + (i + 1) as f32 * b) / w;
++        for sign in [-1.0, 1.0] {
++            taps.push([step[0] * at * sign, step[1] * at * sign, w]);
++        }
++        i += 2;
++    }
++    let total: f32 = taps.iter().map(|t| t[2]).sum();
++    for tap in &mut taps {
++        tap[2] /= total;
++    }
++    taps
++}
++
++/// The four bilinear reads that average `factor × factor` (2 or 4) source
++/// texels around a small-picture pixel; `texel` is one source texel in UV.
++pub fn downsample_taps(factor: u32, texel: [f32; 2]) -> [[f32; 3]; 4] {
++    let d = factor as f32 / 4.0;
++    [[-d, -d], [d, -d], [-d, d], [d, d]].map(|[x, y]| [x * texel[0], y * texel[1], 0.25])
+ }
+ 
+ pub struct MenuBlur {
+@@ -33,6 +124,10 @@ pub struct MenuBlur {
+     groups: Vec<wgpu::BindGroup>,
+     size: [u32; 2],
+     format: wgpu::TextureFormat,
++    /// ZaRust: the three-pass blur at a half or a quarter of the resolution.
++    fast: bool,
++    /// The small pictures' share of the frame (`fast_factor`), 1 otherwise.
++    factor: u32,
+     pub cached_valid: bool,
+     pub cached_size: (u32, u32),
+     pub cached_radius: u8,
+@@ -40,6 +135,10 @@ pub struct MenuBlur {
+ impl MenuBlur {
+     /// `format` is the swapchain's; the blur works in its non-sRGB view.
+     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
++        Self::with_mode(device, format, cfg!(target_os = "android"))
++    }
++    /// `fast`: the low-resolution blur (Android) instead of vanilla's six passes.
++    pub fn with_mode(device: &wgpu::Device, format: wgpu::TextureFormat, fast: bool) -> Self {
+         let format = format.remove_srgb_suffix();
+         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+             label: Some("Menu blur"),
+@@ -92,7 +191,7 @@ impl MenuBlur {
+             },
+             fragment: Some(wgpu::FragmentState {
+                 module: &shader,
+-                entry_point: Some("fs_main"),
++                entry_point: Some(if fast { "fs_taps" } else { "fs_main" }),
+                 targets: &[Some(wgpu::ColorTargetState {
+                     format,
+                     blend: None,
+@@ -104,7 +203,7 @@ impl MenuBlur {
              depth_stencil: None,
              multisample: Default::default(),
              multiview_mask: None,
@@ -3355,11 +4537,386 @@ index b355fa8..025ae08 100644
          });
          // The post chain's "bilinear": true inputs, clamped like render targets.
          let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+@@ -135,6 +234,8 @@ impl MenuBlur {
+             groups: Vec::new(),
+             size: [0, 0],
+             format,
++            fast,
++            factor: 1,
+             cached_valid: false,
+             cached_size: (0, 0),
+             cached_radius: 0,
+@@ -160,14 +261,11 @@ impl MenuBlur {
+         if !self.cached_valid || self.targets.is_empty() || self.groups.is_empty() {
+             return false;
+         }
+-        let data = Uniform {
+-            size_dir: [
+-                self.cached_size.0.max(1) as f32,
+-                self.cached_size.1.max(1) as f32,
+-                0.0,
+-                0.0,
+-            ],
+-            radius: [0.0, 0.0, 0.0, 0.0],
++        let size = [self.cached_size.0.max(1), self.cached_size.1.max(1)];
++        let data = if self.fast {
++            Uniform::taps(size, &[[0.0, 0.0, 1.0]])
++        } else {
++            Uniform::boxed(size, [0.0, 0.0], 0.0)
+         };
+         queue.write_buffer(&self.uniforms[0], 0, bytemuck::bytes_of(&data));
+         let attachments = [Some(wgpu::RenderPassColorAttachment {
+@@ -189,19 +287,28 @@ impl MenuBlur {
+         pass.draw(0..3, 0..1);
+         true
+     }
+-    fn ensure(&mut self, device: &wgpu::Device, size: [u32; 2]) {
++    /// The small pictures' size for a frame of `size`.
++    fn small(size: [u32; 2], factor: u32) -> [u32; 2] {
++        size.map(|v| v.div_ceil(factor).max(1))
++    }
++    fn ensure(&mut self, device: &wgpu::Device, size: [u32; 2], factor: u32) {
+         let size = [size[0].max(1), size[1].max(1)];
+-        if self.size == size && !self.targets.is_empty() {
++        if self.size == size && self.factor == factor && !self.targets.is_empty() {
+             return;
+         }
+         self.size = size;
++        self.factor = factor;
+         self.cached_valid = false;
+-        let downscaled = if cfg!(target_os = "android") {
+-            [(size[0] / 3).max(1), (size[1] / 3).max(1)]
++        // The copied frame, then `swap`; the fast blur has two small pictures
++        // after the copied frame instead.
++        let sizes = if self.fast {
++            let small = Self::small(size, factor);
++            vec![size, small, small]
+         } else {
+-            size
++            vec![size, size]
+         };
+-        self.targets = [size, downscaled]
++        let count = sizes.len();
++        self.targets = sizes
+             .into_iter()
+             .map(|target_size| {
+                 let texture = device.create_texture(&wgpu::TextureDescriptor {
+@@ -226,7 +333,7 @@ impl MenuBlur {
+             .collect();
+         self.groups = (0..PASSES.len())
+             .map(|i| {
+-                let source = &self.targets[i % 2].1;
++                let source = &self.targets[i % count].1;
+                 device.create_bind_group(&wgpu::BindGroupDescriptor {
+                     label: Some("Menu blur pass"),
+                     layout: &self.layout,
+@@ -260,12 +367,14 @@ impl MenuBlur {
+         target: &wgpu::TextureView,
+         size: [u32; 2],
+         radius: f32,
++        keep: bool,
+     ) {
+         let copy_size = [
+             size[0].min(frame.width()).max(1),
+             size[1].min(frame.height()).max(1),
+         ];
+-        self.ensure(device, copy_size);
++        let factor = if self.fast { fast_factor(radius) } else { 1 };
++        self.ensure(device, copy_size, factor);
+         encoder.copy_texture_to_texture(
+             frame.as_image_copy(),
+             self.targets[0].0.as_image_copy(),
+@@ -281,54 +390,46 @@ impl MenuBlur {
+             self.cached_radius = 0;
+             return;
+         }
+-        let active_passes = if cfg!(target_os = "android") {
+-            &PASSES[..2]
++        if self.fast {
++            let small = Self::small(copy_size, factor);
++            let texel = |size: [u32; 2]| [1.0 / size[0] as f32, 1.0 / size[1] as f32];
++            let sigma = fast_sigma(radius, factor);
++            let [sx, sy] = texel(small);
++            // The copied frame averaged down, blurred across, then blurred
++            // down while written (and so upsampled) to the frame.
++            let passes = [
++                Uniform::taps(copy_size, &downsample_taps(factor, texel(copy_size))),
++                Uniform::taps(small, &gaussian_taps(sigma, [sx, 0.0])),
++                Uniform::taps(small, &gaussian_taps(sigma, [0.0, sy])),
++            ];
++            for (i, data) in passes.iter().enumerate() {
++                queue.write_buffer(&self.uniforms[i], 0, bytemuck::bytes_of(data));
++                let output = if i + 1 == passes.len() {
++                    target
++                } else {
++                    &self.targets[i + 1].1
++                };
++                self.pass(encoder, output, i);
++            }
+         } else {
+-            &PASSES[..]
+-        };
+-        let down_size = if cfg!(target_os = "android") {
+-            [(copy_size[0] / 3).max(1), (copy_size[1] / 3).max(1)]
+-        } else {
+-            copy_size
+-        };
+-        for (i, dir) in active_passes.iter().enumerate() {
+-            let src_size = if cfg!(target_os = "android") && i > 0 {
+-                down_size
+-            } else {
+-                copy_size
+-            };
+-            let pass_radius = if cfg!(target_os = "android") && i > 0 {
+-                (radius * 0.45).max(1.0)
+-            } else {
+-                radius
+-            };
+-            let data = Uniform {
+-                size_dir: [src_size[0] as f32, src_size[1] as f32, dir[0], dir[1]],
+-                radius: [pass_radius, 0.0, 0.0, 0.0],
+-            };
+-            queue.write_buffer(&self.uniforms[i], 0, bytemuck::bytes_of(&data));
+-            let output = if i + 1 == active_passes.len() {
+-                target
+-            } else {
+-                &self.targets[(i + 1) % 2].1
+-            };
+-            let attachments = [Some(wgpu::RenderPassColorAttachment {
+-                view: output,
+-                resolve_target: None,
+-                depth_slice: None,
+-                ops: wgpu::Operations {
+-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+-                    store: wgpu::StoreOp::Store,
+-                },
+-            })];
+-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+-                label: Some("Menu blur pass"),
+-                color_attachments: &attachments,
+-                ..Default::default()
+-            });
+-            pass.set_pipeline(&self.pipeline);
+-            pass.set_bind_group(0, &self.groups[i], &[]);
+-            pass.draw(0..3, 0..1);
++            for (i, dir) in PASSES.iter().enumerate() {
++                let data = Uniform::boxed(copy_size, *dir, radius);
++                queue.write_buffer(&self.uniforms[i], 0, bytemuck::bytes_of(&data));
++                let output = if i + 1 == PASSES.len() {
++                    target
++                } else {
++                    &self.targets[(i + 1) % 2].1
++                };
++                self.pass(encoder, output, i);
++            }
++        }
++        // The blurred frame is read back only to be drawn again while the
++        // world behind the screen stands still (`blit_cached`); a live world
++        // is blurred anew next frame, and copying it would cost a second
++        // full-frame copy for nothing.
++        if !keep {
++            self.cached_valid = false;
++            return;
+         }
+         encoder.copy_texture_to_texture(
+             frame.as_image_copy(),
+@@ -343,10 +444,31 @@ impl MenuBlur {
+         self.cached_size = (copy_size[0], copy_size[1]);
+         self.cached_radius = radius.round().clamp(0.0, 255.0) as u8;
+     }
++    /// Pass `i`: its source and uniform into `output`, which it fills.
++    fn pass(&self, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView, i: usize) {
++        let attachments = [Some(wgpu::RenderPassColorAttachment {
++            view: output,
++            resolve_target: None,
++            depth_slice: None,
++            ops: wgpu::Operations {
++                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
++                store: wgpu::StoreOp::Store,
++            },
++        })];
++        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++            label: Some("Menu blur pass"),
++            color_attachments: &attachments,
++            ..Default::default()
++        });
++        pass.set_pipeline(&self.pipeline);
++        pass.set_bind_group(0, &self.groups[i], &[]);
++        pass.draw(0..3, 0..1);
++    }
+ }
+ 
+ #[cfg(test)]
+ mod tests {
++    use super::*;
+     #[test]
+     fn box_blur_shader_validates() {
+         let module = naga::front::wgsl::parse_str(include_str!("menu_blur.wgsl")).unwrap();
+@@ -356,5 +478,115 @@ mod tests {
+         )
+         .validate(&module)
+         .unwrap();
++        for entry in ["vs_main", "fs_main", "fs_taps"] {
++            assert!(module.entry_points.iter().any(|e| e.name == entry), "{entry}");
++        }
++    }
++
++    /// Both blurs on wgpu's no-op backend (full validation, no GPU): the
++    /// frame copied, blurred into the target, kept, and drawn again.
++    #[test]
++    fn both_blurs_pass_validation() {
++        let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
++        let format = wgpu::TextureFormat::Rgba8Unorm;
++        let size = [203, 101];
++        let frame = device.create_texture(&wgpu::TextureDescriptor {
++            label: None,
++            size: wgpu::Extent3d {
++                width: size[0],
++                height: size[1],
++                depth_or_array_layers: 1,
++            },
++            mip_level_count: 1,
++            sample_count: 1,
++            dimension: wgpu::TextureDimension::D2,
++            format,
++            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
++            view_formats: &[],
++        });
++        let target = frame.create_view(&Default::default());
++        for fast in [false, true] {
++            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
++            let mut blur = MenuBlur::with_mode(&device, format, fast);
++            // Every blurriness, live and kept, then the kept one drawn again.
++            for radius in 1..=10 {
++                for keep in [false, true] {
++                    let mut encoder = device.create_command_encoder(&Default::default());
++                    blur.apply(&device, &queue, &mut encoder, &frame, &target, size, radius as f32, keep);
++                    let _ = encoder.finish();
++                    assert_eq!(blur.is_cached(size, radius as f32), keep, "{fast} {radius}");
++                }
++                let mut encoder = device.create_command_encoder(&Default::default());
++                assert!(blur.blit_cached(&queue, &mut encoder, &target));
++                let _ = encoder.finish();
++            }
++            let error = pollster::block_on(scope.pop());
++            assert!(error.is_none(), "fast {fast}: {error:?}");
++            assert_eq!(blur.targets.len(), if fast { 3 } else { 2 });
++        }
++    }
++
++    #[test]
++    fn uniform_matches_the_shader_struct() {
++        // vec4, vec4, array<vec4, 16>.
++        assert_eq!(std::mem::size_of::<Uniform>(), 16 + 16 + 16 * MAX_TAPS);
++    }
++
++    /// Variance of a set of reads along x, in texels (`step` of one).
++    fn variance(taps: &[[f32; 3]]) -> f32 {
++        taps.iter().map(|t| t[2] * t[0] * t[0]).sum()
++    }
++
++    #[test]
++    fn gaussian_taps_sum_to_one_and_fit_the_pass() {
++        for tenths in 0..60 {
++            let sigma = tenths as f32 / 10.0;
++            let taps = gaussian_taps(sigma, [1.0, 0.0]);
++            assert!(taps.len() <= MAX_TAPS, "{sigma}: {}", taps.len());
++            let total: f32 = taps.iter().map(|t| t[2]).sum();
++            assert!((total - 1.0).abs() < 1e-5, "{sigma}: {total}");
++            // Symmetric: no drift of the picture.
++            let mean: f32 = taps.iter().map(|t| t[2] * t[0]).sum();
++            assert!(mean.abs() < 1e-5, "{sigma}: {mean}");
++            assert!(taps.iter().all(|t| t[1] == 0.0));
++        }
++    }
++
++    #[test]
++    fn fast_blur_is_as_wide_as_three_rounds_of_vanilla_boxes() {
++        // Every value of `menuBackgroundBlurriness` (1..=10).
++        for r in 1..=10 {
++            let radius = r as f32;
++            let factor = fast_factor(radius);
++            let f = factor as f32;
++            let sigma = fast_sigma(radius, factor);
++            let taps = gaussian_taps(sigma, [1.0, 0.0]);
++            // Frame pixels²: the box downsample, the Gaussian, the upsample.
++            let total = f * f / 12.0 + variance(&taps) * f * f + f * f / 6.0;
++            let vanilla = radius * (radius + 1.0);
++            let off = (total.sqrt() - vanilla.sqrt()).abs() / vanilla.sqrt();
++            assert!(off < 0.08, "radius {r}: {total} against {vanilla}");
++        }
++    }
++
++    #[test]
++    fn default_blurriness_works_at_a_quarter() {
++        assert_eq!(fast_factor(5.0), 4);
++        assert_eq!(fast_factor(3.0), 2);
++        assert_eq!(MenuBlur::small([2400, 1080], 4), [600, 270]);
++        assert_eq!(MenuBlur::small([2401, 1081], 4), [601, 271]);
++        // sqrt(30 - 16 / 12 - 16 / 6) / 4.
++        assert!((fast_sigma(5.0, 4) - 1.2748).abs() < 1e-3);
++    }
++
++    #[test]
++    fn downsample_reads_average_every_source_texel_once() {
++        // A quarter: each read sits on the corner shared by 2x2 texels, one
++        // texel from the small pixel's centre; a half: on the texel centres.
++        let quarter = downsample_taps(4, [0.5, 0.25]);
++        assert_eq!(quarter[0], [-0.5, -0.25, 0.25]);
++        assert_eq!(quarter[3], [0.5, 0.25, 0.25]);
++        let half = downsample_taps(2, [1.0, 1.0]);
++        assert_eq!(half[1], [0.5, -0.5, 0.25]);
+     }
+ }
+diff --git a/crates/horizon-client-render/src/menu_blur.wgsl b/crates/horizon-client-render/src/menu_blur.wgsl
+index d8b15fa..2f6f9e3 100644
+--- a/crates/horizon-client-render/src/menu_blur.wgsl
++++ b/crates/horizon-client-render/src/menu_blur.wgsl
+@@ -3,8 +3,10 @@
+ struct Blur {
+     // InSize (pixels), BlurDir.
+     size_dir: vec4<f32>,
+-    // Radius, unused, unused, unused.
++    // Radius, tap count (fs_taps), unused, unused.
+     radius: vec4<f32>,
++    // fs_taps: offset in UV (xy) and weight (z) of each read.
++    taps: array<vec4<f32>, 16>,
+ }
+ @group(0) @binding(0) var src: texture_2d<f32>;
+ @group(0) @binding(1) var samp: sampler;
+@@ -30,3 +32,16 @@ struct Out {
+     blurred += textureSampleLevel(src, samp, in.uv + step * radius, 0.0) / 2.0;
+     return blurred / (radius + 0.5);
+ }
++// ZaRust (Android): a weighted sum of bilinear reads. One entry serves the
++// box downsample, both directions of the Gaussian at low resolution (the
++// last one written straight to the frame, which also upsamples it), and the
++// plain copy of a cached backdrop.
++@fragment fn fs_taps(in: Out) -> @location(0) vec4<f32> {
++    let count = min(u32(blur.radius.y), 16u);
++    var sum = vec4(0.0);
++    for (var i = 0u; i < count; i++) {
++        let tap = blur.taps[i];
++        sum += textureSampleLevel(src, samp, in.uv + tap.xy, 0.0) * tap.z;
++    }
++    return sum;
++}
 diff --git a/crates/horizon-client-render/src/mod_list.rs b/crates/horizon-client-render/src/mod_list.rs
-index 5b1cff4..8d2bb4a 100644
+index 5b1cff4..1a3fe0d 100644
 --- a/crates/horizon-client-render/src/mod_list.rs
 +++ b/crates/horizon-client-render/src/mod_list.rs
-@@ -40,7 +40,7 @@ pub fn is_live_disabled(mod_id: &str) -> Option<bool> {
+@@ -12,6 +12,10 @@ use std::{
+ 
+ pub const FILE: &str = "horizon-mods.txt";
+ 
++/// ZaRust Round 25: the built-in Dynamic Lights mod's id (`game/dynamic_lights_mod.rs`), off
++/// until `mod.dynamiclights:true`.
++pub const ZARUST_DYNAMIC_LIGHTS: &str = "dynamiclights";
++
+ static LIVE_MOD_STATE: OnceLock<Mutex<(BTreeSet<String>, BTreeSet<String>)>> = OnceLock::new();
+ 
+ fn live_state() -> &'static Mutex<(BTreeSet<String>, BTreeSet<String>)> {
+@@ -40,7 +44,7 @@ pub fn is_live_disabled(mod_id: &str) -> Option<bool> {
  }
  
  /// Fixed native modules compiled into Android APKs, all opt-in.
@@ -3368,7 +4925,7 @@ index 5b1cff4..8d2bb4a 100644
      (
          "zoom",
          "Zoom",
-@@ -61,6 +61,22 @@ pub const ANDROID_BUNDLED: [(&str, &str, &str); 4] = [
+@@ -61,6 +65,22 @@ pub const ANDROID_BUNDLED: [(&str, &str, &str); 4] = [
          "SmartF3",
          "Configurable modules for the F3 debug screen",
      ),
@@ -3391,7 +4948,7 @@ index 5b1cff4..8d2bb4a 100644
  ];
  
  /// The folder holding `.hmod` files, beside `options.txt`.
-@@ -119,7 +135,7 @@ pub struct NativePage {
+@@ -119,7 +139,7 @@ pub struct NativePage {
  
  impl ModList {
      pub fn load(dir: &Path) -> Self {
@@ -3400,6 +4957,17 @@ index 5b1cff4..8d2bb4a 100644
          sync_live_state(&loaded.enabled, &loaded.disabled);
          loaded
      }
+@@ -150,6 +170,10 @@ impl ModList {
+                     disabled.insert(id.to_owned());
+                 }
+             }
++            // ZaRust Round 25: the built-in Dynamic Lights mod is opt-in too.
++            if !enabled.contains(ZARUST_DYNAMIC_LIGHTS) {
++                disabled.insert(ZARUST_DYNAMIC_LIGHTS.to_owned());
++            }
+             disabled
+         };
+         let mut keys: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
 diff --git a/crates/horizon-client-render/src/model_library.rs b/crates/horizon-client-render/src/model_library.rs
 index 065f6c8..148a36c 100644
 --- a/crates/horizon-client-render/src/model_library.rs
@@ -4494,6 +6062,21 @@ index afd2dbc..fb57b41 100644
              .ok()
              .and_then(|t| {
                  t.lines()
+diff --git a/crates/horizon-client-render/src/terrain.wgsl b/crates/horizon-client-render/src/terrain.wgsl
+index 666d935..8d6bea6 100644
+--- a/crates/horizon-client-render/src/terrain.wgsl
++++ b/crates/horizon-client-render/src/terrain.wgsl
+@@ -243,7 +243,9 @@ fn dynamic_block_light(pos: vec3<f32>) -> f32 {
+     var level = 0.0;
+     for (var i = 0u; i < count; i++) {
+         let l = globals.dynamic_lights[i];
+-        level = max(level, l.w - distance(pos, l.xyz));
++        // A negative level is the built-in Dynamic Lights mod's: it fades over 7.75 blocks.
++        let slope = select(1.0, -l.w / 7.75, l.w < 0.0);
++        level = max(level, abs(l.w) - distance(pos, l.xyz) * slope);
+     }
+     return level * 16.0;
+ }
 diff --git a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-render/src/touch.rs
 index 9a49d22..ccf4e5e 100644
 --- a/crates/horizon-client-render/src/touch.rs
@@ -16651,7 +18234,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..06a7cb8 100644
+index d45b62a..6ed1533 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -55,6 +55,7 @@ mod agent;
@@ -16662,7 +18245,15 @@ index d45b62a..06a7cb8 100644
  #[cfg(target_os = "android")]
  mod android_input;
  mod armor_stands;
-@@ -140,10 +141,13 @@ mod growth;
+@@ -114,6 +115,7 @@ mod dispense_fixture;
+ mod dispenser;
+ mod dragon;
+ mod dynamic_lights;
++mod dynamic_lights_mod;
+ mod enchant_effects;
+ mod end;
+ mod entity_culling;
+@@ -140,10 +142,13 @@ mod growth;
  mod hand;
  mod headless;
  mod ime;
@@ -16676,7 +18267,7 @@ index d45b62a..06a7cb8 100644
  mod item_particles;
  mod item_use;
  mod jigsaw_blocks;
-@@ -256,6 +260,7 @@ mod pumpkin;
+@@ -256,6 +261,7 @@ mod pumpkin;
  mod quick_actions;
  mod raids;
  mod recipe_book;
@@ -16684,18 +18275,20 @@ index d45b62a..06a7cb8 100644
  mod remote;
  mod remote_camera;
  mod remote_chat;
-@@ -314,6 +319,10 @@ mod text_displays;
+@@ -314,6 +320,12 @@ mod text_displays;
  mod titles;
  mod tnt;
  mod totem;
 +// ZaRust (B15): the frame-time split while a container screen is open.
 +#[cfg(target_os = "android")]
 +mod container_perf;
++#[cfg(any(target_os = "android", test))]
++mod ui_cost;
 +mod touch_scroll;
  mod trading;
  mod transient_blocks;
  mod trial_spawner;
-@@ -409,6 +418,9 @@ use winit::{
+@@ -409,6 +421,9 @@ use winit::{
  
  /// The time a frame spends uploading chunk meshes when the player set no
  /// Chunk Updates or Upload Budget: a burst past it waits for the next frames.
@@ -16705,7 +18298,7 @@ index d45b62a..06a7cb8 100644
  /// A frame's finished meshes up to this many upload at once, unqueued.
  const AUTO_UPLOADS_AT_ONCE: usize = 8;
  
-@@ -2132,6 +2144,9 @@ struct Game<'a> {
+@@ -2132,6 +2147,9 @@ struct Game<'a> {
      res: Arc<Resources>,
      rest_loader: Option<WorldRestLoader>,
      pending_entry: Option<PendingWorldEntry>,
@@ -16715,7 +18308,7 @@ index d45b62a..06a7cb8 100644
      world_loader: Option<world_loading::WorldLoader>,
      /// `DebugEntryChunkGeneration`'s `lastPos` and `result`: F3's `Density` line is sampled
      /// again only when the feet block (or the dimension) changes.
-@@ -2202,6 +2217,15 @@ struct Game<'a> {
+@@ -2202,6 +2220,15 @@ struct Game<'a> {
      craft_table: Option<[i32; 3]>,
      /// A quick craft drag over inventory slots: (button, game slots so far).
      inv_drag: Option<(i32, Vec<usize>)>,
@@ -16731,7 +18324,7 @@ index d45b62a..06a7cb8 100644
      /// `AbstractContainerScreen`'s quick craft and skip-release state.
      inv_clicks: horizon_client::container_screen::Clicks,
      /// The Mouse Tweaks extra's drag and wheel (`tweaks`).
-@@ -2226,6 +2250,13 @@ struct Game<'a> {
+@@ -2226,6 +2253,13 @@ struct Game<'a> {
      destroying: HashMap<i32, ([i32; 3], u8, i64)>,
      destroy_delay: u32,
      use_delay: u32,
@@ -16745,7 +18338,7 @@ index d45b62a..06a7cb8 100644
      creative: bool,
      /// The game mode; `creative` mirrors `mode == Creative`.
      mode: horizon_client::command::args::GameMode,
-@@ -2492,6 +2523,10 @@ struct Game<'a> {
+@@ -2492,6 +2526,10 @@ struct Game<'a> {
      flash: u32,
      /// `ClientLevel.rainSoundTime`: ticks of rain since the last rain sound.
      rain_sound_time: i32,
@@ -16756,7 +18349,7 @@ index d45b62a..06a7cb8 100644
      /// Bolts that struck here and sky flashes they made, in total (`status`).
      lightning_seen: [u32; 2],
      /// The head of the bed while sleeping; the visual timer also survives waking.
-@@ -2610,6 +2645,8 @@ struct Game<'a> {
+@@ -2610,6 +2648,8 @@ struct Game<'a> {
      /// `ProfileResolver.Cached`: `Dynamic` profiles (name- or id-only heads
      /// and mannequins) resolve through the services in the background.
      skin_profiles: RefCell<horizon_client::skins::Resolver>,
@@ -16765,7 +18358,7 @@ index d45b62a..06a7cb8 100644
      skin_slots: horizon_client::skins::SkinSlots,
      /// Atlas trim slots in use: (sprite name, slot), least recently drawn first.
      trim_slots: Vec<(String, usize)>,
-@@ -2768,6 +2805,11 @@ struct Game<'a> {
+@@ -2768,6 +2808,11 @@ struct Game<'a> {
      /// The world was saved for the application ending (`save_for_exit`).
      saved_for_exit: bool,
      pending_save: Option<saving::ClosingSave>,
@@ -16777,7 +18370,7 @@ index d45b62a..06a7cb8 100644
      /// The world list's icon in progress (`GameRenderer.tryTakeScreenshotIfNeeded`):
      /// `None` without a local world, or once the save has its icon.png.
      world_icon: Option<WorldIcon>,
-@@ -3168,7 +3210,13 @@ impl Game<'_> {
+@@ -3168,7 +3213,13 @@ impl Game<'_> {
      fn interaction_direction(&self) -> [f64; 3] {
          let forward = view_vector(self.yaw, self.pitch);
          #[cfg(target_os = "android")]
@@ -16792,7 +18385,7 @@ index d45b62a..06a7cb8 100644
              let fov = self.locator_camera.map_or(70.0, |c| c.3);
              let size = self.window.as_ref().map(|w| w.inner_size());
              let aspect = size.map_or(16.0 / 9.0, |s| s.width as f64 / s.height.max(1) as f64);
-@@ -6848,6 +6896,7 @@ impl Game<'_> {
+@@ -6848,6 +6899,7 @@ impl Game<'_> {
          self.block_reach = self.interaction_range("minecraft:block_interaction_range", 4.5, 5.0);
          self.tick_debug_keys()?;
          self.tick_debug_charts();
@@ -16800,7 +18393,7 @@ index d45b62a..06a7cb8 100644
          self.tick_tutorial();
          if self.screen == Screen::Creative {
              self.refresh_creative_tabs();
-@@ -6952,7 +7001,7 @@ impl Game<'_> {
+@@ -6952,7 +7004,7 @@ impl Game<'_> {
          let riding = self.riding.is_some();
          let entity_collisions = self.player_entity_collisions();
          let spin_targets = self.spin_targets();
@@ -16809,7 +18402,7 @@ index d45b62a..06a7cb8 100644
          self.sync_player_body();
          // Read before `player` borrows `self` mutably.
          let dialog = self.dialog_open();
-@@ -7430,7 +7479,7 @@ impl Game<'_> {
+@@ -7430,7 +7482,7 @@ impl Game<'_> {
      /// screen, which is why the on-screen Sneak and Sprint buttons went dead.
      fn hold_toggle(&mut self, slot: usize, down: bool) -> Result<()> {
          use horizon_client::keymapping::KeyAction;
@@ -16818,7 +18411,7 @@ index d45b62a..06a7cb8 100644
          let action = if down {
              KeyAction::Press
          } else {
-@@ -7497,7 +7546,7 @@ impl Game<'_> {
+@@ -7497,7 +7549,7 @@ impl Game<'_> {
          }
          for (slot, mapping, needs_toggle) in [
              (0, "key.sneak", self.settings.toggle_crouch),
@@ -16827,7 +18420,7 @@ index d45b62a..06a7cb8 100644
          ] {
              let held = match horizon_client::keybinds::key_code(self.settings.keys.get(mapping)) {
                  Some(KeyCode::ShiftLeft | KeyCode::ShiftRight) => shift,
-@@ -7525,7 +7574,7 @@ impl Game<'_> {
+@@ -7525,7 +7577,7 @@ impl Game<'_> {
          // behind a screen (KeyboardHandler.keyPress).
          let toggle = match key {
              KeyCode::ShiftLeft => Some((0, self.settings.toggle_crouch)),
@@ -16836,7 +18429,7 @@ index d45b62a..06a7cb8 100644
              _ => None,
          };
          if let Some((slot, option)) = toggle {
-@@ -7567,7 +7616,7 @@ impl Game<'_> {
+@@ -7567,7 +7619,7 @@ impl Game<'_> {
          self.was_playing = playing;
          let options = [
              self.settings.toggle_crouch,
@@ -16845,7 +18438,7 @@ index d45b62a..06a7cb8 100644
              self.settings.toggle_attack,
              self.settings.toggle_use,
          ];
-@@ -7672,7 +7721,10 @@ impl Game<'_> {
+@@ -7672,7 +7724,10 @@ impl Game<'_> {
      /// toggles keeps its toggle state (`shouldSetOnIngameFocus`).
      fn restore_held_keys(&mut self) {
          let held: Vec<KeyCode> = self.physical_keys.iter().copied().collect();
@@ -16857,7 +18450,7 @@ index d45b62a..06a7cb8 100644
          for key in held {
              for mapped in self.settings.keys.translate_all(key) {
                  match mapped {
-@@ -7866,8 +7918,12 @@ impl Game<'_> {
+@@ -7866,8 +7921,12 @@ impl Game<'_> {
      fn draw_item(&self, batch: &mut HudBatch, stack: &ItemStack, x: f32, y: f32) {
          // `GuiGraphics.renderItem`: the resolved item model (tints, foil and
          // special renderers included), then the decorations.
@@ -16870,7 +18463,7 @@ index d45b62a..06a7cb8 100644
      }
      /// `extractSlot` of slot `slot` holding `stack` at (x, y): during a quick
      /// craft drag a dragged slot shows what it would hold over a white
-@@ -7882,6 +7938,29 @@ impl Game<'_> {
+@@ -7882,6 +7941,29 @@ impl Game<'_> {
          x: f32,
          y: f32,
      ) {
@@ -16900,7 +18493,7 @@ index d45b62a..06a7cb8 100644
          let carried;
          let (stack, capped) = match drag.and_then(|d| d.slots.get(&slot)) {
              Some(None) => return,
-@@ -7904,6 +7983,7 @@ impl Game<'_> {
+@@ -7904,6 +7986,7 @@ impl Game<'_> {
      /// `extractCarriedItem`: the carried stack at the cursor, showing what a
      /// quick craft drag over several slots leaves in hand.
      fn draw_carried(&mut self, batch: &mut HudBatch) {
@@ -16908,7 +18501,7 @@ index d45b62a..06a7cb8 100644
          let Some(mut stack) = self.carried.clone() else {
              return;
          };
-@@ -8043,9 +8123,22 @@ impl Game<'_> {
+@@ -8043,9 +8126,22 @@ impl Game<'_> {
                  (b.height * b.scale).round() as u32,
              ];
              self.draw_debug_overlay(b, safe_size);
@@ -16933,7 +18526,7 @@ index d45b62a..06a7cb8 100644
          self.draw_pad_cursor(&mut batch);
          self.resolve_inline_profiles(&batch.inline_profiles);
          batch
-@@ -8129,6 +8222,20 @@ impl Game<'_> {
+@@ -8129,6 +8225,20 @@ impl Game<'_> {
                  self.poll_native_builds();
                  self.draw_native_builds(&mut batch);
              }
@@ -16954,7 +18547,7 @@ index d45b62a..06a7cb8 100644
              return batch;
          }
          let atlas_ptr: *const HudAtlas = &self.gui.atlas;
-@@ -8184,9 +8291,16 @@ impl Game<'_> {
+@@ -8184,9 +8294,16 @@ impl Game<'_> {
                  let draws = hud_layout::crosshair(wi, hi, attack, full);
                  hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
              }
@@ -16972,7 +18565,7 @@ index d45b62a..06a7cb8 100644
                  let partial = self.clock.fraction() as f32;
                  let inputs = hud_layout::HotbarInputs {
                      selected: self.selected as i32,
-@@ -8227,6 +8341,12 @@ impl Game<'_> {
+@@ -8227,6 +8344,12 @@ impl Game<'_> {
                      }
                  }
              }
@@ -16985,7 +18578,7 @@ index d45b62a..06a7cb8 100644
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_effect_icons(b));
              // Hud: the action bar and titles draw over the hotbar (nextStratum).
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_boss_bars(b));
-@@ -8245,6 +8365,12 @@ impl Game<'_> {
+@@ -8245,6 +8368,12 @@ impl Game<'_> {
                  self.experience_recent(),
              );
              use horizon_client::locator_bar::ContextualBar;
@@ -16998,7 +18591,7 @@ index d45b62a..06a7cb8 100644
              // The mount's hearts (and the jump bar).
              let vehicle_hearts = if spectator {
                  0
-@@ -8354,8 +8480,46 @@ impl Game<'_> {
+@@ -8354,8 +8483,46 @@ impl Game<'_> {
                  let draws = self.locator_bar_draws(wi, hi);
                  hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
              }
@@ -17046,7 +18639,7 @@ index d45b62a..06a7cb8 100644
              }
          }
          // Hud.extractSleepOverlay: over all health/food bars, under titles and chat.
-@@ -8377,6 +8541,9 @@ impl Game<'_> {
+@@ -8377,6 +8544,9 @@ impl Game<'_> {
              batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
          }
          self.draw_chat(&mut batch);
@@ -17056,7 +18649,7 @@ index d45b62a..06a7cb8 100644
          self.draw_tab_list(&mut batch);
          // Screen.extractBlurredBackground blurs the world and HUD, while the
          // screen's background, widgets, toasts and debug overlay stay sharp.
-@@ -8388,6 +8555,8 @@ impl Game<'_> {
+@@ -8388,6 +8558,8 @@ impl Game<'_> {
          } else {
              self.screen
          };
@@ -17065,7 +18658,7 @@ index d45b62a..06a7cb8 100644
          match screen {
              Screen::Paused if self.pause_menu => self.draw_pause_menu(&mut batch),
              // PauseScreen(false): only its title, at the top.
-@@ -8429,6 +8598,8 @@ impl Game<'_> {
+@@ -8429,6 +8601,8 @@ impl Game<'_> {
              Screen::Mod => self.draw_mod_screen(&mut batch),
              Screen::Playing | Screen::Options | Screen::Win => {}
          }
@@ -17074,7 +18667,7 @@ index d45b62a..06a7cb8 100644
          self.fire_screen_render_post(&mut batch);
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_saving_indicator(b));
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_toasts(b, !show_hud));
-@@ -8967,6 +9138,15 @@ impl Game<'_> {
+@@ -8967,6 +9141,15 @@ impl Game<'_> {
                      if self.craft_size == 3 {
                          let inventory = self.translate("container.inventory", "Inventory");
                          batch.text(atlas, &inventory, ox + 8.0, oy + 72.0, grey, false);
@@ -17090,7 +18683,7 @@ index d45b62a..06a7cb8 100644
                      }
                  }
              }
-@@ -8974,6 +9154,9 @@ impl Game<'_> {
+@@ -8974,6 +9157,9 @@ impl Game<'_> {
          if self.container.is_none() && self.craft_size != 3 && !self.mount_active() {
              self.draw_inventory_player(batch, ox, oy);
          }
@@ -17100,7 +18693,7 @@ index d45b62a..06a7cb8 100644
          self.draw_hovered_slot_highlight(batch, false, ox, oy);
          self.draw_inventory_slots(batch, ox, oy);
          self.draw_hovered_slot_highlight(batch, true, ox, oy);
-@@ -9055,6 +9238,18 @@ impl Game<'_> {
+@@ -9055,6 +9241,18 @@ impl Game<'_> {
          slot: Option<usize>,
          button: i32,
          input: horizon_client::menu::Input,
@@ -17119,7 +18712,7 @@ index d45b62a..06a7cb8 100644
      ) -> bool {
          if let Some(slot) = slot
              && slot >= Creative::DISPLAY
-@@ -9830,10 +10025,7 @@ impl Game<'_> {
+@@ -9830,10 +10028,7 @@ impl Game<'_> {
              return;
          }
          let (slot, outside) = self.inventory_target();
@@ -17131,7 +18724,7 @@ index d45b62a..06a7cb8 100644
          let shift = self.has_shift_down();
          let target = Target::of(slot, outside);
          let input = self.inv_clicks.press(
-@@ -10238,7 +10430,62 @@ impl Game<'_> {
+@@ -10238,7 +10433,62 @@ impl Game<'_> {
              self.container_changed(key);
          }
      }
@@ -17194,7 +18787,7 @@ index d45b62a..06a7cb8 100644
          if self.mod_browser_press(right) || self.mount_click(right) {
              return;
          }
-@@ -11541,15 +11788,25 @@ impl Game<'_> {
+@@ -11541,15 +11791,25 @@ impl Game<'_> {
                  use horizon_client::clipboard::Clipboard;
                  self.clipboard.set(&text);
              }
@@ -17222,7 +18815,7 @@ index d45b62a..06a7cb8 100644
                  self.connect_server_with_options(&address, &self.options.player_name(), None, lan)?
              }
              Action::DataPacks { dir, selected } => {
-@@ -11572,6 +11829,18 @@ impl Game<'_> {
+@@ -11572,6 +11832,18 @@ impl Game<'_> {
          creative: bool,
          create: Option<&horizon_client::title::WorldOptions>,
      ) -> Result<()> {
@@ -17241,7 +18834,7 @@ index d45b62a..06a7cb8 100644
          // openWorldLoadLevelData: an existing world whose level data does not read opens
          // RecoverWorldDataScreen instead.
          if create.is_none()
-@@ -11591,6 +11860,12 @@ impl Game<'_> {
+@@ -11591,6 +11863,12 @@ impl Game<'_> {
              return Ok(());
          }
          self.join_world_rest()?;
@@ -17254,7 +18847,7 @@ index d45b62a..06a7cb8 100644
          // Create World's data packs, in the world before it opens.
          if let Some(dir) = create.and_then(|o| o.pack_dir.as_deref()) {
              let world = std::env::current_dir()?.join("saves").join(folder);
-@@ -12103,6 +12378,9 @@ impl Game<'_> {
+@@ -12103,6 +12381,9 @@ impl Game<'_> {
                  std::thread::sleep(Duration::from_millis(1));
              }
          }
@@ -17264,7 +18857,7 @@ index d45b62a..06a7cb8 100644
          if self.title.is_some() || self.saved_for_exit {
              return Ok(());
          }
-@@ -13589,7 +13867,12 @@ impl Game<'_> {
+@@ -13589,7 +13870,12 @@ impl Game<'_> {
                  self.settings.touch.auto_jump = self.settings.auto_jump;
                  let _ = self.settings.touch.save();
              }
@@ -17278,7 +18871,7 @@ index d45b62a..06a7cb8 100644
                  let s = self.settings.toggle_sprint || self.settings.touch.sprint_toggle;
                  self.settings.touch.sprint_toggle = s;
                  self.settings.touch.toggle_sprint = s;
-@@ -13701,6 +13984,10 @@ impl Game<'_> {
+@@ -13701,6 +13987,10 @@ impl Game<'_> {
          } else {
              15
          };
@@ -17289,7 +18882,7 @@ index d45b62a..06a7cb8 100644
          let radius = self.settings.weather_radius.clamp(0, max_radius);
          let side = (radius * 2 + 1).max(0) as usize;
          let eye = camera.to_array();
-@@ -14174,6 +14461,15 @@ impl Game<'_> {
+@@ -14174,6 +14464,15 @@ impl Game<'_> {
              }
              search.draw(batch, atlas, None);
          }
@@ -17305,7 +18898,7 @@ index d45b62a..06a7cb8 100644
          // The hovered stack, and whether it is a grid slot (`CustomCreativeSlot`).
          let mut hovered: Option<(ItemStack, bool)> = None;
          if tab.inventory {
-@@ -14387,6 +14683,19 @@ impl Game<'_> {
+@@ -14387,6 +14686,19 @@ impl Game<'_> {
              }
              return;
          }
@@ -17325,7 +18918,7 @@ index d45b62a..06a7cb8 100644
          let tabs = self.creative_screen.tabs.clone();
          for (i, t) in tabs.iter().enumerate() {
              if !self.creative_screen.on_page(t) {
-@@ -14405,7 +14714,11 @@ impl Game<'_> {
+@@ -14405,7 +14717,11 @@ impl Game<'_> {
          }
          if self.creative_inventory_open() {
              if Self::creative_trash_hovered(&batch, self.cursor) {
@@ -17338,7 +18931,7 @@ index d45b62a..06a7cb8 100644
                      let before = self.player_equipment();
                      self.inventory.fill(None);
                      self.armor.fill(None);
-@@ -14813,6 +15126,20 @@ impl Game<'_> {
+@@ -14813,6 +15129,20 @@ impl Game<'_> {
                  );
                  return renderer.render(&loading_frame(&hud));
              }
@@ -17359,7 +18952,7 @@ index d45b62a..06a7cb8 100644
              return Ok(false);
          }
          // A pack reload covers the frame with its progress
-@@ -14842,16 +15169,17 @@ impl Game<'_> {
+@@ -14842,16 +15172,17 @@ impl Game<'_> {
          #[cfg(target_os = "android")]
          self.pad.touch.viewport(size[0], size[1]);
          let raw_menu_blur = self.menu_blur();
@@ -17383,7 +18976,7 @@ index d45b62a..06a7cb8 100644
          #[cfg(not(target_os = "android"))]
          let in_world_stationary_overlay = false;
          let menu_blur = if in_world_stationary_overlay {
-@@ -14859,7 +15187,10 @@ impl Game<'_> {
+@@ -14859,7 +15190,10 @@ impl Game<'_> {
          } else {
              raw_menu_blur
          };
@@ -17395,7 +18988,7 @@ index d45b62a..06a7cb8 100644
              && !self.shows_panorama()
              && menu_blur.is_some())
              || in_world_stationary_overlay;
-@@ -15091,8 +15422,21 @@ impl Game<'_> {
+@@ -15091,8 +15425,21 @@ impl Game<'_> {
          } else {
              Vec::new()
          };
@@ -17417,7 +19010,7 @@ index d45b62a..06a7cb8 100644
          {
              self.pad.touch.auxiliary_only =
                  self.settings.keypad.enabled && self.pad.touch.editor.is_none();
-@@ -15131,10 +15475,53 @@ impl Game<'_> {
+@@ -15131,10 +15478,53 @@ impl Game<'_> {
              self.pad.touch.in_menu = hud_in_menu;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -17471,7 +19064,7 @@ index d45b62a..06a7cb8 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -15147,10 +15534,32 @@ impl Game<'_> {
+@@ -15147,10 +15537,32 @@ impl Game<'_> {
                      self.pad.touch.settings.contextual_interact && self.touch_context_use();
                  self.pad.touch.vertical_movement = self.player.as_ref().is_some_and(|p| p.flying);
                  self.pad.touch.swimming = self.player.as_ref().is_some_and(|p| p.swimming);
@@ -17504,7 +19097,7 @@ index d45b62a..06a7cb8 100644
                  self.pad.touch.draw(&mut hud, &self.gui.atlas);
              }
              if !self.settings.keypad.enabled && (in_menu || !self.ui.hide_gui) {
-@@ -15303,10 +15712,19 @@ impl Game<'_> {
+@@ -15303,10 +15715,19 @@ impl Game<'_> {
          }
          let weather = if !skip_world && self.dim == Dim::Overworld && self.settings.horizon.weather
          {
@@ -17525,7 +19118,7 @@ index d45b62a..06a7cb8 100644
          let border = (!skip_world)
              .then(|| self.border_draw(camera.to_array(), alpha as f32))
              .flatten();
-@@ -15330,6 +15748,7 @@ impl Game<'_> {
+@@ -15330,6 +15751,7 @@ impl Game<'_> {
          let shadow_only = std::mem::take(self.shadow_only_vertices.get_mut());
          let frame = Frame {
              weather: &weather,
@@ -17533,7 +19126,7 @@ index d45b62a..06a7cb8 100644
              weather_time: horizon_client::weather::Time::new(self.world.game_time, alpha as f32),
              nether_lighting: self.dim == Dim::Nether,
              camera,
-@@ -15483,6 +15902,8 @@ impl Game<'_> {
+@@ -15483,6 +15905,8 @@ impl Game<'_> {
                  self.settings.chunk_fade
              },
          };
@@ -17542,7 +19135,7 @@ index d45b62a..06a7cb8 100644
          let result = match self.renderer.as_mut() {
              Some(renderer) => {
                  renderer.set_pass_timing(self.debug);
-@@ -15490,6 +15911,8 @@ impl Game<'_> {
+@@ -15490,6 +15914,8 @@ impl Game<'_> {
              }
              None => Err("renderer".into()),
          };
@@ -17551,7 +19144,31 @@ index d45b62a..06a7cb8 100644
          // Restore storage even when rendering fails (for example, a lost surface).
          self.entity_vertices = entities;
          *self.entity_spans.get_mut() = entity_spans;
-@@ -16313,6 +16736,10 @@ impl ApplicationHandler for Game<'_> {
+@@ -15587,6 +16013,23 @@ impl Game<'_> {
+             .chain(self.spectated_post_effect.map(str::to_owned))
+             .collect()
+     }
++    /// What the `ui cost` log line counts this frame as.
++    #[cfg(target_os = "android")]
++    fn ui_cost_kind(&self) -> ui_cost::Kind {
++        use ui_cost::Kind;
++        if self.title.is_some() || self.player.is_none() || self.loading_reason().is_some() {
++            return Kind::Other;
++        }
++        match self.screen {
++            Screen::Playing if self.debug => Kind::F3,
++            Screen::Playing => Kind::World,
++            Screen::Inventory | Screen::Creative if self.debug => Kind::ContainerF3,
++            Screen::Inventory => Kind::Inventory,
++            Screen::Creative => Kind::Creative,
++            _ if self.menu_blur().is_some() && !self.singleplayer_paused() => Kind::BlurredMenu,
++            _ => Kind::Other,
++        }
++    }
+     /// `Screen.extractBlurredBackground` over the panorama or the world and
+     /// HUD, when `menuBackgroundBlurriness` is at least 1.
+     fn menu_blur(&self) -> Option<f32> {
+@@ -16313,6 +16756,10 @@ impl ApplicationHandler for Game<'_> {
          {
              // MouseHandler.onMove with the pointer grabbed; applied once per frame.
              #[cfg(target_os = "android")]
@@ -17562,7 +19179,7 @@ index d45b62a..06a7cb8 100644
              let (x, y) = {
                  if !horizon_client::android_runtime::note_input(
                      horizon_client::android_gamepad::InputMode::KeyboardMouse,
-@@ -16371,6 +16798,13 @@ impl Game<'_> {
+@@ -16371,6 +16818,13 @@ impl Game<'_> {
          if !ours {
              return;
          }
@@ -17576,7 +19193,7 @@ index d45b62a..06a7cb8 100644
          #[cfg(target_os = "android")]
          if let WindowEvent::KeyboardInput { event, .. } = &mut event
              && !matches!(event.physical_key, PhysicalKey::Code(_))
-@@ -16494,6 +16928,19 @@ impl Game<'_> {
+@@ -16494,6 +16948,19 @@ impl Game<'_> {
          {
              return;
          }
@@ -17596,7 +19213,7 @@ index d45b62a..06a7cb8 100644
          #[cfg(target_os = "android")]
          if matches!(&event,WindowEvent::KeyboardInput {event,..} if event.state==ElementState::Pressed && event.logical_key==winit::keyboard::Key::Named(winit::keyboard::NamedKey::BrowserBack))
          {
-@@ -16606,6 +17053,42 @@ impl Game<'_> {
+@@ -16606,6 +17073,42 @@ impl Game<'_> {
              }
          }
          #[cfg(target_os = "android")]
@@ -17639,7 +19256,7 @@ index d45b62a..06a7cb8 100644
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
              && (self
-@@ -16649,6 +17132,7 @@ impl Game<'_> {
+@@ -16649,6 +17152,7 @@ impl Game<'_> {
          if let WindowEvent::Touch(touch) = &event {
              use winit::event::TouchPhase;
              self.last_input = Instant::now();
@@ -17647,7 +19264,7 @@ index d45b62a..06a7cb8 100644
              self.pad.menu.keyboard_focus = false;
              let size = if let Some(r) = self.renderer.as_ref() {
                  winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
-@@ -16658,6 +17142,27 @@ impl Game<'_> {
+@@ -16658,6 +17162,27 @@ impl Game<'_> {
                  return;
              };
              self.pad.touch.viewport(size.width, size.height);
@@ -17675,7 +19292,7 @@ index d45b62a..06a7cb8 100644
              if self.pad.touch.editor.is_some() {
                  let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
                  let mut b = HudBatch::new([size.width, size.height]);
-@@ -16703,6 +17208,9 @@ impl Game<'_> {
+@@ -16703,6 +17228,9 @@ impl Game<'_> {
              self.pad.touch.in_menu = in_menu && !waiting_for_key;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -17685,7 +19302,7 @@ index d45b62a..06a7cb8 100644
              let touch_controls_hidden = !crate::touch_visible()
                  && self.pad.touch.hud_opacity_scale <= 0.01
                  && self.pad.touch.editor.is_none();
-@@ -16779,6 +17287,17 @@ impl Game<'_> {
+@@ -16779,6 +17307,17 @@ impl Game<'_> {
                  {
                      return;
                  }
@@ -17703,7 +19320,7 @@ index d45b62a..06a7cb8 100644
                  self.pad.in_use = true;
                  if !self.pad_in_menu() && !self.captured && self.focused {
                      self.capture(true);
-@@ -16849,8 +17368,18 @@ impl Game<'_> {
+@@ -16849,8 +17388,18 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -17723,7 +19340,7 @@ index d45b62a..06a7cb8 100644
                      self.pad.touch.clear();
                      if let Err(error) = self.key_pressed(KeyCode::KeyT) {
                          log::warn!("Touch chat: {error}");
-@@ -16861,19 +17390,34 @@ impl Game<'_> {
+@@ -16861,19 +17410,34 @@ impl Game<'_> {
                      self.audio.play_button_click();
                      self.open_options(false);
                  } else if std::mem::take(&mut self.pad.touch.debug_requested) {
@@ -17760,7 +19377,7 @@ index d45b62a..06a7cb8 100644
                  if !self.android_inventory_controls() {
                      self.pad.touch.clear_world_gesture();
                  }
-@@ -16886,6 +17430,22 @@ impl Game<'_> {
+@@ -16886,6 +17450,22 @@ impl Game<'_> {
                      self.android_virtual_touch(touch, event_loop, id);
                      return;
                  }
@@ -17783,7 +19400,7 @@ index d45b62a..06a7cb8 100644
                  self.handle_window_event(
                      event_loop,
                      id,
-@@ -16894,7 +17454,19 @@ impl Game<'_> {
+@@ -16894,7 +17474,19 @@ impl Game<'_> {
                          position: touch.location,
                      },
                  );
@@ -17804,7 +19421,7 @@ index d45b62a..06a7cb8 100644
                      self.handle_window_event(
                          event_loop,
                          id,
-@@ -16972,7 +17544,10 @@ impl Game<'_> {
+@@ -16972,7 +17564,10 @@ impl Game<'_> {
                  &mut self.physical_keys,
                  &self.settings.keys,
                  &mut self.toggles,
@@ -17816,7 +19433,7 @@ index d45b62a..06a7cb8 100644
                  [
                      self.pad
                          .holds_action(&self.settings.controller, "key.sneak"),
-@@ -17124,6 +17699,31 @@ impl Game<'_> {
+@@ -17124,6 +17719,31 @@ impl Game<'_> {
          {
              return;
          }
@@ -17848,7 +19465,7 @@ index d45b62a..06a7cb8 100644
          if self.pending_save.is_some() {
              match event {
                  WindowEvent::CloseRequested => {
-@@ -17322,7 +17922,7 @@ impl Game<'_> {
+@@ -17322,7 +17942,7 @@ impl Game<'_> {
                          // player sneaking or sprinting until the key is tapped.
                          for (slot, needs_toggle) in [
                              self.settings.toggle_crouch,
@@ -17857,7 +19474,7 @@ index d45b62a..06a7cb8 100644
                              self.settings.toggle_attack,
                              self.settings.toggle_use,
                          ]
-@@ -17572,26 +18172,7 @@ impl Game<'_> {
+@@ -17572,26 +18192,7 @@ impl Game<'_> {
                      button: MouseButton::Left,
                      ..
                  } if self.title.is_some() && state == ElementState::Pressed => {
@@ -17885,7 +19502,7 @@ index d45b62a..06a7cb8 100644
                  }
                  WindowEvent::MouseInput { .. } if self.title.is_some() => {}
                  WindowEvent::MouseInput { state, button, .. } if self.book.is_some() => {
-@@ -18166,12 +18747,25 @@ impl Game<'_> {
+@@ -18166,12 +18767,25 @@ impl Game<'_> {
                      self.mods_frame(elapsed);
                      self.poll_moved_extras();
                      self.extras_retry()?;
@@ -17911,7 +19528,16 @@ index d45b62a..06a7cb8 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18218,6 +18812,29 @@ impl Game<'_> {
+@@ -18196,6 +18810,8 @@ impl Game<'_> {
+                     }
+                     #[cfg(target_os = "android")]
+                     let mut performance_sample = None;
++                    #[cfg(target_os = "android")]
++                    let ui_cost_kind = self.ui_cost_kind();
+                     if let Some(r) = self.renderer.as_mut() {
+                         let cpu = now.elapsed().saturating_sub(r.last_wait);
+                         if rendered {
+@@ -18218,6 +18834,49 @@ impl Game<'_> {
                                  ms(render),
                              ];
                              self.frame_stats.record_phases(phases);
@@ -17938,10 +19564,30 @@ index d45b62a..06a7cb8 100644
 +                            {
 +                                crate::host::log(&line);
 +                            }
++                            // ZaRust: an open F3 screen, inventory or blurred menu
++                            // against the plain world, a line now and then.
++                            #[cfg(target_os = "android")]
++                            if horizon_client::android_runtime::host_mode()
++                                && let Some(line) = ui_cost::frame(
++                                    ui_cost_kind,
++                                    ms(elapsed),
++                                    ms(cpu),
++                                    ui_cost::Passes {
++                                        hud: r.hud_passes,
++                                        blur: r.blur_ran,
++                                        crosshair: r.crosshair_pass,
++                                        build: phases[2],
++                                        encode: phases[3],
++                                        wait: ms(r.last_wait),
++                                    },
++                                )
++                            {
++                                crate::host::log(&line);
++                            }
                              #[cfg(target_os = "android")]
                              {
                                  performance_sample = crate::performance::record(
-@@ -18277,12 +18894,60 @@ impl Game<'_> {
+@@ -18277,12 +18936,60 @@ impl Game<'_> {
                      if !consumed && let Some(Err(error)) = finished {
                          log::warn!("Horizon: couldn't save the world icon: {error}");
                      }
@@ -18002,7 +19648,7 @@ index d45b62a..06a7cb8 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18360,6 +19025,16 @@ impl Game<'_> {
+@@ -18360,6 +19067,16 @@ impl Game<'_> {
                  return;
              }
          }
@@ -18019,7 +19665,7 @@ index d45b62a..06a7cb8 100644
          if self.pending_save.is_some() {
              match self.poll_closing_save() {
                  Ok(true) => crate::game::exit_app(event_loop),
-@@ -18379,7 +19054,12 @@ impl Game<'_> {
+@@ -18379,7 +19096,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -18033,7 +19679,7 @@ index d45b62a..06a7cb8 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18392,12 +19072,23 @@ impl Game<'_> {
+@@ -18392,12 +19114,23 @@ impl Game<'_> {
              event_loop.exit();
              return;
          }
@@ -18058,7 +19704,7 @@ index d45b62a..06a7cb8 100644
          self.pause_if_inactive();
          if self.options.frames.is_some() && self.started.elapsed() > self.options.timeout {
              self.error = Some("frame-limited run timed out".into());
-@@ -18433,6 +19124,17 @@ impl Game<'_> {
+@@ -18433,6 +19166,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -18076,7 +19722,7 @@ index d45b62a..06a7cb8 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +19203,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +19245,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -18084,7 +19730,7 @@ index d45b62a..06a7cb8 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +19248,10 @@ impl<'a> Game<'a> {
+@@ -18545,6 +19290,10 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -18095,7 +19741,7 @@ index d45b62a..06a7cb8 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -18558,6 +19265,8 @@ impl<'a> Game<'a> {
+@@ -18558,6 +19307,8 @@ impl<'a> Game<'a> {
              destroying: HashMap::new(),
              destroy_delay: 0,
              use_delay: 0,
@@ -18104,7 +19750,7 @@ index d45b62a..06a7cb8 100644
              creative,
              mode: if creative {
                  horizon_client::command::args::GameMode::Creative
-@@ -18719,6 +19428,8 @@ impl<'a> Game<'a> {
+@@ -18719,6 +19470,8 @@ impl<'a> Game<'a> {
              avatar: Default::default(),
              flash: 0,
              rain_sound_time: 0,
@@ -18113,7 +19759,7 @@ index d45b62a..06a7cb8 100644
              lightning_seen: [0; 2],
              sleeping: None,
              sleep_timer: 0,
-@@ -18795,6 +19506,11 @@ impl<'a> Game<'a> {
+@@ -18795,6 +19548,11 @@ impl<'a> Game<'a> {
                  downloads
              }),
              skin_profiles: RefCell::new(horizon_client::skins::Resolver::new()),
@@ -18125,7 +19771,7 @@ index d45b62a..06a7cb8 100644
              skin_slots: horizon_client::skins::SkinSlots::new(horizon_client::hud::SKIN_SLOTS),
              trim_slots: Vec::new(),
              cart_models: prepared.cart_models,
-@@ -18885,6 +19601,8 @@ impl<'a> Game<'a> {
+@@ -18885,6 +19643,8 @@ impl<'a> Game<'a> {
              text_selection: Default::default(),
              saved_for_exit: false,
              pending_save: None,
@@ -18134,7 +19780,7 @@ index d45b62a..06a7cb8 100644
              world_icon: None,
              forced_hit: None,
              tick_hit: None,
-@@ -19054,10 +19772,111 @@ impl WorldRestLoader {
+@@ -19054,10 +19814,111 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -18247,7 +19893,7 @@ index d45b62a..06a7cb8 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19071,6 +19890,17 @@ impl Game<'_> {
+@@ -19071,6 +19932,17 @@ impl Game<'_> {
          }
          self.pending_entry = Some(entry);
          log::info!("Horizon: world entry waiting for world resources");
@@ -18265,7 +19911,7 @@ index d45b62a..06a7cb8 100644
          Ok(true)
      }
  
-@@ -19094,6 +19924,20 @@ impl Game<'_> {
+@@ -19094,6 +19966,20 @@ impl Game<'_> {
                  self.finish_open_world(prepared?)?;
              }
          }
@@ -18286,7 +19932,7 @@ index d45b62a..06a7cb8 100644
          if self.rest_loader.is_some() {
              return Ok(());
          }
-@@ -19103,6 +19947,12 @@ impl Game<'_> {
+@@ -19103,6 +19989,12 @@ impl Game<'_> {
                  horizon_client::title::Mode::Main | horizon_client::title::Mode::Multiplayer(_)
              )
          });
@@ -18299,7 +19945,7 @@ index d45b62a..06a7cb8 100644
          world_loading::preload_world_data(
              on_world_screens,
              &self.options.resources,
-@@ -19111,6 +19961,34 @@ impl Game<'_> {
+@@ -19111,6 +20003,34 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -18334,7 +19980,7 @@ index d45b62a..06a7cb8 100644
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +20038,31 @@ impl Game<'_> {
+@@ -19160,14 +20080,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -18369,7 +20015,7 @@ index d45b62a..06a7cb8 100644
              return;
          }
          if !self
-@@ -19403,6 +20298,24 @@ impl Progress {
+@@ -19403,6 +20340,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -18394,7 +20040,7 @@ index d45b62a..06a7cb8 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19487,6 +20400,136 @@ struct GameplayTables {
+@@ -19487,6 +20442,136 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -18531,7 +20177,7 @@ index d45b62a..06a7cb8 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19496,7 +20539,9 @@ fn load_core(
+@@ -19496,7 +20581,9 @@ fn load_core(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
@@ -18542,7 +20188,7 @@ index d45b62a..06a7cb8 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,16 +20553,20 @@ fn load_core(
+@@ -19508,16 +20595,20 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -18572,7 +20218,7 @@ index d45b62a..06a7cb8 100644
                  .map_err(|e| e.to_string());
                  Ok((render, item_renderer))
              });
-@@ -19527,18 +20576,22 @@ fn load_core(
+@@ -19527,18 +20618,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -18600,7 +20246,7 @@ index d45b62a..06a7cb8 100644
              (
                  render.join(),
                  gameplay,
-@@ -19574,13 +20627,17 @@ fn gameplay_tables(
+@@ -19574,13 +20669,17 @@ fn gameplay_tables(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<GameplayTables, String> {
@@ -18624,7 +20270,7 @@ index d45b62a..06a7cb8 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19590,10 +20647,13 @@ fn gameplay_tables(
+@@ -19590,10 +20689,13 @@ fn gameplay_tables(
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
          let light = Step::spawn(scope, parallel, || {
@@ -18641,7 +20287,7 @@ index d45b62a..06a7cb8 100644
          (light.join(), motion)
      });
      Ok(GameplayTables {
-@@ -19621,6 +20681,33 @@ fn load_resources(
+@@ -19621,6 +20723,33 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -18675,7 +20321,7 @@ index d45b62a..06a7cb8 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19746,10 +20833,19 @@ fn load_resources(
+@@ -19746,10 +20875,19 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -18697,7 +20343,7 @@ index d45b62a..06a7cb8 100644
      }
      // Finish fallible CPU preparation before starting the tail, so an error
      // cannot detach a tail worker that races the next pack-loader generation.
-@@ -19767,7 +20863,14 @@ fn load_resources(
+@@ -19767,7 +20905,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -18713,7 +20359,7 @@ index d45b62a..06a7cb8 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19793,10 +20896,10 @@ fn load_resources(
+@@ -19793,10 +20938,10 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -18726,7 +20372,7 @@ index d45b62a..06a7cb8 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +20926,10 @@ fn load_resources(
+@@ -19823,10 +20968,10 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -18739,7 +20385,7 @@ index d45b62a..06a7cb8 100644
          }
          None
      };
-@@ -19864,49 +20967,62 @@ fn load_world_rest(
+@@ -19864,49 +21009,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -18818,7 +20464,7 @@ index d45b62a..06a7cb8 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +21062,21 @@ fn load_world_rest(
+@@ -19946,14 +21104,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -18842,7 +20488,7 @@ index d45b62a..06a7cb8 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -20144,6 +21267,7 @@ fn hwnd(window: &Window) -> Option<isize> {
+@@ -20144,6 +21309,7 @@ fn hwnd(window: &Window) -> Option<isize> {
  pub(crate) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
      Frame {
          weather: &[],
@@ -18850,7 +20496,7 @@ index d45b62a..06a7cb8 100644
          weather_time: horizon_client::weather::Time::new(0, 0.0),
          camera: glam::DVec3::new(0.5, 100.0, 0.5),
          yaw: 0.0,
-@@ -20527,10 +21651,10 @@ impl Loading {
+@@ -20527,10 +21693,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -18863,7 +20509,7 @@ index d45b62a..06a7cb8 100644
                      result
                  })?,
          );
-@@ -20583,6 +21707,8 @@ impl Loading {
+@@ -20583,6 +21749,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -18872,7 +20518,7 @@ index d45b62a..06a7cb8 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20606,6 +21732,12 @@ impl Loading {
+@@ -20606,6 +21774,12 @@ impl Loading {
              stop
          });
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
@@ -18885,7 +20531,7 @@ index d45b62a..06a7cb8 100644
          match loading_renderer(
              window.clone(),
              offscreen,
-@@ -20616,6 +21748,32 @@ impl Loading {
+@@ -20616,6 +21790,32 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -18918,7 +20564,7 @@ index d45b62a..06a7cb8 100644
                  self.renderer = Some(r);
              }
              Err(e) => {
-@@ -20663,11 +21821,18 @@ impl Loading {
+@@ -20663,11 +21863,18 @@ impl Loading {
          };
          let bundle = self.gui.as_ref().expect("the menu bundle was just set");
          if let Some(renderer) = &mut self.renderer {
@@ -18937,7 +20583,7 @@ index d45b62a..06a7cb8 100644
              return;
          }
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-@@ -20716,6 +21881,7 @@ impl Loading {
+@@ -20716,6 +21923,7 @@ impl Loading {
              crate::game::exit_app(event_loop);
              return;
          }
@@ -18945,7 +20591,7 @@ index d45b62a..06a7cb8 100644
          #[cfg(target_os = "android")]
          if self.shown
              && self
-@@ -20734,6 +21900,25 @@ impl Loading {
+@@ -20734,6 +21942,25 @@ impl Loading {
              ));
              return;
          }
@@ -18971,7 +20617,7 @@ index d45b62a..06a7cb8 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,6 +21972,13 @@ impl Loading {
+@@ -20787,6 +22014,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -18985,7 +20631,7 @@ index d45b62a..06a7cb8 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20818,6 +22010,13 @@ impl Loading {
+@@ -20818,6 +22052,13 @@ impl Loading {
      }
      fn finish(&mut self, loaded: Loaded) -> Result<Option<split::Split<'static>>> {
          let handoff_at = Instant::now();
@@ -18999,7 +20645,7 @@ index d45b62a..06a7cb8 100644
          let mut options = self.options.take().ok_or("loading already finished")?;
          options.resources = loaded.root.clone();
          // StartupMenu owns world selection until it can hand it to Game.
-@@ -20937,6 +22136,11 @@ impl Loading {
+@@ -20937,6 +22178,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -19011,7 +20657,7 @@ index d45b62a..06a7cb8 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +22240,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +22282,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -19024,7 +20670,7 @@ index d45b62a..06a7cb8 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +22276,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +22318,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -19035,7 +20681,7 @@ index d45b62a..06a7cb8 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +22307,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +22349,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -19065,7 +20711,7 @@ index d45b62a..06a7cb8 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21111,7 +22346,7 @@ fn loading_app(
+@@ -21111,7 +22388,7 @@ fn loading_app(
      let loading = Loading {
          window: None,
          renderer: None,
@@ -19074,7 +20720,7 @@ index d45b62a..06a7cb8 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21171,7 +22406,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,7 +22448,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -19086,7 +20732,7 @@ index d45b62a..06a7cb8 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +22528,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +22570,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -19095,6 +20741,12 @@ index d45b62a..06a7cb8 100644
      if !synchronous_startup(&options) {
          return run_loading(options, early_settings, vanilla_root, None, started);
      }
+@@ -22237,4 +23517,5 @@ fn write_level_for_role(
+ #[cfg(target_os = "android")]
+ pub(crate) fn android_reset_bundled_mods() {
+     android_bundled::reset();
++    dynamic_lights::reset();
+ }
 diff --git a/crates/horizon-client/src/game/advancements.rs b/crates/horizon-client/src/game/advancements.rs
 index 26a6626..77e0efe 100644
 --- a/crates/horizon-client/src/game/advancements.rs
@@ -22304,6 +23956,706 @@ index f29c70a..08dc0df 100644
          }
          self.player = None;
          Ok(())
+diff --git a/crates/horizon-client/src/game/dynamic_lights.rs b/crates/horizon-client/src/game/dynamic_lights.rs
+index cd4223d..22d1a0f 100644
+--- a/crates/horizon-client/src/game/dynamic_lights.rs
++++ b/crates/horizon-client/src/game/dynamic_lights.rs
+@@ -1,8 +1,51 @@
+ //! Horizon Extras' dynamic lights (`horizon_client::dynamic_light`): the light sources near the
+ //! camera this frame. Nothing is gathered while the extra is off.
++//!
++//! ZaRust Round 25: the built-in Dynamic Lights mod (`dynamic_lights_mod.rs`, a row in Options >
++//! Mods, off by default) gathers through the same list with LambDynamicLights' rules. While both
++//! it and the extra are off, a frame costs two flag reads here and nothing in the shaders.
++use super::dynamic_lights_mod::{self as rules, MobFacts, Settings};
+ use super::{Game, shield};
+ use glam::DVec3;
+ use horizon_client::dynamic_light::{self, BURNING, Luminance, Source};
++use std::sync::Mutex;
++use std::time::Instant;
++
++/// The mod's settings (a setting is a file: read once, then kept here) and the lights of
++/// everything but the player, which Fast and Fastest look up again only now and then.
++struct ModState {
++    settings: Option<Settings>,
++    others: Vec<Source>,
++    gathered: Option<Instant>,
++}
++static MOD: Mutex<ModState> = Mutex::new(ModState {
++    settings: None,
++    others: Vec::new(),
++    gathered: None,
++});
++
++/// Forgets the kept settings and lights (another profile's files may differ).
++#[cfg_attr(not(target_os = "android"), allow(dead_code))]
++pub(super) fn reset() {
++    if let Ok(mut state) = MOD.lock() {
++        state.settings = None;
++        state.others.clear();
++        state.gathered = None;
++    }
++}
++
++/// The row in Options > Mods.
++pub(super) fn list(mods: &mut Vec<super::native_hooks::NativeMod>) {
++    if !cfg!(target_os = "android") || mods.iter().any(|m| m.id == rules::ID) {
++        return;
++    }
++    mods.push(super::native_hooks::NativeMod {
++        id: rules::ID.into(),
++        title: rules::TITLE.into(),
++        description: rules::DESCRIPTION.into(),
++        keys: Vec::new(),
++    });
++}
+ 
+ impl Game<'_> {
+     /// Fills `dynamic_lights` for the frame: the player's and mobs' held items and fire, and
+@@ -10,6 +53,11 @@ impl Game<'_> {
+     pub(super) fn gather_dynamic_lights(&mut self, camera: DVec3, alpha: f64) {
+         let mut out = std::mem::take(&mut self.dynamic_lights);
+         out.clear();
++        if self.dynamic_lights_mod_on() {
++            self.gather_mod_lights(camera, alpha, &mut out);
++            self.dynamic_lights = out;
++            return;
++        }
+         if !self.settings.extras.dynamic_lights {
+             self.dynamic_lights = out;
+             return;
+@@ -65,3 +113,201 @@ impl Game<'_> {
+         self.dynamic_lights = out;
+     }
+ }
++
++/// The built-in Dynamic Lights mod.
++impl Game<'_> {
++    /// Whether the mod is switched on (Android only: elsewhere it is not listed).
++    pub(super) fn dynamic_lights_mod_on(&self) -> bool {
++        cfg!(target_os = "android") && self.native_on(rules::ID)
++    }
++    fn dynamic_lights_mod_settings(&self) -> Settings {
++        if let Ok(state) = MOD.lock()
++            && let Some(s) = state.settings
++        {
++            return s;
++        }
++        let s = Settings::read(|key| self.native_setting(rules::ID, key));
++        if let Ok(mut state) = MOD.lock() {
++            state.settings = Some(s);
++        }
++        s
++    }
++    /// The mod's settings page: its buttons.
++    pub(super) fn dynamic_lights_mod_page(&self, mod_id: &str, buttons: &mut Vec<String>) {
++        if cfg!(target_os = "android") && mod_id == rules::ID {
++            buttons.extend(self.dynamic_lights_mod_settings().labels());
++        }
++    }
++    /// A click on button `button` of the page.
++    pub(super) fn dynamic_lights_mod_click(&self, mod_id: &str, button: usize) {
++        if !cfg!(target_os = "android") || mod_id != rules::ID {
++            return;
++        }
++        let mut s = self.dynamic_lights_mod_settings();
++        s.click(button);
++        if let Ok(mut state) = MOD.lock() {
++            state.settings = Some(s);
++            state.gathered = None;
++        }
++        for (key, value) in s.stored() {
++            self.native_set_setting(rules::ID, key, &value);
++        }
++    }
++
++    /// The frame's lights by LambDynamicLights' rules: the player every frame, the rest as
++    /// often as the mode says, then the nearest [`dynamic_light::MAX`].
++    fn gather_mod_lights(&mut self, camera: DVec3, alpha: f64, out: &mut Vec<[f32; 4]>) {
++        let s = self.dynamic_lights_mod_settings();
++        if self.luminance.is_none() {
++            self.luminance = Some(Luminance::new(self.res.facts(), self.pack.assets.registry));
++        }
++        let Ok(mut state) = MOD.lock() else {
++            return;
++        };
++        let due = state.gathered.is_none_or(|at| {
++            u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX) >= s.mode.refresh_millis()
++        });
++        if due {
++            let mut others = std::mem::take(&mut state.others);
++            others.clear();
++            self.mod_lights_of_others(&s, alpha, &mut others);
++            state.others = others;
++            state.gathered = Some(Instant::now());
++        }
++        let mut sources = std::mem::take(&mut state.others);
++        let kept = sources.len();
++        if s.own
++            && let Some(own) = self.mod_light_of_player(&s)
++        {
++            sources.push(own);
++        }
++        dynamic_light::select_ranged(&sources, camera, out);
++        sources.truncate(kept);
++        state.others = sources;
++    }
++
++    /// What an item gives off held, dropped or framed.
++    fn mod_item_level(&self, item: Option<&str>, submerged: bool, s: &Settings) -> u8 {
++        let (Some(item), Some(lum)) = (item, self.luminance.as_ref()) else {
++            return 0;
++        };
++        rules::item_level(item, lum.of(item), submerged, s)
++    }
++
++    fn mod_light_of_player(&self, s: &Settings) -> Option<Source> {
++        let p = self.player.as_ref().filter(|p| !p.spectator)?;
++        let feet = self
++            .previous_position
++            .lerp(p.position, self.clock.camera_fraction());
++        let submerged = self.eye_in_water(feet.x, feet.y + 1.62, feet.z);
++        let level = self
++            .mod_item_level(self.stack_in(self.selected).map(|s| &*s.item), submerged, s)
++            .max(self.mod_item_level(
++                self.stack_in(shield::OFFHAND_SLOT).map(|s| &*s.item),
++                submerged,
++                s,
++            ))
++            .max(if p.fire_ticks > 0 { rules::BURNING } else { 0 });
++        (level > 0).then(|| Source {
++            at: DVec3::new(feet.x, feet.y + 1.2, feet.z),
++            level,
++        })
++    }
++
++    /// Everything but the local player: other players and mobs (what they hold, their fire,
++    /// their own glow), dropped items, projectiles, item frames and primed TNT.
++    fn mod_lights_of_others(&self, s: &Settings, alpha: f64, sources: &mut Vec<Source>) {
++        let facts = self.res.facts();
++        for m in self.mobs.iter().filter(|m| !m.removed) {
++            let player = &*m.kind.id == "minecraft:player";
++            if !player && !s.entities {
++                continue;
++            }
++            let at = m.previous.lerp(m.position, alpha);
++            let height = f64::from(m.height());
++            let submerged = self.eye_in_water(at.x, at.y + height * 0.85, at.z);
++            let mut level = self
++                .mod_item_level(m.extra.main_hand.as_deref(), submerged, s)
++                .max(self.mod_item_level(m.extra.off_hand.as_deref(), submerged, s))
++                .max(if m.fire_ticks > 0 { rules::BURNING } else { 0 });
++            if !player {
++                let swell = m.previous_swell as f32
++                    + alpha as f32 * (m.swell - m.previous_swell) as f32;
++                level = level.max(rules::mob_light(
++                    &MobFacts {
++                        kind: &m.kind.id,
++                        wet: self.eye_in_water(at.x, at.y + height * 0.5, at.z),
++                        swelling: (swell / 28.0).clamp(0.0, 1.0),
++                        dark_ticks: m.extra.counter,
++                        carried_light: m.extra.carried.map_or(0, |b| facts.get(b).emission),
++                        stretched: !m.on_ground,
++                    },
++                    s,
++                ));
++            }
++            if level > 0 {
++                sources.push(Source {
++                    at: DVec3::new(at.x, at.y + height * 0.6, at.z),
++                    level,
++                });
++            }
++        }
++        if !s.entities {
++            return;
++        }
++        for item in &self.dropped {
++            let at = item.previous.lerp(item.position, alpha);
++            let submerged = self.eye_in_water(at.x, at.y + 0.25, at.z);
++            let level = self
++                .mod_item_level(Some(&*item.stack.item), submerged, s)
++                .max(if item.fire_ticks > 0 { rules::BURNING } else { 0 });
++            if level > 0 {
++                sources.push(Source {
++                    at: DVec3::new(at.x, at.y + 0.25, at.z),
++                    level,
++                });
++            }
++        }
++        for p in &self.creatures.projectiles {
++            let at = p.previous.lerp(p.position, alpha);
++            let kind = if p.is_spectral_arrow() {
++                "spectral_arrow"
++            } else {
++                p.kind.id().strip_prefix("minecraft:").unwrap_or("")
++            };
++            let level =
++                rules::projectile_light(kind, self.eye_in_water(at.x, at.y + 0.15, at.z));
++            if level > 0 {
++                sources.push(Source {
++                    at: DVec3::new(at.x, at.y, at.z),
++                    level,
++                });
++            }
++        }
++        for frame in &self.item_frames {
++            let item = self.mod_item_level(frame.item.as_ref().map(|i| &*i.item), false, s);
++            let level = rules::frame_light(frame.glow, item);
++            if level > 0 {
++                sources.push(Source {
++                    at: DVec3::new(
++                        f64::from(frame.pos[0]) + 0.5,
++                        f64::from(frame.pos[1]) + 0.5,
++                        f64::from(frame.pos[2]) + 0.5,
++                    ),
++                    level,
++                });
++            }
++        }
++        for tnt in &self.tnts {
++            // 80 ticks: the fuse TNT is lit with (one a server shortened starts brighter).
++            let level = rules::tnt_light(tnt.fuse, 80, s);
++            if level > 0 {
++                let at = tnt.previous.lerp(tnt.position, alpha);
++                sources.push(Source {
++                    at: DVec3::new(at.x, at.y + 0.5, at.z),
++                    level,
++                });
++            }
++        }
++    }
++}
+diff --git a/crates/horizon-client/src/game/dynamic_lights_mod.rs b/crates/horizon-client/src/game/dynamic_lights_mod.rs
+new file mode 100644
+index 0000000..276b8b2
+--- /dev/null
++++ b/crates/horizon-client/src/game/dynamic_lights_mod.rs
+@@ -0,0 +1,424 @@
++//! ZaRust Round 25: the built-in Dynamic Lights mod's rules and settings, off unless switched on
++//! in Options > Mods. It behaves as LambDynamicLights 4.14 does (LambdAurora; its light table
++//! and rules were read from its source and written again here, none of its code is copied):
++//! what glows, how brightly, and what water puts out. `dynamic_lights.rs` gathers the sources;
++//! the shaders draw them (no chunk is rebuilt).
++#![allow(dead_code)]
++
++pub const ID: &str = "dynamiclights";
++pub const TITLE: &str = "Dynamic Lights";
++pub const DESCRIPTION: &str =
++    "Held and dropped light sources, burning and glowing mobs light their surroundings";
++
++/// What an entity on fire gives off.
++pub const BURNING: u8 = 15;
++
++/// How often the lights of mobs, items and projectiles are looked up again. The player's own
++/// light is always looked up every frame.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Mode {
++    /// Every 250 ms.
++    Fastest,
++    /// Every 100 ms.
++    Fast,
++    /// Every frame.
++    Fancy,
++}
++impl Mode {
++    pub fn refresh_millis(self) -> u64 {
++        match self {
++            Self::Fastest => 250,
++            Self::Fast => 100,
++            Self::Fancy => 0,
++        }
++    }
++    fn name(self) -> &'static str {
++        match self {
++            Self::Fastest => "Fastest",
++            Self::Fast => "Fast",
++            Self::Fancy => "Fancy",
++        }
++    }
++}
++
++/// Creeper and TNT lighting.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Explosive {
++    Off,
++    /// A constant 10.
++    Simple,
++    /// Brighter as the fuse burns down.
++    Fancy,
++}
++impl Explosive {
++    fn name(self) -> &'static str {
++        match self {
++            Self::Off => "Off",
++            Self::Simple => "Simple",
++            Self::Fancy => "Fancy",
++        }
++    }
++    fn next(self) -> Self {
++        match self {
++            Self::Off => Self::Simple,
++            Self::Simple => Self::Fancy,
++            Self::Fancy => Self::Off,
++        }
++    }
++    fn parse(v: &str) -> Option<Self> {
++        [Self::Off, Self::Simple, Self::Fancy]
++            .into_iter()
++            .find(|m| m.name().eq_ignore_ascii_case(v))
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Settings {
++    pub mode: Mode,
++    /// Mobs, dropped items, projectiles, item frames and TNT. Players always light.
++    pub entities: bool,
++    /// The player's own light.
++    pub own: bool,
++    /// Torches and the like give no light under water.
++    pub water_check: bool,
++    pub creeper: Explosive,
++    pub tnt: Explosive,
++}
++impl Default for Settings {
++    fn default() -> Self {
++        Self {
++            mode: Mode::Fancy,
++            entities: true,
++            own: true,
++            water_check: true,
++            creeper: Explosive::Fancy,
++            tnt: Explosive::Fancy,
++        }
++    }
++}
++fn on_off(v: bool) -> &'static str {
++    if v { "ON" } else { "OFF" }
++}
++impl Settings {
++    /// From the mod's kept settings (`get` reads one by its key).
++    pub fn read(get: impl Fn(&str) -> Option<String>) -> Self {
++        let d = Self::default();
++        let flag = |key: &str, or: bool| match get(key).as_deref() {
++            Some("true") => true,
++            Some("false") => false,
++            _ => or,
++        };
++        Self {
++            mode: match get("mode").as_deref() {
++                Some("fastest") => Mode::Fastest,
++                Some("fast") => Mode::Fast,
++                _ => d.mode,
++            },
++            entities: flag("entities", d.entities),
++            own: flag("own", d.own),
++            water_check: flag("water_check", d.water_check),
++            creeper: get("creeper")
++                .and_then(|v| Explosive::parse(&v))
++                .unwrap_or(d.creeper),
++            tnt: get("tnt")
++                .and_then(|v| Explosive::parse(&v))
++                .unwrap_or(d.tnt),
++        }
++    }
++    /// What to keep: each key and its value.
++    pub fn stored(&self) -> [(&'static str, String); 6] {
++        [
++            ("mode", self.mode.name().to_ascii_lowercase()),
++            ("entities", self.entities.to_string()),
++            ("own", self.own.to_string()),
++            ("water_check", self.water_check.to_string()),
++            ("creeper", self.creeper.name().to_ascii_lowercase()),
++            ("tnt", self.tnt.name().to_ascii_lowercase()),
++        ]
++    }
++    /// The settings page's buttons.
++    pub fn labels(&self) -> Vec<String> {
++        vec![
++            format!("Dynamic Lights: {}", self.mode.name()),
++            format!("Entities: {}", on_off(self.entities)),
++            format!("First-Person: {}", on_off(self.own)),
++            format!("Water Sensitivity Check: {}", on_off(self.water_check)),
++            format!("Creeper Lighting: {}", self.creeper.name()),
++            format!("TNT Lighting: {}", self.tnt.name()),
++        ]
++    }
++    /// A click on button `button` of the page.
++    pub fn click(&mut self, button: usize) {
++        match button {
++            0 => {
++                self.mode = match self.mode {
++                    Mode::Fastest => Mode::Fast,
++                    Mode::Fast => Mode::Fancy,
++                    Mode::Fancy => Mode::Fastest,
++                }
++            }
++            1 => self.entities = !self.entities,
++            2 => self.own = !self.own,
++            3 => self.water_check = !self.water_check,
++            4 => self.creeper = self.creeper.next(),
++            5 => self.tnt = self.tnt.next(),
++            _ => {}
++        }
++    }
++}
++
++/// An item's light when held, dropped or framed: its level, and whether water puts it out.
++/// `block_light` is what the item's block gives off (0 for an item that is no block).
++pub fn item_light(item: &str, block_light: u8) -> (u8, bool) {
++    let id = item.strip_prefix("minecraft:").unwrap_or(item);
++    match id {
++        "torch" | "redstone_torch" | "soul_torch" | "copper_torch" | "campfire"
++        | "soul_campfire" => (block_light, true),
++        "lava_bucket" => (15, true),
++        "fire_charge" => (10, true),
++        "blaze_powder" | "blaze_rod" | "glowstone_dust" | "prismarine_crystals" => (10, false),
++        "glow_berries" => (14, false),
++        "glow_ink_sac" => (12, false),
++        "nether_star" | "spectral_arrow" => (8, false),
++        _ => (block_light, false),
++    }
++}
++
++/// [`item_light`] with the water rule applied: `submerged` is whether the holder's eyes (or the
++/// dropped item) are under water.
++pub fn item_level(item: &str, block_light: u8, submerged: bool, s: &Settings) -> u8 {
++    let (level, water_sensitive) = item_light(item, block_light);
++    if water_sensitive && submerged && s.water_check {
++        0
++    } else {
++        level
++    }
++}
++
++/// What a mob needs known about it to glow of itself.
++#[derive(Clone, Copy, Debug, Default)]
++pub struct MobFacts<'a> {
++    /// Its entity type, `minecraft:blaze`.
++    pub kind: &'a str,
++    /// In water (a blaze dims).
++    pub wet: bool,
++    /// A creeper's swelling, 0 to 1.
++    pub swelling: f32,
++    /// A glow squid's `DarkTicksRemaining`.
++    pub dark_ticks: i32,
++    /// What the block an enderman carries gives off.
++    pub carried_light: u8,
++    /// A magma cube in the air (stretched: `squish` over 0.6).
++    pub stretched: bool,
++}
++
++/// The light a mob gives off of itself (its fire and what it holds are apart).
++pub fn mob_light(f: &MobFacts<'_>, s: &Settings) -> u8 {
++    match f.kind.strip_prefix("minecraft:").unwrap_or(f.kind) {
++        "allay" => 8,
++        "blaze" => {
++            if f.wet {
++                4
++            } else {
++                10
++            }
++        }
++        "creeper" if f.swelling > 0.001 => match s.creeper {
++            Explosive::Off => 0,
++            Explosive::Simple => 10,
++            Explosive::Fancy => (f.swelling * 10.0) as u8,
++        },
++        "enderman" => f.carried_light,
++        "glow_squid" => (12.0 * (1.0 - f.dark_ticks as f32 / 10.0).clamp(0.0, 1.0)) as u8,
++        "magma_cube" => {
++            if f.stretched {
++                11
++            } else {
++                8
++            }
++        }
++        _ => 0,
++    }
++}
++
++/// A projectile's own light: `kind` is one of `fireball`, `small_fireball`, `dragon_fireball`,
++/// `wither_skull`, `spectral_arrow`.
++pub fn projectile_light(kind: &str, submerged: bool) -> u8 {
++    match kind {
++        "fireball" if !submerged => 14,
++        "small_fireball" if !submerged => 12,
++        "dragon_fireball" => 14,
++        "wither_skull" => 12,
++        "spectral_arrow" => 8,
++        _ => 0,
++    }
++}
++
++/// Primed TNT with `fuse` ticks left of the `start` it was lit with.
++pub fn tnt_light(fuse: i32, start: i32, s: &Settings) -> u8 {
++    match s.tnt {
++        Explosive::Off => 0,
++        Explosive::Simple => 10,
++        Explosive::Fancy => {
++            let t = (fuse as f32 / start.max(1) as f32).clamp(0.0, 1.0);
++            let smooth = t * t * (3.0 - 2.0 * t);
++            ((-smooth * 10.0) as i32 + 10).clamp(0, 15) as u8
++        }
++    }
++}
++
++/// An item frame's light: a glow item frame's 12, or its item's when brighter.
++pub fn frame_light(glow: bool, item: u8) -> u8 {
++    item.max(if glow { 12 } else { 0 })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn items_glow_as_in_lambdynamiclights() {
++        let s = Settings::default();
++        assert_eq!(item_light("minecraft:torch", 14), (14, true));
++        assert_eq!(item_light("minecraft:soul_torch", 10), (10, true));
++        assert_eq!(item_light("minecraft:redstone_torch", 7), (7, true));
++        assert_eq!(item_light("minecraft:campfire", 15), (15, true));
++        assert_eq!(item_light("minecraft:lava_bucket", 0), (15, true));
++        assert_eq!(item_light("minecraft:fire_charge", 0), (10, true));
++        assert_eq!(item_light("minecraft:blaze_rod", 0), (10, false));
++        assert_eq!(item_light("minecraft:blaze_powder", 0), (10, false));
++        assert_eq!(item_light("minecraft:glowstone_dust", 0), (10, false));
++        assert_eq!(item_light("minecraft:prismarine_crystals", 0), (10, false));
++        assert_eq!(item_light("minecraft:glow_berries", 0), (14, false));
++        assert_eq!(item_light("minecraft:glow_ink_sac", 0), (12, false));
++        assert_eq!(item_light("minecraft:nether_star", 0), (8, false));
++        assert_eq!(item_light("minecraft:spectral_arrow", 0), (8, false));
++        // Any other block item glows as its block does, in water too.
++        assert_eq!(item_light("minecraft:lantern", 15), (15, false));
++        assert_eq!(item_light("minecraft:glowstone", 15), (15, false));
++        assert_eq!(item_light("minecraft:stone", 0), (0, false));
++        // Water puts a torch out, not a lantern; the check can be switched off.
++        assert_eq!(item_level("minecraft:torch", 14, true, &s), 0);
++        assert_eq!(item_level("minecraft:torch", 14, false, &s), 14);
++        assert_eq!(item_level("minecraft:lantern", 15, true, &s), 15);
++        let no_check = Settings {
++            water_check: false,
++            ..s
++        };
++        assert_eq!(item_level("minecraft:torch", 14, true, &no_check), 14);
++    }
++
++    #[test]
++    fn mobs_glow_as_in_lambdynamiclights() {
++        let s = Settings::default();
++        let mob = |kind| MobFacts {
++            kind,
++            ..MobFacts::default()
++        };
++        assert_eq!(mob_light(&mob("minecraft:allay"), &s), 8);
++        assert_eq!(mob_light(&mob("minecraft:blaze"), &s), 10);
++        assert_eq!(
++            mob_light(
++                &MobFacts {
++                    wet: true,
++                    ..mob("minecraft:blaze")
++                },
++                &s
++            ),
++            4
++        );
++        assert_eq!(mob_light(&mob("minecraft:magma_cube"), &s), 8);
++        assert_eq!(
++            mob_light(
++                &MobFacts {
++                    stretched: true,
++                    ..mob("minecraft:magma_cube")
++                },
++                &s
++            ),
++            11
++        );
++        assert_eq!(mob_light(&mob("minecraft:glow_squid"), &s), 12);
++        let squid = |dark_ticks| MobFacts {
++            dark_ticks,
++            ..mob("minecraft:glow_squid")
++        };
++        assert_eq!(mob_light(&squid(5), &s), 6);
++        assert_eq!(mob_light(&squid(100), &s), 0);
++        assert_eq!(
++            mob_light(
++                &MobFacts {
++                    carried_light: 15,
++                    ..mob("minecraft:enderman")
++                },
++                &s
++            ),
++            15
++        );
++        assert_eq!(mob_light(&mob("minecraft:enderman"), &s), 0);
++        assert_eq!(mob_light(&mob("minecraft:zombie"), &s), 0);
++    }
++
++    #[test]
++    fn creepers_and_tnt_follow_their_setting() {
++        let mut s = Settings::default();
++        let creeper = |swelling| MobFacts {
++            kind: "minecraft:creeper",
++            swelling,
++            ..MobFacts::default()
++        };
++        assert_eq!(mob_light(&creeper(0.0), &s), 0);
++        assert_eq!(mob_light(&creeper(0.5), &s), 5);
++        assert_eq!(mob_light(&creeper(1.0), &s), 10);
++        s.creeper = Explosive::Simple;
++        assert_eq!(mob_light(&creeper(0.1), &s), 10);
++        s.creeper = Explosive::Off;
++        assert_eq!(mob_light(&creeper(1.0), &s), 0);
++        // TNT: dark when lit, 10 when it blows.
++        assert_eq!(tnt_light(80, 80, &s), 0);
++        assert_eq!(tnt_light(40, 80, &s), 5);
++        assert_eq!(tnt_light(0, 80, &s), 10);
++        s.tnt = Explosive::Simple;
++        assert_eq!(tnt_light(80, 80, &s), 10);
++        s.tnt = Explosive::Off;
++        assert_eq!(tnt_light(0, 80, &s), 0);
++    }
++
++    #[test]
++    fn projectiles_and_frames() {
++        assert_eq!(projectile_light("fireball", false), 14);
++        assert_eq!(projectile_light("fireball", true), 0);
++        assert_eq!(projectile_light("small_fireball", false), 12);
++        assert_eq!(projectile_light("small_fireball", true), 0);
++        assert_eq!(projectile_light("wither_skull", true), 12);
++        assert_eq!(projectile_light("spectral_arrow", false), 8);
++        assert_eq!(projectile_light("arrow", false), 0);
++        assert_eq!(frame_light(true, 0), 12);
++        assert_eq!(frame_light(false, 14), 14);
++        assert_eq!(frame_light(true, 15), 15);
++        assert_eq!(frame_light(false, 0), 0);
++    }
++
++    #[test]
++    fn settings_round_trip_and_default() {
++        let d = Settings::default();
++        assert_eq!(Settings::read(|_| None), d);
++        let mut s = d;
++        for button in 0..6 {
++            s.click(button);
++        }
++        assert_eq!(s.mode, Mode::Fastest);
++        assert!(!s.entities && !s.own && !s.water_check);
++        assert_eq!((s.creeper, s.tnt), (Explosive::Off, Explosive::Off));
++        let kept = s.stored();
++        let back = Settings::read(|key| {
++            kept.iter()
++                .find(|(k, _)| *k == key)
++                .map(|(_, v)| v.clone())
++        });
++        assert_eq!(back, s);
++        assert_eq!(s.labels().len(), 6);
++        assert_eq!(d.labels()[0], "Dynamic Lights: Fancy");
++        assert_eq!(Mode::Fancy.refresh_millis(), 0);
++    }
++}
 diff --git a/crates/horizon-client/src/game/host_fps.rs b/crates/horizon-client/src/game/host_fps.rs
 new file mode 100644
 index 0000000..e76cd6a
@@ -23638,7 +25990,7 @@ index f019d1c..578815d 100644
              if announce {
                  horizon_protocol::mod_list::set_local(announced);
 diff --git a/crates/horizon-client/src/game/native_hooks.rs b/crates/horizon-client/src/game/native_hooks.rs
-index f9886ae..09e2364 100644
+index f9886ae..0f47f77 100644
 --- a/crates/horizon-client/src/game/native_hooks.rs
 +++ b/crates/horizon-client/src/game/native_hooks.rs
 @@ -2220,6 +2220,8 @@ impl Game<'_> {
@@ -23650,7 +26002,31 @@ index f9886ae..09e2364 100644
      }
  
      /// A key or mouse button went down or up, by its vanilla name
-@@ -3777,6 +3779,7 @@ impl Game<'_> {
+@@ -2710,6 +2712,8 @@ impl Game<'_> {
+     /// Options > Mods lists the native mods: push yours.
+     pub(super) fn native_mods(&mut self, mods: &mut Vec<NativeMod>) {
+         super::android_bundled::native_mods(self, mods);
++        // ZaRust Round 25: the built-in Dynamic Lights mod's row.
++        super::dynamic_lights::list(mods);
+         mod_api::dispatch_mods(self, mod_api::mods(), mods);
+     }
+ 
+@@ -2718,12 +2722,14 @@ impl Game<'_> {
+     /// and after each click.
+     pub(super) fn native_settings(&mut self, mod_id: &str, buttons: &mut Vec<String>) {
+         super::android_bundled::native_settings(self, mod_id, buttons);
++        self.dynamic_lights_mod_page(mod_id, buttons);
+         mod_api::dispatch_settings(self, mod_api::mods(), mod_id, buttons);
+     }
+ 
+     /// Button `button` of mod `mod_id`'s settings page was clicked.
+     pub(super) fn native_settings_click(&mut self, mod_id: &str, button: usize) {
+         super::android_bundled::native_settings_click(self, mod_id, button);
++        self.dynamic_lights_mod_click(mod_id, button);
+         mod_api::dispatch_settings_click(self, mod_api::mods(), mod_id, button);
+     }
+ 
+@@ -3777,6 +3783,7 @@ impl Game<'_> {
      /// name vanilla has is left out. Asked again after a mod calls
      /// `native_refresh_commands`. API 8.
      pub(super) fn native_register_commands(&mut self, commands: &mut Vec<NativeCommand>) {
@@ -23658,7 +26034,7 @@ index f9886ae..09e2364 100644
          mod_api::dispatch_register_commands(self, mod_api::mods(), commands);
      }
  
-@@ -3793,6 +3796,10 @@ impl Game<'_> {
+@@ -3793,6 +3800,10 @@ impl Game<'_> {
          command: &str,
          ran: &mut bool,
      ) {
@@ -23669,7 +26045,7 @@ index f9886ae..09e2364 100644
          mod_api::dispatch_perform_command(self, mod_api::mods(), player, command, ran);
      }
  
-@@ -7757,6 +7764,8 @@ impl Game<'_> {
+@@ -7757,6 +7768,8 @@ impl Game<'_> {
      /// vanilla bundle component. None keeps the vanilla tooltip unchanged.
      pub(super) fn native_tooltip_component(&self, stack: &ItemStack, size: &mut Option<[f32; 2]>) {
          mod_api::dispatch_tooltip_component(self, mod_api::mods(), stack, size);
@@ -23678,7 +26054,7 @@ index f9886ae..09e2364 100644
      }
  
      /// Render the measured component at origin, inside the tooltip background.
-@@ -7769,6 +7778,11 @@ impl Game<'_> {
+@@ -7769,6 +7782,11 @@ impl Game<'_> {
          origin: [f32; 2],
          size: [f32; 2],
      ) {
@@ -23690,7 +26066,7 @@ index f9886ae..09e2364 100644
          mod_api::dispatch_tooltip_component_draw(self, mod_api::mods(), stack, batch, origin, size);
      }
  
-@@ -8250,12 +8264,18 @@ impl Game<'_> {
+@@ -8250,12 +8268,18 @@ impl Game<'_> {
      /// player's own bytes, checked by nothing. Runs in the tick after it
      /// arrives, with no player's state swapped in. Server-side. API 40.
      pub(super) fn native_net_from_client(&mut self, player: u128, channel: &str, data: &[u8]) {
@@ -28208,6 +30584,242 @@ index 2d493e8..00d7a38 100644
          let e = &self.settings.extras;
          if !e.sort || e.sort_key != name || self.recipe_search_focused() {
              return false;
+diff --git a/crates/horizon-client/src/game/ui_cost.rs b/crates/horizon-client/src/game/ui_cost.rs
+new file mode 100644
+index 0000000..a7a3681
+--- /dev/null
++++ b/crates/horizon-client/src/game/ui_cost.rs
+@@ -0,0 +1,230 @@
++//! ZaRust, Android host mode only: what an open F3 screen, inventory or blurred
++//! menu costs per frame against the plain world, as one rare log line
++//! (`ui cost`). Nothing is drawn and nothing is changed: it only keeps means of
++//! the frame times the game already measures.
++//!
++//! The world's own mean is taken from the frames with no screen and no F3; a
++//! screen's line is written once it has been open three seconds, then every
++//! fifteen while it stays open.
++use std::cell::RefCell;
++
++/// What is on screen this frame.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(super) enum Kind {
++    /// The world and the HUD alone.
++    World,
++    /// The world with the F3 screen.
++    F3,
++    Inventory,
++    Creative,
++    /// Either container screen with F3 open over it.
++    ContainerF3,
++    /// A screen that blurs a world that keeps running (pause or options on a server).
++    BlurredMenu,
++    /// Anything else: not measured.
++    Other,
++}
++impl Kind {
++    fn name(self) -> &'static str {
++        match self {
++            Kind::World => "world",
++            Kind::F3 => "f3",
++            Kind::Inventory => "inventory/container",
++            Kind::Creative => "creative",
++            Kind::ContainerF3 => "container + f3",
++            Kind::BlurredMenu => "blurred menu",
++            Kind::Other => "other",
++        }
++    }
++}
++
++/// The renderer's passes of one frame.
++#[derive(Clone, Copy, Default, Debug)]
++pub(super) struct Passes {
++    /// Render passes the GUI took.
++    pub hud: u32,
++    /// The menu blur ran.
++    pub blur: bool,
++    /// F3's 3D crosshair had a render pass of its own.
++    pub crosshair: bool,
++    /// The frame statistics' own split of the frame, in milliseconds: building
++    /// the frame (the GUI batch included), encoding it, and waiting on the
++    /// surface (acquire and present, where a busy GPU shows).
++    pub build: f32,
++    pub encode: f32,
++    pub wait: f32,
++}
++
++/// A screen's first line, in milliseconds of it being open; then every `AGAIN_MS`.
++const FIRST_MS: f64 = 3_000.0;
++const AGAIN_MS: f64 = 15_000.0;
++/// The world's mean is taken over windows this long.
++const WORLD_MS: f64 = 2_000.0;
++
++#[derive(Default)]
++struct Window {
++    frames: u32,
++    interval: f64,
++    cpu: f64,
++    hud: u64,
++    blur: u32,
++    crosshair: u32,
++    build: f64,
++    encode: f64,
++    wait: f64,
++}
++impl Window {
++    fn add(&mut self, interval_ms: f32, cpu_ms: f32, passes: Passes) {
++        self.frames += 1;
++        self.interval += f64::from(interval_ms);
++        self.cpu += f64::from(cpu_ms);
++        self.hud += u64::from(passes.hud);
++        self.blur += u32::from(passes.blur);
++        self.crosshair += u32::from(passes.crosshair);
++        self.build += f64::from(passes.build);
++        self.encode += f64::from(passes.encode);
++        self.wait += f64::from(passes.wait);
++    }
++    /// Mean build, encode and surface wait, as the line shows them.
++    fn split(&self) -> String {
++        format!(
++            "build {:.1} + encode {:.1} + surface wait {:.1}",
++            self.mean(self.build),
++            self.mean(self.encode),
++            self.mean(self.wait)
++        )
++    }
++    fn mean(&self, sum: f64) -> f64 {
++        sum / f64::from(self.frames.max(1))
++    }
++}
++
++#[derive(Default)]
++struct State {
++    kind: Option<Kind>,
++    window: Window,
++    /// Lines written for this screen since it opened.
++    lines: u32,
++    /// The world's last finished window: mean frame and CPU milliseconds, its
++    /// split, HUD passes, and the milliseconds of frames since.
++    world: Option<(f64, f64, String, f64)>,
++    world_age: f64,
++}
++impl State {
++    fn frame(&mut self, kind: Kind, interval_ms: f32, cpu_ms: f32, passes: Passes) -> Option<String> {
++        self.world_age += f64::from(interval_ms);
++        if self.kind != Some(kind) {
++            self.kind = Some(kind);
++            self.window = Window::default();
++            self.lines = 0;
++            // The frame that opened the screen carries the switch itself.
++            return None;
++        }
++        if kind == Kind::Other {
++            return None;
++        }
++        self.window.add(interval_ms, cpu_ms, passes);
++        let w = &self.window;
++        if kind == Kind::World {
++            if w.interval >= WORLD_MS {
++                self.world = Some((
++                    w.mean(w.interval),
++                    w.mean(w.cpu),
++                    w.split(),
++                    w.hud as f64 / f64::from(w.frames.max(1)),
++                ));
++                self.world_age = 0.0;
++                self.window = Window::default();
++            }
++            return None;
++        }
++        let due = if self.lines == 0 { FIRST_MS } else { AGAIN_MS };
++        if w.interval < due {
++            return None;
++        }
++        let frame = w.mean(w.interval);
++        let fps = |ms: f64| if ms > 0.0 { 1000.0 / ms } else { 0.0 };
++        let world = match &self.world {
++            Some((ms, cpu, split, hud)) => format!(
++                "world frame {ms:.1} ms ({:.0} fps, cpu {cpu:.1} ms: {split}; gui passes {hud:.1}, \
++                 measured {:.0} s ago) = {:+.1} ms",
++                fps(*ms),
++                self.world_age / 1000.0,
++                frame - ms,
++            ),
++            None => "world frame not measured yet".to_owned(),
++        };
++        let line = format!(
++            "Horizon engine: ui cost ({}, {} frames over {:.1} s): frame {frame:.1} ms \
++             ({:.0} fps, cpu {:.1} ms: {}) / {world}; gui render passes {:.1}, menu blur {}, \
++             f3 crosshair own pass {}",
++            kind.name(),
++            w.frames,
++            w.interval / 1000.0,
++            fps(frame),
++            w.mean(w.cpu),
++            w.split(),
++            w.hud as f64 / f64::from(w.frames.max(1)),
++            if w.blur > 0 { "on" } else { "off" },
++            if w.crosshair > 0 { "yes" } else { "no" },
++        );
++        self.window = Window::default();
++        self.lines += 1;
++        Some(line)
++    }
++}
++
++thread_local! {
++    static STATE: RefCell<State> = RefCell::new(State::default());
++}
++
++/// A frame was presented: `interval_ms` since the last one, `cpu_ms` of it on
++/// the game's thread. The line, when one is due.
++pub(super) fn frame(kind: Kind, interval_ms: f32, cpu_ms: f32, passes: Passes) -> Option<String> {
++    STATE.with(|s| s.borrow_mut().frame(kind, interval_ms, cpu_ms, passes))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn run(s: &mut State, kind: Kind, frames: u32, ms: f32, passes: Passes) -> Vec<String> {
++        (0..frames)
++            .filter_map(|_| s.frame(kind, ms, ms / 2.0, passes))
++            .collect()
++    }
++
++    #[test]
++    fn a_screen_is_compared_with_the_world_before_it() {
++        let mut s = State::default();
++        let hud = |hud| Passes { hud, ..Passes::default() };
++        // Three seconds of world at 60 fps: no line, a mean kept.
++        assert!(run(&mut s, Kind::World, 180, 16.6, hud(1)).is_empty());
++        // The inventory at 30 fps: one line after three seconds open.
++        let lines = run(&mut s, Kind::Inventory, 100, 33.3, hud(3));
++        assert_eq!(lines.len(), 1, "{lines:?}");
++        let line = &lines[0];
++        assert!(line.contains("ui cost (inventory/container,"), "{line}");
++        assert!(line.contains("frame 33.3 ms (30 fps, cpu 16.6 ms: build 0.0 + "), "{line}");
++        assert!(line.contains("world frame 16.6 ms (60 fps, cpu 8.3 ms"), "{line}");
++        assert!(line.contains("= +16.7 ms"), "{line}");
++        assert!(line.contains("gui render passes 3.0, menu blur off"), "{line}");
++        // The next one only fifteen seconds later.
++        assert!(run(&mut s, Kind::Inventory, 400, 33.3, hud(3)).is_empty());
++        assert_eq!(run(&mut s, Kind::Inventory, 60, 33.3, hud(3)).len(), 1);
++    }
++
++    #[test]
++    fn a_short_look_writes_nothing_and_other_screens_are_not_measured() {
++        let mut s = State::default();
++        let p = Passes::default();
++        assert!(run(&mut s, Kind::F3, 100, 16.0, p).is_empty());
++        assert!(run(&mut s, Kind::World, 10, 16.0, p).is_empty());
++        assert!(run(&mut s, Kind::Other, 10_000, 16.0, p).is_empty());
++        // Without a world window the line says so.
++        let lines = run(&mut s, Kind::F3, 400, 16.0, Passes { crosshair: true, ..p });
++        assert_eq!(lines.len(), 1);
++        assert!(lines[0].contains("world frame not measured yet"), "{}", lines[0]);
++        assert!(lines[0].contains("f3 crosshair own pass yes"), "{}", lines[0]);
++    }
++}
 diff --git a/crates/horizon-client/src/game/world_loading.rs b/crates/horizon-client/src/game/world_loading.rs
 index a401f80..b49e0ff 100644
 --- a/crates/horizon-client/src/game/world_loading.rs
@@ -40111,10 +42723,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..1e5307f
+index 0000000..f5b24cb
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,22540 @@
+@@ -0,0 +1,22541 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +index 8d067e6..c52d064 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
@@ -45154,10 +47766,10 @@ index 0000000..1e5307f
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/download/horizon/HorizonRegistry.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/download/horizon/HorizonRegistry.kt
 +new file mode 100644
-+index 0000000..ab9ea9f
++index 0000000..b08a70b
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/download/horizon/HorizonRegistry.kt
-+@@ -0,0 +1,251 @@
++@@ -0,0 +1,252 @@
 ++/*
 ++ * Zalith Launcher 2
 ++ * Copyright (C) 2025-2026 MovTery <movtery228@qq.com> and contributors
@@ -45268,7 +47880,7 @@ index 0000000..1e5307f
 ++    /** `mod.<id>:true` lines beside options.txt (`horizon-client-render/src/mod_list.rs`) */
 ++    private const val MOD_LIST = "horizon-mods.txt"
 ++
-++    /** The seven mods compiled into the engine, off until switched on (`mod_list.rs` ANDROID_BUNDLED) */
+++    /** The eight mods compiled into the engine, off until switched on (`mod_list.rs` ANDROID_BUNDLED) */
 ++    val BUILT_IN: List<Triple<String, String, String>> = listOf(
 ++        Triple("zoom", "Zoom", "Hold Z to zoom; configurable in Options > Mods"),
 ++        Triple("minimap", "Minimap", "A configurable map in the screen corner"),
@@ -45276,7 +47888,8 @@ index 0000000..1e5307f
 ++        Triple("smartf3", "SmartF3", "Configurable modules for the F3 debug screen"),
 ++        Triple("appleskin", "AppleSkin", "Food and saturation on the HUD and in item tooltips"),
 ++        Triple("mousetweaks", "Mouse Tweaks", "Drag and wheel item moving in inventories"),
-++        Triple("inventorysorter", "Inventory Sorter", "A sort button, key and double click for containers")
+++        Triple("inventorysorter", "Inventory Sorter", "A sort button, key and double click for containers"),
+++        Triple("dynamiclights", "Dynamic Lights", "Held and dropped light sources light up their surroundings")
 ++    )
 ++
 ++    /** The index from the registry; the copy kept from the last time when it cannot be reached. */
@@ -63031,7 +65644,7 @@ index ed2d68c..9981348 100644
          import sys
 diff --git a/tools/zalith_host_build.py b/tools/zalith_host_build.py
 new file mode 100644
-index 0000000..bda25e5
+index 0000000..67262f2
 --- /dev/null
 +++ b/tools/zalith_host_build.py
 @@ -0,0 +1,384 @@
@@ -63287,7 +65900,7 @@ index 0000000..bda25e5
 +              'org.gradle.toolchains.foojay-resolver-convention.gradle.plugin/1.0.0/'
 +              'org.gradle.toolchains.foojay-resolver-convention.gradle.plugin-1.0.0.pom')
 +    text = ''
-+    for attempt in range(1, 5):
++    for attempt in range(1, 11):
 +        try:
 +            with urllib.request.urlopen(marker, timeout=30) as reply:
 +                probe = str(reply.status)
@@ -63297,13 +65910,13 @@ index 0000000..bda25e5
 +                              env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
 +                              text=True, errors='replace')
 +        text = done.stdout or ''
-+        print(f'Plugin warm-up {attempt}/4: gradle exit {done.returncode}, plugin site probe {probe}', flush=True)
++        print(f'Plugin warm-up {attempt}/10: gradle exit {done.returncode}, plugin site probe {probe}', flush=True)
 +        if done.returncode == 0:
 +            return
 +        print(text[-3000:], flush=True)
 +        if 'foojay' not in text and 'plugin' not in text.lower():
 +            return
-+        time.sleep(45)
++        time.sleep(60)
 +    if 'foojay' not in text:
 +        return
 +    settings = HOST_SOURCE / 'settings.gradle.kts'

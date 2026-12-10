@@ -1033,10 +1033,18 @@ index bc0fa4c..ae5d177 100644
          .flatten()
          .flatten()
 diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
-index fa98329..372f9e0 100644
+index fa98329..4b92025 100644
 --- a/crates/horizon-client-render/src/gfx.rs
 +++ b/crates/horizon-client-render/src/gfx.rs
-@@ -536,6 +536,9 @@ pub struct Frame<'a> {
+@@ -246,6 +246,7 @@ pub mod pack_uniforms;
+ mod pack_weather;
+ mod page_runs;
+ pub mod panorama;
++pub mod pipeline_cache;
+ mod readback;
+ mod resident;
+ mod stars;
+@@ -536,6 +537,9 @@ pub struct Frame<'a> {
      pub entity_spans: &'a [pack_draw::EntitySpan],
      pub weather: &'a [crate::weather::Vertex],
      pub weather_time: crate::weather::Time,
@@ -1046,7 +1054,27 @@ index fa98329..372f9e0 100644
      /// Horizon Extras' dynamic lights, nearest first (`dynamic_light::select`); empty when off.
      pub dynamic_lights: &'a [[f32; 4]],
      pub colored_lights: &'a [crate::dynamic_light::Colored],
-@@ -1718,6 +1721,27 @@ const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon
+@@ -1635,7 +1639,9 @@ async fn open_backend(
+                 | wgpu::Features::SUBGROUP
+                 | wgpu::Features::VERTEX_WRITABLE_STORAGE
+                 | wgpu::Features::CLEAR_TEXTURE
+-                | wgpu::Features::TEXTURE_ATOMIC));
++                | wgpu::Features::TEXTURE_ATOMIC))
++        // ZaRust start-up R23: the driver's compiled pipelines kept between starts.
++        | pipeline_cache::wanted_features(adapter.features());
+     let driver = format!("{} {}", info.driver, info.driver_info);
+     startup_step(format_args!(
+         "requesting the device (driver {}) with features [{features}] and the adapter's \
+@@ -1687,6 +1693,8 @@ async fn open_backend(
+                 );
+                 lost.store(true, std::sync::atomic::Ordering::Relaxed);
+             });
++            // ZaRust start-up R23.
++            pipeline_cache::open(&device, &info);
+             Ok(Opened {
+                 instance,
+                 surface,
+@@ -1718,6 +1726,66 @@ const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon
  fn startup_step(step: std::fmt::Arguments) {
      log::info!("Horizon renderer: {step}");
      log::logger().flush();
@@ -1061,12 +1089,51 @@ index fa98329..372f9e0 100644
 +    if crate::android_runtime::host_mode() {
 +        let mut marks = STARTUP_MARKS.lock().unwrap_or_else(|e| e.into_inner());
 +        if marks.len() < 64 {
-+            let step: String = step.chars().take(60).collect();
++            let mut step: String = step.chars().take(60).collect();
++            // regress-r21: which core this thread is on, that core's clock and the
++            // CPU time the thread has used, so a slow step shows whether the phone
++            // gave it a slow core or the step itself did more work.
++            step.push_str(&startup_core_note());
 +            marks.push((step, std::time::Instant::now()));
 +        }
 +    }
 +    #[cfg(not(target_os = "android"))]
 +    let _ = step;
++}
++/// " {cpu N at F MHz, T ms cpu}" for the calling thread; parts the system does not
++/// tell are left out. Reads two small /proc and /sys files, a few dozen times per start.
++#[cfg(target_os = "android")]
++fn startup_core_note() -> String {
++    let core = std::fs::read_to_string("/proc/thread-self/stat")
++        .ok()
++        .and_then(|stat| {
++            // Fields after the name in brackets; "processor" is field 39 of the line.
++            let rest = stat.rsplit_once(')')?.1;
++            rest.split_whitespace().nth(36)?.parse::<u32>().ok()
++        });
++    let mhz = core.and_then(|core| {
++        std::fs::read_to_string(format!(
++            "/sys/devices/system/cpu/cpu{core}/cpufreq/scaling_cur_freq"
++        ))
++        .ok()?
++        .trim()
++        .parse::<u32>()
++        .ok()
++        .map(|khz| khz / 1000)
++    });
++    let cpu = crate::spans::thread_cpu().map(|t| t.as_millis());
++    let mut note = String::from(" {");
++    if let Some(core) = core {
++        note.push_str(&format!("cpu {core}"));
++    }
++    if let Some(mhz) = mhz {
++        note.push_str(&format!(" at {mhz} MHz"));
++    }
++    if let Some(cpu) = cpu {
++        note.push_str(&format!(", {cpu} ms cpu"));
++    }
++    note.push('}');
++    note
 +}
 +/// The steps recorded since the last call.
 +pub fn take_startup_marks() -> Vec<(String, std::time::Instant)> {
@@ -1074,7 +1141,16 @@ index fa98329..372f9e0 100644
  }
  /// How far the first frame on a new device got, for `startup_step`.
  #[derive(Clone, Copy, PartialEq, Eq)]
-@@ -2724,6 +2748,7 @@ impl Renderer {
+@@ -2143,7 +2211,7 @@ impl Renderer {
+                     })],
+                 }),
+                 multiview_mask: None,
+-                cache: None,
++                cache: pipeline_cache::get(),
+             })
+         };
+         let pipeline_in = |layout: &wgpu::PipelineLayout,
+@@ -2724,6 +2792,7 @@ impl Renderer {
          } else {
              entity_source
          };
@@ -1082,7 +1158,34 @@ index fa98329..372f9e0 100644
          let entity_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
              label: Some("Horizon entities"),
              source: wgpu::ShaderSource::Wgsl(entity_source.into()),
-@@ -3429,6 +3454,7 @@ impl Renderer {
+@@ -2973,7 +3042,7 @@ impl Renderer {
+                     })],
+                 }),
+                 multiview_mask: None,
+-                cache: None,
++                cache: pipeline_cache::get(),
+             })
+         };
+         let entity_pipeline = |label, cull_mode, depth_write, compare, bias, blend, clouds| {
+@@ -3186,7 +3255,7 @@ impl Renderer {
+                 })],
+             }),
+             multiview_mask: None,
+-            cache: None,
++            cache: pipeline_cache::get(),
+         };
+         let additive_pipeline = device.create_render_pipeline(&additive_descriptor);
+         // HDR output's mark on lightning bolts: fs_hdr_mark over the bolts' own vertex layout,
+@@ -3268,7 +3337,7 @@ impl Renderer {
+                 })],
+             }),
+             multiview_mask: None,
+-            cache: None,
++            cache: pipeline_cache::get(),
+         };
+         let celestial_pipeline = device.create_render_pipeline(&celestial_descriptor);
+         let mut late_sky = opaque_terrain.as_ref().and_then(|_| {
+@@ -3429,6 +3498,7 @@ impl Renderer {
              bind_group_layouts: &[Some(&border_bindings)],
              ..Default::default()
          });
@@ -1090,15 +1193,27 @@ index fa98329..372f9e0 100644
          let border_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
              label: Some("Horizon world border"),
              source: wgpu::ShaderSource::Wgsl(include_str!("border.wgsl").into()),
-@@ -3489,6 +3515,7 @@ impl Renderer {
+@@ -3487,8 +3557,9 @@ impl Renderer {
+                 })],
+             }),
              multiview_mask: None,
-             cache: None,
+-            cache: None,
++            cache: pipeline_cache::get(),
          });
 +        startup_mark("screen pipelines begin");
          let screen_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
              label: Some("Horizon screen effects"),
              source: wgpu::ShaderSource::Wgsl(include_str!("screen.wgsl").into()),
-@@ -5866,6 +5893,11 @@ impl Renderer {
+@@ -3554,7 +3625,7 @@ impl Renderer {
+                     })],
+                 }),
+                 multiview_mask: None,
+-                cache: None,
++                cache: pipeline_cache::get(),
+             })
+         });
+         let screen_capacity = 64;
+@@ -5866,6 +5937,11 @@ impl Renderer {
              );
          }
      }
@@ -1110,7 +1225,7 @@ index fa98329..372f9e0 100644
      pub fn render(&mut self, frame: &Frame) -> Result<bool> {
          let scaled = self.screenshot_size();
          let rendered = match scaled {
-@@ -7036,6 +7068,8 @@ impl Renderer {
+@@ -7036,6 +7112,8 @@ impl Renderer {
              &mut self.uploads,
              frame.weather,
              frame.weather_time,
@@ -1119,7 +1234,7 @@ index fa98329..372f9e0 100644
          );
          let outline_edges = frame.outline.len().min(MAX_OUTLINE_EDGES as usize);
          if outline_edges > 0 {
-@@ -9857,7 +9891,7 @@ mod tests {
+@@ -9857,7 +9935,7 @@ mod tests {
          // Improved transparency's files are appended to terrain.wgsl and entity.wgsl.
          let mut sources: Vec<(std::path::PathBuf, String)> = Vec::new();
          for path in files {
@@ -1128,8 +1243,976 @@ index fa98329..372f9e0 100644
              let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
              if name == "oit.wgsl" {
                  // The shared maths: it needs the file it is appended to.
+diff --git a/crates/horizon-client-render/src/gfx/animate.rs b/crates/horizon-client-render/src/gfx/animate.rs
+index e16ce87..3df7bbf 100644
+--- a/crates/horizon-client-render/src/gfx/animate.rs
++++ b/crates/horizon-client-render/src/gfx/animate.rs
+@@ -416,7 +416,7 @@ fn pipeline(device: &wgpu::Device) -> Option<(wgpu::ComputePipeline, wgpu::BindG
+         module: &module,
+         entry_point: Some("animate"),
+         compilation_options: Default::default(),
+-        cache: None,
++        cache: crate::gfx::pipeline_cache::get(),
+     });
+     let layout = pipeline.get_bind_group_layout(0);
+     let internal = pollster::block_on(internal.pop());
+diff --git a/crates/horizon-client-render/src/gfx/cull.rs b/crates/horizon-client-render/src/gfx/cull.rs
+index 612423d..2f76e28 100644
+--- a/crates/horizon-client-render/src/gfx/cull.rs
++++ b/crates/horizon-client-render/src/gfx/cull.rs
+@@ -311,7 +311,7 @@ impl Cull {
+                 targets,
+             }),
+             multiview_mask: None,
+-            cache: None,
++            cache: crate::gfx::pipeline_cache::get(),
+         });
+         Self {
+             pipeline,
+diff --git a/crates/horizon-client-render/src/gfx/entity_outline.rs b/crates/horizon-client-render/src/gfx/entity_outline.rs
+index 7486220..b53dd09 100644
+--- a/crates/horizon-client-render/src/gfx/entity_outline.rs
++++ b/crates/horizon-client-render/src/gfx/entity_outline.rs
+@@ -65,7 +65,7 @@ impl EntityOutline {
+                 targets: &[Some(FORMAT.into())],
+             }),
+             multiview_mask: None,
+-            cache: None,
++            cache: crate::gfx::pipeline_cache::get(),
+         });
+         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+             label: Some("Entity outline"),
+@@ -117,7 +117,7 @@ impl EntityOutline {
+                     targets: &[Some(target)],
+                 }),
+                 multiview_mask: None,
+-                cache: None,
++                cache: crate::gfx::pipeline_cache::get(),
+             })
+         };
+         // BlendFunction.ENTITY_OUTLINE_BLIT over the colour only (write mask 7).
+diff --git a/crates/horizon-client-render/src/gfx/flat.rs b/crates/horizon-client-render/src/gfx/flat.rs
+index 03be33d..2d13f48 100644
+--- a/crates/horizon-client-render/src/gfx/flat.rs
++++ b/crates/horizon-client-render/src/gfx/flat.rs
+@@ -369,7 +369,7 @@ impl Flat {
+                 module: &module,
+                 entry_point: Some(entry),
+                 compilation_options: Default::default(),
+-                cache: None,
++                cache: crate::gfx::pipeline_cache::get(),
+             })
+         };
+         let flatten = compute_pipeline(&compute_layout, "flatten");
+diff --git a/crates/horizon-client-render/src/gfx/frame_gen/interpolation.rs b/crates/horizon-client-render/src/gfx/frame_gen/interpolation.rs
+index c9a1942..8e98a70 100644
+--- a/crates/horizon-client-render/src/gfx/frame_gen/interpolation.rs
++++ b/crates/horizon-client-render/src/gfx/frame_gen/interpolation.rs
+@@ -287,7 +287,7 @@ impl Interpolation {
+                 module: &module,
+                 entry_point: Some(entry),
+                 compilation_options: Default::default(),
+-                cache: None,
++                cache: crate::gfx::pipeline_cache::get(),
+             })
+         };
+         let view = |t: wgpu::Texture| t.create_view(&Default::default());
+diff --git a/crates/horizon-client-render/src/gfx/frame_gen/optical_flow.rs b/crates/horizon-client-render/src/gfx/frame_gen/optical_flow.rs
+index 959fb1d..010e2e9 100644
+--- a/crates/horizon-client-render/src/gfx/frame_gen/optical_flow.rs
++++ b/crates/horizon-client-render/src/gfx/frame_gen/optical_flow.rs
+@@ -175,7 +175,7 @@ impl OpticalFlow {
+                 module: &module,
+                 entry_point: Some(entry),
+                 compilation_options: Default::default(),
+-                cache: None,
++                cache: crate::gfx::pipeline_cache::get(),
+             })
+         };
+         let pipelines = Pipelines {
+diff --git a/crates/horizon-client-render/src/gfx/hdr.rs b/crates/horizon-client-render/src/gfx/hdr.rs
+index 36625cb..6194833 100644
+--- a/crates/horizon-client-render/src/gfx/hdr.rs
++++ b/crates/horizon-client-render/src/gfx/hdr.rs
+@@ -220,7 +220,7 @@ impl Hdr {
+                     })],
+                 }),
+                 multiview_mask: None,
+-                cache: None,
++                cache: crate::gfx::pipeline_cache::get(),
+             })
+         };
+         let alpha_pass = |label, blend| {
+@@ -247,7 +247,7 @@ impl Hdr {
+                     })],
+                 }),
+                 multiview_mask: None,
+-                cache: None,
++                cache: crate::gfx::pipeline_cache::get(),
+             })
+         };
+         let clear_alpha = alpha_pass("Horizon HDR UI mask", None);
+diff --git a/crates/horizon-client-render/src/gfx/hdr_stats.rs b/crates/horizon-client-render/src/gfx/hdr_stats.rs
+index 477e849..a6e1816 100644
+--- a/crates/horizon-client-render/src/gfx/hdr_stats.rs
++++ b/crates/horizon-client-render/src/gfx/hdr_stats.rs
+@@ -89,7 +89,7 @@ impl EmissionStats {
+                 })],
+             }),
+             multiview_mask: None,
+-            cache: None,
++            cache: crate::gfx::pipeline_cache::get(),
+         });
+         let params = device.create_buffer(&wgpu::BufferDescriptor {
+             label: Some("Horizon HDR emission threshold parameters"),
+diff --git a/crates/horizon-client-render/src/gfx/native_material.rs b/crates/horizon-client-render/src/gfx/native_material.rs
+index 2acce03..32e9ba8 100644
+--- a/crates/horizon-client-render/src/gfx/native_material.rs
++++ b/crates/horizon-client-render/src/gfx/native_material.rs
+@@ -402,7 +402,7 @@ impl NativeMaterial {
+                     })],
+                 }),
+                 multiview_mask: None,
+-                cache: None,
++                cache: crate::gfx::pipeline_cache::get(),
+             })
+         };
+         let blend = Some(wgpu::BlendState::ALPHA_BLENDING);
+diff --git a/crates/horizon-client-render/src/gfx/native_post.rs b/crates/horizon-client-render/src/gfx/native_post.rs
+index 79ae8d4..630c886 100644
+--- a/crates/horizon-client-render/src/gfx/native_post.rs
++++ b/crates/horizon-client-render/src/gfx/native_post.rs
+@@ -711,7 +711,7 @@ impl NativePost {
+                     })],
+                 }),
+                 multiview_mask: None,
+-                cache: None,
++                cache: crate::gfx::pipeline_cache::get(),
+             });
+             if let Some(e) = pollster::block_on(scope.pop()) {
+                 return Err(format!("{}: {e}", stage.file));
+diff --git a/crates/horizon-client-render/src/gfx/native_shadow.rs b/crates/horizon-client-render/src/gfx/native_shadow.rs
+index 99a650c..edf3917 100644
+--- a/crates/horizon-client-render/src/gfx/native_shadow.rs
++++ b/crates/horizon-client-render/src/gfx/native_shadow.rs
+@@ -385,7 +385,7 @@ fn entity_pipeline(
+             targets: &[],
+         }),
+         multiview_mask: None,
+-        cache: None,
++        cache: crate::gfx::pipeline_cache::get(),
+     })
+ }
+ 
+@@ -537,7 +537,7 @@ impl NativeShadow {
+                     targets: if translucent { &color_target } else { &[] },
+                 }),
+                 multiview_mask: None,
+-                cache: None,
++                cache: crate::gfx::pipeline_cache::get(),
+             })
+         };
+         let instanced = layout(None);
+diff --git a/crates/horizon-client-render/src/gfx/native_sky.rs b/crates/horizon-client-render/src/gfx/native_sky.rs
+index 5a6d2cc..92afa2e 100644
+--- a/crates/horizon-client-render/src/gfx/native_sky.rs
++++ b/crates/horizon-client-render/src/gfx/native_sky.rs
+@@ -87,7 +87,7 @@ fn pipeline(
+             })],
+         }),
+         multiview_mask: None,
+-        cache: None,
++        cache: crate::gfx::pipeline_cache::get(),
+     })
+ }
+ 
+diff --git a/crates/horizon-client-render/src/gfx/oit.rs b/crates/horizon-client-render/src/gfx/oit.rs
+index b417f74..a71a879 100644
+--- a/crates/horizon-client-render/src/gfx/oit.rs
++++ b/crates/horizon-client-render/src/gfx/oit.rs
+@@ -299,7 +299,7 @@ impl Oit {
+                     targets,
+                 }),
+                 multiview_mask: None,
+-                cache: None,
++                cache: crate::gfx::pipeline_cache::get(),
+             })
+         };
+         let terrain_pipeline = |label, fragment, stage| {
+@@ -468,7 +468,7 @@ impl Oit {
+                     targets: &stage_targets(stage),
+                 }),
+                 multiview_mask: None,
+-                cache: None,
++                cache: crate::gfx::pipeline_cache::get(),
+             })
+         };
+         let cloud_pipelines = [
+diff --git a/crates/horizon-client-render/src/gfx/oit_features.rs b/crates/horizon-client-render/src/gfx/oit_features.rs
+index 46358f6..97f62a1 100644
+--- a/crates/horizon-client-render/src/gfx/oit_features.rs
++++ b/crates/horizon-client-render/src/gfx/oit_features.rs
+@@ -141,7 +141,7 @@ impl Features {
+                         targets: &stage_targets(stage),
+                     }),
+                     multiview_mask: None,
+-                    cache: None,
++                    cache: crate::gfx::pipeline_cache::get(),
+                 })
+             })
+         };
+diff --git a/crates/horizon-client-render/src/gfx/opaque_output.rs b/crates/horizon-client-render/src/gfx/opaque_output.rs
+index f553c36..c2722c6 100644
+--- a/crates/horizon-client-render/src/gfx/opaque_output.rs
++++ b/crates/horizon-client-render/src/gfx/opaque_output.rs
+@@ -44,7 +44,7 @@ impl OpaqueOutput {
+             depth_stencil: None,
+             multisample: Default::default(),
+             multiview_mask: None,
+-            cache: None,
++            cache: crate::gfx::pipeline_cache::get(),
+         });
+         Self { format, pipeline }
+     }
+diff --git a/crates/horizon-client-render/src/gfx/pack_post.rs b/crates/horizon-client-render/src/gfx/pack_post.rs
+index 6008689..0eb7905 100644
+--- a/crates/horizon-client-render/src/gfx/pack_post.rs
++++ b/crates/horizon-client-render/src/gfx/pack_post.rs
+@@ -1008,7 +1008,7 @@ fn helper(
+             targets,
+         }),
+         multiview_mask: None,
+-        cache: None,
++        cache: crate::gfx::pipeline_cache::get(),
+     });
+     (pipeline, layout)
+ }
+@@ -1803,7 +1803,7 @@ fn build_pass(
+                 targets: &targets,
+             }),
+             multiview_mask: None,
+-            cache: None,
++            cache: crate::gfx::pipeline_cache::get(),
+         });
+         (layout, pipeline)
+     });
+@@ -1959,7 +1959,7 @@ fn build_compute(
+             module: &module,
+             entry_point: Some("main"),
+             compilation_options: Default::default(),
+-            cache: None,
++            cache: crate::gfx::pipeline_cache::get(),
+         });
+         (layout, pipeline)
+     });
+diff --git a/crates/horizon-client-render/src/gfx/panorama.rs b/crates/horizon-client-render/src/gfx/panorama.rs
+index 95454f0..9ea7410 100644
+--- a/crates/horizon-client-render/src/gfx/panorama.rs
++++ b/crates/horizon-client-render/src/gfx/panorama.rs
+@@ -270,7 +270,7 @@ impl Panorama {
+                 })],
+             }),
+             multiview_mask: None,
+-            cache: None,
++            cache: crate::gfx::pipeline_cache::get(),
+         });
+         Self {
+             pipeline,
+diff --git a/crates/horizon-client-render/src/gfx/pipeline_cache.rs b/crates/horizon-client-render/src/gfx/pipeline_cache.rs
+new file mode 100644
+index 0000000..ac5a127
+--- /dev/null
++++ b/crates/horizon-client-render/src/gfx/pipeline_cache.rs
+@@ -0,0 +1,294 @@
++//! ZaRust start-up R23: the driver's compiled pipelines, kept on disk between starts.
++//!
++//! Every start used to hand each shader pipeline to the graphics driver to compile
++//! from nothing. Vulkan can give the compiled result back as bytes
++//! (`wgpu::PipelineCache`); this module keeps those bytes in a file in the engine's
++//! private folder and gives them to the driver on the next start. Which pipelines
++//! exist, their shaders and their state are untouched: nothing drawn changes.
++//!
++//! The file is used only when it was written by this engine build for this graphics
++//! driver and its checksum matches (`file.rs`). Anything else (no folder, no file,
++//! another build or driver, damage, a device without the feature, a second device in
++//! the same process, an error from wgpu) leaves `get()` at `None`, or the cache
++//! empty: the start then compiles everything as before R23.
++//!
++//! Not saved: pipelines first built later than the first frame (they are compiled
++//! when first needed, as before).
++use std::{
++    path::PathBuf,
++    sync::{
++        OnceLock,
++        atomic::{AtomicBool, Ordering},
++    },
++    time::Instant,
++};
++
++mod file;
++
++/// The switch for all of it. `false`: every pipeline is built with no cache, the
++/// feature is not asked of the device and no file is read or written.
++pub const PIPELINE_CACHE: bool = true;
++/// `true`: a file written by another engine build (another installed app file) is
++/// not used, so the first start after every install compiles from nothing.
++/// The driver itself would accept such a file; this is the stricter choice.
++const KEY_BY_BUILD: bool = true;
++
++struct Config {
++    dir: PathBuf,
++    say: fn(&str),
++}
++struct Live {
++    cache: wgpu::PipelineCache,
++    path: PathBuf,
++    key: file::Key,
++    /// Length and checksum of the bytes the cache started with.
++    loaded: Option<(usize, u64)>,
++}
++static CONFIG: OnceLock<Config> = OnceLock::new();
++static LIVE: OnceLock<Live> = OnceLock::new();
++static OPENED: AtomicBool = AtomicBool::new(false);
++static OFF: AtomicBool = AtomicBool::new(false);
++static SAVED: AtomicBool = AtomicBool::new(false);
++
++/// Where the file lives and where the three log lines go. Without this call (the
++/// desktop game, the Android launcher mode) there is no cache.
++pub fn configure(dir: PathBuf, say: fn(&str)) {
++    let _ = CONFIG.set(Config { dir, say });
++}
++
++/// The device feature the cache needs, when the adapter has it and the switch is on.
++pub fn wanted_features(adapter: wgpu::Features) -> wgpu::Features {
++    if PIPELINE_CACHE && CONFIG.get().is_some() {
++        adapter & wgpu::Features::PIPELINE_CACHE
++    } else {
++        wgpu::Features::empty()
++    }
++}
++
++fn say(line: &str) {
++    log::info!("{line}");
++    if let Some(config) = CONFIG.get() {
++        (config.say)(line);
++    }
++}
++fn off(reason: &str) {
++    if !OFF.swap(true, Ordering::SeqCst) {
++        say(&format!("pipeline cache: off ({reason})"));
++    }
++}
++
++/// The cache for `cache:` of a pipeline descriptor: `None` unless `open` made one
++/// for the only device of this process.
++pub fn get() -> Option<&'static wgpu::PipelineCache> {
++    if OFF.load(Ordering::Relaxed) {
++        return None;
++    }
++    LIVE.get().map(|live| &live.cache)
++}
++
++/// The graphics adapter and its driver, as one number.
++fn driver_key(
++    backend: &str,
++    vendor: u32,
++    device: u32,
++    name: &str,
++    driver: &str,
++    driver_info: &str,
++) -> u64 {
++    // Lengths first, so no two different sets of fields give the same bytes.
++    let text = format!(
++        "{}|{}|{}|{}|{backend}|{vendor:08x}|{device:08x}|{name}|{driver}|{driver_info}",
++        backend.len(),
++        name.len(),
++        driver.len(),
++        driver_info.len()
++    );
++    file::sum64(text.as_bytes())
++}
++
++fn build_key_of(path: &str, len: u64, modified_ns: u128) -> u64 {
++    file::sum64(format!("{}|{path}|{len}|{modified_ns}", path.len()).as_bytes())
++}
++
++/// This engine build: the file this code runs from (the installed app file or its
++/// extracted library), by path, size and time. A new install changes all three.
++fn build_key() -> u64 {
++    let fallback = || file::sum64(concat!("version ", env!("CARGO_PKG_VERSION")).as_bytes());
++    if !KEY_BY_BUILD {
++        return fallback();
++    }
++    let address = build_key as fn() -> u64 as usize;
++    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
++        return fallback();
++    };
++    let Some(path) = file::mapped_file(&maps, address) else {
++        return fallback();
++    };
++    let Ok(meta) = std::fs::metadata(path) else {
++        return fallback();
++    };
++    let modified = meta
++        .modified()
++        .ok()
++        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
++        .map_or(0, |d| d.as_nanos());
++    build_key_of(path, meta.len(), modified)
++}
++
++/// Makes the cache for a device that was just opened; call once per opened device.
++/// The second call in a process turns the cache off: a cache belongs to one device.
++pub fn open(device: &wgpu::Device, info: &wgpu::AdapterInfo) {
++    if !PIPELINE_CACHE {
++        return;
++    }
++    let Some(config) = CONFIG.get() else {
++        OFF.store(true, Ordering::SeqCst);
++        return;
++    };
++    if OPENED.swap(true, Ordering::SeqCst) {
++        off("a second graphics device was opened");
++        return;
++    }
++    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
++        off("the graphics device has no pipeline cache");
++        return;
++    }
++    let Some(name) = wgpu::util::pipeline_cache_key(info) else {
++        off("not a Vulkan device");
++        return;
++    };
++    let started = Instant::now();
++    let key = file::Key {
++        build: build_key(),
++        driver: driver_key(
++            &format!("{:?}", info.backend),
++            info.vendor,
++            info.device,
++            &info.name,
++            &info.driver,
++            &info.driver_info,
++        ),
++    };
++    let path = config.dir.join(name);
++    let taken = file::take(&path, key);
++    let data = taken.as_deref().ok().map(file::payload);
++    // wgpu reports a refused cache through the device; keep that from reaching the
++    // device's error handler (which ends the game) and start without a cache instead.
++    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
++    let cache = horizon_hdr::create_pipeline_cache(device, data);
++    if let Some(error) = pollster::block_on(scope.pop()) {
++        let _ = std::fs::remove_file(&path);
++        file::finish(&path);
++        off(&format!("wgpu refused it: {error}"));
++        return;
++    }
++    let loaded = data.map(|d| (d.len(), file::sum64(d)));
++    let took = started.elapsed().as_secs_f64() * 1000.0;
++    match (&taken, loaded) {
++        (Ok(_), Some((len, _))) => {
++            say(&format!("pipeline cache: hit, {len} bytes, took {took:.1} ms"))
++        }
++        (Err(miss), _) => say(&format!("pipeline cache: miss ({})", miss.reason())),
++        (Ok(_), None) => {}
++    }
++    let _ = LIVE.set(Live {
++        cache,
++        path,
++        key,
++        loaded,
++    });
++}
++
++/// Writes the cache to its file on a thread of its own. Call after the first frame
++/// of the title; later calls do nothing.
++pub fn save() {
++    if !PIPELINE_CACHE || OFF.load(Ordering::SeqCst) {
++        return;
++    }
++    let Some(live) = LIVE.get() else {
++        return;
++    };
++    if SAVED.swap(true, Ordering::SeqCst) {
++        return;
++    }
++    let spawned = std::thread::Builder::new()
++        .name("pipeline cache".into())
++        .spawn(move || write(live));
++    if spawned.is_err() {
++        file::finish(&live.path);
++    }
++}
++
++fn write(live: &Live) {
++    // A frame was drawn with whatever the file held: it is safe to use again.
++    file::finish(&live.path);
++    let started = Instant::now();
++    let Some(data) = live.cache.get_data().filter(|d| !d.is_empty()) else {
++        say("pipeline cache: not saved (the driver gave no data)");
++        return;
++    };
++    if data.len() > file::MAX_BYTES {
++        say(&format!(
++            "pipeline cache: not saved ({} bytes is over the limit)",
++            data.len()
++        ));
++        return;
++    }
++    if live.loaded == Some((data.len(), file::sum64(&data))) {
++        say(&format!(
++            "pipeline cache: unchanged, {} bytes kept",
++            data.len()
++        ));
++        return;
++    }
++    match file::write(&live.path, live.key, &data) {
++        Ok(()) => say(&format!(
++            "pipeline cache: saved {} bytes (took {:.1} ms, off the render thread)",
++            data.len(),
++            started.elapsed().as_secs_f64() * 1000.0
++        )),
++        Err(error) => say(&format!("pipeline cache: not saved ({error})")),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn driver_key_follows_every_field() {
++        let base = driver_key("Vulkan", 0x13b5, 0x9080_0010, "Mali-G77", "Mali", "v1.r38p1");
++        let others = [
++            driver_key("Gl", 0x13b5, 0x9080_0010, "Mali-G77", "Mali", "v1.r38p1"),
++            driver_key("Vulkan", 0x5143, 0x9080_0010, "Mali-G77", "Mali", "v1.r38p1"),
++            driver_key("Vulkan", 0x13b5, 0x9080_0011, "Mali-G77", "Mali", "v1.r38p1"),
++            driver_key("Vulkan", 0x13b5, 0x9080_0010, "Mali-G78", "Mali", "v1.r38p1"),
++            driver_key("Vulkan", 0x13b5, 0x9080_0010, "Mali-G77", "Mal", "v1.r38p1"),
++            // A driver update.
++            driver_key("Vulkan", 0x13b5, 0x9080_0010, "Mali-G77", "Mali", "v1.r44p0"),
++            // The same characters split differently between two fields.
++            driver_key("Vulkan", 0x13b5, 0x9080_0010, "Mali-G77", "Maliv1", ".r38p1"),
++        ];
++        for (i, other) in others.iter().enumerate() {
++            assert_ne!(base, *other, "field {i}");
++        }
++        assert_eq!(
++            base,
++            driver_key("Vulkan", 0x13b5, 0x9080_0010, "Mali-G77", "Mali", "v1.r38p1")
++        );
++    }
++    #[test]
++    fn build_key_follows_the_installed_file() {
++        let a = build_key_of("/data/app/~~A==/pkg-B==/base.apk", 90_000_000, 1_700_000_000);
++        assert_ne!(a, build_key_of("/data/app/~~C==/pkg-D==/base.apk", 90_000_000, 1_700_000_000));
++        assert_ne!(a, build_key_of("/data/app/~~A==/pkg-B==/base.apk", 90_000_001, 1_700_000_000));
++        assert_ne!(a, build_key_of("/data/app/~~A==/pkg-B==/base.apk", 90_000_000, 1_700_000_001));
++        // Stable within one install, and readable for the running test binary.
++        assert_eq!(build_key(), build_key());
++    }
++    #[test]
++    fn nothing_is_handed_out_before_a_device_is_opened() {
++        assert!(get().is_none());
++        save();
++        assert!(get().is_none());
++    }
++}
+diff --git a/crates/horizon-client-render/src/gfx/pipeline_cache/file.rs b/crates/horizon-client-render/src/gfx/pipeline_cache/file.rs
+new file mode 100644
+index 0000000..a90341a
+--- /dev/null
++++ b/crates/horizon-client-render/src/gfx/pipeline_cache/file.rs
+@@ -0,0 +1,352 @@
++//! ZaRust start-up R23: the pipeline cache's file on disk, and the keys that decide
++//! whether a file may be used. Plain `std` only, so it is tested without a GPU.
++//!
++//! Layout: MAGIC (8), engine build key (u64 LE), driver key (u64 LE), payload length
++//! (u64 LE), checksum of the payload (u64 LE), payload. Anything that does not match
++//! exactly is a miss: the caller then starts with an empty cache, as before R23.
++use std::path::Path;
++
++/// A file with a larger payload is not read, and a larger cache is not written.
++pub(super) const MAX_BYTES: usize = 32 * 1024 * 1024;
++const MAGIC: &[u8; 8] = b"ZRPIPE01";
++const HEADER: usize = 40;
++
++/// What a file must have been written with to be used.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(super) struct Key {
++    /// The engine build (the app file the engine runs from).
++    pub build: u64,
++    /// The graphics adapter and its driver.
++    pub driver: u64,
++}
++
++/// Why a file is not used.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(super) enum Miss {
++    NoFile,
++    Unreadable,
++    TooLarge,
++    NotOurs,
++    OtherBuild,
++    OtherDriver,
++    Damaged,
++    /// The last start that used the file did not reach its first frame.
++    Unfinished,
++    /// The folder cannot be written, so a bad file could not be noticed next time.
++    NoMarker,
++}
++impl Miss {
++    pub(super) fn reason(self) -> &'static str {
++        match self {
++            Miss::NoFile => "no file",
++            Miss::Unreadable => "the file could not be read",
++            Miss::TooLarge => "the file is too large",
++            Miss::NotOurs => "not a pipeline cache file",
++            Miss::OtherBuild => "written by another engine build",
++            Miss::OtherDriver => "written for another graphics driver",
++            Miss::Damaged => "the file is damaged",
++            Miss::Unfinished => "the last start with it did not reach the title, file dropped",
++            Miss::NoMarker => "the folder cannot be written",
++        }
++    }
++}
++
++/// A checksum, eight bytes a step (FNV-1a's constants); not cryptographic.
++pub(super) fn sum64(bytes: &[u8]) -> u64 {
++    const PRIME: u64 = 0x0000_0100_0000_01b3;
++    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ bytes.len() as u64;
++    let mut chunks = bytes.chunks_exact(8);
++    for chunk in &mut chunks {
++        let word = u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]));
++        h = (h ^ word).wrapping_mul(PRIME).rotate_left(29);
++    }
++    for byte in chunks.remainder() {
++        h = (h ^ u64::from(*byte)).wrapping_mul(PRIME);
++    }
++    h ^ (h >> 32)
++}
++
++/// The file's bytes for `payload`.
++pub(super) fn wrap(key: Key, payload: &[u8]) -> Vec<u8> {
++    let mut out = Vec::with_capacity(payload.len() + HEADER);
++    out.extend_from_slice(MAGIC);
++    out.extend_from_slice(&key.build.to_le_bytes());
++    out.extend_from_slice(&key.driver.to_le_bytes());
++    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
++    out.extend_from_slice(&sum64(payload).to_le_bytes());
++    out.extend_from_slice(payload);
++    out
++}
++
++fn word(file: &[u8], at: usize) -> Option<u64> {
++    Some(u64::from_le_bytes(file.get(at..at + 8)?.try_into().ok()?))
++}
++
++/// The payload of a file `wrap` wrote with this same `key`.
++pub(super) fn unwrap(key: Key, file: &[u8]) -> Result<&[u8], Miss> {
++    if file.get(..8) != Some(MAGIC.as_slice()) {
++        return Err(Miss::NotOurs);
++    }
++    let (Some(build), Some(driver), Some(len), Some(sum)) =
++        (word(file, 8), word(file, 16), word(file, 24), word(file, 32))
++    else {
++        return Err(Miss::Damaged);
++    };
++    if build != key.build {
++        return Err(Miss::OtherBuild);
++    }
++    if driver != key.driver {
++        return Err(Miss::OtherDriver);
++    }
++    let payload = &file[HEADER..];
++    if payload.is_empty() || len != payload.len() as u64 || sum != sum64(payload) {
++        return Err(Miss::Damaged);
++    }
++    if payload.len() > MAX_BYTES {
++        return Err(Miss::TooLarge);
++    }
++    Ok(payload)
++}
++
++/// The whole file at `path` when `unwrap` accepts it; its payload is `payload(&file)`.
++pub(super) fn read(path: &Path, key: Key) -> Result<Vec<u8>, Miss> {
++    let meta = match std::fs::metadata(path) {
++        Ok(meta) => meta,
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Miss::NoFile),
++        Err(_) => return Err(Miss::Unreadable),
++    };
++    if !meta.is_file() {
++        return Err(Miss::Unreadable);
++    }
++    if meta.len() > (MAX_BYTES + HEADER) as u64 {
++        return Err(Miss::TooLarge);
++    }
++    let file = std::fs::read(path).map_err(|_| Miss::Unreadable)?;
++    unwrap(key, &file)?;
++    Ok(file)
++}
++
++/// The payload of a file `read` returned.
++pub(super) fn payload(file: &[u8]) -> &[u8] {
++    file.get(HEADER..).unwrap_or(&[])
++}
++
++/// Writes `payload` to `path` through a temporary file beside it, so a start never
++/// sees half a file.
++pub(super) fn write(path: &Path, key: Key, payload: &[u8]) -> std::io::Result<()> {
++    if let Some(folder) = path.parent() {
++        std::fs::create_dir_all(folder)?;
++    }
++    let temporary = path.with_extension("tmp");
++    let done = std::fs::write(&temporary, wrap(key, payload))
++        .and_then(|()| std::fs::rename(&temporary, path));
++    if done.is_err() {
++        let _ = std::fs::remove_file(&temporary);
++    }
++    done
++}
++
++fn marker(path: &Path) -> std::path::PathBuf {
++    path.with_extension("trying")
++}
++
++/// `read`, guarded against a file the driver cannot survive: a marker is left beside
++/// the file before its bytes are used and `finish` removes it once a frame was drawn.
++/// A marker found here means that never happened, so the file is dropped. A file
++/// that is not accepted is removed too (the next save replaces it anyway).
++pub(super) fn take(path: &Path, key: Key) -> Result<Vec<u8>, Miss> {
++    let marker = marker(path);
++    if marker.exists() {
++        let _ = std::fs::remove_file(path);
++        let _ = std::fs::remove_file(&marker);
++        return Err(Miss::Unfinished);
++    }
++    match read(path, key) {
++        Ok(file) => {
++            if std::fs::write(&marker, b"").is_err() {
++                return Err(Miss::NoMarker);
++            }
++            Ok(file)
++        }
++        Err(miss) => {
++            if miss != Miss::NoFile {
++                let _ = std::fs::remove_file(path);
++            }
++            Err(miss)
++        }
++    }
++}
++
++/// The start that `take` gave a file to has drawn a frame.
++pub(super) fn finish(path: &Path) {
++    let _ = std::fs::remove_file(marker(path));
++}
++
++/// The file mapped at `address` according to `/proc/self/maps` text: the path of the
++/// line whose range holds the address. `None` for an anonymous mapping or no line.
++pub(super) fn mapped_file(maps: &str, address: usize) -> Option<&str> {
++    maps.lines().find_map(|line| {
++        let (range, _) = line.split_once(' ')?;
++        let (from, to) = range.split_once('-')?;
++        let from = usize::from_str_radix(from, 16).ok()?;
++        let to = usize::from_str_radix(to, 16).ok()?;
++        if !(from..to).contains(&address) {
++            return None;
++        }
++        let path = line.get(line.find('/')?..)?.trim_end();
++        // A file the system already unlinked is shown with this suffix.
++        Some(path.strip_suffix(" (deleted)").unwrap_or(path))
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    const KEY: Key = Key {
++        build: 11,
++        driver: 22,
++    };
++    fn folder(name: &str) -> std::path::PathBuf {
++        let dir = std::env::temp_dir().join(format!(
++            "zarust-pipeline-cache-{name}-{}",
++            std::process::id()
++        ));
++        let _ = std::fs::remove_dir_all(&dir);
++        dir
++    }
++    #[test]
++    fn round_trip() {
++        let data: Vec<u8> = (0..100_003u32).map(|i| (i * 7) as u8).collect();
++        let file = wrap(KEY, &data);
++        assert_eq!(unwrap(KEY, &file), Ok(&data[..]));
++        assert_eq!(payload(&file), &data[..]);
++    }
++    #[test]
++    fn keys_must_match() {
++        let file = wrap(KEY, &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
++        let other_build = Key { build: 12, ..KEY };
++        let other_driver = Key { driver: 23, ..KEY };
++        assert_eq!(unwrap(other_build, &file), Err(Miss::OtherBuild));
++        assert_eq!(unwrap(other_driver, &file), Err(Miss::OtherDriver));
++        assert!(unwrap(KEY, &file).is_ok());
++    }
++    #[test]
++    fn rejects_damage() {
++        let file = wrap(KEY, &[9u8; 4096]);
++        // Truncated, at every length class.
++        assert_eq!(unwrap(KEY, &file[..file.len() - 1]), Err(Miss::Damaged));
++        assert_eq!(unwrap(KEY, &file[..HEADER]), Err(Miss::Damaged));
++        assert_eq!(unwrap(KEY, &file[..20]), Err(Miss::Damaged));
++        assert_eq!(unwrap(KEY, &file[..5]), Err(Miss::NotOurs));
++        assert_eq!(unwrap(KEY, &[]), Err(Miss::NotOurs));
++        // One more byte than recorded.
++        let mut longer = file.clone();
++        longer.push(0);
++        assert_eq!(unwrap(KEY, &longer), Err(Miss::Damaged));
++        // A flipped bit anywhere in the payload, and in each header field.
++        for at in [HEADER, HEADER + 2000, file.len() - 1, 24, 32] {
++            let mut bad = file.clone();
++            bad[at] ^= 0x10;
++            assert_eq!(unwrap(KEY, &bad), Err(Miss::Damaged), "byte {at}");
++        }
++        let mut other = file.clone();
++        other[0] = b'X';
++        assert_eq!(unwrap(KEY, &other), Err(Miss::NotOurs));
++        // An empty payload is never a hit.
++        assert_eq!(unwrap(KEY, &wrap(KEY, &[])), Err(Miss::Damaged));
++        // Some other program's file.
++        assert_eq!(unwrap(KEY, b"WGPUPLCH and then whatever follows it here....."), Err(Miss::NotOurs));
++    }
++    #[test]
++    fn swapped_bytes_change_the_sum() {
++        let a = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
++        let mut b = a;
++        b.swap(0, 8);
++        assert_ne!(sum64(&a), sum64(&b));
++        assert_ne!(sum64(&a), sum64(&a[..16]));
++        assert_ne!(sum64(&[0u8; 8]), sum64(&[0u8; 16]));
++    }
++    #[test]
++    fn files_on_disk() {
++        let dir = folder("files");
++        let path = dir.join("nested").join("cache");
++        // No folder, no file: a miss, not an error.
++        assert_eq!(read(&path, KEY), Err(Miss::NoFile));
++        write(&path, KEY, &[5u8; 777]).unwrap();
++        let file = read(&path, KEY).unwrap();
++        assert_eq!(payload(&file), &[5u8; 777][..]);
++        assert!(!path.with_extension("tmp").exists());
++        // Another build's start does not use it; writing replaces it.
++        let other = Key { build: 99, ..KEY };
++        assert_eq!(read(&path, other), Err(Miss::OtherBuild));
++        write(&path, other, &[6u8; 10]).unwrap();
++        assert_eq!(read(&path, KEY), Err(Miss::OtherBuild));
++        assert_eq!(payload(&read(&path, other).unwrap()), &[6u8; 10][..]);
++        // Garbage, a cut file and a folder in the file's place are all misses.
++        std::fs::write(&path, b"not a cache at all").unwrap();
++        assert_eq!(read(&path, KEY), Err(Miss::NotOurs));
++        let whole = wrap(KEY, &[7u8; 500]);
++        std::fs::write(&path, &whole[..300]).unwrap();
++        assert_eq!(read(&path, KEY), Err(Miss::Damaged));
++        std::fs::write(&path, b"").unwrap();
++        assert_eq!(read(&path, KEY), Err(Miss::NotOurs));
++        std::fs::remove_file(&path).unwrap();
++        std::fs::create_dir_all(&path).unwrap();
++        assert_eq!(read(&path, KEY), Err(Miss::Unreadable));
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++    #[test]
++    fn a_start_that_never_finished_drops_the_file() {
++        let dir = folder("marker");
++        let path = dir.join("cache");
++        write(&path, KEY, &[3u8; 64]).unwrap();
++        // First start: used, and it reaches its first frame.
++        assert!(take(&path, KEY).is_ok());
++        finish(&path);
++        // Second start: used, but the process dies before a frame.
++        assert!(take(&path, KEY).is_ok());
++        // Third start: not used again, and gone.
++        assert_eq!(take(&path, KEY), Err(Miss::Unfinished));
++        assert!(!path.exists());
++        // Fourth start: an ordinary miss, and a new save works.
++        assert_eq!(take(&path, KEY), Err(Miss::NoFile));
++        write(&path, KEY, &[4u8; 64]).unwrap();
++        assert_eq!(payload(&take(&path, KEY).unwrap()), &[4u8; 64][..]);
++        finish(&path);
++        // A file that is not accepted is removed and leaves no marker.
++        std::fs::write(&path, b"junk junk junk junk junk junk junk junk junk").unwrap();
++        assert_eq!(take(&path, KEY), Err(Miss::NotOurs));
++        assert!(!path.exists());
++        assert_eq!(take(&path, KEY), Err(Miss::NoFile));
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++    #[test]
++    fn too_large_is_not_read() {
++        let dir = folder("large");
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("cache");
++        let file = std::fs::File::create(&path).unwrap();
++        file.set_len((MAX_BYTES + HEADER + 1) as u64).unwrap();
++        drop(file);
++        assert_eq!(read(&path, KEY), Err(Miss::TooLarge));
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++    #[test]
++    fn finds_the_mapped_file() {
++        let maps = "\
++7a10000000-7a10200000 r--p 00000000 fd:05 1234                           /data/app/~~Ab==/com.zarust.launcher.debug-Cd==/base.apk
++7a10200000-7a14000000 r-xp 00200000 fd:05 1234                           /data/app/~~Ab==/com.zarust.launcher.debug-Cd==/base.apk
++7a14000000-7a14100000 rw-p 00000000 00:00 0                              [anon:.bss]
++7a20000000-7a20001000 r-xp 00000000 fd:05 99                             /data/app/old/lib/arm64/libx.so (deleted)
++7fff000000-7fff021000 rw-p 00000000 00:00 0
++";
++        let apk = "/data/app/~~Ab==/com.zarust.launcher.debug-Cd==/base.apk";
++        assert_eq!(mapped_file(maps, 0x7a10200000), Some(apk));
++        assert_eq!(mapped_file(maps, 0x7a13ffffff), Some(apk));
++        assert_eq!(mapped_file(maps, 0x7a14000000), None); // anonymous
++        assert_eq!(mapped_file(maps, 0x7a20000800), Some("/data/app/old/lib/arm64/libx.so"));
++        assert_eq!(mapped_file(maps, 0x7fff000010), None);
++        assert_eq!(mapped_file(maps, 0x10), None);
++        assert_eq!(mapped_file("garbage\n\n-- --\n", 0x10), None);
++    }
++}
+diff --git a/crates/horizon-client-render/src/gfx/stars.rs b/crates/horizon-client-render/src/gfx/stars.rs
+index 86b8657..b5d3a15 100644
+--- a/crates/horizon-client-render/src/gfx/stars.rs
++++ b/crates/horizon-client-render/src/gfx/stars.rs
+@@ -146,7 +146,7 @@ impl Stars {
+                 })],
+             }),
+             multiview_mask: None,
+-            cache: None,
++            cache: crate::gfx::pipeline_cache::get(),
+         };
+         let pipeline = device.create_render_pipeline(&descriptor);
+         let late_pipeline = late
+diff --git a/crates/horizon-client-render/src/gfx/timing.rs b/crates/horizon-client-render/src/gfx/timing.rs
+index 69d846f..0ad1510 100644
+--- a/crates/horizon-client-render/src/gfx/timing.rs
++++ b/crates/horizon-client-render/src/gfx/timing.rs
+@@ -123,7 +123,7 @@ impl GpuTimer {
+                         module: &module,
+                         entry_point: Some("mark"),
+                         compilation_options: Default::default(),
+-                        cache: None,
++                        cache: crate::gfx::pipeline_cache::get(),
+                     }),
+                     module,
+                     end: None,
+@@ -308,7 +308,7 @@ pub(super) fn end_pipeline(
+             })],
+         }),
+         multiview_mask: None,
+-        cache: None,
++        cache: crate::gfx::pipeline_cache::get(),
+     })
+ }
+ 
 diff --git a/crates/horizon-client-render/src/gfx/weather.rs b/crates/horizon-client-render/src/gfx/weather.rs
-index 1d6c4bc..20485b0 100644
+index 1d6c4bc..2430e61 100644
 --- a/crates/horizon-client-render/src/gfx/weather.rs
 +++ b/crates/horizon-client-render/src/gfx/weather.rs
 @@ -12,6 +12,200 @@ pub(super) struct Weather {
@@ -1282,7 +2365,7 @@ index 1d6c4bc..20485b0 100644
 +                })],
 +            }),
 +            multiview_mask: None,
-+            cache: None,
++            cache: crate::gfx::pipeline_cache::get(),
 +        })
 +    }
 +    /// The mesh of `rects`: for each repeat, each rectangle's four corners in the column
@@ -1333,6 +2416,15 @@ index 1d6c4bc..20485b0 100644
  }
  impl Weather {
      pub fn new(
+@@ -70,7 +264,7 @@ impl Weather {
+                 })],
+             }),
+             multiview_mask: None,
+-            cache: None,
++            cache: crate::gfx::pipeline_cache::get(),
+         });
+         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+             label: Some("Weather time"),
 @@ -95,6 +289,22 @@ impl Weather {
              vertices: Self::buffer(device, 4),
              capacity: 4,
@@ -1490,6 +2582,15 @@ index 1d6c4bc..20485b0 100644
      }
  }
  
+@@ -304,7 +618,7 @@ pub(super) fn native_pipeline(
+             })],
+         }),
+         multiview_mask: None,
+-        cache: None,
++        cache: crate::gfx::pipeline_cache::get(),
+     });
+     if let Some(e) = pollster::block_on(scope.pop()) {
+         return Err(format!("{}: {e}", stage.file));
 @@ -335,6 +649,58 @@ mod tests {
      use crate::weather::{Parameters, Time};
      use wgpu::util::DeviceExt;
@@ -1549,6 +2650,28 @@ index 1d6c4bc..20485b0 100644
      #[test]
      fn weather_writes_no_depth() {
          let depth = super::depth_stencil();
+diff --git a/crates/horizon-client-render/src/gfx/world_post.rs b/crates/horizon-client-render/src/gfx/world_post.rs
+index 1b1a78a..93cc2d5 100644
+--- a/crates/horizon-client-render/src/gfx/world_post.rs
++++ b/crates/horizon-client-render/src/gfx/world_post.rs
+@@ -143,7 +143,7 @@ impl Post {
+                     })],
+                 }),
+                 multiview_mask: None,
+-                cache: None,
++                cache: crate::gfx::pipeline_cache::get(),
+             })
+         };
+         // The OpenGL backend's GLSL translator does not support textureLoad
+@@ -205,7 +205,7 @@ impl Post {
+                     })],
+                 }),
+                 multiview_mask: None,
+-                cache: None,
++                cache: crate::gfx::pipeline_cache::get(),
+             });
+             let internal = pollster::block_on(internal.pop());
+             match internal.or(pollster::block_on(validation.pop())) {
 diff --git a/crates/horizon-client-render/src/graphics.rs b/crates/horizon-client-render/src/graphics.rs
 index 5a5b72b..b5aa2c5 100644
 --- a/crates/horizon-client-render/src/graphics.rs
@@ -1718,7 +2841,7 @@ index 61d5ef2..1c08daa 100644
                      | H::Pacing
                      | H::PresentMode
 diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
-index 49c8a4d..c9c0c6d 100644
+index 49c8a4d..046c169 100644
 --- a/crates/horizon-client-render/src/hud.rs
 +++ b/crates/horizon-client-render/src/hud.rs
 @@ -113,7 +113,7 @@ pub const PACK_ICON_SIZE: u32 = 128;
@@ -1863,6 +2986,15 @@ index 49c8a4d..c9c0c6d 100644
              Self::slots(&mut images, crate::trims::slot_size(root));
              // MissingTextureAtlasSprite.generateMissingImage: 16x16, magenta
              // and black quarters.
+@@ -1929,7 +1957,7 @@ impl HudRenderer {
+                     })],
+                 }),
+                 multiview_mask: None,
+-                cache: None,
++                cache: crate::gfx::pipeline_cache::get(),
+             })
+         };
+         let pipeline = create("HUD", wgpu::BlendState::ALPHA_BLENDING, "fs_main", false);
 @@ -2282,6 +2310,26 @@ impl HudRenderer {
  #[cfg(test)]
  mod tests {
@@ -1891,7 +3023,7 @@ index 49c8a4d..c9c0c6d 100644
      fn inset_only_moves_the_information_overlay_not_controls_or_viewport() {
          let mut batch = HudBatch::new([1280, 720]);
 diff --git a/crates/horizon-client-render/src/hud/pack_text.rs b/crates/horizon-client-render/src/hud/pack_text.rs
-index 8f5ea2c..e64a700 100644
+index 8f5ea2c..2c84ad1 100644
 --- a/crates/horizon-client-render/src/hud/pack_text.rs
 +++ b/crates/horizon-client-render/src/hud/pack_text.rs
 @@ -38,7 +38,7 @@ pub(super) fn load(root: &Path, defaults: &Path) -> Option<Arc<CoreProgram>> {
@@ -1903,6 +3035,15 @@ index 8f5ea2c..e64a700 100644
      let own =
          |path: &str| read(root, path).filter(|text| read(defaults, path).as_ref() != Some(text));
      let (own_vertex, own_fragment) = (own(VERTEX), own(FRAGMENT));
+@@ -196,7 +196,7 @@ impl PackText {
+                 })],
+             }),
+             multiview_mask: None,
+-            cache: None,
++            cache: crate::gfx::pipeline_cache::get(),
+         });
+         if let Some(e) = pollster::block_on(scope.pop()) {
+             log::warn!("the resource pack's text shader is not used: {e}");
 diff --git a/crates/horizon-client-render/src/hud_layout.rs b/crates/horizon-client-render/src/hud_layout.rs
 index 648752d..8071309 100644
 --- a/crates/horizon-client-render/src/hud_layout.rs
@@ -2127,6 +3268,19 @@ index 8237af3..fb125aa 100644
          let shared = Arc::new(Shared {
              jobs: Mutex::new(VecDeque::new()),
              mesh_jobs: Mutex::new(std::collections::BinaryHeap::new()),
+diff --git a/crates/horizon-client-render/src/menu_blur.rs b/crates/horizon-client-render/src/menu_blur.rs
+index b355fa8..025ae08 100644
+--- a/crates/horizon-client-render/src/menu_blur.rs
++++ b/crates/horizon-client-render/src/menu_blur.rs
+@@ -104,7 +104,7 @@ impl MenuBlur {
+             depth_stencil: None,
+             multisample: Default::default(),
+             multiview_mask: None,
+-            cache: None,
++            cache: crate::gfx::pipeline_cache::get(),
+         });
+         // The post chain's "bilinear": true inputs, clamped like render targets.
+         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
 diff --git a/crates/horizon-client-render/src/mod_list.rs b/crates/horizon-client-render/src/mod_list.rs
 index 5b1cff4..9cae07f 100644
 --- a/crates/horizon-client-render/src/mod_list.rs
@@ -2463,9 +3617,27 @@ index fc4a08f..ca2adad 100644
              };
              let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
 diff --git a/crates/horizon-client-render/src/post_chain.rs b/crates/horizon-client-render/src/post_chain.rs
-index a6c1535..e281641 100644
+index a6c1535..93dc4d1 100644
 --- a/crates/horizon-client-render/src/post_chain.rs
 +++ b/crates/horizon-client-render/src/post_chain.rs
+@@ -428,7 +428,7 @@ impl Translated {
+             depth_stencil: None,
+             multisample: Default::default(),
+             multiview_mask: None,
+-            cache: None,
++            cache: crate::gfx::pipeline_cache::get(),
+         });
+         self.pipelines.insert(format, pipeline);
+     }
+@@ -672,7 +672,7 @@ impl PostEffects {
+                     depth_stencil: None,
+                     multisample: Default::default(),
+                     multiview_mask: None,
+-                    cache: None,
++                    cache: crate::gfx::pipeline_cache::get(),
+                 })
+             })
+     }
 @@ -684,7 +684,7 @@ impl PostEffects {
          queue: &wgpu::Queue,
          id: &str,
@@ -12575,10 +13747,10 @@ index 0282883..f6887a3 100644
      }
 diff --git a/crates/horizon-client/src/android/host.rs b/crates/horizon-client/src/android/host.rs
 new file mode 100644
-index 0000000..9a07f7d
+index 0000000..8b6b411
 --- /dev/null
 +++ b/crates/horizon-client/src/android/host.rs
-@@ -0,0 +1,1710 @@
+@@ -0,0 +1,1720 @@
 +//! Host mode: the engine runs inside another launcher's Activity.
 +//!
 +//! The embedding launcher (a Kotlin/Java app) owns the Activity, the surface, every
@@ -13411,6 +14583,10 @@ index 0000000..9a07f7d
 +    }));
 +}
 +
++fn pipeline_cache_line(line: &str) {
++    log(&format!("Horizon engine: {line}"));
++}
++
 +pub(crate) fn run(home: PathBuf) {
 +    install_panic_report(&home);
 +    let Some(config) = CONFIG.get().cloned() else {
@@ -13431,6 +14607,12 @@ index 0000000..9a07f7d
 +    let settings = crate::catalog::Config::load(&home);
 +    horizon_client::android_runtime::graphics_startup::configure(home.clone());
 +    let _ = horizon_client::android_runtime::graphics_startup::recover(&home);
++    // ZaRust start-up R23: the compiled pipelines' file, beside the engine's other
++    // caches in the app's private folder (never shared storage).
++    horizon_client::gfx::pipeline_cache::configure(
++        home.join(".horizon-cache").join("pipeline-cache"),
++        pipeline_cache_line,
++    );
 +    // The host draws every control and the engine only sees a keyboard and a mouse,
 +    // unless the host's MCPE controls are chosen: then the engine draws its Bedrock
 +    // style touch controls and the host forwards the raw touches of the game view.
@@ -15000,7 +16182,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..6e5b146 100644
+index d45b62a..adf22ee 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -140,10 +140,13 @@ mod growth;
@@ -16125,7 +17307,7 @@ index d45b62a..6e5b146 100644
                              #[cfg(target_os = "android")]
                              {
                                  performance_sample = crate::performance::record(
-@@ -18277,12 +18830,57 @@ impl Game<'_> {
+@@ -18277,12 +18830,60 @@ impl Game<'_> {
                      if !consumed && let Some(Err(error)) = finished {
                          log::warn!("Horizon: couldn't save the world icon: {error}");
                      }
@@ -16157,6 +17339,9 @@ index d45b62a..6e5b146 100644
 +                            } else {
 +                                "game's first frame shown (no title screen)"
 +                            });
++                            // ZaRust start-up R23: the pipelines compiled for this
++                            // start go to disk, on a thread of their own.
++                            horizon_client::gfx::pipeline_cache::save();
 +                            // ZaRust: the start reached its first frame. The start-up
 +                            // bar's record is kept for the next start, and the next
 +                            // start may skip the read probe.
@@ -16183,7 +17368,7 @@ index d45b62a..6e5b146 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18379,7 +18977,12 @@ impl Game<'_> {
+@@ -18379,7 +18980,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -16197,7 +17382,7 @@ index d45b62a..6e5b146 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18392,6 +18995,14 @@ impl Game<'_> {
+@@ -18392,6 +18998,14 @@ impl Game<'_> {
              event_loop.exit();
              return;
          }
@@ -16212,7 +17397,7 @@ index d45b62a..6e5b146 100644
          self.tick_server_packs();
          self.poll_control(event_loop);
          if self.pending_save.is_some() {
-@@ -18433,6 +19044,17 @@ impl Game<'_> {
+@@ -18433,6 +19047,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -16230,7 +17415,7 @@ index d45b62a..6e5b146 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +19123,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +19126,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -16238,7 +17423,7 @@ index d45b62a..6e5b146 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +19168,10 @@ impl<'a> Game<'a> {
+@@ -18545,6 +19171,10 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -16249,7 +17434,7 @@ index d45b62a..6e5b146 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -18558,6 +19185,8 @@ impl<'a> Game<'a> {
+@@ -18558,6 +19188,8 @@ impl<'a> Game<'a> {
              destroying: HashMap::new(),
              destroy_delay: 0,
              use_delay: 0,
@@ -16258,7 +17443,7 @@ index d45b62a..6e5b146 100644
              creative,
              mode: if creative {
                  horizon_client::command::args::GameMode::Creative
-@@ -18719,6 +19348,8 @@ impl<'a> Game<'a> {
+@@ -18719,6 +19351,8 @@ impl<'a> Game<'a> {
              avatar: Default::default(),
              flash: 0,
              rain_sound_time: 0,
@@ -16267,7 +17452,7 @@ index d45b62a..6e5b146 100644
              lightning_seen: [0; 2],
              sleeping: None,
              sleep_timer: 0,
-@@ -18795,6 +19426,11 @@ impl<'a> Game<'a> {
+@@ -18795,6 +19429,11 @@ impl<'a> Game<'a> {
                  downloads
              }),
              skin_profiles: RefCell::new(horizon_client::skins::Resolver::new()),
@@ -16279,7 +17464,7 @@ index d45b62a..6e5b146 100644
              skin_slots: horizon_client::skins::SkinSlots::new(horizon_client::hud::SKIN_SLOTS),
              trim_slots: Vec::new(),
              cart_models: prepared.cart_models,
-@@ -19054,10 +19690,57 @@ impl WorldRestLoader {
+@@ -19054,10 +19693,57 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -16338,7 +17523,7 @@ index d45b62a..6e5b146 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19071,6 +19754,17 @@ impl Game<'_> {
+@@ -19071,6 +19757,17 @@ impl Game<'_> {
          }
          self.pending_entry = Some(entry);
          log::info!("Horizon: world entry waiting for world resources");
@@ -16356,7 +17541,7 @@ index d45b62a..6e5b146 100644
          Ok(true)
      }
  
-@@ -19094,6 +19788,20 @@ impl Game<'_> {
+@@ -19094,6 +19791,20 @@ impl Game<'_> {
                  self.finish_open_world(prepared?)?;
              }
          }
@@ -16377,7 +17562,7 @@ index d45b62a..6e5b146 100644
          if self.rest_loader.is_some() {
              return Ok(());
          }
-@@ -19103,6 +19811,12 @@ impl Game<'_> {
+@@ -19103,6 +19814,12 @@ impl Game<'_> {
                  horizon_client::title::Mode::Main | horizon_client::title::Mode::Multiplayer(_)
              )
          });
@@ -16390,7 +17575,7 @@ index d45b62a..6e5b146 100644
          world_loading::preload_world_data(
              on_world_screens,
              &self.options.resources,
-@@ -19111,6 +19825,29 @@ impl Game<'_> {
+@@ -19111,6 +19828,29 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -16420,7 +17605,7 @@ index d45b62a..6e5b146 100644
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +19897,31 @@ impl Game<'_> {
+@@ -19160,14 +19900,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -16455,7 +17640,7 @@ index d45b62a..6e5b146 100644
              return;
          }
          if !self
-@@ -19403,6 +20157,24 @@ impl Progress {
+@@ -19403,6 +20160,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -16480,7 +17665,7 @@ index d45b62a..6e5b146 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19487,6 +20259,134 @@ struct GameplayTables {
+@@ -19487,6 +20262,134 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -16615,7 +17800,7 @@ index d45b62a..6e5b146 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19496,7 +20396,9 @@ fn load_core(
+@@ -19496,7 +20399,9 @@ fn load_core(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
@@ -16626,7 +17811,7 @@ index d45b62a..6e5b146 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,16 +20410,20 @@ fn load_core(
+@@ -19508,16 +20413,20 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -16656,7 +17841,7 @@ index d45b62a..6e5b146 100644
                  .map_err(|e| e.to_string());
                  Ok((render, item_renderer))
              });
-@@ -19527,18 +20433,22 @@ fn load_core(
+@@ -19527,18 +20436,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -16684,7 +17869,7 @@ index d45b62a..6e5b146 100644
              (
                  render.join(),
                  gameplay,
-@@ -19574,13 +20484,17 @@ fn gameplay_tables(
+@@ -19574,13 +20487,17 @@ fn gameplay_tables(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<GameplayTables, String> {
@@ -16708,7 +17893,7 @@ index d45b62a..6e5b146 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19590,10 +20504,13 @@ fn gameplay_tables(
+@@ -19590,10 +20507,13 @@ fn gameplay_tables(
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
          let light = Step::spawn(scope, parallel, || {
@@ -16725,7 +17910,7 @@ index d45b62a..6e5b146 100644
          (light.join(), motion)
      });
      Ok(GameplayTables {
-@@ -19621,6 +20538,33 @@ fn load_resources(
+@@ -19621,6 +20541,33 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -16759,7 +17944,7 @@ index d45b62a..6e5b146 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19746,10 +20690,19 @@ fn load_resources(
+@@ -19746,10 +20693,19 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -16781,7 +17966,7 @@ index d45b62a..6e5b146 100644
      }
      // Finish fallible CPU preparation before starting the tail, so an error
      // cannot detach a tail worker that races the next pack-loader generation.
-@@ -19767,7 +20720,14 @@ fn load_resources(
+@@ -19767,7 +20723,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -16797,7 +17982,7 @@ index d45b62a..6e5b146 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19793,10 +20753,10 @@ fn load_resources(
+@@ -19793,10 +20756,10 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -16810,7 +17995,7 @@ index d45b62a..6e5b146 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +20783,10 @@ fn load_resources(
+@@ -19823,10 +20786,10 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -16823,7 +18008,7 @@ index d45b62a..6e5b146 100644
          }
          None
      };
-@@ -19864,49 +20824,62 @@ fn load_world_rest(
+@@ -19864,49 +20827,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -16902,7 +18087,7 @@ index d45b62a..6e5b146 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +20919,21 @@ fn load_world_rest(
+@@ -19946,14 +20922,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -16926,7 +18111,7 @@ index d45b62a..6e5b146 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -20144,6 +21124,7 @@ fn hwnd(window: &Window) -> Option<isize> {
+@@ -20144,6 +21127,7 @@ fn hwnd(window: &Window) -> Option<isize> {
  pub(crate) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
      Frame {
          weather: &[],
@@ -16934,7 +18119,7 @@ index d45b62a..6e5b146 100644
          weather_time: horizon_client::weather::Time::new(0, 0.0),
          camera: glam::DVec3::new(0.5, 100.0, 0.5),
          yaw: 0.0,
-@@ -20527,10 +21508,10 @@ impl Loading {
+@@ -20527,10 +21511,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -16947,7 +18132,7 @@ index d45b62a..6e5b146 100644
                      result
                  })?,
          );
-@@ -20583,6 +21564,8 @@ impl Loading {
+@@ -20583,6 +21567,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -16956,7 +18141,7 @@ index d45b62a..6e5b146 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20606,6 +21589,12 @@ impl Loading {
+@@ -20606,6 +21592,12 @@ impl Loading {
              stop
          });
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
@@ -16969,7 +18154,7 @@ index d45b62a..6e5b146 100644
          match loading_renderer(
              window.clone(),
              offscreen,
-@@ -20616,6 +21605,32 @@ impl Loading {
+@@ -20616,6 +21608,32 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -17002,7 +18187,7 @@ index d45b62a..6e5b146 100644
                  self.renderer = Some(r);
              }
              Err(e) => {
-@@ -20663,11 +21678,18 @@ impl Loading {
+@@ -20663,11 +21681,18 @@ impl Loading {
          };
          let bundle = self.gui.as_ref().expect("the menu bundle was just set");
          if let Some(renderer) = &mut self.renderer {
@@ -17021,7 +18206,7 @@ index d45b62a..6e5b146 100644
              return;
          }
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-@@ -20716,6 +21738,7 @@ impl Loading {
+@@ -20716,6 +21741,7 @@ impl Loading {
              crate::game::exit_app(event_loop);
              return;
          }
@@ -17029,7 +18214,7 @@ index d45b62a..6e5b146 100644
          #[cfg(target_os = "android")]
          if self.shown
              && self
-@@ -20734,6 +21757,25 @@ impl Loading {
+@@ -20734,6 +21760,25 @@ impl Loading {
              ));
              return;
          }
@@ -17055,7 +18240,7 @@ index d45b62a..6e5b146 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,6 +21829,13 @@ impl Loading {
+@@ -20787,6 +21832,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -17069,7 +18254,7 @@ index d45b62a..6e5b146 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20818,6 +21867,13 @@ impl Loading {
+@@ -20818,6 +21870,13 @@ impl Loading {
      }
      fn finish(&mut self, loaded: Loaded) -> Result<Option<split::Split<'static>>> {
          let handoff_at = Instant::now();
@@ -17083,7 +18268,7 @@ index d45b62a..6e5b146 100644
          let mut options = self.options.take().ok_or("loading already finished")?;
          options.resources = loaded.root.clone();
          // StartupMenu owns world selection until it can hand it to Game.
-@@ -20937,6 +21993,11 @@ impl Loading {
+@@ -20937,6 +21996,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -17095,7 +18280,7 @@ index d45b62a..6e5b146 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +22097,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +22100,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -17108,7 +18293,7 @@ index d45b62a..6e5b146 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +22133,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +22136,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -17119,7 +18304,7 @@ index d45b62a..6e5b146 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +22164,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +22167,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -17149,7 +18334,7 @@ index d45b62a..6e5b146 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21111,7 +22203,7 @@ fn loading_app(
+@@ -21111,7 +22206,7 @@ fn loading_app(
      let loading = Loading {
          window: None,
          renderer: None,
@@ -17158,7 +18343,7 @@ index d45b62a..6e5b146 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21171,7 +22263,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,7 +22266,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -17170,7 +18355,7 @@ index d45b62a..6e5b146 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +22385,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +22388,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -32634,6 +33819,34 @@ index cf6eec9..2f2313e 100644
      /// A file that can't be read is an error however many readers there are.
      #[test]
      fn a_reader_error_stops_the_write() {
+diff --git a/crates/horizon-hdr/src/lib.rs b/crates/horizon-hdr/src/lib.rs
+index 4f7d737..a0cab52 100644
+--- a/crates/horizon-hdr/src/lib.rs
++++ b/crates/horizon-hdr/src/lib.rs
+@@ -47,6 +47,23 @@ pub fn open_vulkan_device(
+     Some(unsafe { adapter.create_device_from_hal(open, desc) })
+ }
+ 
++/// ZaRust start-up R23: wgpu's pipeline cache (the driver's compiled pipelines, kept
++/// between starts), made here because the constructor is `unsafe` and the render
++/// crate forbids unsafe code. `data` is `None` or bytes an earlier
++/// `PipelineCache::get_data` returned for this same adapter; the caller checks them
++/// (its own checksum, driver and build keys) before they come here. With `fallback`
++/// wgpu starts an empty cache when its own header check (driver identity) fails.
++pub fn create_pipeline_cache(device: &wgpu::Device, data: Option<&[u8]>) -> wgpu::PipelineCache {
++    // Safety: wgpu's contract is that `data` came from `get_data`; see above.
++    unsafe {
++        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
++            label: Some("Horizon pipelines"),
++            data,
++            fallback: true,
++        })
++    }
++}
++
+ /// Tells the compositor, through `VK_EXT_hdr_metadata`, that the swapchain's
+ /// content is BT.709, peaks at `peak` nits and is no darker than `black`. Needs a
+ /// device from `open_vulkan_device` and a configured surface; does nothing otherwise.
 diff --git a/crates/horizon-items/src/blocks.rs b/crates/horizon-items/src/blocks.rs
 index 33d596b..b142c6a 100644
 --- a/crates/horizon-items/src/blocks.rs

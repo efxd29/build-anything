@@ -809,6 +809,93 @@ index 7a9cd11..c1b4a18 100644
          assert_eq!(
              saved,
              serde_json::json!({"enabled": selected, "disabled": ["file/off"]})
+diff --git a/crates/horizon-client-render/src/entity.wgsl b/crates/horizon-client-render/src/entity.wgsl
+index 7d75156..d0006b4 100644
+--- a/crates/horizon-client-render/src/entity.wgsl
++++ b/crates/horizon-client-render/src/entity.wgsl
+@@ -511,3 +511,82 @@ fn weather_color(in: Out) -> vec4<f32> {
+                 linear_fog(in.cylindrical, globals.fog.z, globals.fog.w));
+     return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
+ }
++
++// ZaRust: rain drawn as the parts of each column that can show (gfx/weather.rs), instead
++// of the whole column quad: on a phone nearly every pixel of that quad is discarded, and
++// running the shader for them is what rain costs. Every pixel that passes the discard
++// gets the same texel, colour, light and fog as vs_weather/fs_weather give it.
++struct StreakOut {
++    @builtin(position) clip: vec4<f32>,
++    @location(0) uv: vec2<f32>,
++    @location(1) @interpolate(flat) color: vec4<f32>,
++    @location(2) light_color: vec4<f32>,
++    // spherical, cylindrical
++    @location(3) fog: vec2<f32>,
++    @location(4) @interpolate(flat) rect: vec4<f32>,
++}
++// entity_vertex's light_color for a lit vertex.
++fn weather_light(position: vec3<f32>, light: vec4<u32>) -> vec4<f32> {
++    let l = vec2(max(f32(light.y), dynamic_block_light(position)), f32(light.x));
++    var lm = textureSampleLevel(lightmap, lightmap_sampler,
++        clamp(l / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)), 0.0);
++    if globals.colored_count.x > 0u {
++        lm = vec4(min(lm.rgb + native_colored_light(position), vec3(1.0)), lm.a);
++    }
++    return lm;
++}
++// entity_vertex's spherical and cylindrical fog distances.
++fn weather_fog(position: vec3<f32>) -> vec2<f32> {
++    return vec2(length(position), max(length(position.xz), abs(position.y)));
++}
++// `tile`: a corner of one streak rectangle in 0..1 of one texture repeat (x, y) and which
++// repeat down the column it belongs to (z). The rest is the column's quad, one instance:
++// vertex 0 (pos_a, uv_a: top, u0) and vertex 2 (pos_b, uv_b: bottom, u1) of vs_weather's.
++@vertex fn vs_weather_streak(@location(0) tile: vec3<f32>,
++    @location(1) pos_a: vec3<f32>, @location(2) uv_a: vec2<f32>,
++    @location(3) rect: vec4<f32>, @location(4) animation: vec4<f32>,
++    @location(5) color: vec4<f32>, @location(6) light: vec4<u32>,
++    @location(7) pos_b: vec3<f32>, @location(8) uv_b: vec2<f32>) -> StreakOut {
++    let phase = weather_phase(animation, vec4(0u), 0u, weather_time.values);
++    // The column's texture coordinates at its top-left corner, as vs_weather gives them.
++    let top = uv_a + phase;
++    let span = uv_b - uv_a;
++    // This corner, measured from that one, kept inside the column.
++    let rel = clamp((floor(top) - top) + vec2(tile.x, tile.y + tile.z), vec2(0.0), span);
++    let st = rel / span;
++    let s = st.x;
++    let t = st.y;
++    let position = vec3(pos_a.x * (1.0 - s) + pos_b.x * s,
++                        pos_a.y * (1.0 - t) + pos_b.y * t,
++                        pos_a.z * (1.0 - s) + pos_b.z * s);
++    // The column quad's corners in vs_weather's order, and this point's weights in the
++    // triangle (0, 1, 2) or (0, 2, 3) it lies in: what the rasteriser interpolates with.
++    let c1 = vec3(pos_b.x, pos_a.y, pos_b.z);
++    let c3 = vec3(pos_a.x, pos_b.y, pos_a.z);
++    var w = vec4(1.0 - t, 0.0, s, t - s);
++    if s >= t { w = vec4(1.0 - s, s - t, t, 0.0); }
++    var out: StreakOut;
++    out.clip = globals.view_proj * vec4(position, 1.0);
++    out.uv = top + rel;
++    out.color = color;
++    out.rect = rect;
++    out.fog = weather_fog(pos_a) * w.x + weather_fog(c1) * w.y
++        + weather_fog(pos_b) * w.z + weather_fog(c3) * w.w;
++    if globals.time.z > 0.0 || globals.colored_count.x > 0u {
++        out.light_color = weather_light(pos_a, light) * w.x + weather_light(c1, light) * w.y
++            + weather_light(pos_b, light) * w.z + weather_light(c3, light) * w.w;
++    } else {
++        // No light depends on the position: the four corners share one value.
++        out.light_color = weather_light(pos_a, light);
++    }
++    return out;
++}
++@fragment fn fs_weather_streak(in: StreakOut) -> @location(0) vec4<f32> {
++    let texel = weather_texel(in.uv, in.rect, textureDimensions(atlas));
++    var color = textureLoad(atlas, texel, 0) * in.color;
++    if color.a < 0.1 { discard; }
++    color *= in.light_color;
++    let f = max(linear_fog(in.fog.x, globals.fog.x, globals.fog.y),
++                linear_fog(in.fog.y, globals.fog.z, globals.fog.w));
++    return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
++}
 diff --git a/crates/horizon-client-render/src/environment.rs b/crates/horizon-client-render/src/environment.rs
 index d6f9ab6..b00a159 100644
 --- a/crates/horizon-client-render/src/environment.rs
@@ -898,10 +985,20 @@ index bc0fa4c..ae5d177 100644
          .flatten()
          .flatten()
 diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
-index fa98329..ac8a264 100644
+index fa98329..372f9e0 100644
 --- a/crates/horizon-client-render/src/gfx.rs
 +++ b/crates/horizon-client-render/src/gfx.rs
-@@ -1718,6 +1718,27 @@ const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon
+@@ -536,6 +536,9 @@ pub struct Frame<'a> {
+     pub entity_spans: &'a [pack_draw::EntitySpan],
+     pub weather: &'a [crate::weather::Vertex],
+     pub weather_time: crate::weather::Time,
++    /// ZaRust: the parts of the rain sprite that can draw (`weather::streak_rects`), so the
++    /// classic rain pass skips the pixels it would discard; empty draws whole columns.
++    pub rain_streaks: &'a [[f32; 4]],
+     /// Horizon Extras' dynamic lights, nearest first (`dynamic_light::select`); empty when off.
+     pub dynamic_lights: &'a [[f32; 4]],
+     pub colored_lights: &'a [crate::dynamic_light::Colored],
+@@ -1718,6 +1721,27 @@ const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon
  fn startup_step(step: std::fmt::Arguments) {
      log::info!("Horizon renderer: {step}");
      log::logger().flush();
@@ -929,7 +1026,7 @@ index fa98329..ac8a264 100644
  }
  /// How far the first frame on a new device got, for `startup_step`.
  #[derive(Clone, Copy, PartialEq, Eq)]
-@@ -2724,6 +2745,7 @@ impl Renderer {
+@@ -2724,6 +2748,7 @@ impl Renderer {
          } else {
              entity_source
          };
@@ -937,7 +1034,7 @@ index fa98329..ac8a264 100644
          let entity_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
              label: Some("Horizon entities"),
              source: wgpu::ShaderSource::Wgsl(entity_source.into()),
-@@ -3429,6 +3451,7 @@ impl Renderer {
+@@ -3429,6 +3454,7 @@ impl Renderer {
              bind_group_layouts: &[Some(&border_bindings)],
              ..Default::default()
          });
@@ -945,7 +1042,7 @@ index fa98329..ac8a264 100644
          let border_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
              label: Some("Horizon world border"),
              source: wgpu::ShaderSource::Wgsl(include_str!("border.wgsl").into()),
-@@ -3489,6 +3512,7 @@ impl Renderer {
+@@ -3489,6 +3515,7 @@ impl Renderer {
              multiview_mask: None,
              cache: None,
          });
@@ -953,7 +1050,28 @@ index fa98329..ac8a264 100644
          let screen_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
              label: Some("Horizon screen effects"),
              source: wgpu::ShaderSource::Wgsl(include_str!("screen.wgsl").into()),
-@@ -9857,7 +9881,7 @@ mod tests {
+@@ -5866,6 +5893,11 @@ impl Renderer {
+             );
+         }
+     }
++    /// ZaRust, for the log: (rain columns drawn as streaks, rain columns left out as off
++    /// screen, streak quads drawn) by the last frame; all 0 when it drew whole columns.
++    pub fn rain_streak_stats(&self) -> [u32; 3] {
++        self.weather.streak_stats()
++    }
+     pub fn render(&mut self, frame: &Frame) -> Result<bool> {
+         let scaled = self.screenshot_size();
+         let rendered = match scaled {
+@@ -7036,6 +7068,8 @@ impl Renderer {
+             &mut self.uploads,
+             frame.weather,
+             frame.weather_time,
++            frame.rain_streaks,
++            &jittered.to_cols_array_2d(),
+         );
+         let outline_edges = frame.outline.len().min(MAX_OUTLINE_EDGES as usize);
+         if outline_edges > 0 {
+@@ -9857,7 +9891,7 @@ mod tests {
          // Improved transparency's files are appended to terrain.wgsl and entity.wgsl.
          let mut sources: Vec<(std::path::PathBuf, String)> = Vec::new();
          for path in files {
@@ -962,6 +1080,427 @@ index fa98329..ac8a264 100644
              let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
              if name == "oit.wgsl" {
                  // The shared maths: it needs the file it is appended to.
+diff --git a/crates/horizon-client-render/src/gfx/weather.rs b/crates/horizon-client-render/src/gfx/weather.rs
+index 1d6c4bc..20485b0 100644
+--- a/crates/horizon-client-render/src/gfx/weather.rs
++++ b/crates/horizon-client-render/src/gfx/weather.rs
+@@ -12,6 +12,200 @@ pub(super) struct Weather {
+     vertices: wgpu::Buffer,
+     capacity: usize,
+     count: u32,
++    /// ZaRust: rain as streak rectangles (see `Streaks`).
++    streaks: Streaks,
++}
++
++/// ZaRust: how many texture repeats down one column the streak mesh holds: enough for a
++/// weather radius of 15 (a 30-block column is 7.5 repeats, touching 9).
++const STREAK_REPEATS: u32 = 9;
++/// ZaRust: a rain column is left out of the streak draw when all four of its corners are
++/// this far (in clip units, on top of 2% of w) outside one side of the screen. Such a
++/// quad has no pixel on screen; the slack is far more than TAA jitter or rounding.
++const STREAK_CULL_SLACK: f32 = 0.02;
++
++/// ZaRust: the classic rain draw without its discarded pixels.
++///
++/// A rain column is one quad whose texture is almost entirely transparent, and
++/// `fs_weather` runs for every pixel of it only to discard it. Here the same columns are
++/// drawn as the rectangles of the texture that can show (`weather::streak_rects`), each
++/// column one instance of a small mesh; `vs_weather_streak` puts every rectangle where
++/// the column quad has it, scroll included. Snow, the OIT pass and shader packs keep the
++/// whole-column quads, and so does rain whenever anything here is missing.
++struct Streaks {
++    shader: wgpu::ShaderModule,
++    format: wgpu::TextureFormat,
++    /// Built the first time rain is drawn, so start-up compiles nothing more.
++    pipeline: Option<wgpu::RenderPipeline>,
++    /// `STREAK_REPEATS` copies of `rects`, one quad each, repeat by repeat.
++    mesh: Option<wgpu::Buffer>,
++    rects: Vec<[f32; 4]>,
++    /// The rain columns on screen: `weather::Vertex` quads, read as one instance each.
++    instances: wgpu::Buffer,
++    capacity: usize,
++    scratch: Vec<Vertex>,
++    /// Columns in `instances`, and how many repeats of the mesh they need.
++    columns: u32,
++    repeats: u32,
++    /// Leading rain vertices of the frame's weather; the rest is snow.
++    rain_vertices: u32,
++    /// Whether this frame's rain can be drawn as streaks.
++    ready: bool,
++    /// For the log: rain columns left out as off screen, and streak quads drawn.
++    culled: u32,
++    drawn: std::sync::atomic::AtomicU32,
++}
++impl Streaks {
++    fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
++        device.create_buffer(&wgpu::BufferDescriptor {
++            label: Some("Rain streak columns"),
++            size: (capacity * 4 * std::mem::size_of::<Vertex>()) as u64,
++            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
++            mapped_at_creation: false,
++        })
++    }
++    fn pipeline(
++        &self,
++        device: &wgpu::Device,
++        entities: &wgpu::BindGroupLayout,
++        time: &wgpu::BindGroupLayout,
++    ) -> wgpu::RenderPipeline {
++        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
++            label: Some("Rain streak layout"),
++            bind_group_layouts: &[Some(entities), Some(time)],
++            ..Default::default()
++        });
++        // One instance is the four `Vertex` of a column quad: vertex 0's fields, then
++        // vertex 2's position and texture coordinates.
++        let third = 2 * std::mem::size_of::<Vertex>() as u64;
++        let column = [
++            wgpu::VertexAttribute {
++                format: wgpu::VertexFormat::Float32x3,
++                offset: std::mem::offset_of!(Vertex, pos) as u64,
++                shader_location: 1,
++            },
++            wgpu::VertexAttribute {
++                format: wgpu::VertexFormat::Float32x2,
++                offset: std::mem::offset_of!(Vertex, uv) as u64,
++                shader_location: 2,
++            },
++            wgpu::VertexAttribute {
++                format: wgpu::VertexFormat::Float32x4,
++                offset: std::mem::offset_of!(Vertex, rect) as u64,
++                shader_location: 3,
++            },
++            wgpu::VertexAttribute {
++                format: wgpu::VertexFormat::Float32x4,
++                offset: std::mem::offset_of!(Vertex, animation) as u64,
++                shader_location: 4,
++            },
++            wgpu::VertexAttribute {
++                format: wgpu::VertexFormat::Unorm8x4,
++                offset: std::mem::offset_of!(Vertex, color) as u64,
++                shader_location: 5,
++            },
++            wgpu::VertexAttribute {
++                format: wgpu::VertexFormat::Uint8x4,
++                offset: std::mem::offset_of!(Vertex, light) as u64,
++                shader_location: 6,
++            },
++            wgpu::VertexAttribute {
++                format: wgpu::VertexFormat::Float32x3,
++                offset: third + std::mem::offset_of!(Vertex, pos) as u64,
++                shader_location: 7,
++            },
++            wgpu::VertexAttribute {
++                format: wgpu::VertexFormat::Float32x2,
++                offset: third + std::mem::offset_of!(Vertex, uv) as u64,
++                shader_location: 8,
++            },
++        ];
++        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
++            label: Some("Rain streaks"),
++            layout: Some(&layout),
++            vertex: wgpu::VertexState {
++                module: &self.shader,
++                entry_point: Some("vs_weather_streak"),
++                compilation_options: Default::default(),
++                buffers: &[
++                    Some(wgpu::VertexBufferLayout {
++                        array_stride: 12,
++                        step_mode: wgpu::VertexStepMode::Vertex,
++                        attributes: &wgpu::vertex_attr_array![0=>Float32x3],
++                    }),
++                    Some(wgpu::VertexBufferLayout {
++                        array_stride: 4 * std::mem::size_of::<Vertex>() as u64,
++                        step_mode: wgpu::VertexStepMode::Instance,
++                        attributes: &column,
++                    }),
++                ],
++            },
++            // As the "Weather" pipeline: no culling, same depth test, same blending.
++            primitive: wgpu::PrimitiveState {
++                topology: wgpu::PrimitiveTopology::TriangleList,
++                ..Default::default()
++            },
++            depth_stencil: Some(depth_stencil()),
++            multisample: Default::default(),
++            fragment: Some(wgpu::FragmentState {
++                module: &self.shader,
++                entry_point: Some("fs_weather_streak"),
++                compilation_options: Default::default(),
++                targets: &[Some(wgpu::ColorTargetState {
++                    format: self.format,
++                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
++                    write_mask: wgpu::ColorWrites::ALL,
++                })],
++            }),
++            multiview_mask: None,
++            cache: None,
++        })
++    }
++    /// The mesh of `rects`: for each repeat, each rectangle's four corners in the column
++    /// quad's vertex order (top-left, top-right, bottom-right, bottom-left).
++    fn mesh(device: &wgpu::Device, rects: &[[f32; 4]]) -> wgpu::Buffer {
++        use wgpu::util::DeviceExt;
++        let mut corners: Vec<[f32; 3]> =
++            Vec::with_capacity(rects.len() * STREAK_REPEATS as usize * 4);
++        for repeat in 0..STREAK_REPEATS {
++            let z = repeat as f32;
++            for &[u0, v0, u1, v1] in rects {
++                corners.extend([[u0, v0, z], [u1, v0, z], [u1, v1, z], [u0, v1, z]]);
++            }
++        }
++        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
++            label: Some("Rain streak mesh"),
++            contents: bytemuck::cast_slice(&corners),
++            usage: wgpu::BufferUsages::VERTEX,
++        })
++    }
++}
++
++/// ZaRust: whether a column quad (its four camera-relative corners) has no pixel on
++/// screen: all four corners beyond the same side of the view volume, with slack. A quad
++/// is convex and each side is a linear test in clip space, so this never drops a visible
++/// pixel. The near and far planes are left to the GPU.
++pub(super) fn off_screen(view_proj: &[[f32; 4]; 4], quad: &[Vertex]) -> bool {
++    let mut outside = [true; 4];
++    for vertex in quad {
++        let p = vertex.pos;
++        let clip = |row: usize| {
++            view_proj[0][row] * p[0]
++                + view_proj[1][row] * p[1]
++                + view_proj[2][row] * p[2]
++                + view_proj[3][row]
++        };
++        let (x, y, w) = (clip(0), clip(1), clip(3));
++        if !(x.is_finite() && y.is_finite() && w.is_finite()) {
++            return false;
++        }
++        let slack = STREAK_CULL_SLACK + STREAK_CULL_SLACK * w.abs();
++        outside[0] &= x < -w - slack;
++        outside[1] &= x > w + slack;
++        outside[2] &= y < -w - slack;
++        outside[3] &= y > w + slack;
++    }
++    outside.contains(&true)
+ }
+ impl Weather {
+     pub fn new(
+@@ -95,6 +289,22 @@ impl Weather {
+             vertices: Self::buffer(device, 4),
+             capacity: 4,
+             count: 0,
++            streaks: Streaks {
++                shader: shader.clone(),
++                format,
++                pipeline: None,
++                mesh: None,
++                rects: Vec::new(),
++                instances: Streaks::instance_buffer(device, 1),
++                capacity: 1,
++                scratch: Vec::new(),
++                columns: 0,
++                repeats: 0,
++                rain_vertices: 0,
++                ready: false,
++                culled: 0,
++                drawn: std::sync::atomic::AtomicU32::new(0),
++            },
+         }
+     }
+     fn buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+@@ -112,11 +322,17 @@ impl Weather {
+         uploads: &mut super::upload::Uploads,
+         vertices: &[Vertex],
+         time: Time,
++        streak_rects: &[[f32; 4]],
++        view_proj: &[[f32; 4]; 4],
+     ) {
+         self.count = vertices.len() as u32;
++        self.streaks.ready = false;
++        self.streaks.culled = 0;
++        self.streaks.drawn.store(0, std::sync::atomic::Ordering::Relaxed);
+         if vertices.is_empty() {
+             return;
+         }
++        self.prepare_streaks(device, encoder, uploads, vertices, streak_rects, view_proj);
+         if vertices.len() > self.capacity {
+             self.capacity = vertices.len().next_power_of_two();
+             self.vertices = Self::buffer(device, self.capacity);
+@@ -124,6 +340,82 @@ impl Weather {
+         uploads.buffer(encoder, &self.vertices, 0, bytemuck::cast_slice(vertices));
+         uploads.buffer(encoder, &self.uniform, 0, bytemuck::bytes_of(&time));
+     }
++    /// ZaRust: this frame's rain columns as streak instances, when `rects` has the rain
++    /// texture's rectangles (`Frame::rain_streaks`); otherwise `ready` stays false and
++    /// `draw` uses the whole-column quads.
++    fn prepare_streaks(
++        &mut self,
++        device: &wgpu::Device,
++        encoder: &mut wgpu::CommandEncoder,
++        uploads: &mut super::upload::Uploads,
++        vertices: &[Vertex],
++        rects: &[[f32; 4]],
++        view_proj: &[[f32; 4]; 4],
++    ) {
++        let s = &mut self.streaks;
++        // The game emits every rain column before the snow ones.
++        let rain = vertices
++            .iter()
++            .position(|v| v.snow != 0)
++            .unwrap_or(vertices.len())
++            & !3;
++        if rects.is_empty() || rain == 0 {
++            return;
++        }
++        if vertices[rain..].iter().any(|v| v.snow == 0) {
++            return;
++        }
++        // The longest column in texture repeats decides how much of the mesh is drawn.
++        let mut longest = 0.0f32;
++        s.scratch.clear();
++        let mut culled = 0;
++        for quad in vertices[..rain].chunks_exact(4) {
++            let span = [quad[2].uv[0] - quad[0].uv[0], quad[2].uv[1] - quad[0].uv[1]];
++            // The shader assumes a column one repeat wide and going down the texture.
++            if !(span[0] > 0.0 && span[0] <= 1.0 && span[1] > 0.0 && span[1].is_finite()) {
++                return;
++            }
++            if off_screen(view_proj, quad) {
++                culled += 1;
++                continue;
++            }
++            longest = longest.max(span[1]);
++            s.scratch.extend_from_slice(quad);
++        }
++        // A column of length L starting anywhere in a repeat touches at most
++        // floor(L) + 2 repeats.
++        let repeats = longest.floor() as u32 + 2;
++        if repeats > STREAK_REPEATS {
++            return;
++        }
++        if s.pipeline.is_none() {
++            s.pipeline = Some(s.pipeline(device, &self.entity_layout, &self.time_layout));
++        }
++        if s.mesh.is_none() || s.rects != rects {
++            s.rects = rects.to_vec();
++            s.mesh = Some(Streaks::mesh(device, rects));
++        }
++        let columns = s.scratch.len() / 4;
++        if columns > s.capacity {
++            s.capacity = columns.next_power_of_two();
++            s.instances = Streaks::instance_buffer(device, s.capacity);
++        }
++        uploads.buffer(encoder, &s.instances, 0, bytemuck::cast_slice(&s.scratch));
++        s.columns = columns as u32;
++        s.repeats = repeats;
++        s.rain_vertices = rain as u32;
++        s.culled = culled;
++        s.ready = true;
++    }
++    /// ZaRust, for the log: (rain columns drawn as streaks, rain columns left out as off
++    /// screen, streak quads drawn) by the last frame; all 0 when it drew whole columns.
++    pub fn streak_stats(&self) -> [u32; 3] {
++        let drawn = self.streaks.drawn.load(std::sync::atomic::Ordering::Relaxed);
++        if drawn == 0 {
++            return [0; 3];
++        }
++        [self.streaks.columns, self.streaks.culled, drawn]
++    }
+     /// The classic pipeline, for its layouts.
+     pub fn pipeline(&self) -> &wgpu::RenderPipeline {
+         &self.pipeline
+@@ -164,9 +456,31 @@ impl Weather {
+         }
+         pass.set_bind_group(0, entities, &[]);
+         pass.set_bind_group(1, &self.group, &[]);
++        // ZaRust: the classic pipeline's rain as streaks, in the same column order, then
++        // the snow columns as before.
++        let s = &self.streaks;
++        let mut first = 0;
++        if native.is_none()
++            && s.ready
++            && let (Some(pipeline), Some(mesh)) = (&s.pipeline, &s.mesh)
++        {
++            let quads = s.rects.len() as u32 * s.repeats;
++            if s.columns > 0 {
++                pass.set_pipeline(pipeline);
++                pass.set_vertex_buffer(0, mesh.slice(..));
++                pass.set_vertex_buffer(1, s.instances.slice(..));
++                pass.draw_indexed(0..quads * 6, 0, 0..s.columns);
++                pass.set_pipeline(&self.pipeline);
++            }
++            // At least 1, so the log can tell this path from the whole-column one.
++            s.drawn.store((quads * s.columns).max(1), std::sync::atomic::Ordering::Relaxed);
++            first = s.rain_vertices / 4 * 6;
++        }
+         pass.set_vertex_buffer(0, self.vertices.slice(..));
+         // The renderer binds the shared triangle-list quad indices.
+-        pass.draw_indexed(0..self.count / 4 * 6, 0, 0..1);
++        if first < self.count / 4 * 6 {
++            pass.draw_indexed(first..self.count / 4 * 6, 0, 0..1);
++        }
+     }
+ }
+ 
+@@ -335,6 +649,58 @@ mod tests {
+     use crate::weather::{Parameters, Time};
+     use wgpu::util::DeviceExt;
+ 
++    /// ZaRust: a column is left out only when the whole quad is beyond one screen side.
++    #[test]
++    fn only_columns_wholly_off_screen_are_culled() {
++        use crate::weather::Vertex;
++        let quad = |x: f32, z: f32, y0: f32, y1: f32| {
++            let v = |pos| Vertex {
++                pos,
++                ..bytemuck::Zeroable::zeroed()
++            };
++            [
++                v([x - 0.5, y1, z]),
++                v([x + 0.5, y1, z]),
++                v([x + 0.5, y0, z]),
++                v([x - 0.5, y0, z]),
++            ]
++        };
++        // Looking down -z, 90 degrees of view each way.
++        let view_proj = glam::Mat4::perspective_rh(90f32.to_radians(), 1.0, 0.05, 100.0)
++            .to_cols_array_2d();
++        // Straight ahead, and straddling each screen edge: kept.
++        assert!(!super::off_screen(&view_proj, &quad(0.0, -5.0, -7.0, 7.0)));
++        assert!(!super::off_screen(&view_proj, &quad(5.2, -5.0, -7.0, 7.0)));
++        assert!(!super::off_screen(&view_proj, &quad(0.0, -5.0, 4.9, 12.0)));
++        // Crossing the camera plane beside the view: one corner is not beyond the side.
++        assert!(!super::off_screen(&view_proj, &quad(0.3, 0.0, -7.0, 7.0)));
++        // Far to one side, above, and behind: nothing of them is on screen.
++        assert!(super::off_screen(&view_proj, &quad(7.0, -5.0, -7.0, 7.0)));
++        assert!(super::off_screen(&view_proj, &quad(-7.0, -5.0, -7.0, 7.0)));
++        assert!(super::off_screen(&view_proj, &quad(0.0, -5.0, 6.0, 12.0)));
++        assert!(super::off_screen(&view_proj, &quad(0.0, 5.0, -7.0, 7.0)));
++        // Exhaustive: a culled column never has a point inside the view volume.
++        for xi in -8..=8 {
++            for zi in -8..=8 {
++                let q = quad(xi as f32 + 0.5, zi as f32 + 0.5, -7.0, 7.0);
++                if !super::off_screen(&view_proj, &q) {
++                    continue;
++                }
++                let m = glam::Mat4::from_cols_array_2d(&view_proj);
++                for si in 0..=20 {
++                    for ti in 0..=200 {
++                        let (s, t) = (si as f32 / 20.0, ti as f32 / 200.0);
++                        let p = glam::Vec3::from(q[0].pos).lerp(q[1].pos.into(), s)
++                            + (glam::Vec3::from(q[3].pos) - glam::Vec3::from(q[0].pos)) * t;
++                        let c = m * p.extend(1.0);
++                        let inside = c.w > 0.0 && c.x.abs() <= c.w && c.y.abs() <= c.w;
++                        assert!(!inside, "column {xi},{zi} point {p:?}");
++                    }
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn weather_writes_no_depth() {
+         let depth = super::depth_stencil();
 diff --git a/crates/horizon-client-render/src/graphics.rs b/crates/horizon-client-render/src/graphics.rs
 index 5a5b72b..b5aa2c5 100644
 --- a/crates/horizon-client-render/src/graphics.rs
@@ -11168,6 +11707,280 @@ index 06d14d3..8f8085d 100644
                  continue;
              };
              let Some(nine_slice) = serde_json::from_str(&text)
+diff --git a/crates/horizon-client-render/src/weather.rs b/crates/horizon-client-render/src/weather.rs
+index f15ae02..9d24211 100644
+--- a/crates/horizon-client-render/src/weather.rs
++++ b/crates/horizon-client-render/src/weather.rs
+@@ -391,6 +391,153 @@ fn pieces(a: f32, b: f32) -> impl Iterator<Item = (f32, f32)> {
+     cuts().zip(cuts().skip(1))
+ }
+ 
++/// ZaRust: the most rectangles [`streak_rects`] returns for one repeat of the rain texture.
++/// Fewer rectangles cost fewer vertices and more discarded pixels (vanilla's rain.png:
++/// 82 rectangles cover 3.0% of it, 48 cover 4.4%, 32 cover 9.3%).
++pub const STREAK_RECTS: usize = 48;
++/// ZaRust: how far, in texels, a streak rectangle reaches past its texels, so a pixel on
++/// its edge is never lost to the rasteriser's sub-pixel snapping. The pixels inside this
++/// rim read a texel the shader discards, exactly as the whole-column quad's did.
++pub const STREAK_RIM: f32 = 1.0 / 16.0;
++
++/// ZaRust: the parts of the rain sprite that can draw anything, as rectangles
++/// `[u0, v0, u1, v1]` in 0..=1 of one texture repeat (rim included).
++///
++/// `fs_weather` discards a pixel whose texel alpha times the column alpha is under 0.1,
++/// and the column alpha is at most 1, so a texel with alpha under 25/255 never draws.
++/// Every other texel is inside exactly one rectangle; two rectangles are always at least
++/// one whole texel apart, so their rims never overlap (a pixel is never drawn twice).
++/// Empty when the sprite is not in the atlas or the rectangles would cover more than half
++/// of it (a filled-in resource pack texture): the caller then keeps the whole-column quads.
++pub fn streak_rects(pixels: &[u8], atlas: (u32, u32), rect: [f32; 4]) -> Vec<[f32; 4]> {
++    // weather_texel's origin and extent.
++    let size = [atlas.0 as f32, atlas.1 as f32];
++    let origin = [
++        (rect[0] * size[0]).round() as i64,
++        (rect[1] * size[1]).round() as i64,
++    ];
++    let extent = [
++        ((rect[2] * size[0]).round() as i64).max(1),
++        ((rect[3] * size[1]).round() as i64).max(1),
++    ];
++    if origin[0] < 0
++        || origin[1] < 0
++        || origin[0] + extent[0] > i64::from(atlas.0)
++        || origin[1] + extent[1] > i64::from(atlas.1)
++        || pixels.len() < atlas.0 as usize * atlas.1 as usize * 4
++        || extent[0] > 1024
++        || extent[1] > 4096
++    {
++        return Vec::new();
++    }
++    let (w, h) = (extent[0] as i32, extent[1] as i32);
++    let drawn = |x: i32, y: i32| {
++        let at = ((origin[1] + i64::from(y)) * i64::from(atlas.0) + origin[0] + i64::from(x))
++            as usize
++            * 4;
++        pixels[at + 3] >= 25
++    };
++    // Vertical runs, column by column: [x0, y0, x1, y1), in texels.
++    let mut rects: Vec<[i32; 4]> = Vec::new();
++    for x in 0..w {
++        let mut y = 0;
++        while y < h {
++            if drawn(x, y) {
++                let start = y;
++                while y < h && drawn(x, y) {
++                    y += 1;
++                }
++                rects.push([x, start, x + 1, y]);
++                if rects.len() > 4096 {
++                    return Vec::new();
++                }
++            } else {
++                y += 1;
++            }
++        }
++    }
++    if rects.is_empty() {
++        return Vec::new();
++    }
++    let union = |a: [i32; 4], b: [i32; 4]| {
++        [
++            a[0].min(b[0]),
++            a[1].min(b[1]),
++            a[2].max(b[2]),
++            a[3].max(b[3]),
++        ]
++    };
++    let area = |a: [i32; 4]| i64::from(a[2] - a[0]) * i64::from(a[3] - a[1]);
++    // Rectangles that touch (edge or corner) become one, until none do.
++    fn settle(rects: &mut Vec<[i32; 4]>, union: impl Fn([i32; 4], [i32; 4]) -> [i32; 4]) {
++        let mut i = 0;
++        while i < rects.len() {
++            let mut merged = false;
++            let mut j = i + 1;
++            while j < rects.len() {
++                let (a, b) = (rects[i], rects[j]);
++                if a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3] {
++                    rects[i] = union(a, b);
++                    rects.swap_remove(j);
++                    merged = true;
++                } else {
++                    j += 1;
++                }
++            }
++            if merged {
++                // The grown rectangle may now touch an earlier one.
++                i = 0;
++            } else {
++                i += 1;
++            }
++        }
++    }
++    settle(&mut rects, union);
++    while rects.len() > STREAK_RECTS {
++        // Join the pair whose bounding box adds the fewest empty texels.
++        let mut best = (i64::MAX, 0, 0);
++        for i in 0..rects.len() {
++            for j in i + 1..rects.len() {
++                let cost = area(union(rects[i], rects[j])) - area(rects[i]) - area(rects[j]);
++                if cost < best.0 {
++                    best = (cost, i, j);
++                }
++            }
++        }
++        rects[best.1] = union(rects[best.1], rects[best.2]);
++        rects.swap_remove(best.2);
++        settle(&mut rects, union);
++    }
++    let covered: i64 = rects.iter().map(|&r| area(r)).sum();
++    if covered * 2 > i64::from(w) * i64::from(h) {
++        return Vec::new();
++    }
++    // The order is the drawing order inside a column; keep it stable.
++    rects.sort_unstable();
++    let (fw, fh) = (w as f32, h as f32);
++    rects
++        .iter()
++        .map(|&r| {
++            // The texture repeats in v: a rectangle on the last row and one on the first
++            // row of the next repeat may be neighbours, so neither gets a rim there.
++            let wraps = |row: i32| {
++                rects
++                    .iter()
++                    .any(|o| (o[1] == row || o[3] == row) && o[0] <= r[2] && r[0] <= o[2])
++            };
++            let top = if r[1] == 0 && wraps(h) { 0.0 } else { STREAK_RIM };
++            let bottom = if r[3] == h && wraps(0) { 0.0 } else { STREAK_RIM };
++            [
++                // A column is exactly one repeat wide: nothing is drawn past u 0 or 1.
++                ((r[0] as f32 - STREAK_RIM) / fw).max(0.0),
++                (r[1] as f32 - top) / fh,
++                ((r[2] as f32 + STREAK_RIM) / fw).min(1.0),
++                (r[3] as f32 + bottom) / fh,
++            ]
++        })
++        .collect()
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -561,4 +708,115 @@ mod tests {
+             assert!(vertex.pos[1].is_finite());
+         }
+     }
++    /// A sprite of thin vertical streaks at `origin` in a 96x300 atlas, and its rect.
++    fn streak_atlas(seed: u32) -> (Vec<u8>, (u32, u32), [f32; 4], [u32; 4]) {
++        let (aw, ah) = (96u32, 300u32);
++        let (ox, oy, w, h) = (16u32, 20u32, 64u32, 256u32);
++        let mut pixels = vec![0u8; (aw * ah * 4) as usize];
++        // Everything outside the sprite is opaque: reading past it would show.
++        for y in 0..ah {
++            for x in 0..aw {
++                if x < ox || x >= ox + w || y < oy || y >= oy + h {
++                    pixels[((y * aw + x) * 4 + 3) as usize] = 255;
++                }
++            }
++        }
++        let mut state = seed;
++        let mut next = |n: u32| {
++            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++            (state >> 8) % n
++        };
++        for _ in 0..40 {
++            let (x, y, len) = (next(w), next(h), 1 + next(16));
++            for row in y..(y + len).min(h) {
++                // Alphas on both sides of the 25/255 threshold.
++                let a = [3, 14, 24, 25, 26, 90, 255][next(7) as usize];
++                pixels[(((oy + row) * aw + ox + x) * 4 + 3) as usize] = a;
++            }
++        }
++        // A streak that runs off the bottom and one that starts at the top, same column.
++        for row in (0..5).chain(h - 5..h) {
++            pixels[(((oy + row) * aw + ox + 7) * 4 + 3) as usize] = 200;
++        }
++        let rect = [
++            ox as f32 / aw as f32,
++            oy as f32 / ah as f32,
++            w as f32 / aw as f32,
++            h as f32 / ah as f32,
++        ];
++        (pixels, (aw, ah), rect, [ox, oy, w, h])
++    }
++
++    #[test]
++    fn streak_rects_hold_every_drawable_texel_once_and_stay_apart() {
++        for seed in 1..40 {
++            let (pixels, atlas, rect, [ox, oy, w, h]) = streak_atlas(seed);
++            let rects = streak_rects(&pixels, atlas, rect);
++            assert!(!rects.is_empty() && rects.len() <= STREAK_RECTS, "{}", rects.len());
++            let (fw, fh) = (w as f32, h as f32);
++            for y in 0..h {
++                for x in 0..w {
++                    let alpha = pixels[(((oy + y) * atlas.0 + ox + x) * 4 + 3) as usize];
++                    // The whole texel, edges included.
++                    let holders = rects
++                        .iter()
++                        .filter(|r| {
++                            r[0] * fw <= x as f32
++                                && r[2] * fw >= (x + 1) as f32
++                                && r[1] * fh <= y as f32
++                                && r[3] * fh >= (y + 1) as f32
++                        })
++                        .count();
++                    if alpha >= 25 {
++                        assert_eq!(holders, 1, "seed {seed} texel {x},{y}");
++                    } else {
++                        assert!(holders <= 1);
++                    }
++                }
++            }
++            // No two rectangles overlap, rims included, also across the vertical repeat.
++            for (i, a) in rects.iter().enumerate() {
++                assert!(a[0] >= 0.0 && a[2] <= 1.0 && a[0] < a[2] && a[1] < a[3]);
++                for b in &rects[i + 1..] {
++                    for shift in [-1.0f32, 0.0, 1.0] {
++                        let apart = a[2] < b[0]
++                            || b[2] < a[0]
++                            || a[3] <= b[1] + shift
++                            || b[3] + shift <= a[1];
++                        assert!(apart, "seed {seed}: {a:?} and {b:?} (shift {shift})");
++                    }
++                }
++                // Nor with its own copy in the next repeat.
++                assert!(a[3] - 1.0 <= a[1]);
++            }
++        }
++    }
++
++    #[test]
++    fn streak_rects_give_up_on_a_filled_or_missing_sprite() {
++        let (mut pixels, atlas, rect, [ox, oy, w, h]) = streak_atlas(1);
++        assert!(streak_rects(&pixels, atlas, [0.9, 0.9, 0.5, 0.5]).is_empty());
++        assert!(streak_rects(&pixels[..100], atlas, rect).is_empty());
++        for y in 0..h {
++            for x in 0..w {
++                pixels[(((oy + y) * atlas.0 + ox + x) * 4 + 3) as usize] = 255;
++            }
++        }
++        assert!(streak_rects(&pixels, atlas, rect).is_empty());
++    }
++
++    /// The real texture, when given: `RAIN_RGBA=/path/to/64x256.rgba cargo test ... -- --nocapture`.
++    #[test]
++    fn streak_rects_of_the_real_rain_texture() {
++        let Ok(path) = std::env::var("RAIN_RGBA") else {
++            return;
++        };
++        let pixels = std::fs::read(path).unwrap();
++        assert_eq!(pixels.len(), 64 * 256 * 4);
++        let rects = streak_rects(&pixels, (64, 256), [0.0, 0.0, 1.0, 1.0]);
++        let area: f32 = rects.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum();
++        eprintln!("rain.png: {} rectangles covering {:.2}%", rects.len(), area * 100.0);
++        assert!(!rects.is_empty() && area < 0.1);
++    }
++
+ }
 diff --git a/crates/horizon-client/assets/horizon/lang/en_us.json b/crates/horizon-client/assets/horizon/lang/en_us.json
 index 4cc3840..43b667f 100644
 --- a/crates/horizon-client/assets/horizon/lang/en_us.json
@@ -13806,7 +14619,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..15bdc1b 100644
+index d45b62a..e38d3fc 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -140,10 +140,13 @@ mod growth;
@@ -13882,16 +14695,18 @@ index d45b62a..15bdc1b 100644
      creative: bool,
      /// The game mode; `creative` mirrors `mode == Creative`.
      mode: horizon_client::command::args::GameMode,
-@@ -2492,6 +2519,8 @@ struct Game<'a> {
+@@ -2492,6 +2519,10 @@ struct Game<'a> {
      flash: u32,
      /// `ClientLevel.rainSoundTime`: ticks of rain since the last rain sound.
      rain_sound_time: i32,
 +    /// ZaRust: what rain costs, for the host log (`game/rain_stats.rs`).
 +    rain_stats: rain_stats::RainStats,
++    /// ZaRust: the rain texture's drawable rectangles (`rain_stats::StreakCache`).
++    rain_streaks: rain_stats::StreakCache,
      /// Bolts that struck here and sky flashes they made, in total (`status`).
      lightning_seen: [u32; 2],
      /// The head of the bed while sleeping; the visual timer also survives waking.
-@@ -3168,7 +3197,13 @@ impl Game<'_> {
+@@ -3168,7 +3199,13 @@ impl Game<'_> {
      fn interaction_direction(&self) -> [f64; 3] {
          let forward = view_vector(self.yaw, self.pitch);
          #[cfg(target_os = "android")]
@@ -13906,7 +14721,7 @@ index d45b62a..15bdc1b 100644
              let fov = self.locator_camera.map_or(70.0, |c| c.3);
              let size = self.window.as_ref().map(|w| w.inner_size());
              let aspect = size.map_or(16.0 / 9.0, |s| s.width as f64 / s.height.max(1) as f64);
-@@ -6848,6 +6883,7 @@ impl Game<'_> {
+@@ -6848,6 +6885,7 @@ impl Game<'_> {
          self.block_reach = self.interaction_range("minecraft:block_interaction_range", 4.5, 5.0);
          self.tick_debug_keys()?;
          self.tick_debug_charts();
@@ -13914,7 +14729,7 @@ index d45b62a..15bdc1b 100644
          self.tick_tutorial();
          if self.screen == Screen::Creative {
              self.refresh_creative_tabs();
-@@ -6952,7 +6988,7 @@ impl Game<'_> {
+@@ -6952,7 +6990,7 @@ impl Game<'_> {
          let riding = self.riding.is_some();
          let entity_collisions = self.player_entity_collisions();
          let spin_targets = self.spin_targets();
@@ -13923,7 +14738,7 @@ index d45b62a..15bdc1b 100644
          self.sync_player_body();
          // Read before `player` borrows `self` mutably.
          let dialog = self.dialog_open();
-@@ -7430,7 +7466,7 @@ impl Game<'_> {
+@@ -7430,7 +7468,7 @@ impl Game<'_> {
      /// screen, which is why the on-screen Sneak and Sprint buttons went dead.
      fn hold_toggle(&mut self, slot: usize, down: bool) -> Result<()> {
          use horizon_client::keymapping::KeyAction;
@@ -13932,7 +14747,7 @@ index d45b62a..15bdc1b 100644
          let action = if down {
              KeyAction::Press
          } else {
-@@ -7497,7 +7533,7 @@ impl Game<'_> {
+@@ -7497,7 +7535,7 @@ impl Game<'_> {
          }
          for (slot, mapping, needs_toggle) in [
              (0, "key.sneak", self.settings.toggle_crouch),
@@ -13941,7 +14756,7 @@ index d45b62a..15bdc1b 100644
          ] {
              let held = match horizon_client::keybinds::key_code(self.settings.keys.get(mapping)) {
                  Some(KeyCode::ShiftLeft | KeyCode::ShiftRight) => shift,
-@@ -7525,7 +7561,7 @@ impl Game<'_> {
+@@ -7525,7 +7563,7 @@ impl Game<'_> {
          // behind a screen (KeyboardHandler.keyPress).
          let toggle = match key {
              KeyCode::ShiftLeft => Some((0, self.settings.toggle_crouch)),
@@ -13950,7 +14765,7 @@ index d45b62a..15bdc1b 100644
              _ => None,
          };
          if let Some((slot, option)) = toggle {
-@@ -7567,7 +7603,7 @@ impl Game<'_> {
+@@ -7567,7 +7605,7 @@ impl Game<'_> {
          self.was_playing = playing;
          let options = [
              self.settings.toggle_crouch,
@@ -13959,7 +14774,7 @@ index d45b62a..15bdc1b 100644
              self.settings.toggle_attack,
              self.settings.toggle_use,
          ];
-@@ -7672,7 +7708,10 @@ impl Game<'_> {
+@@ -7672,7 +7710,10 @@ impl Game<'_> {
      /// toggles keeps its toggle state (`shouldSetOnIngameFocus`).
      fn restore_held_keys(&mut self) {
          let held: Vec<KeyCode> = self.physical_keys.iter().copied().collect();
@@ -13971,7 +14786,7 @@ index d45b62a..15bdc1b 100644
          for key in held {
              for mapped in self.settings.keys.translate_all(key) {
                  match mapped {
-@@ -7866,8 +7905,12 @@ impl Game<'_> {
+@@ -7866,8 +7907,12 @@ impl Game<'_> {
      fn draw_item(&self, batch: &mut HudBatch, stack: &ItemStack, x: f32, y: f32) {
          // `GuiGraphics.renderItem`: the resolved item model (tints, foil and
          // special renderers included), then the decorations.
@@ -13984,7 +14799,7 @@ index d45b62a..15bdc1b 100644
      }
      /// `extractSlot` of slot `slot` holding `stack` at (x, y): during a quick
      /// craft drag a dragged slot shows what it would hold over a white
-@@ -7882,6 +7925,29 @@ impl Game<'_> {
+@@ -7882,6 +7927,29 @@ impl Game<'_> {
          x: f32,
          y: f32,
      ) {
@@ -14014,7 +14829,7 @@ index d45b62a..15bdc1b 100644
          let carried;
          let (stack, capped) = match drag.and_then(|d| d.slots.get(&slot)) {
              Some(None) => return,
-@@ -7904,6 +7970,7 @@ impl Game<'_> {
+@@ -7904,6 +7972,7 @@ impl Game<'_> {
      /// `extractCarriedItem`: the carried stack at the cursor, showing what a
      /// quick craft drag over several slots leaves in hand.
      fn draw_carried(&mut self, batch: &mut HudBatch) {
@@ -14022,7 +14837,7 @@ index d45b62a..15bdc1b 100644
          let Some(mut stack) = self.carried.clone() else {
              return;
          };
-@@ -8043,9 +8110,22 @@ impl Game<'_> {
+@@ -8043,9 +8112,22 @@ impl Game<'_> {
                  (b.height * b.scale).round() as u32,
              ];
              self.draw_debug_overlay(b, safe_size);
@@ -14047,7 +14862,7 @@ index d45b62a..15bdc1b 100644
          self.draw_pad_cursor(&mut batch);
          self.resolve_inline_profiles(&batch.inline_profiles);
          batch
-@@ -8129,6 +8209,20 @@ impl Game<'_> {
+@@ -8129,6 +8211,20 @@ impl Game<'_> {
                  self.poll_native_builds();
                  self.draw_native_builds(&mut batch);
              }
@@ -14068,7 +14883,7 @@ index d45b62a..15bdc1b 100644
              return batch;
          }
          let atlas_ptr: *const HudAtlas = &self.gui.atlas;
-@@ -8184,9 +8278,16 @@ impl Game<'_> {
+@@ -8184,9 +8280,16 @@ impl Game<'_> {
                  let draws = hud_layout::crosshair(wi, hi, attack, full);
                  hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
              }
@@ -14086,7 +14901,7 @@ index d45b62a..15bdc1b 100644
                  let partial = self.clock.fraction() as f32;
                  let inputs = hud_layout::HotbarInputs {
                      selected: self.selected as i32,
-@@ -8227,6 +8328,12 @@ impl Game<'_> {
+@@ -8227,6 +8330,12 @@ impl Game<'_> {
                      }
                  }
              }
@@ -14099,7 +14914,7 @@ index d45b62a..15bdc1b 100644
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_effect_icons(b));
              // Hud: the action bar and titles draw over the hotbar (nextStratum).
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_boss_bars(b));
-@@ -8245,6 +8352,12 @@ impl Game<'_> {
+@@ -8245,6 +8354,12 @@ impl Game<'_> {
                  self.experience_recent(),
              );
              use horizon_client::locator_bar::ContextualBar;
@@ -14112,7 +14927,7 @@ index d45b62a..15bdc1b 100644
              // The mount's hearts (and the jump bar).
              let vehicle_hearts = if spectator {
                  0
-@@ -8354,8 +8467,39 @@ impl Game<'_> {
+@@ -8354,8 +8469,39 @@ impl Game<'_> {
                  let draws = self.locator_bar_draws(wi, hi);
                  hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
              }
@@ -14153,7 +14968,7 @@ index d45b62a..15bdc1b 100644
              }
          }
          // Hud.extractSleepOverlay: over all health/food bars, under titles and chat.
-@@ -8377,6 +8521,9 @@ impl Game<'_> {
+@@ -8377,6 +8523,9 @@ impl Game<'_> {
              batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
          }
          self.draw_chat(&mut batch);
@@ -14163,7 +14978,7 @@ index d45b62a..15bdc1b 100644
          self.draw_tab_list(&mut batch);
          // Screen.extractBlurredBackground blurs the world and HUD, while the
          // screen's background, widgets, toasts and debug overlay stay sharp.
-@@ -8388,6 +8535,8 @@ impl Game<'_> {
+@@ -8388,6 +8537,8 @@ impl Game<'_> {
          } else {
              self.screen
          };
@@ -14172,7 +14987,7 @@ index d45b62a..15bdc1b 100644
          match screen {
              Screen::Paused if self.pause_menu => self.draw_pause_menu(&mut batch),
              // PauseScreen(false): only its title, at the top.
-@@ -8429,6 +8578,8 @@ impl Game<'_> {
+@@ -8429,6 +8580,8 @@ impl Game<'_> {
              Screen::Mod => self.draw_mod_screen(&mut batch),
              Screen::Playing | Screen::Options | Screen::Win => {}
          }
@@ -14181,7 +14996,7 @@ index d45b62a..15bdc1b 100644
          self.fire_screen_render_post(&mut batch);
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_saving_indicator(b));
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_toasts(b, !show_hud));
-@@ -8967,6 +9118,15 @@ impl Game<'_> {
+@@ -8967,6 +9120,15 @@ impl Game<'_> {
                      if self.craft_size == 3 {
                          let inventory = self.translate("container.inventory", "Inventory");
                          batch.text(atlas, &inventory, ox + 8.0, oy + 72.0, grey, false);
@@ -14197,7 +15012,7 @@ index d45b62a..15bdc1b 100644
                      }
                  }
              }
-@@ -9055,6 +9215,18 @@ impl Game<'_> {
+@@ -9055,6 +9217,18 @@ impl Game<'_> {
          slot: Option<usize>,
          button: i32,
          input: horizon_client::menu::Input,
@@ -14216,7 +15031,7 @@ index d45b62a..15bdc1b 100644
      ) -> bool {
          if let Some(slot) = slot
              && slot >= Creative::DISPLAY
-@@ -9830,10 +10002,7 @@ impl Game<'_> {
+@@ -9830,10 +10004,7 @@ impl Game<'_> {
              return;
          }
          let (slot, outside) = self.inventory_target();
@@ -14228,7 +15043,7 @@ index d45b62a..15bdc1b 100644
          let shift = self.has_shift_down();
          let target = Target::of(slot, outside);
          let input = self.inv_clicks.press(
-@@ -10238,7 +10407,41 @@ impl Game<'_> {
+@@ -10238,7 +10409,41 @@ impl Game<'_> {
              self.container_changed(key);
          }
      }
@@ -14270,7 +15085,7 @@ index d45b62a..15bdc1b 100644
          if self.mod_browser_press(right) || self.mount_click(right) {
              return;
          }
-@@ -11541,15 +11744,25 @@ impl Game<'_> {
+@@ -11541,15 +11746,25 @@ impl Game<'_> {
                  use horizon_client::clipboard::Clipboard;
                  self.clipboard.set(&text);
              }
@@ -14298,7 +15113,7 @@ index d45b62a..15bdc1b 100644
                  self.connect_server_with_options(&address, &self.options.player_name(), None, lan)?
              }
              Action::DataPacks { dir, selected } => {
-@@ -11591,6 +11804,12 @@ impl Game<'_> {
+@@ -11591,6 +11806,12 @@ impl Game<'_> {
              return Ok(());
          }
          self.join_world_rest()?;
@@ -14311,7 +15126,7 @@ index d45b62a..15bdc1b 100644
          // Create World's data packs, in the world before it opens.
          if let Some(dir) = create.and_then(|o| o.pack_dir.as_deref()) {
              let world = std::env::current_dir()?.join("saves").join(folder);
-@@ -13589,7 +13808,12 @@ impl Game<'_> {
+@@ -13589,7 +13810,12 @@ impl Game<'_> {
                  self.settings.touch.auto_jump = self.settings.auto_jump;
                  let _ = self.settings.touch.save();
              }
@@ -14325,7 +15140,18 @@ index d45b62a..15bdc1b 100644
                  let s = self.settings.toggle_sprint || self.settings.touch.sprint_toggle;
                  self.settings.touch.sprint_toggle = s;
                  self.settings.touch.toggle_sprint = s;
-@@ -14174,6 +14398,15 @@ impl Game<'_> {
+@@ -13701,6 +13927,10 @@ impl Game<'_> {
+         } else {
+             15
+         };
++        let max_radius = match rain_stats::LOOK_RAIN_RADIUS_CAP {
++            Some(cap) if cfg!(target_os = "android") => max_radius.min(cap),
++            _ => max_radius,
++        };
+         let radius = self.settings.weather_radius.clamp(0, max_radius);
+         let side = (radius * 2 + 1).max(0) as usize;
+         let eye = camera.to_array();
+@@ -14174,6 +14404,15 @@ impl Game<'_> {
              }
              search.draw(batch, atlas, None);
          }
@@ -14341,7 +15167,7 @@ index d45b62a..15bdc1b 100644
          // The hovered stack, and whether it is a grid slot (`CustomCreativeSlot`).
          let mut hovered: Option<(ItemStack, bool)> = None;
          if tab.inventory {
-@@ -14387,6 +14620,19 @@ impl Game<'_> {
+@@ -14387,6 +14626,19 @@ impl Game<'_> {
              }
              return;
          }
@@ -14361,7 +15187,7 @@ index d45b62a..15bdc1b 100644
          let tabs = self.creative_screen.tabs.clone();
          for (i, t) in tabs.iter().enumerate() {
              if !self.creative_screen.on_page(t) {
-@@ -14405,7 +14651,11 @@ impl Game<'_> {
+@@ -14405,7 +14657,11 @@ impl Game<'_> {
          }
          if self.creative_inventory_open() {
              if Self::creative_trash_hovered(&batch, self.cursor) {
@@ -14374,7 +15200,7 @@ index d45b62a..15bdc1b 100644
                      let before = self.player_equipment();
                      self.inventory.fill(None);
                      self.armor.fill(None);
-@@ -14813,6 +15063,20 @@ impl Game<'_> {
+@@ -14813,6 +15069,20 @@ impl Game<'_> {
                  );
                  return renderer.render(&loading_frame(&hud));
              }
@@ -14395,7 +15221,7 @@ index d45b62a..15bdc1b 100644
              return Ok(false);
          }
          // A pack reload covers the frame with its progress
-@@ -14842,16 +15106,17 @@ impl Game<'_> {
+@@ -14842,16 +15112,17 @@ impl Game<'_> {
          #[cfg(target_os = "android")]
          self.pad.touch.viewport(size[0], size[1]);
          let raw_menu_blur = self.menu_blur();
@@ -14419,7 +15245,7 @@ index d45b62a..15bdc1b 100644
          #[cfg(not(target_os = "android"))]
          let in_world_stationary_overlay = false;
          let menu_blur = if in_world_stationary_overlay {
-@@ -14859,7 +15124,10 @@ impl Game<'_> {
+@@ -14859,7 +15130,10 @@ impl Game<'_> {
          } else {
              raw_menu_blur
          };
@@ -14431,7 +15257,7 @@ index d45b62a..15bdc1b 100644
              && !self.shows_panorama()
              && menu_blur.is_some())
              || in_world_stationary_overlay;
-@@ -15091,8 +15359,21 @@ impl Game<'_> {
+@@ -15091,8 +15365,21 @@ impl Game<'_> {
          } else {
              Vec::new()
          };
@@ -14453,7 +15279,7 @@ index d45b62a..15bdc1b 100644
          {
              self.pad.touch.auxiliary_only =
                  self.settings.keypad.enabled && self.pad.touch.editor.is_none();
-@@ -15131,10 +15412,53 @@ impl Game<'_> {
+@@ -15131,10 +15418,53 @@ impl Game<'_> {
              self.pad.touch.in_menu = hud_in_menu;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -14507,7 +15333,7 @@ index d45b62a..15bdc1b 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -15147,10 +15471,32 @@ impl Game<'_> {
+@@ -15147,10 +15477,32 @@ impl Game<'_> {
                      self.pad.touch.settings.contextual_interact && self.touch_context_use();
                  self.pad.touch.vertical_movement = self.player.as_ref().is_some_and(|p| p.flying);
                  self.pad.touch.swimming = self.player.as_ref().is_some_and(|p| p.swimming);
@@ -14540,7 +15366,7 @@ index d45b62a..15bdc1b 100644
                  self.pad.touch.draw(&mut hud, &self.gui.atlas);
              }
              if !self.settings.keypad.enabled && (in_menu || !self.ui.hide_gui) {
-@@ -15303,7 +15649,11 @@ impl Game<'_> {
+@@ -15303,10 +15655,19 @@ impl Game<'_> {
          }
          let weather = if !skip_world && self.dim == Dim::Overworld && self.settings.horizon.weather
          {
@@ -14553,7 +15379,23 @@ index d45b62a..15bdc1b 100644
          } else {
              Vec::new()
          };
-@@ -15483,6 +15833,8 @@ impl Game<'_> {
++        // ZaRust: the rain texture's drawable parts, so the renderer skips the rest.
++        let rain_streaks: std::sync::Arc<[[f32; 4]]> = match weather.first() {
++            Some(first) if first.snow == 0 => self.rain_streaks.get(&self.gui.atlas, first.rect),
++            _ => Default::default(),
++        };
+         let border = (!skip_world)
+             .then(|| self.border_draw(camera.to_array(), alpha as f32))
+             .flatten();
+@@ -15330,6 +15691,7 @@ impl Game<'_> {
+         let shadow_only = std::mem::take(self.shadow_only_vertices.get_mut());
+         let frame = Frame {
+             weather: &weather,
++            rain_streaks: &rain_streaks,
+             weather_time: horizon_client::weather::Time::new(self.world.game_time, alpha as f32),
+             nether_lighting: self.dim == Dim::Nether,
+             camera,
+@@ -15483,6 +15845,8 @@ impl Game<'_> {
                  self.settings.chunk_fade
              },
          };
@@ -14562,7 +15404,7 @@ index d45b62a..15bdc1b 100644
          let result = match self.renderer.as_mut() {
              Some(renderer) => {
                  renderer.set_pass_timing(self.debug);
-@@ -15490,6 +15842,8 @@ impl Game<'_> {
+@@ -15490,6 +15854,8 @@ impl Game<'_> {
              }
              None => Err("renderer".into()),
          };
@@ -14571,7 +15413,7 @@ index d45b62a..15bdc1b 100644
          // Restore storage even when rendering fails (for example, a lost surface).
          self.entity_vertices = entities;
          *self.entity_spans.get_mut() = entity_spans;
-@@ -16313,6 +16667,10 @@ impl ApplicationHandler for Game<'_> {
+@@ -16313,6 +16679,10 @@ impl ApplicationHandler for Game<'_> {
          {
              // MouseHandler.onMove with the pointer grabbed; applied once per frame.
              #[cfg(target_os = "android")]
@@ -14582,7 +15424,7 @@ index d45b62a..15bdc1b 100644
              let (x, y) = {
                  if !horizon_client::android_runtime::note_input(
                      horizon_client::android_gamepad::InputMode::KeyboardMouse,
-@@ -16371,6 +16729,13 @@ impl Game<'_> {
+@@ -16371,6 +16741,13 @@ impl Game<'_> {
          if !ours {
              return;
          }
@@ -14596,7 +15438,7 @@ index d45b62a..15bdc1b 100644
          #[cfg(target_os = "android")]
          if let WindowEvent::KeyboardInput { event, .. } = &mut event
              && !matches!(event.physical_key, PhysicalKey::Code(_))
-@@ -16494,6 +16859,19 @@ impl Game<'_> {
+@@ -16494,6 +16871,19 @@ impl Game<'_> {
          {
              return;
          }
@@ -14616,7 +15458,7 @@ index d45b62a..15bdc1b 100644
          #[cfg(target_os = "android")]
          if matches!(&event,WindowEvent::KeyboardInput {event,..} if event.state==ElementState::Pressed && event.logical_key==winit::keyboard::Key::Named(winit::keyboard::NamedKey::BrowserBack))
          {
-@@ -16606,6 +16984,42 @@ impl Game<'_> {
+@@ -16606,6 +16996,42 @@ impl Game<'_> {
              }
          }
          #[cfg(target_os = "android")]
@@ -14659,7 +15501,7 @@ index d45b62a..15bdc1b 100644
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
              && (self
-@@ -16649,6 +17063,7 @@ impl Game<'_> {
+@@ -16649,6 +17075,7 @@ impl Game<'_> {
          if let WindowEvent::Touch(touch) = &event {
              use winit::event::TouchPhase;
              self.last_input = Instant::now();
@@ -14667,7 +15509,7 @@ index d45b62a..15bdc1b 100644
              self.pad.menu.keyboard_focus = false;
              let size = if let Some(r) = self.renderer.as_ref() {
                  winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
-@@ -16658,6 +17073,27 @@ impl Game<'_> {
+@@ -16658,6 +17085,27 @@ impl Game<'_> {
                  return;
              };
              self.pad.touch.viewport(size.width, size.height);
@@ -14695,7 +15537,7 @@ index d45b62a..15bdc1b 100644
              if self.pad.touch.editor.is_some() {
                  let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
                  let mut b = HudBatch::new([size.width, size.height]);
-@@ -16703,6 +17139,9 @@ impl Game<'_> {
+@@ -16703,6 +17151,9 @@ impl Game<'_> {
              self.pad.touch.in_menu = in_menu && !waiting_for_key;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -14705,7 +15547,7 @@ index d45b62a..15bdc1b 100644
              let touch_controls_hidden = !crate::touch_visible()
                  && self.pad.touch.hud_opacity_scale <= 0.01
                  && self.pad.touch.editor.is_none();
-@@ -16779,6 +17218,17 @@ impl Game<'_> {
+@@ -16779,6 +17230,17 @@ impl Game<'_> {
                  {
                      return;
                  }
@@ -14723,7 +15565,7 @@ index d45b62a..15bdc1b 100644
                  self.pad.in_use = true;
                  if !self.pad_in_menu() && !self.captured && self.focused {
                      self.capture(true);
-@@ -16849,8 +17299,18 @@ impl Game<'_> {
+@@ -16849,8 +17311,18 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -14743,7 +15585,7 @@ index d45b62a..15bdc1b 100644
                      self.pad.touch.clear();
                      if let Err(error) = self.key_pressed(KeyCode::KeyT) {
                          log::warn!("Touch chat: {error}");
-@@ -16861,19 +17321,34 @@ impl Game<'_> {
+@@ -16861,19 +17333,34 @@ impl Game<'_> {
                      self.audio.play_button_click();
                      self.open_options(false);
                  } else if std::mem::take(&mut self.pad.touch.debug_requested) {
@@ -14780,7 +15622,7 @@ index d45b62a..15bdc1b 100644
                  if !self.android_inventory_controls() {
                      self.pad.touch.clear_world_gesture();
                  }
-@@ -16886,6 +17361,22 @@ impl Game<'_> {
+@@ -16886,6 +17373,22 @@ impl Game<'_> {
                      self.android_virtual_touch(touch, event_loop, id);
                      return;
                  }
@@ -14803,7 +15645,7 @@ index d45b62a..15bdc1b 100644
                  self.handle_window_event(
                      event_loop,
                      id,
-@@ -16894,7 +17385,19 @@ impl Game<'_> {
+@@ -16894,7 +17397,19 @@ impl Game<'_> {
                          position: touch.location,
                      },
                  );
@@ -14824,7 +15666,7 @@ index d45b62a..15bdc1b 100644
                      self.handle_window_event(
                          event_loop,
                          id,
-@@ -16972,7 +17475,10 @@ impl Game<'_> {
+@@ -16972,7 +17487,10 @@ impl Game<'_> {
                  &mut self.physical_keys,
                  &self.settings.keys,
                  &mut self.toggles,
@@ -14836,7 +15678,7 @@ index d45b62a..15bdc1b 100644
                  [
                      self.pad
                          .holds_action(&self.settings.controller, "key.sneak"),
-@@ -17322,7 +17828,7 @@ impl Game<'_> {
+@@ -17322,7 +17840,7 @@ impl Game<'_> {
                          // player sneaking or sprinting until the key is tapped.
                          for (slot, needs_toggle) in [
                              self.settings.toggle_crouch,
@@ -14845,7 +15687,7 @@ index d45b62a..15bdc1b 100644
                              self.settings.toggle_attack,
                              self.settings.toggle_use,
                          ]
-@@ -18171,7 +18677,17 @@ impl Game<'_> {
+@@ -18171,7 +18689,17 @@ impl Game<'_> {
                      self.advance_flight();
                      self.tick_world_icon();
                      let ticked = Instant::now();
@@ -14863,7 +15705,7 @@ index d45b62a..15bdc1b 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18218,6 +18734,29 @@ impl Game<'_> {
+@@ -18218,6 +18746,29 @@ impl Game<'_> {
                                  ms(render),
                              ];
                              self.frame_stats.record_phases(phases);
@@ -14893,7 +15735,7 @@ index d45b62a..15bdc1b 100644
                              #[cfg(target_os = "android")]
                              {
                                  performance_sample = crate::performance::record(
-@@ -18277,12 +18816,54 @@ impl Game<'_> {
+@@ -18277,12 +18828,57 @@ impl Game<'_> {
                      if !consumed && let Some(Err(error)) = finished {
                          log::warn!("Horizon: couldn't save the world icon: {error}");
                      }
@@ -14909,6 +15751,9 @@ index d45b62a..15bdc1b 100644
 +                            self.title.is_none() && self.screen == Screen::Playing && !self.pause,
 +                            self.particles.len(),
 +                            std::mem::size_of::<horizon_client::weather::Vertex>(),
++                            self.renderer
++                                .as_ref()
++                                .map_or([0; 3], |r| r.rain_streak_stats()),
 +                        ) {
 +                            stage_line(line);
 +                        }
@@ -14948,7 +15793,7 @@ index d45b62a..15bdc1b 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18379,7 +18960,12 @@ impl Game<'_> {
+@@ -18379,7 +18975,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -14962,7 +15807,7 @@ index d45b62a..15bdc1b 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18392,6 +18978,14 @@ impl Game<'_> {
+@@ -18392,6 +18993,14 @@ impl Game<'_> {
              event_loop.exit();
              return;
          }
@@ -14977,7 +15822,7 @@ index d45b62a..15bdc1b 100644
          self.tick_server_packs();
          self.poll_control(event_loop);
          if self.pending_save.is_some() {
-@@ -18433,6 +19027,17 @@ impl Game<'_> {
+@@ -18433,6 +19042,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -14995,7 +15840,7 @@ index d45b62a..15bdc1b 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +19106,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +19121,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -15003,7 +15848,7 @@ index d45b62a..15bdc1b 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +19151,10 @@ impl<'a> Game<'a> {
+@@ -18545,6 +19166,10 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -15014,7 +15859,7 @@ index d45b62a..15bdc1b 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -18558,6 +19168,8 @@ impl<'a> Game<'a> {
+@@ -18558,6 +19183,8 @@ impl<'a> Game<'a> {
              destroying: HashMap::new(),
              destroy_delay: 0,
              use_delay: 0,
@@ -15023,15 +15868,16 @@ index d45b62a..15bdc1b 100644
              creative,
              mode: if creative {
                  horizon_client::command::args::GameMode::Creative
-@@ -18719,6 +19331,7 @@ impl<'a> Game<'a> {
+@@ -18719,6 +19346,8 @@ impl<'a> Game<'a> {
              avatar: Default::default(),
              flash: 0,
              rain_sound_time: 0,
 +            rain_stats: Default::default(),
++            rain_streaks: Default::default(),
              lightning_seen: [0; 2],
              sleeping: None,
              sleep_timer: 0,
-@@ -19054,10 +19667,57 @@ impl WorldRestLoader {
+@@ -19054,10 +19683,57 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -15090,7 +15936,7 @@ index d45b62a..15bdc1b 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19071,6 +19731,17 @@ impl Game<'_> {
+@@ -19071,6 +19747,17 @@ impl Game<'_> {
          }
          self.pending_entry = Some(entry);
          log::info!("Horizon: world entry waiting for world resources");
@@ -15108,7 +15954,7 @@ index d45b62a..15bdc1b 100644
          Ok(true)
      }
  
-@@ -19094,6 +19765,20 @@ impl Game<'_> {
+@@ -19094,6 +19781,20 @@ impl Game<'_> {
                  self.finish_open_world(prepared?)?;
              }
          }
@@ -15129,7 +15975,7 @@ index d45b62a..15bdc1b 100644
          if self.rest_loader.is_some() {
              return Ok(());
          }
-@@ -19103,6 +19788,12 @@ impl Game<'_> {
+@@ -19103,6 +19804,12 @@ impl Game<'_> {
                  horizon_client::title::Mode::Main | horizon_client::title::Mode::Multiplayer(_)
              )
          });
@@ -15142,7 +15988,7 @@ index d45b62a..15bdc1b 100644
          world_loading::preload_world_data(
              on_world_screens,
              &self.options.resources,
-@@ -19111,6 +19802,29 @@ impl Game<'_> {
+@@ -19111,6 +19818,29 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -15172,7 +16018,7 @@ index d45b62a..15bdc1b 100644
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +19874,31 @@ impl Game<'_> {
+@@ -19160,14 +19890,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -15207,7 +16053,7 @@ index d45b62a..15bdc1b 100644
              return;
          }
          if !self
-@@ -19403,6 +20134,24 @@ impl Progress {
+@@ -19403,6 +20150,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -15232,7 +16078,7 @@ index d45b62a..15bdc1b 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19487,6 +20236,134 @@ struct GameplayTables {
+@@ -19487,6 +20252,134 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -15367,7 +16213,7 @@ index d45b62a..15bdc1b 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19496,7 +20373,9 @@ fn load_core(
+@@ -19496,7 +20389,9 @@ fn load_core(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
@@ -15378,7 +16224,7 @@ index d45b62a..15bdc1b 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,16 +20387,20 @@ fn load_core(
+@@ -19508,16 +20403,20 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -15408,7 +16254,7 @@ index d45b62a..15bdc1b 100644
                  .map_err(|e| e.to_string());
                  Ok((render, item_renderer))
              });
-@@ -19527,18 +20410,22 @@ fn load_core(
+@@ -19527,18 +20426,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -15436,7 +16282,7 @@ index d45b62a..15bdc1b 100644
              (
                  render.join(),
                  gameplay,
-@@ -19574,13 +20461,17 @@ fn gameplay_tables(
+@@ -19574,13 +20477,17 @@ fn gameplay_tables(
      parallel: bool,
      progress: &Progress,
  ) -> std::result::Result<GameplayTables, String> {
@@ -15460,7 +16306,7 @@ index d45b62a..15bdc1b 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19590,10 +20481,13 @@ fn gameplay_tables(
+@@ -19590,10 +20497,13 @@ fn gameplay_tables(
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
          let light = Step::spawn(scope, parallel, || {
@@ -15477,7 +16323,7 @@ index d45b62a..15bdc1b 100644
          (light.join(), motion)
      });
      Ok(GameplayTables {
-@@ -19621,6 +20515,33 @@ fn load_resources(
+@@ -19621,6 +20531,33 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -15511,7 +16357,7 @@ index d45b62a..15bdc1b 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19746,10 +20667,19 @@ fn load_resources(
+@@ -19746,10 +20683,19 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -15533,7 +16379,7 @@ index d45b62a..15bdc1b 100644
      }
      // Finish fallible CPU preparation before starting the tail, so an error
      // cannot detach a tail worker that races the next pack-loader generation.
-@@ -19767,7 +20697,14 @@ fn load_resources(
+@@ -19767,7 +20713,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -15549,7 +16395,7 @@ index d45b62a..15bdc1b 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19793,10 +20730,10 @@ fn load_resources(
+@@ -19793,10 +20746,10 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -15562,7 +16408,7 @@ index d45b62a..15bdc1b 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +20760,10 @@ fn load_resources(
+@@ -19823,10 +20776,10 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -15575,7 +16421,7 @@ index d45b62a..15bdc1b 100644
          }
          None
      };
-@@ -19864,49 +20801,62 @@ fn load_world_rest(
+@@ -19864,49 +20817,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -15654,7 +16500,7 @@ index d45b62a..15bdc1b 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +20896,21 @@ fn load_world_rest(
+@@ -19946,14 +20912,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -15678,7 +16524,15 @@ index d45b62a..15bdc1b 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -20527,10 +21484,10 @@ impl Loading {
+@@ -20144,6 +21117,7 @@ fn hwnd(window: &Window) -> Option<isize> {
+ pub(crate) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
+     Frame {
+         weather: &[],
++        rain_streaks: &[],
+         weather_time: horizon_client::weather::Time::new(0, 0.0),
+         camera: glam::DVec3::new(0.5, 100.0, 0.5),
+         yaw: 0.0,
+@@ -20527,10 +21501,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -15691,7 +16545,7 @@ index d45b62a..15bdc1b 100644
                      result
                  })?,
          );
-@@ -20583,6 +21540,8 @@ impl Loading {
+@@ -20583,6 +21557,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -15700,7 +16554,7 @@ index d45b62a..15bdc1b 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20606,6 +21565,12 @@ impl Loading {
+@@ -20606,6 +21582,12 @@ impl Loading {
              stop
          });
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
@@ -15713,7 +16567,7 @@ index d45b62a..15bdc1b 100644
          match loading_renderer(
              window.clone(),
              offscreen,
-@@ -20616,6 +21581,32 @@ impl Loading {
+@@ -20616,6 +21598,32 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -15746,7 +16600,7 @@ index d45b62a..15bdc1b 100644
                  self.renderer = Some(r);
              }
              Err(e) => {
-@@ -20663,11 +21654,18 @@ impl Loading {
+@@ -20663,11 +21671,18 @@ impl Loading {
          };
          let bundle = self.gui.as_ref().expect("the menu bundle was just set");
          if let Some(renderer) = &mut self.renderer {
@@ -15765,7 +16619,7 @@ index d45b62a..15bdc1b 100644
              return;
          }
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-@@ -20716,6 +21714,7 @@ impl Loading {
+@@ -20716,6 +21731,7 @@ impl Loading {
              crate::game::exit_app(event_loop);
              return;
          }
@@ -15773,7 +16627,7 @@ index d45b62a..15bdc1b 100644
          #[cfg(target_os = "android")]
          if self.shown
              && self
-@@ -20734,6 +21733,25 @@ impl Loading {
+@@ -20734,6 +21750,25 @@ impl Loading {
              ));
              return;
          }
@@ -15799,7 +16653,7 @@ index d45b62a..15bdc1b 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,6 +21805,13 @@ impl Loading {
+@@ -20787,6 +21822,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -15813,7 +16667,7 @@ index d45b62a..15bdc1b 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20818,6 +21843,13 @@ impl Loading {
+@@ -20818,6 +21860,13 @@ impl Loading {
      }
      fn finish(&mut self, loaded: Loaded) -> Result<Option<split::Split<'static>>> {
          let handoff_at = Instant::now();
@@ -15827,7 +16681,7 @@ index d45b62a..15bdc1b 100644
          let mut options = self.options.take().ok_or("loading already finished")?;
          options.resources = loaded.root.clone();
          // StartupMenu owns world selection until it can hand it to Game.
-@@ -20937,6 +21969,11 @@ impl Loading {
+@@ -20937,6 +21986,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -15839,7 +16693,7 @@ index d45b62a..15bdc1b 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +22073,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +22090,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -15852,7 +16706,7 @@ index d45b62a..15bdc1b 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +22109,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +22126,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -15863,7 +16717,7 @@ index d45b62a..15bdc1b 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +22140,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +22157,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -15893,7 +16747,7 @@ index d45b62a..15bdc1b 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21111,7 +22179,7 @@ fn loading_app(
+@@ -21111,7 +22196,7 @@ fn loading_app(
      let loading = Loading {
          window: None,
          renderer: None,
@@ -15902,7 +16756,7 @@ index d45b62a..15bdc1b 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21171,7 +22239,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,7 +22256,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -15914,7 +16768,7 @@ index d45b62a..15bdc1b 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +22361,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +22378,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -18009,7 +18863,7 @@ index 25f791d..2b83b70 100644
          }
          let limit = self.framerate_limit();
 diff --git a/crates/horizon-client/src/game/packs.rs b/crates/horizon-client/src/game/packs.rs
-index d307ccc..429158d 100644
+index d307ccc..30051c8 100644
 --- a/crates/horizon-client/src/game/packs.rs
 +++ b/crates/horizon-client/src/game/packs.rs
 @@ -21,9 +21,7 @@ use std::{
@@ -18023,6 +18877,14 @@ index d307ccc..429158d 100644
  }
  pub fn packs_dir() -> PathBuf {
      std::env::current_dir()
+@@ -342,6 +340,7 @@ impl Game<'_> {
+         let context = pack.context.clone();
+         self.pack = pack;
+         self.gui = gui;
++        self.rain_streaks = Default::default();
+         // The new atlas's skin and map slots are blank: players and maps
+         // upload into it again instead of naming sprites it does not have.
+         self.skin_slots.forget();
 diff --git a/crates/horizon-client/src/game/pad.rs b/crates/horizon-client/src/game/pad.rs
 index 3efebf9..e5685b2 100644
 --- a/crates/horizon-client/src/game/pad.rs
@@ -18739,18 +19601,72 @@ index fbb1287..defde22 100644
          m.limb_speed += ((walked * 4.0).min(1.0) - m.limb_speed) * 0.4;
 diff --git a/crates/horizon-client/src/game/rain_stats.rs b/crates/horizon-client/src/game/rain_stats.rs
 new file mode 100644
-index 0000000..3a86442
+index 0000000..1a95ec7
 --- /dev/null
 +++ b/crates/horizon-client/src/game/rain_stats.rs
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,259 @@
 +//! ZaRust: what rain costs on this device, for the host log.
 +//!
 +//! Counts only: nothing here changes what is drawn. While precipitation columns are on
-+//! screen, one line every ten seconds gives the frame time with rain beside the frame
++//! screen, one line every five seconds gives the frame time with rain beside the frame
 +//! time of the same session's in-world frames without rain, the CPU time of building the
 +//! columns, how many columns and vertices they were, the bytes uploaded for them and how
 +//! many particles were alive.
 +use std::time::{Duration, Instant};
++
++/// ZaRust: draw rain as the parts of its texture that can show instead of whole column
++/// quads (`horizon-client-render/src/gfx/weather.rs`, `Streaks`). Same picture, without
++/// the discarded pixels that make rain slow on a phone. `false` is the stock draw.
++pub(super) const RAIN_STREAKS: bool = true;
++/// ZaRust, a look change, off: the most the weather radius may be on Android (stock 7).
++/// 6 draws 169 columns instead of 225: the rain curtain ends one block nearer the player
++/// (6.5 instead of 7.5 blocks away), nothing else changes. `None` keeps the stock radius.
++pub(super) const LOOK_RAIN_RADIUS_CAP: Option<i32> = None;
++
++/// The rain texture's drawable rectangles for the renderer, remembered per atlas.
++#[derive(Default)]
++pub(super) struct StreakCache {
++    key: Option<(usize, usize, u32, u32, [u32; 4])>,
++    rects: std::sync::Arc<[[f32; 4]]>,
++}
++impl StreakCache {
++    /// The rectangles of the sprite at `rect` (u0, v0, width, height) in `atlas`.
++    pub(super) fn get(
++        &mut self,
++        atlas: &horizon_client::hud::HudAtlas,
++        rect: [f32; 4],
++    ) -> std::sync::Arc<[[f32; 4]]> {
++        if !RAIN_STREAKS {
++            return Default::default();
++        }
++        let key = (
++            atlas.pixels.as_ptr() as usize,
++            atlas.pixels.len(),
++            atlas.width,
++            atlas.height,
++            rect.map(f32::to_bits),
++        );
++        if self.key != Some(key) {
++            self.key = Some(key);
++            self.rects = horizon_client::weather::streak_rects(
++                &atlas.pixels,
++                (atlas.width, atlas.height),
++                rect,
++            )
++            .into();
++            log::info!(
++                "ZaRust rain: {} streak rectangles from the rain texture{}",
++                self.rects.len(),
++                if self.rects.is_empty() {
++                    " (whole-column quads stay)"
++                } else {
++                    ""
++                }
++            );
++        }
++        self.rects.clone()
++    }
++}
 +
 +/// Sum, count and maximum of a series of samples.
 +#[derive(Clone, Copy, Default)]
@@ -18795,6 +19711,10 @@ index 0000000..3a86442
 +    /// CPU time (microseconds) of one tick's rain splashes and rain sound.
 +    splash: Series,
 +    reported: Option<Instant>,
++    /// Streak draw: rain columns drawn, rain columns off screen, streak quads drawn.
++    streak_columns: Series,
++    streak_culled: Series,
++    streak_quads: Series,
 +}
 +impl RainStats {
 +    /// The columns of the frame being built.
@@ -18826,6 +19746,7 @@ index 0000000..3a86442
 +        in_world: bool,
 +        particles: usize,
 +        vertex_bytes: usize,
++        streaks: [u32; 3],
 +    ) -> Option<String> {
 +        let last = self.last.take().filter(|l| l.1 > 0);
 +        self.raining = last.is_some();
@@ -18840,9 +19761,12 @@ index 0000000..3a86442
 +        self.build.add(micros);
 +        self.columns.add(quads as f32);
 +        self.particles.add(particles as f32);
++        self.streak_columns.add(streaks[0] as f32);
++        self.streak_culled.add(streaks[1] as f32);
++        self.streak_quads.add(streaks[2] as f32);
 +        let now = Instant::now();
 +        let since = *self.reported.get_or_insert(now);
-+        if now.duration_since(since) < Duration::from_secs(10) || self.wet.count < 30 {
++        if now.duration_since(since) < Duration::from_secs(5) || self.wet.count < 30 {
 +            return None;
 +        }
 +        let columns = self.columns.avg();
@@ -18852,7 +19776,7 @@ index 0000000..3a86442
 +             ({:.0} vertices, {:.0} bytes uploaded per frame); building them on the CPU avg \
 +             {:.0} us max {:.0} us; particles alive avg {:.0} max {:.0}; particle tick avg {:.0} us \
 +             max {:.0} us (without rain avg {:.0} us); splashes and rain sound avg {:.0} us max \
-+             {:.0} us per tick",
++             {:.0} us per tick; {}",
 +            self.wet.count,
 +            self.wet.avg(),
 +            self.wet.max,
@@ -18872,7 +19796,24 @@ index 0000000..3a86442
 +            self.dry_tick.avg(),
 +            self.splash.avg(),
 +            self.splash.max,
++            if self.streak_quads.max > 0.0 {
++                format!(
++                    "rain quads drawn avg {:.0} max {:.0} as streaks in {:.0} columns, \
++                     {:.0} columns culled off screen",
++                    self.streak_quads.avg(),
++                    self.streak_quads.max,
++                    self.streak_columns.avg(),
++                    self.streak_culled.avg(),
++                )
++            } else {
++                format!(
++                    "rain quads drawn avg {columns:.0} as whole columns, 0 columns culled"
++                )
++            },
 +        );
++        self.streak_columns = Series::default();
++        self.streak_culled = Series::default();
++        self.streak_quads = Series::default();
 +        self.wet_tick = Series::default();
 +        self.splash = Series::default();
 +        self.wet = Series::default();
@@ -18893,30 +19834,34 @@ index 0000000..3a86442
 +    fn dry_frames_are_the_baseline_and_wet_frames_make_the_line() {
 +        let mut stats = RainStats::default();
 +        // Not in a world: nothing counted.
-+        assert!(stats.frame(50.0, false, 0, 80).is_none());
++        assert!(stats.frame(50.0, false, 0, 80, [0; 3]).is_none());
 +        for _ in 0..10 {
-+            assert!(stats.frame(10.0, true, 0, 80).is_none());
++            assert!(stats.frame(10.0, true, 0, 80, [0; 3]).is_none());
 +        }
 +        assert_eq!(stats.dry.count, 10);
 +        // An empty column list is a dry frame.
 +        stats.geometry(0, Duration::from_micros(5));
-+        assert!(stats.frame(10.0, true, 0, 80).is_none());
++        assert!(stats.frame(10.0, true, 0, 80, [0; 3]).is_none());
 +        assert_eq!(stats.dry.count, 11);
 +        stats.geometry(900, Duration::from_micros(40));
-+        assert!(stats.frame(20.0, true, 100, 80).is_none());
++        assert!(stats.frame(20.0, true, 100, 80, [90, 135, 21600]).is_none());
 +        assert_eq!((stats.wet.count, stats.dry.count), (1, 11));
-+        // Ten seconds and thirty frames later the line is due.
-+        stats.reported = Some(std::time::Instant::now() - Duration::from_secs(11));
++        // Five seconds and thirty frames later the line is due.
++        stats.reported = Some(std::time::Instant::now() - Duration::from_secs(6));
 +        let mut line = None;
 +        for _ in 0..40 {
 +            stats.geometry(900, Duration::from_micros(40));
-+            line = line.or(stats.frame(20.0, true, 100, 80));
++            line = line.or(stats.frame(20.0, true, 100, 80, [90, 135, 21600]));
 +        }
-+        let line = line.expect("a line after ten seconds of rain");
++        let line = line.expect("a line after five seconds of rain");
 +        assert!(line.contains("avg 20.00 ms"), "{line}");
 +        assert!(line.contains("avg 10.00 ms"), "{line}");
 +        assert!(line.contains("columns avg 225"), "{line}");
 +        assert!(line.contains("72000 bytes"), "{line}");
++        assert!(
++            line.contains("rain quads drawn avg 21600 max 21600 as streaks in 90 columns, 135 columns culled"),
++            "{line}"
++        );
 +    }
 +}
 diff --git a/crates/horizon-client/src/game/recipe_book.rs b/crates/horizon-client/src/game/recipe_book.rs

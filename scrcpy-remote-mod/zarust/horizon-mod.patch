@@ -9,10 +9,10 @@ index 777813a..379c2f5 100644
 +# ZaRust: wgpu's validation without a GPU, for the render-pass tests of hud.rs and menu_blur.rs.
 +wgpu = { version = "30.0.1", default-features = false, features = ["noop"] }
 diff --git a/crates/horizon-client-render/src/android_runtime.rs b/crates/horizon-client-render/src/android_runtime.rs
-index 97da450..07220bd 100644
+index 97da450..6ec04d2 100644
 --- a/crates/horizon-client-render/src/android_runtime.rs
 +++ b/crates/horizon-client-render/src/android_runtime.rs
-@@ -17,9 +17,312 @@ static INPUT_MODE: std::sync::Mutex<(InputMode, InputMode)> =
+@@ -17,9 +17,313 @@ static INPUT_MODE: std::sync::Mutex<(InputMode, InputMode)> =
      std::sync::Mutex::new((InputMode::Auto, InputMode::Touch));
  static GAMEPADS: std::sync::LazyLock<std::sync::Mutex<Devices>> =
      std::sync::LazyLock::new(|| std::sync::Mutex::new(Devices::default()));
@@ -198,8 +198,10 @@ index 97da450..07220bd 100644
 +pub fn host_mcpe_joystick_lock() -> bool {
 +    host_mcpe() != 0 && HOST_MCPE_JOYSTICK_LOCK.load(Ordering::Acquire)
 +}
-+/// Host MCPE controls, joystick lock off: the part of the screen in which a finger
-+/// starts the joystick under itself, set in the host's layout editor. A rectangle
++/// Host MCPE controls: the part of the screen in which a finger starts the joystick,
++/// set in the host's layout editor. Joystick lock off: the joystick appears under
++/// that finger. Joystick lock on: the joystick stays in its place and a finger
++/// anywhere in the area (on no other button) takes it. A rectangle
 +/// in the bottom left corner: its width and its height as fractions of the screen
 +/// (the bits of two `f32`). Not a number = not set: the engine's own area (see
 +/// `TouchControls::dynamic_area` and `host_move_side`).
@@ -226,10 +228,9 @@ index 97da450..07220bd 100644
 +    HOST_MCPE_JOYSTICK_AREA[1].store(height.to_bits(), Ordering::Release);
 +}
 +/// `[width, height]` of the area the host set. `None` without a host's MCPE
-+/// controls, with the joystick lock on (the value is kept, not used) and when the
-+/// host set none.
++/// controls and when the host set none. The joystick lock does not unset it.
 +pub fn host_mcpe_joystick_area() -> Option<[f32; 2]> {
-+    if host_mcpe() == 0 || HOST_MCPE_JOYSTICK_LOCK.load(Ordering::Acquire) {
++    if host_mcpe() == 0 {
 +        return None;
 +    }
 +    let width = f32::from_bits(HOST_MCPE_JOYSTICK_AREA[0].load(Ordering::Acquire));
@@ -325,7 +326,7 @@ index 97da450..07220bd 100644
  pub fn active_input() -> InputMode {
      INPUT_MODE.lock().unwrap().1
  }
-@@ -190,6 +493,142 @@ pub fn compatibility() -> bool {
+@@ -190,6 +494,142 @@ pub fn compatibility() -> bool {
  
  pub use crate::clipboard::{ClipboardHooks, clipboard_get, clipboard_set, install_clipboard};
  
@@ -8765,7 +8766,7 @@ index 666d935..8d6bea6 100644
      return level * 16.0;
  }
 diff --git a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-render/src/touch.rs
-index 9a49d22..6d1f101 100644
+index 9a49d22..5f0d7ca 100644
 --- a/crates/horizon-client-render/src/touch.rs
 +++ b/crates/horizon-client-render/src/touch.rs
 @@ -32,7 +32,91 @@ pub mod custom;
@@ -9050,7 +9051,7 @@ index 9a49d22..6d1f101 100644
                  self.visible(*c)
              } else {
                  self.visible_for_state(*c, self.in_menu)
-@@ -387,28 +564,185 @@ impl TouchControls {
+@@ -387,28 +564,201 @@ impl TouchControls {
                          .any(|(role, _)| matches!(role, Role::Move(_)))
                      && layout::contains(area, point);
              }
@@ -9094,10 +9095,26 @@ index 9a49d22..6d1f101 100644
 +            point[0] >= HOST_MOVE_SIDE
 +        }
 +    }
-+    /// Host MCPE controls, a joystick scheme with the joystick lock off: the area
-+    /// set in the host's layout editor in which a finger starts the joystick under
-+    /// itself (`[x, y, width, height]` in screen fractions). `None` = none was set,
-+    /// the engine's own area applies.
++    /// Whether a locked joystick is taken by a finger at the point: only with the
++    /// lock on and an area set, inside that area.
++    fn locked_area_takes(lock: bool, area: Option<[f32; 4]>, point: [f32; 2]) -> bool {
++        lock && area.is_some_and(|area| layout::contains(area, point))
++    }
++    /// Host MCPE controls, joystick lock on: the point is in the area set in the
++    /// host's layout editor (none set = only the joystick itself, as before).
++    fn host_locked_area_at(&self, point: [f32; 2]) -> bool {
++        !self.in_menu
++            && !self.inventory_mode
++            && Self::locked_area_takes(
++                crate::android_runtime::host_mcpe_joystick_lock(),
++                self.host_joystick_area(),
++                point,
++            )
++    }
++    /// Host MCPE controls, a joystick scheme: the area set in the host's layout
++    /// editor in which a finger starts the joystick (`[x, y, width, height]` in
++    /// screen fractions): under itself with the joystick lock off, in its fixed
++    /// place with the lock on. `None` = none was set, the engine's own area applies.
 +    fn host_joystick_area(&self) -> Option<[f32; 4]> {
 +        if self.settings.mode == Mode::Dpad || self.editor.is_some() {
 +            return None;
@@ -9239,7 +9256,7 @@ index 9a49d22..6d1f101 100644
          self.holding = false;
          self.holding_use = false;
      }
-@@ -452,13 +786,177 @@ impl TouchControls {
+@@ -452,13 +802,177 @@ impl TouchControls {
              .any(|c| self.visible_for_state(c, false))
      }
  
@@ -9418,7 +9435,7 @@ index 9a49d22..6d1f101 100644
          let p = self.placement(c);
          if in_menu {
              if self.in_inventory
-@@ -510,7 +1008,56 @@ impl TouchControls {
+@@ -510,7 +1024,56 @@ impl TouchControls {
          if self.editor.is_some() {
              p.opacity.max(0.25)
          } else {
@@ -9476,7 +9493,7 @@ index 9a49d22..6d1f101 100644
          }
      }
      pub fn placement(&self, c: Control) -> layout::Placement {
-@@ -546,6 +1093,32 @@ impl TouchControls {
+@@ -546,6 +1109,32 @@ impl TouchControls {
              }
          }
          let mut p = self.fit_placement(p);
@@ -9509,7 +9526,7 @@ index 9a49d22..6d1f101 100644
          if factory_swap {
              // Keep the factory Swap beside Inventory in physical button units,
              // including portrait displays and the left-handed layout.
-@@ -571,6 +1144,14 @@ impl TouchControls {
+@@ -571,6 +1160,14 @@ impl TouchControls {
          })
      }
      pub fn draw(&self, b: &mut HudBatch, a: &HudAtlas) {
@@ -9524,7 +9541,7 @@ index 9a49d22..6d1f101 100644
          set_current_hud_opacity_scale(if self.editor.is_some() {
              1.0
          } else {
-@@ -583,6 +1164,11 @@ impl TouchControls {
+@@ -583,6 +1180,11 @@ impl TouchControls {
          if self.editor.is_some() {
              self.draw_editor_toolbar(b, a);
          }
@@ -9536,7 +9553,7 @@ index 9a49d22..6d1f101 100644
          let state = self.state();
          for control in Control::ALL {
              if !self.visible_for_state(control, self.in_menu) {
-@@ -629,7 +1215,8 @@ impl TouchControls {
+@@ -629,7 +1231,8 @@ impl TouchControls {
              let size = p.size * h;
              let (x, y) = (p.center[0] * w - size / 2.0, p.center[1] * h - size / 2.0);
              let color = rgba(255, 255, 255, (opacity * 255.0).round() as u8);
@@ -9546,7 +9563,7 @@ index 9a49d22..6d1f101 100644
                  && Self::inventory_token(control)
                      .is_some_and(|token| self.held_custom_tokens().any(|held| held == token)))
                  || (control == Control::Sneak
-@@ -641,11 +1228,82 @@ impl TouchControls {
+@@ -641,11 +1244,82 @@ impl TouchControls {
                      } else {
                          self.sneaking
                      })
@@ -9630,7 +9647,7 @@ index 9a49d22..6d1f101 100644
              if control == Control::Move {
                  // When in analog/joystick mode, center the base at the active touch-origin anchor
                  // and return to p.center when released.
-@@ -657,29 +1315,30 @@ impl TouchControls {
+@@ -657,29 +1331,30 @@ impl TouchControls {
                      _ => (p.center[0] * w - size / 2.0, p.center[1] * h - size / 2.0),
                  };
                  if self.settings.mode == Mode::Dpad {
@@ -9674,7 +9691,7 @@ index 9a49d22..6d1f101 100644
                              color,
                          );
                      }
-@@ -690,12 +1349,20 @@ impl TouchControls {
+@@ -690,12 +1365,20 @@ impl TouchControls {
                          } else {
                              (2, "down")
                          };
@@ -9695,7 +9712,7 @@ index 9a49d22..6d1f101 100644
                              sprite(
                                  b,
                                  a,
-@@ -703,7 +1370,30 @@ impl TouchControls {
+@@ -703,7 +1386,30 @@ impl TouchControls {
                                      "controls/{prefix}_{suffix}{}",
                                      if pressed { "_pressed" } else { "" }
                                  ),
@@ -9727,7 +9744,7 @@ index 9a49d22..6d1f101 100644
                                  color,
                              );
                          }
-@@ -714,12 +1404,16 @@ impl TouchControls {
+@@ -714,12 +1420,16 @@ impl TouchControls {
                          b,
                          a,
                          "ui/joystick_knob",
@@ -9750,7 +9767,7 @@ index 9a49d22..6d1f101 100644
                          color,
                      );
                  }
-@@ -729,6 +1423,16 @@ impl TouchControls {
+@@ -729,6 +1439,16 @@ impl TouchControls {
                          .fingers
                          .values()
                          .any(|(_, point)| layout::contains(p.rect(self.aspect()), *point));
@@ -9767,7 +9784,7 @@ index 9a49d22..6d1f101 100644
                  let themed = match control {
                      Control::Chat => Some("chat"),
                      Control::Pause => Some("pause"),
-@@ -742,14 +1446,30 @@ impl TouchControls {
+@@ -742,14 +1462,30 @@ impl TouchControls {
                  }) {
                      continue;
                  }
@@ -9800,7 +9817,7 @@ index 9a49d22..6d1f101 100644
                      Control::Sneak if self.mounted => "controls/dismount",
                      Control::Jump if self.settings.mode == Mode::Dpad => "controls/jump_dpad",
                      Control::Sneak if self.settings.mode == Mode::Dpad => "controls/sneak_dpad",
-@@ -798,7 +1518,11 @@ impl TouchControls {
+@@ -798,7 +1534,11 @@ impl TouchControls {
                              color,
                          );
                      }
@@ -9813,7 +9830,7 @@ index 9a49d22..6d1f101 100644
                          b,
                          a,
                          &format!("{name}{}", if held { "_pressed" } else { "" }),
-@@ -821,6 +1545,68 @@ impl TouchControls {
+@@ -821,6 +1561,68 @@ impl TouchControls {
                  }
              }
          }
@@ -9882,7 +9899,7 @@ index 9a49d22..6d1f101 100644
          self.draw_custom(b, a);
          if self.editor.is_some() {
              self.draw_editor(b, a);
-@@ -831,7 +1617,14 @@ impl TouchControls {
+@@ -831,7 +1633,14 @@ impl TouchControls {
              ring(b, a, center, radius, rgba(255, 255, 255, 210));
              // A complete inner circle expands towards the stationary outer rim.
              // Progress changes its radius, never its angular coverage.
@@ -9898,7 +9915,7 @@ index 9a49d22..6d1f101 100644
              if inner > 0.0
                  && let Some(white) = a.sprites.get("horizon/white")
              {
-@@ -877,9 +1670,37 @@ impl TouchControls {
+@@ -877,9 +1686,37 @@ impl TouchControls {
      }
      /// Coordinates are fractions of the drawable surface. Returns a look delta.
      pub fn update(&mut self, id: u64, point: [f32; 2], started: bool, ended: bool) -> [f32; 2] {
@@ -9936,7 +9953,7 @@ index 9a49d22..6d1f101 100644
          if ended {
              self.passthrough_fingers.remove(&id);
              self.builtin_swipe_ctrl.remove(&id);
-@@ -907,6 +1728,25 @@ impl TouchControls {
+@@ -907,6 +1744,25 @@ impl TouchControls {
              }
              return [0.0; 2];
          }
@@ -9962,12 +9979,18 @@ index 9a49d22..6d1f101 100644
          if started {
              let mut control = self.control_at(point);
              let has_move = self
-@@ -920,7 +1760,14 @@ impl TouchControls {
+@@ -920,7 +1776,20 @@ impl TouchControls {
                  && joy_zone_supported
                  && self.visible_for_state(Control::Move, self.in_menu)
              {
 -                match self.settings.joystick_style.move_area {
 +                match self.move_area() {
++                    // ZaRust MCPE, joystick locked, an area set in the host's
++                    // editor: a finger anywhere in it takes the joystick, which
++                    // stays where the layout puts it (the anchor below).
++                    JoystickMoveArea::AbsoluteFixed if self.host_locked_area_at(point) => {
++                        control = Some(Control::Move);
++                    }
 +                    // ZaRust MCPE, joystick not locked: anywhere on the movement
 +                    // side starts the joystick under the finger.
 +                    area if area != JoystickMoveArea::AbsoluteFixed
@@ -9978,7 +10001,7 @@ index 9a49d22..6d1f101 100644
                      JoystickMoveArea::MidBottomLeft if point[0] < 0.45 && point[1] > 0.35 => {
                          control = Some(Control::Move);
                      }
-@@ -948,8 +1795,7 @@ impl TouchControls {
+@@ -948,8 +1817,7 @@ impl TouchControls {
                      let anchor = if self.settings.mode != Mode::Dpad
                          && (self.dynamic_joystick()
                              || (joy_zone_supported
@@ -9988,7 +10011,7 @@ index 9a49d22..6d1f101 100644
                      {
                          [point[0].clamp(0.02, 0.98), point[1].clamp(0.02, 0.98)]
                      } else {
-@@ -977,22 +1823,37 @@ impl TouchControls {
+@@ -977,22 +1845,37 @@ impl TouchControls {
                      self.chat_requested = true;
                      Role::Ignore
                  }
@@ -10028,7 +10051,7 @@ index 9a49d22..6d1f101 100644
                          && !self.mounted =>
                  {
                      // The classic D-pad toggles crouching on a double tap.
-@@ -1013,7 +1874,7 @@ impl TouchControls {
+@@ -1013,7 +1896,7 @@ impl TouchControls {
                          || self.placement(Control::Sprint).toggleable =>
                  {
                      self.sprint_latched = !self.sprint_latched;
@@ -10037,7 +10060,7 @@ index 9a49d22..6d1f101 100644
                  }
                  Some(c) if self.placement(c).toggleable => {
                      self.latched_controls ^= 1 << (c as u16);
-@@ -1023,8 +1884,12 @@ impl TouchControls {
+@@ -1023,8 +1906,12 @@ impl TouchControls {
                      if self.placement(c).passthrough {
                          self.passthrough_fingers.insert(id);
                      }
@@ -10051,7 +10074,7 @@ index 9a49d22..6d1f101 100644
                  None => Role::Look {
                      start: point,
                      since: Instant::now(),
-@@ -1179,17 +2044,23 @@ impl TouchControls {
+@@ -1179,17 +2066,23 @@ impl TouchControls {
      pub fn clear(&mut self) {
          self.inventory_shift = false;
          self.clear_custom();
@@ -10076,7 +10099,7 @@ index 9a49d22..6d1f101 100644
          self.holding_use = false;
          self.holding = false;
          self.chat_requested = false;
-@@ -1202,8 +2073,30 @@ impl TouchControls {
+@@ -1202,8 +2095,30 @@ impl TouchControls {
      pub fn take_tap(&mut self) -> Option<bool> {
          self.pending_tap.take()
      }
@@ -10107,7 +10130,7 @@ index 9a49d22..6d1f101 100644
          self.aim = self.tap_aim.take();
          self.holding_use = false;
          self.holding = false;
-@@ -1262,6 +2155,13 @@ impl TouchControls {
+@@ -1262,6 +2177,13 @@ impl TouchControls {
          if (self.settings.sprint_toggle || self.placement(Control::Sprint).toggleable)
              && self.settings.sprint_button
              && self.sprint_latched
@@ -10121,7 +10144,7 @@ index 9a49d22..6d1f101 100644
          {
              state.set(Button::LeftStick, true);
          }
-@@ -1309,6 +2209,33 @@ impl TouchControls {
+@@ -1309,6 +2231,33 @@ impl TouchControls {
                  _ => {}
              }
          }
@@ -10155,7 +10178,7 @@ index 9a49d22..6d1f101 100644
          if !self.inventory_mode && !self.in_menu {
              for token in self.held_custom_tokens() {
                  match token {
-@@ -1592,6 +2519,38 @@ fn nine(
+@@ -1592,6 +2541,38 @@ fn nine(
  fn sprite(b: &mut HudBatch, a: &HudAtlas, name: &str, [x, y, w, h]: [f32; 4], color: u32) {
      fitted_sprite(b, a, name, [x, y, w, h], color);
  }
@@ -10194,7 +10217,7 @@ index 9a49d22..6d1f101 100644
  fn mining_radius(radius: f32, progress: f32) -> f32 {
      if progress.is_finite() {
          (radius - 1.5).max(0.0) * progress.clamp(0.0, 1.0)
-@@ -1672,7 +2631,11 @@ pub fn draw_single_mcpe_control(
+@@ -1672,7 +2653,11 @@ pub fn draw_single_mcpe_control(
                  b,
                  a,
                  "ui/joystick_knob",
@@ -10207,7 +10230,7 @@ index 9a49d22..6d1f101 100644
                  color,
              );
          } else {
-@@ -1722,10 +2685,16 @@ pub fn draw_single_mcpe_control(
+@@ -1722,10 +2707,16 @@ pub fn draw_single_mcpe_control(
          Control::Sprint => "ui/sprint",
          Control::Attack => "ui/attack",
          Control::Use => "ui/interact",
@@ -10226,7 +10249,7 @@ index 9a49d22..6d1f101 100644
          Control::Sneak if tc.mounted => "controls/dismount",
          Control::Jump if tc.settings.mode == Mode::Dpad => "controls/jump_dpad",
          Control::Sneak if tc.settings.mode == Mode::Dpad => "controls/sneak_dpad",
-@@ -2196,6 +3165,72 @@ mod tests {
+@@ -2196,6 +3187,90 @@ mod tests {
              }
          }
      }
@@ -10258,6 +10281,24 @@ index 9a49d22..6d1f101 100644
 +        if crate::android_runtime::host_mcpe() == 0 {
 +            assert_eq!(t.host_joystick_area(), None);
 +            assert_eq!(t.dynamic_area(), [0.0, 0.0, 0.25, 1.0]);
++        }
++    }
++
++    #[test]
++    fn a_locked_joystick_is_taken_inside_its_area_only_when_one_is_set() {
++        let area = TouchControls::host_joystick_area_rect(0.32, 0.49);
++        let (inside, outside) = ([0.31, 0.52], [0.33, 0.9]);
++        // Lock on, area set: inside it only.
++        assert!(TouchControls::locked_area_takes(true, Some(area), inside));
++        assert!(!TouchControls::locked_area_takes(true, Some(area), outside));
++        // Lock on, no area set: never (only the joystick itself, as before).
++        assert!(!TouchControls::locked_area_takes(true, None, inside));
++        // Lock off: never through this rule (the floating joystick has its own).
++        assert!(!TouchControls::locked_area_takes(false, Some(area), inside));
++        // Without a host's MCPE controls nothing is locked and no area is set.
++        let t = TouchControls::default();
++        if crate::android_runtime::host_mcpe() == 0 {
++            assert!(!t.host_locked_area_at(inside));
 +        }
 +    }
 +
@@ -54023,10 +54064,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..443b003
+index 0000000..2bc2e15
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,25293 @@
+@@ -0,0 +1,26288 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +index 8d067e6..c52d064 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
@@ -54442,7 +54483,7 @@ index 0000000..443b003
 +  * 自动处理按钮样式 - 优化版本
 +  * @param isPressed 按钮是否处于按下的状态
 +diff --git a/ZalithLauncher/build.gradle.kts b/ZalithLauncher/build.gradle.kts
-+index b4dbdb4..296f045 100644
++index b4dbdb4..c146a4d 100644
 +--- a/ZalithLauncher/build.gradle.kts
 ++++ b/ZalithLauncher/build.gradle.kts
 +@@ -34,6 +34,25 @@ val defaultCurseForgeApiKey = project.findProperty("curseforge_api_key") as? Str
@@ -54486,7 +54527,7 @@ index 0000000..443b003
 +         writeAssetManifest(assetsDir, it)
 +     }
 + }
-+@@ -230,11 +249,23 @@ android {
++@@ -230,24 +249,44 @@ android {
 +             keyAlias = "movtery_zalith_debug"
 +             keyPassword = defaultKeyPassword
 +         }
@@ -54512,7 +54553,17 @@ index 0000000..443b003
 +         minSdk = 26
 +         targetSdk = 34
 +         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-+@@ -247,7 +278,10 @@ android {
++         versionCode = launcherVersionCode
++         versionName = launcherVersionName
++         manifestPlaceholders["launcher_name"] = launcherAPPName
+++        // ZaRust in-app update: the commit this APK is built from (set by the build
+++        // service). The updater compares it with the commit of the published build.
+++        val zarustBuild = (System.getenv("GITHUB_SHA") ?: "").trim()
+++            .takeIf { Regex("[0-9a-fA-F]{40}").matches(it) } ?: ""
+++        buildConfigField("String", "ZARUST_BUILD", "\"$zarustBuild\"")
++     }
++ 
++     buildTypes {
 +         release {
 +             isMinifyEnabled = true
 +             isShrinkResources = true
@@ -54524,7 +54575,7 @@ index 0000000..443b003
 +             proguardFiles(
 +                 getDefaultProguardFile("proguard-android-optimize.txt"),
 +                 "proguard-rules.pro"
-+@@ -256,8 +290,7 @@ android {
++@@ -256,8 +295,7 @@ android {
 +         debug {
 +             isMinifyEnabled = false
 +             applicationIdSuffix = ".debug"
@@ -54534,7 +54585,7 @@ index 0000000..443b003
 +         }
 +     }
 + 
-+@@ -291,6 +324,8 @@ android {
++@@ -291,6 +329,8 @@ android {
 +         jniLibs {
 +             useLegacyPackaging = true
 +             pickFirsts += listOf("**/libbytehook.so")
@@ -54543,7 +54594,7 @@ index 0000000..443b003
 +         }
 +     }
 + 
-+@@ -376,6 +411,13 @@ androidComponents {
++@@ -376,6 +416,13 @@ androidComponents {
 +                                 }
 +                             }
 +                         }
@@ -54604,10 +54655,19 @@ index 0000000..443b003
 ++-keepnames class * implements android.os.Parcelable
 ++-keep class * implements android.os.Parcelable$Creator
 +diff --git a/ZalithLauncher/src/main/AndroidManifest.xml b/ZalithLauncher/src/main/AndroidManifest.xml
-+index c1c75a4..fc00ffd 100644
++index c1c75a4..18daae6 100644
 +--- a/ZalithLauncher/src/main/AndroidManifest.xml
 ++++ b/ZalithLauncher/src/main/AndroidManifest.xml
-+@@ -36,7 +36,6 @@
++@@ -15,6 +15,8 @@
++         tools:ignore="ScopedStorage" />
++     <uses-permission android:name="android.permission.WAKE_LOCK" />
++     <uses-permission android:name="android.permission.VIBRATE"/>
+++    <!-- ZaRust: lets the in-app update open Android's own install screen -->
+++    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
++     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
++     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
++     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
++@@ -36,7 +38,6 @@
 +         android:supportsRtl="true"
 +         android:isGame="true"
 +         android:allowBackup="true"
@@ -54615,7 +54675,7 @@ index 0000000..443b003
 +         android:resizeableActivity="true"
 +         android:usesCleartextTraffic="true"
 +         android:preserveLegacyExternalStorage="true"
-+@@ -132,6 +131,7 @@
++@@ -132,6 +133,7 @@
 +             android:screenOrientation="sensorLandscape" />
 +         <activity
 +             android:name=".ui.activities.VMActivity"
@@ -54623,7 +54683,7 @@ index 0000000..443b003
 +             android:configChanges="keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|keyboard|navigation"
 +             android:process=":game"
 +             android:launchMode="standard"
-+@@ -192,6 +192,11 @@
++@@ -192,6 +194,11 @@
 +                 android:value="Running the game engine and maintaining game process" />
 +         </service>
 + 
@@ -57601,7 +57661,7 @@ index 0000000..443b003
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
 +new file mode 100644
-+index 0000000..ffed52d
++index 0000000..3c6f1ba
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
 +@@ -0,0 +1,1052 @@
@@ -57864,7 +57924,7 @@ index 0000000..443b003
 ++    private fun sendMcpeLayout(mode: Int) {
 ++        if (mode == 0) return
 ++        val shown = McpeLayoutStore.visibleControls(mode)
-++        //Lock analog off: the area the user drew for the joystick (not a number = none,
+++        //The area the user drew for the joystick, Lock analog on or off (not a number = none,
 ++        //the engine's own area)
 ++        val area = McpeLayoutStore.savedJoystickArea(mode)
 ++        nativeMcpeJoystickArea(area?.width ?: Float.NaN, area?.height ?: Float.NaN)
@@ -62293,7 +62353,7 @@ index 0000000..443b003
 +                                 //已保存控制布局后进行的退出
 +                                 finish()
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt
-+index c851f2d..2cb3386 100644
++index c851f2d..d0c4563 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/MainActivity.kt
 +@@ -55,6 +55,7 @@ import com.movtery.zalithlauncher.game.version.installed.Version
@@ -62322,7 +62382,7 @@ index 0000000..443b003
 + 
 +     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
 +         FestivalTapObserver.observe(event)
-+@@ -213,34 +216,45 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -213,34 +216,48 @@ class MainActivity : BaseAppCompatActivity() {
 + 
 +     override fun onCreate(savedInstanceState: Bundle?) {
 +         super.onCreate(savedInstanceState)
@@ -62381,10 +62441,13 @@ index 0000000..443b003
 +-        }
 ++        // ZaRust: sponsor data is not fetched at start and the "last month's sponsors"
 ++        // dialog never opens by itself; the list loads when it is opened from the About page
+++
+++        // ZaRust: ask in the background whether another ZaRust build is published
+++        launcherUpgradeViewModel.checkOnAppStart()
 + 
 +         //错误信息展示
 +         lifecycleScope.launch {
-+@@ -314,6 +328,7 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -314,6 +331,7 @@ class MainActivity : BaseAppCompatActivity() {
 +                         ).show()
 +                     }
 +                     is EventViewModel.Event.OpenFileManager -> {
@@ -62392,7 +62455,7 @@ index 0000000..443b003
 +                         FileManagerLauncher.launch(
 +                             context = this@MainActivity,
 +                             rootPath = event.rootPath,
-+@@ -335,12 +350,13 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -335,12 +353,13 @@ class MainActivity : BaseAppCompatActivity() {
 +             containsChinese = isChinese(this@MainActivity)
 +         )
 + 
@@ -62407,7 +62470,7 @@ index 0000000..443b003
 + 
 +                 val guides = rememberAppGuides(eventViewModel)
 +                 GuideHost(
-+@@ -417,23 +433,7 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -417,23 +436,7 @@ class MainActivity : BaseAppCompatActivity() {
 +                     }
 +                 }
 + 
@@ -62432,7 +62495,24 @@ index 0000000..443b003
 + 
 +                 ModpackImportOperation(
 +                     operation = modpackImportViewModel.importOperation,
-+@@ -563,10 +563,70 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -515,7 +518,15 @@ class MainActivity : BaseAppCompatActivity() {
++                     onIgnoredClick = { ver ->
++                         UpgradePrefs.lastIgnoredVersion = ver
++                     },
++-                    onLinkClick = { eventViewModel.sendEvent(EventViewModel.Event.OpenLink(it)) }
+++                    onLinkClick = { eventViewModel.sendEvent(EventViewModel.Event.OpenLink(it)) },
+++                    zarustProgress = launcherUpgradeViewModel.zarustProgress,
+++                    onZaRustUpdate = { offer ->
+++                        launcherUpgradeViewModel.zarustDownload(this@MainActivity, offer)
+++                    },
+++                    onZaRustIgnored = { offer ->
+++                        UpgradePrefs.zarustIgnoredBuild = offer.build
+++                    },
+++                    onZaRustCancel = { launcherUpgradeViewModel.zarustCancelDownload() }
++                 )
++ 
++                 //当月赞助者对话框 / 上月赞助者结算报告
++@@ -563,10 +574,70 @@ class MainActivity : BaseAppCompatActivity() {
 +     override fun onNewIntent(intent: Intent) {
 +         super.onNewIntent(intent)
 +         handleImportIfNeeded(intent)
@@ -62507,7 +62587,7 @@ index 0000000..443b003
 +     }
 + 
 +     override fun onDestroy() {
-+@@ -804,6 +864,8 @@ class MainActivity : BaseAppCompatActivity() {
++@@ -804,6 +875,8 @@ class MainActivity : BaseAppCompatActivity() {
 + 
 +     override fun onResume() {
 +         super.onResume()
@@ -68359,10 +68439,10 @@ index 0000000..443b003
 +         }
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/McpeLayoutEditor.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/McpeLayoutEditor.kt
 +new file mode 100644
-+index 0000000..6b99e45
++index 0000000..eef954e
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/McpeLayoutEditor.kt
-+@@ -0,0 +1,1054 @@
++@@ -0,0 +1,1055 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -68568,11 +68648,12 @@ index 0000000..443b003
 ++        val textSize = with(density) { (36f * unit).toSp() }
 ++        val shown = McpeLayoutStore.visibleControls(mode)
 ++
-++        //Lock analog off, a joystick scheme: the area in which a finger starts the
-++        //joystick, shown as its top and its right edge only (two thin white lines, no
+++        //A joystick scheme, Lock analog on or off: the area in which a finger starts the
+++        //joystick (off: under the finger; on: in its fixed place), shown as its top and
+++        //its right edge only (two thin white lines, no
 ++        //fill). Each line is dragged: the top one up and down, the right one sideways.
 ++        //Under the buttons, so a button on a line is still the button
-++        if (McpeLayoutStore.hasJoystickArea(mode) && !McpeLayoutStore.joystickLock) {
+++        if (McpeLayoutStore.hasJoystickArea(mode)) {
 ++            val area = McpeLayoutStore.joystickArea(mode)
 ++            val line = (4f * unit).coerceAtLeast(2f)
 ++            //Each line is grabbed within 36 units of it on either side
@@ -69888,6 +69969,712 @@ index 0000000..443b003
 +             }
 + 
 +             darkTheme -> when (colorTheme) {
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/upgrade/LauncherUpgradeDialog.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/upgrade/LauncherUpgradeDialog.kt
++index 719b950..8198691 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/upgrade/LauncherUpgradeDialog.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/upgrade/LauncherUpgradeDialog.kt
++@@ -25,12 +25,14 @@ import androidx.compose.foundation.layout.Row
++ import androidx.compose.foundation.layout.Spacer
++ import androidx.compose.foundation.layout.fillMaxHeight
++ import androidx.compose.foundation.layout.fillMaxWidth
+++import androidx.compose.foundation.layout.height
++ import androidx.compose.foundation.layout.heightIn
++ import androidx.compose.foundation.layout.padding
++ import androidx.compose.foundation.layout.wrapContentHeight
++ import androidx.compose.foundation.rememberScrollState
++ import androidx.compose.material3.Button
++ import androidx.compose.material3.FilledTonalButton
+++import androidx.compose.material3.LinearProgressIndicator
++ import androidx.compose.material3.MaterialTheme
++ import androidx.compose.material3.Surface
++ import androidx.compose.material3.Text
++@@ -55,6 +57,7 @@ import com.movtery.zalithlauncher.ui.theme.onCardColor
++ import com.movtery.zalithlauncher.upgrade.RemoteData
++ import com.movtery.zalithlauncher.upgrade.findCurrentBody
++ import com.movtery.zalithlauncher.upgrade.getCurrentCouldDrive
+++import com.movtery.zalithlauncher.utils.file.formatFileSize
++ import com.movtery.zalithlauncher.utils.formatDate
++ import java.util.Locale
++ 
++@@ -65,7 +68,11 @@ fun UpgradeDialog(
++     onFilesClick: () -> Unit,
++     onIgnored: () -> Unit,
++     onLinkClick: (String) -> Unit,
++-    onCloudDriveClick: (RemoteData.CloudDrive) -> Unit
+++    onCloudDriveClick: (RemoteData.CloudDrive) -> Unit,
+++    /** ZaRust: Markdown lines shown above the notes instead of the version and date lines */
+++    header: String? = null,
+++    /** ZaRust: label of the right button instead of "View" */
+++    confirmText: String? = null
++ ) {
++     val body = remember(data) {
++         data.findCurrentBody(Locale.getDefault()) ?: data.defaultBody
++@@ -110,17 +117,21 @@ fun UpgradeDialog(
++                         text = stringResource(R.string.upgrade_new)
++                     )
++ 
++-                    //版本号
++-                    val versionStr = stringResource(R.string.upgrade_version_change, data.version)
++-                    //更新时间
++-                    val dateStr = stringResource(
++-                        R.string.upgrade_version_create_at,
++-                        formatDate(
++-                            input = data.createdAt,
++-                            pattern = stringResource(R.string.date_format)
+++                    val markdownBody = if (header != null) {
+++                        "$header\n\n${body.markdown}"
+++                    } else {
+++                        //版本号
+++                        val versionStr = stringResource(R.string.upgrade_version_change, data.version)
+++                        //更新时间
+++                        val dateStr = stringResource(
+++                            R.string.upgrade_version_create_at,
+++                            formatDate(
+++                                input = data.createdAt,
+++                                pattern = stringResource(R.string.date_format)
+++                            )
++                         )
++-                    )
++-                    val markdownBody = "$versionStr  \n$dateStr  \n\n${body.markdown}"
+++                        "$versionStr  \n$dateStr  \n\n${body.markdown}"
+++                    }
++ 
++                     CompositionLocalProvider(
++                         LocalUriHandler provides object : UriHandler {
++@@ -182,11 +193,75 @@ fun UpgradeDialog(
++                         Button(
++                             onClick = onFilesClick
++                         ) {
++-                            Text(text = stringResource(R.string.upgrade_more))
+++                            Text(text = confirmText ?: stringResource(R.string.upgrade_more))
++                         }
++                     }
++                 }
++             }
++         }
++     }
++-}
++\ No newline at end of file
+++}
+++
+++/**
+++ * ZaRust: the update is being downloaded. Same card as [com.movtery.zalithlauncher.ui.components.ProgressDialog],
+++ * with the real progress, the byte count and a cancel button (the bytes on disk are kept).
+++ *
+++ * @param done bytes on disk
+++ * @param total size of the file, 0 while unknown
+++ * @param waiting the connection dropped and the download continues by itself
+++ */
+++@Composable
+++fun ZaRustUpdateProgressDialog(
+++    done: Long,
+++    total: Long,
+++    waiting: Boolean,
+++    onCancel: () -> Unit
+++) {
+++    AppDialog(onDismissRequest = {}) {
+++        Surface(
+++            shape = MaterialTheme.shapes.extraLarge,
+++            color = cardColor(false),
+++            contentColor = onCardColor(),
+++            shadowElevation = 6.dp
+++        ) {
+++            Column(
+++                modifier = Modifier
+++                    .padding(16.dp)
+++                    .wrapContentHeight(),
+++                horizontalAlignment = Alignment.CenterHorizontally
+++            ) {
+++                Text(
+++                    text = stringResource(R.string.zarust_update_downloading),
+++                    style = MaterialTheme.typography.titleMedium
+++                )
+++                Text(
+++                    text = if (total > 0L) {
+++                        "${formatFileSize(done)} / ${formatFileSize(total)}"
+++                    } else {
+++                        formatFileSize(done)
+++                    },
+++                    style = MaterialTheme.typography.labelSmall
+++                )
+++                if (waiting) {
+++                    Text(
+++                        text = stringResource(R.string.zarust_update_waiting),
+++                        style = MaterialTheme.typography.labelSmall
+++                    )
+++                }
+++                Spacer(modifier = Modifier.height(16.dp))
+++                if (total > 0L && !waiting) {
+++                    LinearProgressIndicator(
+++                        progress = { (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) },
+++                        modifier = Modifier.fillMaxWidth()
+++                    )
+++                } else {
+++                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+++                }
+++                Spacer(modifier = Modifier.height(12.dp))
+++                FilledTonalButton(onClick = onCancel) {
+++                    Text(text = stringResource(R.string.generic_cancel))
+++                }
+++            }
+++        }
+++    }
+++}
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/UpgradePrefs.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/UpgradePrefs.kt
++index d5577d7..673ff51 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/UpgradePrefs.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/UpgradePrefs.kt
++@@ -41,4 +41,15 @@ object UpgradePrefs {
++             if (value == null) mmkv.remove("lastIgnoredVersion")
++             else mmkv.putInt("lastIgnoredVersion", value).apply()
++         }
+++
+++    /**
+++     * ZaRust: the published build the user put off ("Ignore" in the update dialog).
+++     * It is not offered again at launcher open; a newer build is.
+++     */
+++    var zarustIgnoredBuild: String?
+++        get() = mmkv.getString("zarustIgnoredBuild", null)
+++        set(value) {
+++            if (value == null) mmkv.remove("zarustIgnoredBuild")
+++            else mmkv.putString("zarustIgnoredBuild", value).apply()
+++        }
++ }
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustDownload.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustDownload.kt
++new file mode 100644
++index 0000000..1c233d2
++--- /dev/null
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustDownload.kt
++@@ -0,0 +1,291 @@
+++package com.movtery.zalithlauncher.upgrade
+++
+++import kotlinx.coroutines.Dispatchers
+++import kotlinx.coroutines.currentCoroutineContext
+++import kotlinx.coroutines.delay
+++import kotlinx.coroutines.ensureActive
+++import kotlinx.coroutines.isActive
+++import kotlinx.coroutines.withContext
+++import java.io.File
+++import java.io.IOException
+++import java.io.RandomAccessFile
+++import java.net.HttpURLConnection
+++import java.net.URL
+++
+++/**
+++ * ZaRust in-app update, the network half: asks which build is published and downloads
+++ * `ZaRust.apk` with resume. Plain JVM code (no Android classes) so it can be run and
+++ * tested outside a phone. Everything here points at ZaRust's own release.
+++ *
+++ * @param cacheDirectory where the partial and the finished file are kept
+++ */
+++class ZaRustDownload(
+++    private val cacheDirectory: File,
+++    private val log: (String) -> Unit = {},
+++    private val refsUrl: String = REFS_URL,
+++    private val apkUrl: String = APK_URL,
+++    private val notesUrl: (build: String) -> String = { "$NOTES_URL_START$it$NOTES_URL_END" },
+++    private val retryWaitMillis: Long = RETRY_WAIT_MILLIS
+++) {
+++    companion object {
+++        /** The repository's ref list over git's own HTTP protocol: no API quota applies to it. */
+++        const val REFS_URL =
+++            "https://github.com/efxd29/build-anything.git/info/refs?service=git-upload-pack"
+++        const val APK_URL =
+++            "https://github.com/efxd29/build-anything/releases/download/zarust/ZaRust.apk"
+++
+++        /** The notes file of one exact commit, read as a plain file (no API quota). */
+++        const val NOTES_URL_START = "https://raw.githubusercontent.com/efxd29/build-anything/"
+++        const val NOTES_URL_END = "/scrcpy-remote-mod/zarust/update-notes.txt"
+++
+++        private const val CONNECT_TIMEOUT = 10_000
+++        private const val READ_TIMEOUT = 15_000
+++        private const val BUFFER = 256 * 1024
+++        private const val RETRY_WAIT_MILLIS = 3_000L
+++        private const val MAX_REDIRECTS = 5
+++        /** Answers of the server that are not a network drop: give up after this many in a row. */
+++        private const val MAX_REFUSALS = 5
+++    }
+++
+++    /** The commit of the published build, or `null` when it could not be asked. Never throws. */
+++    suspend fun publishedBuild(): String? = withContext(Dispatchers.IO) {
+++        runCatching {
+++            val connection = open(URL(refsUrl))
+++            try {
+++                connection.instanceFollowRedirects = true
+++                if (connection.responseCode != 200) return@runCatching null
+++                val text = connection.inputStream.use { it.readBytes() }.toString(Charsets.ISO_8859_1)
+++                ZaRustUpdateLogic.parseTagCommit(text)
+++            } finally {
+++                connection.disconnect()
+++            }
+++        }.getOrElse { e ->
+++            log("The published build could not be asked: ${e.message}")
+++            null
+++        }
+++    }
+++
+++    /** Size in bytes and upload time (epoch milliseconds, 0 when not told) of the published APK. */
+++    data class Asset(val size: Long, val publishedAt: Long)
+++
+++    /** Asks the file server for one byte to learn the size and time of the APK. Never throws. */
+++    suspend fun publishedAsset(): Asset? = withContext(Dispatchers.IO) {
+++        runCatching {
+++            val connection = openFollowing(URL(apkUrl), "bytes=0-0")
+++            try {
+++                if (connection.responseCode != 206) return@runCatching null
+++                val range = ZaRustUpdateLogic.parseContentRange(connection.getHeaderField("Content-Range"))
+++                    ?: return@runCatching null
+++                Asset(range.total, connection.lastModified)
+++            } finally {
+++                connection.disconnect()
+++            }
+++        }.getOrElse { e ->
+++            log("The published file could not be asked: ${e.message}")
+++            null
+++        }
+++    }
+++
+++    /** The notes file as it is in the published [build], or `null`. Never throws. */
+++    suspend fun publishedNotes(build: String): String? = withContext(Dispatchers.IO) {
+++        runCatching {
+++            val connection = open(URL(notesUrl(build)))
+++            try {
+++                connection.instanceFollowRedirects = true
+++                if (connection.responseCode != 200) return@runCatching null
+++                connection.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)
+++            } finally {
+++                connection.disconnect()
+++            }
+++        }.getOrElse { e ->
+++            log("The notes could not be asked: ${e.message}")
+++            null
+++        }
+++    }
+++
+++    sealed interface Progress {
+++        /** [done] of [total] bytes are on disk; [total] is 0 until the server said it. */
+++        data class Running(val done: Long, val total: Long) : Progress
+++        /** The connection dropped; the download goes on by itself from [done]. */
+++        data class Waiting(val done: Long, val total: Long) : Progress
+++    }
+++
+++    class RefusedException(message: String) : IOException(message)
+++
+++    private fun directory(): File = File(cacheDirectory, "zarust-update")
+++    private fun partFile(build: String) = File(directory(), "ZaRust-$build.apk.part")
+++    private fun recordFile(build: String) = File(directory(), "ZaRust-$build.record")
+++    private fun apkFile(build: String) = File(directory(), "ZaRust-$build.apk")
+++
+++    /** Removes what belongs to another build than [build] (a partial file of a replaced build). */
+++    private fun dropOthers(build: String) {
+++        directory().listFiles()?.forEach { file ->
+++            if (!file.name.startsWith("ZaRust-$build.")) file.delete()
+++        }
+++    }
+++
+++    /**
+++     * Downloads the published APK of [build] and returns the finished file.
+++     *
+++     * Bytes already on disk are kept: after a dropped connection, a closed app or a
+++     * cancelled download the next call continues where the file ends. The download link is
+++     * resolved again on every attempt (it expires), and the bytes on disk are only continued
+++     * when the server confirms it is still the same file (same ETag and size).
+++     * A dropped connection is retried until the coroutine is cancelled.
+++     */
+++    suspend fun download(build: String, onProgress: (Progress) -> Unit): File = withContext(Dispatchers.IO) {
+++        val directory = directory()
+++        directory.mkdirs()
+++        dropOthers(build)
+++        val finished = apkFile(build)
+++        if (finished.isFile && finished.length() > 0L) return@withContext finished
+++
+++        val part = partFile(build)
+++        val record = recordFile(build)
+++        var refusals = 0
+++        while (true) {
+++            currentCoroutineContext().ensureActive()
+++            try {
+++                if (attempt(part, record, onProgress)) {
+++                    if (!part.renameTo(finished)) throw RefusedException("The finished file could not be moved")
+++                    record.delete()
+++                    return@withContext finished
+++                }
+++                //the bytes on disk were not usable any more: start over at once
+++                refusals = 0
+++            } catch (e: RefusedException) {
+++                log("Update download refused: ${e.message}")
+++                if (++refusals >= MAX_REFUSALS) throw e
+++                delay(retryWaitMillis)
+++            } catch (e: IOException) {
+++                log("Update download interrupted, will continue: ${e.message}")
+++                val have = part.length()
+++                val total = ZaRustUpdateLogic.decodePartial(readRecord(record))?.total ?: 0L
+++                onProgress(Progress.Waiting(have, total))
+++                delay(retryWaitMillis)
+++            }
+++        }
+++        @Suppress("UNREACHABLE_CODE")
+++        finished
+++    }
+++
+++    private fun readRecord(record: File): String? =
+++        runCatching { if (record.isFile) record.readText() else null }.getOrNull()
+++
+++    /**
+++     * One request. `true`: the file is complete. `false`: the bytes on disk were dropped,
+++     * ask again from zero. Throws [IOException] when the connection failed.
+++     */
+++    private suspend fun attempt(part: File, record: File, onProgress: (Progress) -> Unit): Boolean {
+++        var partial = ZaRustUpdateLogic.decodePartial(readRecord(record))
+++        var have = if (part.isFile) part.length() else 0L
+++        when (ZaRustUpdateLogic.planStart(have, partial)) {
+++            ZaRustUpdateLogic.Start.COMPLETE -> return true
+++            ZaRustUpdateLogic.Start.FRESH -> {
+++                part.delete(); record.delete()
+++                have = 0L; partial = null
+++            }
+++            ZaRustUpdateLogic.Start.RESUME -> {}
+++        }
+++
+++        val connection = openFollowing(URL(apkUrl), if (have > 0L) "bytes=$have-" else null)
+++        try {
+++            val code = connection.responseCode
+++            val etag = connection.getHeaderField("ETag")
+++            when (ZaRustUpdateLogic.judgeAnswer(have, partial, code, connection.getHeaderField("Content-Range"), etag)) {
+++                ZaRustUpdateLogic.Answer.APPEND -> {}
+++                ZaRustUpdateLogic.Answer.WRITE_FROM_ZERO -> {
+++                    val total = connection.getHeaderField("Content-Length")?.trim()?.toLongOrNull() ?: 0L
+++                    if (total <= 0L) throw RefusedException("The server did not say how large the file is")
+++                    part.delete()
+++                    have = 0L
+++                    //without an ETag the file cannot be recognised later: no record, no resume
+++                    partial = if (etag.isNullOrBlank()) null else ZaRustUpdateLogic.Partial(etag, total)
+++                    if (partial != null) record.writeText(ZaRustUpdateLogic.encodePartial(partial)) else record.delete()
+++                    return receive(connection, part, 0L, total, onProgress)
+++                }
+++                ZaRustUpdateLogic.Answer.RESTART -> {
+++                    if (have == 0L) throw RefusedException("HTTP $code")
+++                    part.delete(); record.delete()
+++                    return false
+++                }
+++            }
+++            return receive(connection, part, have, partial!!.total, onProgress)
+++        } finally {
+++            connection.disconnect()
+++        }
+++    }
+++
+++    /** Appends the body at [have]; `true` when the file then holds all [total] bytes. */
+++    private suspend fun receive(
+++        connection: HttpURLConnection,
+++        part: File,
+++        have: Long,
+++        total: Long,
+++        onProgress: (Progress) -> Unit
+++    ): Boolean {
+++        var done = have
+++        var told = System.nanoTime()
+++        onProgress(Progress.Running(done, total))
+++        RandomAccessFile(part, "rw").use { file ->
+++            file.setLength(have)
+++            file.seek(have)
+++            connection.inputStream.use { input ->
+++                val buffer = ByteArray(BUFFER)
+++                while (true) {
+++                    if (!currentCoroutineContext().isActive) break
+++                    val read = input.read(buffer)
+++                    if (read < 0) break
+++                    if (done + read > total) throw RefusedException("The server sent more than the file holds")
+++                    file.write(buffer, 0, read)
+++                    done += read
+++                    //the progress is shown a few times a second, not once per network packet
+++                    val now = System.nanoTime()
+++                    if (now - told >= 150_000_000L) {
+++                        told = now
+++                        onProgress(Progress.Running(done, total))
+++                    }
+++                }
+++            }
+++        }
+++        currentCoroutineContext().ensureActive()
+++        onProgress(Progress.Running(done, total))
+++        if (done != total) throw IOException("The connection ended at $done of $total bytes")
+++        return true
+++    }
+++
+++    private fun open(url: URL): HttpURLConnection =
+++        (url.openConnection() as HttpURLConnection).apply {
+++            connectTimeout = CONNECT_TIMEOUT
+++            readTimeout = READ_TIMEOUT
+++            useCaches = false
+++            setRequestProperty("User-Agent", "ZaRust")
+++            setRequestProperty("Accept-Encoding", "identity")
+++        }
+++
+++    /** Follows redirects by hand so the `Range` header reaches the server that holds the file. */
+++    private fun openFollowing(start: URL, range: String?): HttpURLConnection {
+++        var url = start
+++        repeat(MAX_REDIRECTS + 1) {
+++            val connection = open(url)
+++            connection.instanceFollowRedirects = false
+++            if (range != null) connection.setRequestProperty("Range", range)
+++            val code = connection.responseCode
+++            if (code !in 301..308 || code == 304) return connection
+++            val location = connection.getHeaderField("Location")
+++            connection.disconnect()
+++            if (location.isNullOrBlank()) throw IOException("Redirect without a target")
+++            url = URL(url, location)
+++            if (url.protocol != "https" && url.protocol != start.protocol) throw RefusedException("Redirect away from https")
+++        }
+++        throw IOException("Too many redirects")
+++    }
+++
+++    /** Drops a finished file that failed the check, so the next try downloads it again. */
+++    fun discard(build: String) {
+++        apkFile(build).delete()
+++        partFile(build).delete()
+++        recordFile(build).delete()
+++    }
+++
+++}
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustUpdateLogic.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustUpdateLogic.kt
++new file mode 100644
++index 0000000..314c8ae
++--- /dev/null
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustUpdateLogic.kt
++@@ -0,0 +1,143 @@
+++package com.movtery.zalithlauncher.upgrade
+++
+++/**
+++ * ZaRust in-app update: the decisions, kept free of Android classes so they can be tested
+++ * on a plain JVM.
+++ *
+++ * A build is identified by the commit it was built from. The published build is the commit
+++ * the release tag `zarust` points at; "newer" means "the published commit is not mine".
+++ */
+++object ZaRustUpdateLogic {
+++    const val TAG_REF = "refs/tags/zarust"
+++
+++    private val COMMIT = Regex("[0-9a-f]{40}")
+++
+++    /**
+++     * Reads the commit of [TAG_REF] out of a `info/refs?service=git-upload-pack` answer.
+++     * Each ref is one pkt-line: 4 hex digits of length, 40 hex digits of commit, a space,
+++     * the ref name, then a line end (or a NUL and capabilities on the first one).
+++     */
+++    fun parseTagCommit(infoRefs: String): String? {
+++        for (raw in infoRefs.split('\n')) {
+++            val line = raw.substringBefore('\u0000').trimEnd('\r')
+++            val space = line.lastIndexOf(' ')
+++            if (space < 40 || line.substring(space + 1) != TAG_REF) continue
+++            val commit = line.substring(space - 40, space)
+++            if (COMMIT.matches(commit)) return commit
+++        }
+++        return null
+++    }
+++
+++    /** `true` when an update should be offered. An unknown own build never matches. */
+++    fun isOtherBuild(mine: String, published: String): Boolean =
+++        !mine.trim().equals(published.trim(), ignoreCase = true)
+++
+++    /** Whether the check at launcher open should show the dialog. */
+++    fun offerOnOpen(mine: String, published: String, ignored: String?): Boolean =
+++        COMMIT.matches(mine.trim().lowercase()) &&
+++                isOtherBuild(mine, published) &&
+++                !published.equals(ignored, ignoreCase = true)
+++
+++    data class Range(val first: Long, val last: Long, val total: Long)
+++
+++    /** `Content-Range: bytes 100-199/1000` */
+++    fun parseContentRange(header: String?): Range? {
+++        val match = Regex("""^\s*bytes\s+(\d+)-(\d+)/(\d+)\s*$""").find(header ?: return null) ?: return null
+++        val (first, last, total) = match.destructured
+++        val range = Range(first.toLong(), last.toLong(), total.toLong())
+++        return range.takeIf { it.first <= it.last && it.last < it.total }
+++    }
+++
+++    /** What is known about the partial file on disk: which file of the server it is a part of. */
+++    data class Partial(val etag: String, val total: Long)
+++
+++    fun encodePartial(partial: Partial): String = "${partial.total}\n${partial.etag}"
+++
+++    fun decodePartial(text: String?): Partial? {
+++        val lines = (text ?: return null).split('\n')
+++        if (lines.size < 2) return null
+++        val total = lines[0].trim().toLongOrNull() ?: return null
+++        val etag = lines[1].trim()
+++        return Partial(etag, total).takeIf { total > 0 && etag.isNotEmpty() }
+++    }
+++
+++    enum class Start { FRESH, RESUME, COMPLETE }
+++
+++    /** Before a request: what to do with [have] bytes on disk and the remembered [partial]. */
+++    fun planStart(have: Long, partial: Partial?): Start = when {
+++        partial == null || have <= 0L || have > partial.total -> Start.FRESH
+++        have == partial.total -> Start.COMPLETE
+++        else -> Start.RESUME
+++    }
+++
+++    enum class Answer { APPEND, WRITE_FROM_ZERO, RESTART }
+++
+++    /**
+++     * After the response to a request that asked for `bytes=have-` (or for everything when
+++     * [have] is 0): may the body be appended to the file?
+++     *
+++     * Appending needs a 206 that starts exactly at [have], for a file of the remembered
+++     * size and with the remembered ETag. A 200 is the whole file again. Anything else
+++     * (also 416) means the bytes on disk cannot be trusted: start over.
+++     */
+++    fun judgeAnswer(
+++        have: Long,
+++        partial: Partial?,
+++        code: Int,
+++        contentRange: String?,
+++        etag: String?
+++    ): Answer {
+++        if (code == 200) return Answer.WRITE_FROM_ZERO
+++        if (code != 206 || have <= 0L || partial == null) return Answer.RESTART
+++        val range = parseContentRange(contentRange) ?: return Answer.RESTART
+++        return if (range.first == have && range.total == partial.total &&
+++            range.last == range.total - 1 && !etag.isNullOrBlank() && etag == partial.etag
+++        ) Answer.APPEND else Answer.RESTART
+++    }
+++
+++    /**
+++     * The downloaded APK may be installed only when it is signed by exactly the certificates
+++     * the running app is signed with (compared as SHA-256 digests) and neither side is empty.
+++     */
+++    fun sameSigners(mine: Collection<String>, downloaded: Collection<String>): Boolean {
+++        val a = mine.map { it.lowercase() }.toSet()
+++        val b = downloaded.map { it.lowercase() }.toSet()
+++        return a.isNotEmpty() && a == b
+++    }
+++
+++    fun shortBuild(commit: String): String = commit.trim().take(8)
+++
+++    /** How many builds' notes are shown at most. */
+++    const val NOTES_SHOWN = 10
+++
+++    private val NOTES_HEAD = Regex("""^#\s*after\s+([0-9a-f]{40})\b.*$""")
+++
+++    /**
+++     * The notes to show to someone running build [mine], as Markdown, or `null` when the
+++     * file holds none.
+++     *
+++     * The notes file lists builds newest first. Each entry starts with a line
+++     * `# after <commit>` naming the build it was made on top of, followed by `- ` lines.
+++     * Shown are the entries from the top down to (and including) the one made on top of
+++     * [mine]: exactly the builds [mine] does not have. When [mine] is not named (too old,
+++     * or unknown), the newest [NOTES_SHOWN] entries are shown.
+++     */
+++    fun notesSince(notes: String?, mine: String): String? {
+++        val entries = mutableListOf<Pair<String, MutableList<String>>>()
+++        for (raw in (notes ?: return null).split('\n')) {
+++            val line = raw.trimEnd('\r', ' ', '\t')
+++            val head = NOTES_HEAD.find(line.trim().lowercase())
+++            if (head != null) {
+++                entries += head.groupValues[1] to mutableListOf()
+++            } else if (line.trimStart().startsWith("- ") && entries.isNotEmpty()) {
+++                entries.last().second += line.trimStart()
+++            }
+++        }
+++        val own = mine.trim().lowercase()
+++        val reach = entries.indexOfFirst { it.first == own }
+++        val shown = (if (reach >= 0) entries.take(reach + 1) else entries).take(NOTES_SHOWN)
+++        val blocks = shown.map { it.second }.filter { it.isNotEmpty() }
+++        if (blocks.isEmpty()) return null
+++        return blocks.joinToString("\n\n---\n\n") { it.joinToString("\n") }
+++    }
+++}
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustUpdater.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustUpdater.kt
++new file mode 100644
++index 0000000..8f0a696
++--- /dev/null
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustUpdater.kt
++@@ -0,0 +1,83 @@
+++package com.movtery.zalithlauncher.upgrade
+++
+++import android.content.Context
+++import android.content.Intent
+++import android.content.pm.PackageInfo
+++import android.content.pm.PackageManager
+++import android.os.Build
+++import androidx.core.content.FileProvider
+++import com.movtery.zalithlauncher.BuildConfig
+++import com.movtery.zalithlauncher.path.PathManager
+++import com.movtery.zalithlauncher.utils.logging.Logger
+++import java.io.File
+++import java.security.MessageDigest
+++
+++/**
+++ * ZaRust in-app update: asks which build is published, downloads `ZaRust.apk` with resume,
+++ * checks it is signed like the running app and hands it to Android's installer.
+++ * Everything here points at ZaRust's own release; nothing of the upstream project is asked.
+++ */
+++object ZaRustUpdater {
+++    private const val TAG = "ZaRustUpdater"
+++
+++    private const val APK_MIME = "application/vnd.android.package-archive"
+++
+++    /** The network half, keeping its files in the app's cache. */
+++    val download: ZaRustDownload by lazy {
+++        ZaRustDownload(PathManager.DIR_CACHE) { Logger.info(TAG, it) }
+++    }
+++
+++    /** The commit this app was built from, or blank when the build did not record it. */
+++    val ownBuild: String get() = BuildConfig.ZARUST_BUILD.trim().lowercase()
+++
+++    /**
+++     * `true` when [apk] is a complete package of this very app, signed with exactly the
+++     * certificates this installed app is signed with. Android checks the same again on
+++     * install; this keeps a foreign or broken file from ever reaching the installer.
+++     */
+++    fun isOurs(context: Context, apk: File): Boolean = runCatching {
+++        val manager = context.packageManager
+++        val downloaded = digestsOf { flags -> manager.getPackageArchiveInfo(apk.absolutePath, flags) }
+++        val installed = digestsOf { flags -> manager.getPackageInfo(context.packageName, flags) }
+++        downloaded.first == context.packageName &&
+++                ZaRustUpdateLogic.sameSigners(installed.second, downloaded.second)
+++    }.getOrElse { e ->
+++        Logger.warning(TAG, "The downloaded update could not be checked", e)
+++        false
+++    }
+++
+++    /** Package name and signer digests; asks the newer way first and the older way if that gave none. */
+++    private fun digestsOf(read: (Int) -> PackageInfo?): Pair<String?, List<String>> {
+++        var name: String? = null
+++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+++            val info = read(PackageManager.GET_SIGNING_CERTIFICATES)
+++            name = info?.packageName
+++            val signing = info?.signingInfo
+++            val signatures = when {
+++                signing == null -> null
+++                //several signers at once: all of them; otherwise the current one (last of the history)
+++                signing.hasMultipleSigners() -> signing.apkContentsSigners
+++                else -> signing.signingCertificateHistory?.takeIf { it.isNotEmpty() }?.let { arrayOf(it.last()) }
+++            }
+++            if (!signatures.isNullOrEmpty()) return name to signatures.map { sha256(it.toByteArray()) }
+++        }
+++        @Suppress("DEPRECATION")
+++        val info = read(PackageManager.GET_SIGNATURES)
+++        @Suppress("DEPRECATION")
+++        val signatures = info?.signatures
+++        return (info?.packageName ?: name) to (signatures?.map { sha256(it.toByteArray()) } ?: emptyList())
+++    }
+++
+++    private fun sha256(bytes: ByteArray): String =
+++        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+++
+++    /** Opens Android's own install screen for [apk]. */
+++    fun install(context: Context, apk: File) {
+++        val uri = FileProvider.getUriForFile(context, "${context.packageName}.provider", apk)
+++        val intent = Intent(Intent.ACTION_VIEW).apply {
+++            setDataAndType(uri, APK_MIME)
+++            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+++        }
+++        context.startActivity(intent)
+++    }
+++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/utils/Bundles.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/utils/Bundles.kt
 +index dcc7a66..70270b1 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/utils/Bundles.kt
@@ -70169,10 +70956,70 @@ index 0000000..443b003
 +      * 安装进程级默认 TLS 校验
 +      */
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/viewmodel/LauncherUpgradeViewModel.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/viewmodel/LauncherUpgradeViewModel.kt
-+index e265951..a2558c1 100644
++index e265951..66cfa91 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/viewmodel/LauncherUpgradeViewModel.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/viewmodel/LauncherUpgradeViewModel.kt
-+@@ -84,6 +84,7 @@ class LauncherUpgradeViewModel: ViewModel() {
++@@ -49,6 +49,22 @@ import com.movtery.zalithlauncher.ui.upgrade.UpgradeFilesDialog
++ import com.movtery.zalithlauncher.upgrade.RemoteData
++ import com.movtery.zalithlauncher.upgrade.TooFrequentOperationException
++ import com.movtery.zalithlauncher.upgrade.UpgradePrefs
+++import com.movtery.zalithlauncher.upgrade.ZaRustDownload
+++import com.movtery.zalithlauncher.upgrade.ZaRustUpdateLogic
+++import com.movtery.zalithlauncher.upgrade.ZaRustUpdater
+++import com.movtery.zalithlauncher.ui.upgrade.ZaRustUpdateProgressDialog
+++import com.movtery.zalithlauncher.utils.file.formatFileSize
+++import android.content.Context
+++import android.widget.Toast
+++import kotlinx.coroutines.Job
+++import kotlinx.coroutines.NonCancellable
+++import kotlinx.coroutines.async
+++import kotlinx.coroutines.coroutineScope
+++import kotlinx.coroutines.delay
+++import java.text.SimpleDateFormat
+++import java.util.Date
+++import java.util.Locale
+++import java.util.TimeZone
++ import com.movtery.zalithlauncher.utils.logging.Logger
++ import com.movtery.zalithlauncher.utils.network.fetchJsonFromSources
++ import kotlinx.coroutines.CancellationException
++@@ -61,6 +77,9 @@ import java.util.concurrent.TimeUnit
++ 
++ private const val TAG = "LauncherUpgradeVM"
++ 
+++/** ZaRust: the check at launcher open waits this long so it never competes with the first screen */
+++private const val START_CHECK_DELAY_MILLIS = 2_500L
+++
++ sealed interface LauncherUpgradeOperation {
++     data object None : LauncherUpgradeOperation
++     /** 已检查到启动器存在新版本，展示更新信息 */
++@@ -69,8 +88,26 @@ sealed interface LauncherUpgradeOperation {
++     data class SelectApk(val data: RemoteData) : LauncherUpgradeOperation
++     /** 打开网盘分享 */
++     data class OpenCloudDrive(val cloudDrive: RemoteData.CloudDrive) : LauncherUpgradeOperation
+++    /** ZaRust: another build than the installed one is published, show what it holds */
+++    data class ZaRustUpgrade(val offer: ZaRustOffer) : LauncherUpgradeOperation
+++    /** ZaRust: the published APK is being downloaded */
+++    data class ZaRustDownloading(val offer: ZaRustOffer) : LauncherUpgradeOperation
++ }
++ 
+++/**
+++ * ZaRust: what is known about the published build.
+++ * @param build commit of the published build
+++ * @param size size of the APK in bytes, 0 when it could not be asked
+++ * @param publishedAt upload time of the APK (epoch milliseconds), 0 when not known
+++ * @param notes Markdown notes of the builds the installed one does not have, `null` when not available
+++ */
+++data class ZaRustOffer(
+++    val build: String,
+++    val size: Long,
+++    val publishedAt: Long,
+++    val notes: String?
+++)
+++
++ /**
++  * 用于记录启动器更新 ViewModel
++  */
++@@ -84,6 +121,7 @@ class LauncherUpgradeViewModel: ViewModel() {
 +      * @param time 限频时间（毫秒）
 +      * @param lastCheckTime 上次检查的时间戳
 +      */
@@ -70180,7 +71027,7 @@ index 0000000..443b003
 +     private fun isWithinRateLimit(
 +         time: Long,
 +         lastCheckTime: Long
-+@@ -100,6 +101,7 @@ class LauncherUpgradeViewModel: ViewModel() {
++@@ -100,6 +138,7 @@ class LauncherUpgradeViewModel: ViewModel() {
 +     /**
 +      * 更新最后一次检查的时间
 +      */
@@ -70188,7 +71035,7 @@ index 0000000..443b003
 +     private fun updateLastCheckTime() {
 +         UpgradePrefs.lastUpgradeCheck = System.currentTimeMillis()
 +     }
-+@@ -107,34 +109,11 @@ class LauncherUpgradeViewModel: ViewModel() {
++@@ -107,36 +146,101 @@ class LauncherUpgradeViewModel: ViewModel() {
 +     /**
 +      * 在启动时，快速完成所有的检查
 +      */
@@ -70205,8 +71052,32 @@ index 0000000..443b003
 +-            ) {
 +-                Logger.info(TAG, "App start check: Within rate limit, skipping")
 +-                return@launch
-+-            }
-+-
+++        // ZaRust: asks ZaRust's own release (never the upstream project) which build is
+++        // published. Runs in the background a moment after the launcher is on screen and
+++        // stays silent when offline, on any error, or when nothing new is published.
+++        if (startCheckDone) return
+++        startCheckDone = true
+++        viewModelScope.launch(Dispatchers.IO) {
+++            try {
+++                delay(START_CHECK_DELAY_MILLIS)
+++                val published = ZaRustUpdater.download.publishedBuild() ?: return@launch
+++                if (!ZaRustUpdateLogic.offerOnOpen(ZaRustUpdater.ownBuild, published, UpgradePrefs.zarustIgnoredBuild)) {
+++                    return@launch
+++                }
+++                val offer = fetchOffer(published)
+++                withContext(Dispatchers.Main) {
+++                    if (operation is LauncherUpgradeOperation.None) {
+++                        operation = LauncherUpgradeOperation.ZaRustUpgrade(offer)
+++                    }
+++                }
+++            } catch (e: CancellationException) {
+++                throw e
+++            } catch (e: Exception) {
+++                Logger.info(TAG, "Update check at start skipped: ${e.message}")
++             }
+++        }
+++    }
++ 
 +-            val data = fetchRemoteData()
 +-            if (data != null) {
 +-                checkForUpgrade(
@@ -70218,19 +71089,81 @@ index 0000000..443b003
 +-                    },
 +-                    onIsLatest = onIsLatest
 +-                )
-+-            }
+++    private var startCheckDone = false
+++
+++    /** ZaRust: size, time and notes of the published [build]; each may be missing. */
+++    private suspend fun fetchOffer(build: String): ZaRustOffer = coroutineScope {
+++        val asset = async { ZaRustUpdater.download.publishedAsset() }
+++        val notes = async { ZaRustUpdater.download.publishedNotes(build) }
+++        val file = asset.await()
+++        ZaRustOffer(
+++            build = build,
+++            size = file?.size ?: 0L,
+++            publishedAt = file?.publishedAt ?: 0L,
+++            notes = ZaRustUpdateLogic.notesSince(notes.await(), ZaRustUpdater.ownBuild)
+++        )
+++    }
+++
+++    /** ZaRust: progress of the running download, `null` while none runs */
+++    var zarustProgress by mutableStateOf<ZaRustDownload.Progress?>(null)
+++        private set
+++
+++    private var zarustJob: Job? = null
+++
+++    /**
+++     * ZaRust: downloads the published APK (continuing a partial file), checks that it is
+++     * signed like this app and opens Android's install screen.
+++     */
+++    fun zarustDownload(context: Context, offer: ZaRustOffer) {
+++        val appContext = context.applicationContext
+++        if (zarustJob?.isActive == true) return
+++        zarustProgress = ZaRustDownload.Progress.Running(0L, offer.size)
+++        operation = LauncherUpgradeOperation.ZaRustDownloading(offer)
+++        zarustJob = viewModelScope.launch(Dispatchers.IO) {
+++            var message: Int? = null
+++            try {
+++                val apk = ZaRustUpdater.download.download(offer.build) { progress ->
+++                    zarustProgress = progress
+++                }
+++                if (ZaRustUpdater.isOurs(appContext, apk)) {
+++                    withContext(Dispatchers.Main) { ZaRustUpdater.install(appContext, apk) }
+++                } else {
+++                    ZaRustUpdater.download.discard(offer.build)
+++                    message = R.string.zarust_update_bad_file
+++                }
+++            } catch (e: CancellationException) {
+++                throw e
+++            } catch (e: Exception) {
+++                Logger.warning(TAG, "ZaRust update download failed", e)
+++                message = R.string.zarust_update_failed
+++            } finally {
+++                withContext(NonCancellable + Dispatchers.Main) {
+++                    zarustProgress = null
+++                    if (operation is LauncherUpgradeOperation.ZaRustDownloading) {
+++                        operation = LauncherUpgradeOperation.None
+++                    }
+++                    message?.let { Toast.makeText(appContext, it, Toast.LENGTH_LONG).show() }
+++                }
++             }
 +-            updateLastCheckTime()
-+-        }
-++        // ZaRust: no automatic update check, the update dialog is never shown.
++         }
 +     }
 + 
+++    /** ZaRust: stops the download; the bytes on disk stay and are continued next time. */
+++    fun zarustCancelDownload() {
+++        zarustJob?.cancel()
+++        zarustJob = null
+++    }
+++
 +     /**
-+@@ -146,36 +125,19 @@ class LauncherUpgradeViewModel: ViewModel() {
++      * 用户在设置内手动点击检查更新
++      * @param onInProgress 准备检查更新
++@@ -146,36 +250,27 @@ class LauncherUpgradeViewModel: ViewModel() {
 +         onInProgress: suspend () -> Unit = {},
 +         onIsLatest: suspend () -> Unit = {}
 +     ): Boolean {
-++        // ZaRust: nothing is fetched from the upstream project and the update dialog is
-++        // never opened; the button in "About" simply answers "already the latest version".
+++        // ZaRust: nothing is fetched from the upstream project. The published ZaRust build
+++        // is asked; a build put off earlier is offered again here.
 +         return checkMutex.withLock {
 +-            if (
 +-                isWithinRateLimit(
@@ -70252,10 +71185,17 @@ index 0000000..443b003
 +-                    },
 +-                    onIsLatest = onIsLatest
 +-                )
-+-            }
+++            val published = ZaRustUpdater.download.publishedBuild() ?: return@withLock false
+++            if (!ZaRustUpdateLogic.isOtherBuild(ZaRustUpdater.ownBuild, published)) {
+++                onIsLatest()
+++                return@withLock true
+++            }
+++            val offer = fetchOffer(published)
+++            withContext(Dispatchers.Main) {
+++                operation = LauncherUpgradeOperation.ZaRustUpgrade(offer)
++             }
 +-            updateLastCheckTime()
 +-            data != null
-++            onIsLatest()
 ++            true
 +         }
 +     }
@@ -70267,7 +71207,7 @@ index 0000000..443b003
 +     private suspend fun fetchRemoteData(): RemoteData? {
 +         return withContext(Dispatchers.IO) {
 +             runCatching {
-+@@ -198,6 +160,7 @@ class LauncherUpgradeViewModel: ViewModel() {
++@@ -198,6 +293,7 @@ class LauncherUpgradeViewModel: ViewModel() {
 +      * @param onUpgrade 发现需要更新时调用
 +      * @param onIsLatest 当前已是最新版本时
 +      */
@@ -70275,6 +71215,84 @@ index 0000000..443b003
 +     private suspend fun checkForUpgrade(
 +         data: RemoteData,
 +         lastIgnored: Int?,
++@@ -231,10 +327,76 @@ fun LauncherUpgradeOperation(
++     operation: LauncherUpgradeOperation,
++     onChanged: (LauncherUpgradeOperation) -> Unit,
++     onIgnoredClick: (code: Int) -> Unit,
++-    onLinkClick: (String) -> Unit
+++    onLinkClick: (String) -> Unit,
+++    zarustProgress: ZaRustDownload.Progress? = null,
+++    onZaRustUpdate: (ZaRustOffer) -> Unit = {},
+++    onZaRustIgnored: (ZaRustOffer) -> Unit = {},
+++    onZaRustCancel: () -> Unit = {}
++ ) {
++     when (operation) {
++         is LauncherUpgradeOperation.None -> {}
+++        is LauncherUpgradeOperation.ZaRustUpgrade -> {
+++            val offer = operation.offer
+++            //Zalith's own update dialog, filled with ZaRust's build, size, time and notes
+++            val lines = mutableListOf(
+++                stringResource(R.string.upgrade_version_change, ZaRustUpdateLogic.shortBuild(offer.build))
+++            )
+++            if (offer.size > 0L) {
+++                lines += stringResource(R.string.upgrade_version_size, formatFileSize(offer.size))
+++            }
+++            if (offer.publishedAt > 0L) {
+++                val time = remember(offer.publishedAt) {
+++                    SimpleDateFormat("d MMM yyyy HH:mm", Locale.getDefault()).apply {
+++                        timeZone = TimeZone.getTimeZone("Asia/Makassar")
+++                    }.format(Date(offer.publishedAt)) + " WITA"
+++                }
+++                lines += stringResource(R.string.upgrade_version_create_at, time)
+++            }
+++            val notes = offer.notes ?: stringResource(R.string.zarust_update_no_notes)
+++            val data = remember(offer, notes) {
+++                RemoteData(
+++                    code = 0,
+++                    version = ZaRustUpdateLogic.shortBuild(offer.build),
+++                    createdAt = "",
+++                    files = emptyList(),
+++                    defaultBody = RemoteData.RemoteBody(language = "", markdown = notes),
+++                    bodies = emptyList()
+++                )
+++            }
+++            UpgradeDialog(
+++                data = data,
+++                onDismissRequest = {
+++                    onChanged(LauncherUpgradeOperation.None)
+++                },
+++                onFilesClick = {
+++                    onZaRustUpdate(offer)
+++                },
+++                onIgnored = {
+++                    onZaRustIgnored(offer)
+++                },
+++                onLinkClick = onLinkClick,
+++                onCloudDriveClick = {},
+++                header = lines.joinToString("  \n"),
+++                confirmText = stringResource(R.string.zarust_update_now)
+++            )
+++        }
+++        is LauncherUpgradeOperation.ZaRustDownloading -> {
+++            val progress = zarustProgress
+++            ZaRustUpdateProgressDialog(
+++                done = when (progress) {
+++                    is ZaRustDownload.Progress.Running -> progress.done
+++                    is ZaRustDownload.Progress.Waiting -> progress.done
+++                    null -> 0L
+++                },
+++                total = when (progress) {
+++                    is ZaRustDownload.Progress.Running -> progress.total
+++                    is ZaRustDownload.Progress.Waiting -> progress.total
+++                    null -> operation.offer.size
+++                },
+++                waiting = progress is ZaRustDownload.Progress.Waiting,
+++                onCancel = onZaRustCancel
+++            )
+++        }
++         is LauncherUpgradeOperation.Upgrade -> {
++             UpgradeDialog(
++                 data = operation.data,
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/viewmodel/SponsorsViewModel.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/viewmodel/SponsorsViewModel.kt
 +index ca60dec..8dcc3f7 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/viewmodel/SponsorsViewModel.kt
@@ -79014,7 +80032,7 @@ index 0000000..443b003
 +     <string name="settings_game_auto_pick_java_runtime_summary">Cuando se requiera Java, el launcher seleccionará automáticamente el entorno apropiado. Si no puede determinarlo, utilizará el entorno Java predeterminado</string>
 +     <string name="settings_game_java_runtime_title">Java Runtime</string>
 +diff --git a/ZalithLauncher/src/main/res/values-in/strings.xml b/ZalithLauncher/src/main/res/values-in/strings.xml
-+index 62258a0..420c159 100644
++index 62258a0..2a80d9b 100644
 +--- a/ZalithLauncher/src/main/res/values-in/strings.xml
 ++++ b/ZalithLauncher/src/main/res/values-in/strings.xml
 +@@ -317,6 +317,7 @@
@@ -79056,7 +80074,7 @@ index 0000000..443b003
 +     <string name="control_editor_style_cabinet_conflict_overwrite">Timpa yang Ada</string>
 +     <string name="control_editor_style_cabinet_conflict_independent">Simpan sebagai Salinan Terpisah</string>
 +     <string name="control_editor_style_cabinet_delete">Yakin ingin menghapus gaya yang dikoleksi %s?</string>
-+@@ -1632,4 +1633,30 @@
++@@ -1632,4 +1633,36 @@
 +     <string name="sponsors_empty">Tidak ada data yang tersedia</string>
 +     <string name="sponsors_last_month_title">Sponsor Bulan Lalu</string>
 +     <string name="sponsors_last_month_summary">Berikut adalah para sponsor yang mendukung %s bulan lalu. Terima kasih atas semua dukungannya!</string>
@@ -79086,6 +80104,12 @@ index 0000000..443b003
 ++    <string name="zarust_horizon_status_new">Belum dicek</string>
 ++    <string name="zarust_horizon_builtin_summary">Udah ada di dalam game. Nyalain di sini, berlaku pas game dibuka lagi.</string>
 ++    <string name="zarust_horizon_restart_note">Berlaku pas game dibuka lagi.</string>
+++    <string name="zarust_update_now">Update</string>
+++    <string name="zarust_update_no_notes">Catatan tidak tersedia.</string>
+++    <string name="zarust_update_downloading">Lagi download update ZaRust</string>
+++    <string name="zarust_update_waiting">Koneksi putus. Lanjut sendiri pas nyambung lagi, gak diulang dari awal.</string>
+++    <string name="zarust_update_failed">Download update gagal. Yang udah kedownload disimpan, coba lagi nanti.</string>
+++    <string name="zarust_update_bad_file">File yang didownload bukan build ZaRust yang sah, jadi gak dipasang. Coba lagi.</string>
 + </resources>
 +diff --git a/ZalithLauncher/src/main/res/values-ja/strings.xml b/ZalithLauncher/src/main/res/values-ja/strings.xml
 +index bbbd6bb..fa3865a 100644
@@ -79223,7 +80247,7 @@ index 0000000..443b003
 +     <string name="settings_game_auto_pick_java_runtime_summary">在需要使用 Java 時，啟動器將自動選擇合適的環境。若無法判斷，將使用預設 Java 環境</string>
 +     <string name="settings_game_java_runtime_title">遊戲 Java 環境</string>
 +diff --git a/ZalithLauncher/src/main/res/values/strings.xml b/ZalithLauncher/src/main/res/values/strings.xml
-+index c8e9537..edb72e9 100644
++index c8e9537..f21c8a4 100644
 +--- a/ZalithLauncher/src/main/res/values/strings.xml
 ++++ b/ZalithLauncher/src/main/res/values/strings.xml
 +@@ -1000,6 +1000,9 @@
@@ -79247,7 +80271,7 @@ index 0000000..443b003
 +     <!-- Switch title in the Game settings tab to let the launcher pick a matching Java runtime -->
 +     <string name="settings_game_auto_pick_java_runtime_title">Auto-Select Java</string>
 +     <!-- Summary of the auto-select Java switch in the Game settings tab -->
-+@@ -3242,4 +3245,30 @@
++@@ -3242,4 +3245,42 @@
 +     <string name="note_weaver_room_size">Room size</string>
 +     <!-- Parameter slider in the NoteWeaver reverb effect -->
 +     <string name="note_weaver_damping">Damping</string>
@@ -79277,6 +80301,18 @@ index 0000000..443b003
 ++    <string name="zarust_horizon_status_new">Not checked</string>
 ++    <string name="zarust_horizon_builtin_summary">Already inside the game. Switch on here, applies at the next start.</string>
 ++    <string name="zarust_horizon_restart_note">Applies the next time the game starts.</string>
+++    <!-- ZaRust in-app update: right button of the update dialog, starts the download -->
+++    <string name="zarust_update_now">Update</string>
+++    <!-- ZaRust in-app update: shown in the update dialog when the notes could not be loaded -->
+++    <string name="zarust_update_no_notes">Notes not available.</string>
+++    <!-- ZaRust in-app update: title of the download progress dialog -->
+++    <string name="zarust_update_downloading">Downloading ZaRust update</string>
+++    <!-- ZaRust in-app update: the connection dropped, the download continues by itself -->
+++    <string name="zarust_update_waiting">Connection lost. Continues by itself when it is back, nothing is downloaded again.</string>
+++    <!-- ZaRust in-app update: toast when the download could not be finished -->
+++    <string name="zarust_update_failed">Update download failed. What is already downloaded is kept, try again later.</string>
+++    <!-- ZaRust in-app update: toast when the downloaded file is broken or not signed by ZaRust -->
+++    <string name="zarust_update_bad_file">The downloaded file is not a valid ZaRust build, so it was not installed. Try again.</string>
 + </resources>
 +diff --git a/ZalithLauncher/src/main/res/values/themes.xml b/ZalithLauncher/src/main/res/values/themes.xml
 +index 6cb5829..5fc1c18 100644

@@ -1402,10 +1402,10 @@ index 41e9645..36fab3e 100644
      }
 diff --git a/crates/horizon-client-render/src/far_rd.rs b/crates/horizon-client-render/src/far_rd.rs
 new file mode 100644
-index 0000000..605d446
+index 0000000..e10e469
 --- /dev/null
 +++ b/crates/horizon-client-render/src/far_rd.rs
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,645 @@
 +//! ZaRust far render distance (R29): what a long view costs, and the switches
 +//! that trade the terrain's draw calls for batched ones.
 +//!
@@ -1457,6 +1457,28 @@ index 0000000..605d446
 +const MULTI_DRAW: u8 = 1;
 +const FLAT: u8 = 2;
 +const FOLD: u8 = 4;
++/// ZaRust R39. The first-person hand is drawn at the end of the world's render
++/// pass (`gfx::hand_fold`) instead of in a pass of its own: the same draws on
++/// the same colour and depth values, one load and store of the whole frame
++/// less. ON: the frame is the same by construction and wgpu's validation
++/// accepts the pass (unit test on its no-GPU backend); not run on a GPU here.
++/// Word `handpass` in `far-rd.txt` gives the hand its own pass back.
++pub const FOLD_HAND: bool = true;
++const HAND_PASS: u8 = 8;
++/// ZaRust R39. Word `splitsides` in `far-rd.txt`: a section's face buckets
++/// that face away from the eye are skipped even across small gaps
++/// (`mesher::sides`: gap 0 instead of 256 quads). Same pixels (the skipped
++/// quads face away and the GPU culls them anyway), fewer triangles sent, more
++/// draw calls. OFF: which way it goes on this GPU is not known; `world cost`
++/// shows the calls and triangles of both.
++const SPLIT_SIDES: u8 = 16;
++/// ZaRust R39. Word `gpustages` in `far-rd.txt`: the renderer's own GPU stage
++/// timers (`gfx::frame_timing`) stay on and `world cost` prints their medians:
++/// the GPU's time for the world and for everything after it. A measurement
++/// only, OFF: while it runs the hand and the alpha fix keep passes of their
++/// own (the timers sit between the passes), so its frames are not the frames
++/// of an ordinary run.
++const GPU_STAGES: u8 = 32;
 +static SWITCHES: AtomicU8 = AtomicU8::new(
 +    (if MULTI_DRAW_ON_ANDROID { MULTI_DRAW } else { 0 })
 +        | (if FLAT_DRAWS_ON_ANDROID { FLAT } else { 0 })
@@ -1471,6 +1493,9 @@ index 0000000..605d446
 +            "multidraw" => bits | MULTI_DRAW,
 +            "flat" => bits | FLAT,
 +            "fold" => bits | FOLD,
++            "handpass" => bits | HAND_PASS,
++            "splitsides" => bits | SPLIT_SIDES,
++            "gpustages" => bits | GPU_STAGES,
 +            _ => bits,
 +        })
 +}
@@ -1483,6 +1508,61 @@ index 0000000..605d446
 +}
 +pub fn fold_alpha_fix() -> bool {
 +    SWITCHES.load(Ordering::Relaxed) & FOLD != 0
++}
++/// R39: whether the hand goes at the end of the world's pass.
++pub fn hand_fold() -> bool {
++    FOLD_HAND && SWITCHES.load(Ordering::Relaxed) & HAND_PASS == 0
++}
++pub fn gpu_stages() -> bool {
++    SWITCHES.load(Ordering::Relaxed) & GPU_STAGES != 0
++}
++/// R39: the GPU stage medians `world cost` prints, in microseconds, and how
++/// many samples they are of; refreshed every 64th timed frame.
++static GPU_STAGE_US: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++static GPU_STAGE_SAMPLES: AtomicU64 = AtomicU64::new(0);
++static GPU_STAGE_TICK: AtomicU64 = AtomicU64::new(0);
++#[inline]
++pub fn gpu_stages_due() -> bool {
++    gpu_stages() && measuring() && GPU_STAGE_TICK.fetch_add(1, Ordering::Relaxed) % 64 == 63
++}
++/// `summaries`: a stage's name, median and worst in ms, and its samples.
++pub fn gpu_stage_medians(summaries: &[(&'static str, f32, f32, usize)]) {
++    for &(name, median, _, samples) in summaries {
++        let slot = match name {
++            "prepare_uploads" => 0,
++            "world" => 1,
++            "post_hand_hud" => 2,
++            _ => continue,
++        };
++        GPU_STAGE_US[slot].store((median.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
++        GPU_STAGE_SAMPLES.store(samples as u64, Ordering::Relaxed);
++    }
++}
++fn gpu_stage_note() -> String {
++    if !gpu_stages() {
++        return "gpu stages not asked for".to_owned();
++    }
++    let samples = GPU_STAGE_SAMPLES.load(Ordering::Relaxed);
++    if samples == 0 {
++        return "gpu stages asked for, none reported".to_owned();
++    }
++    let ms = |slot: usize| GPU_STAGE_US[slot].load(Ordering::Relaxed) as f64 / 1000.0;
++    format!(
++        "gpu stage medians of {samples} frames: uploads {:.1} world {:.1} hand+gui {:.1} ms",
++        ms(0),
++        ms(1),
++        ms(2),
++    )
++}
++/// R39: the gap of back-facing quads, at most, that `mesher::sides` draws
++/// through to join two runs of a section into one call on Android.
++#[inline]
++pub fn side_gap(default: u32) -> u32 {
++    if SWITCHES.load(Ordering::Relaxed) & SPLIT_SIDES != 0 {
++        0
++    } else {
++        default
++    }
 +}
 +pub fn flat_draws() -> bool {
 +    SWITCHES.load(Ordering::Relaxed) & FLAT != 0
@@ -1555,6 +1635,11 @@ index 0000000..605d446
 +static ALPHA_FOLDED: AtomicU64 = AtomicU64::new(0);
 +static ALPHA_OWN_PASS: AtomicU64 = AtomicU64::new(0);
 +static SCALED_PRESENTATION: AtomicU64 = AtomicU64::new(0);
++/// R39: frames whose hand was drawn in the world's pass, and in its own;
++/// sections in the frustum and the radius that the cave-culling graph hid.
++static HAND_FOLDED: AtomicU64 = AtomicU64::new(0);
++static HAND_OWN_PASS: AtomicU64 = AtomicU64::new(0);
++static OCCLUDED: AtomicU64 = AtomicU64::new(0);
 +thread_local! {
 +    static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 +}
@@ -1633,6 +1718,19 @@ index 0000000..605d446
 +        SCALED_PRESENTATION.fetch_add(1, Ordering::Relaxed);
 +    }
 +}
++/// R39: where a world frame's hand was drawn (`None`: no hand), and the
++/// sections its cave-culling graph hid.
++pub fn hand_and_occlusion(hand_folded: Option<bool>, occluded: u64) {
++    if !measuring() {
++        return;
++    }
++    match hand_folded {
++        Some(true) => HAND_FOLDED.fetch_add(1, Ordering::Relaxed),
++        Some(false) => HAND_OWN_PASS.fetch_add(1, Ordering::Relaxed),
++        None => 0,
++    };
++    OCCLUDED.fetch_add(occluded, Ordering::Relaxed);
++}
 +/// The terrain a world frame draws: sections in view and resident, draw list
 +/// entries, the calls they take, the translucent ones among the entries, and
 +/// the triangles of all of them.
@@ -1676,6 +1774,9 @@ index 0000000..605d446
 +    pub alpha_folded: u64,
 +    pub alpha_own_pass: u64,
 +    pub scaled_presentation: u64,
++    pub hand_folded: u64,
++    pub hand_own_pass: u64,
++    pub occluded: u64,
 +}
 +/// The sums since the last call; clears them.
 +pub fn take() -> Window {
@@ -1701,6 +1802,9 @@ index 0000000..605d446
 +        alpha_folded: n(&ALPHA_FOLDED),
 +        alpha_own_pass: n(&ALPHA_OWN_PASS),
 +        scaled_presentation: n(&SCALED_PRESENTATION),
++        hand_folded: n(&HAND_FOLDED),
++        hand_own_pass: n(&HAND_OWN_PASS),
++        occluded: n(&OCCLUDED),
 +    }
 +}
 +impl Window {
@@ -1741,8 +1845,72 @@ index 0000000..605d446
 +            share(self.scaled_presentation),
 +            if fold_alpha_fix() { "on" } else { "off" },
 +        ));
++        // R39.
++        let outside = self
++            .resident
++            .saturating_sub(self.visible)
++            .saturating_sub(self.occluded);
++        text.push_str(&format!(
++            "; r39: hand in the world pass {}% own pass {}% of frames (switch {}), side gap {} \
++             quads; culled per frame: {} hidden by cave culling, {} outside the view or the \
++             distance; {}; {}",
++            share(self.hand_folded),
++            share(self.hand_own_pass),
++            if hand_fold() { "on" } else { "off" },
++            side_gap(256),
++            per(self.occluded),
++            per(outside),
++            gpu_stage_note(),
++            gpu_clock(),
++        ));
 +        text
 +    }
++}
++
++/// R39: what the kernel says about the GPU right now, for `world cost`: its
++/// clock, the top clock it may use and how busy it is (Qualcomm's `kgsl`
++/// files). A phone that keeps the GPU below its top clock, or busy well under
++/// 100% at a low frame rate, is not limited by what the game draws. Read once
++/// per log line; "not readable" when the system does not let an app see them.
++fn gpu_clock() -> String {
++    #[cfg(target_os = "android")]
++    {
++        let read = |name: &str| {
++            std::fs::read_to_string(format!("/sys/class/kgsl/kgsl-3d0/{name}"))
++                .ok()
++                .map(|text| text.trim().to_owned())
++        };
++        describe_gpu_clock(
++            read("gpuclk").or_else(|| read("devfreq/cur_freq")),
++            read("max_gpuclk").or_else(|| read("devfreq/max_freq")),
++            read("gpu_busy_percentage").or_else(|| read("gpubusy")),
++            read("temp"),
++        )
++    }
++    #[cfg(not(target_os = "android"))]
++    {
++        describe_gpu_clock(None, None, None, None)
++    }
++}
++fn describe_gpu_clock(
++    clock: Option<String>,
++    top: Option<String>,
++    busy: Option<String>,
++    temp: Option<String>,
++) -> String {
++    let mhz = |text: &Option<String>| {
++        text.as_ref()
++            .and_then(|t| t.split_whitespace().next()?.parse::<u64>().ok())
++            .map(|hz| format!("{} MHz", hz / 1_000_000))
++    };
++    let or = |v: Option<String>| v.unwrap_or_else(|| "not readable".to_owned());
++    format!(
++        "gpu clock {} of top {}, busy {}, temperature {}",
++        or(mhz(&clock)),
++        or(mhz(&top)),
++        or(busy),
++        or(temp),
++    )
 +}
 +
 +#[cfg(test)]
@@ -1758,6 +1926,54 @@ index 0000000..605d446
 +        assert_eq!(parse("multidraw, flat"), MULTI_DRAW | FLAT);
 +        assert_eq!(parse("multi draw lod"), 0);
 +        assert_eq!(parse("fold"), FOLD);
++        assert_eq!(parse("handpass"), HAND_PASS);
++        assert_eq!(parse("fold splitsides"), FOLD | SPLIT_SIDES);
++        assert_eq!(parse("hand pass split sides"), 0);
++    }
++
++    #[test]
++    fn gpu_stage_medians_are_printed_once_reported() {
++        assert_eq!(parse("gpustages"), GPU_STAGES);
++        assert!(!gpu_stages() && !gpu_stages_due());
++        assert_eq!(gpu_stage_note(), "gpu stages not asked for");
++        SWITCHES.fetch_or(GPU_STAGES, Ordering::Relaxed);
++        assert_eq!(gpu_stage_note(), "gpu stages asked for, none reported");
++        gpu_stage_medians(&[
++            ("prepare_uploads", 0.25, 1.0, 120),
++            ("world", 21.5, 30.0, 120),
++            ("post_hand_hud", 2.0, 3.0, 120),
++            ("other", 9.0, 9.0, 1),
++        ]);
++        assert_eq!(
++            gpu_stage_note(),
++            "gpu stage medians of 120 frames: uploads 0.2 world 21.5 hand+gui 2.0 ms"
++        );
++        SWITCHES.fetch_and(!GPU_STAGES, Ordering::Relaxed);
++    }
++
++    #[test]
++    fn the_r39_switches_are_off_until_named() {
++        // No test of this crate calls `configure`.
++        assert!(hand_fold());
++        assert_eq!(side_gap(256), 256);
++    }
++
++    #[test]
++    fn the_gpu_clock_is_described_or_said_unreadable() {
++        assert_eq!(
++            describe_gpu_clock(None, None, None, None),
++            "gpu clock not readable of top not readable, busy not readable, temperature not readable"
++        );
++        assert_eq!(
++            describe_gpu_clock(
++                Some("625000000".into()),
++                Some("800000000".into()),
++                Some("97 %".into()),
++                Some("61000".into()),
++            ),
++            "gpu clock 625 MHz of top 800 MHz, busy 97 %, temperature 61000"
++        );
++        assert!(describe_gpu_clock(Some("x".into()), None, None, None).starts_with("gpu clock not readable"));
 +    }
 +
 +    #[test]
@@ -1781,6 +1997,9 @@ index 0000000..605d446
 +            alpha_folded: 9,
 +            alpha_own_pass: 1,
 +            scaled_presentation: 0,
++            hand_folded: 8,
++            hand_own_pass: 2,
++            occluded: 12_000,
 +        };
 +        let text = window.describe();
 +        assert!(text.contains("visibility 0.5"), "{text}");
@@ -1802,6 +2021,16 @@ index 0000000..605d446
 +            ),
 +            "{text}"
 +        );
++        assert!(
++            text.contains("hand in the world pass 80% own pass 20% of frames (switch on), side gap 256 quads"),
++            "{text}"
++        );
++        assert!(
++            text.contains(
++                "culled per frame: 1200 hidden by cave culling, 1000 outside the view or the distance"
++            ),
++            "{text}"
++        );
 +        // No frames: no division by zero.
 +        assert!(Window::default().describe().contains("begin 0.0"));
 +    }
@@ -1816,6 +2045,7 @@ index 0000000..605d446
 +        terrain_parts(Some([1, 2, 3]), 4);
 +        frame_passes(Some(true), true);
 +        frame_passes(Some(false), false);
++        hand_and_occlusion(Some(true), 7);
 +        assert!(terrain_calls_start().is_none());
 +        start_wait_end(None);
 +        assert_eq!(take(), Window::default());
@@ -1879,10 +2109,18 @@ index bc0fa4c..ae5d177 100644
          .flatten()
          .flatten()
 diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
-index fa98329..a9c55cd 100644
+index fa98329..56fd5a9 100644
 --- a/crates/horizon-client-render/src/gfx.rs
 +++ b/crates/horizon-client-render/src/gfx.rs
-@@ -246,6 +246,7 @@ pub mod pack_uniforms;
+@@ -215,6 +215,7 @@ mod frame_scale;
+ mod frame_timing;
+ 
+ mod frame_gen;
++mod hand_fold;
+ mod hdr;
+ mod hdr_stats;
+ pub use hdr::Calibration as HdrCalibration;
+@@ -246,6 +247,7 @@ pub mod pack_uniforms;
  mod pack_weather;
  mod page_runs;
  pub mod panorama;
@@ -1890,7 +2128,7 @@ index fa98329..a9c55cd 100644
  mod readback;
  mod resident;
  mod stars;
-@@ -536,6 +537,9 @@ pub struct Frame<'a> {
+@@ -536,6 +538,9 @@ pub struct Frame<'a> {
      pub entity_spans: &'a [pack_draw::EntitySpan],
      pub weather: &'a [crate::weather::Vertex],
      pub weather_time: crate::weather::Time,
@@ -1900,7 +2138,16 @@ index fa98329..a9c55cd 100644
      /// Horizon Extras' dynamic lights, nearest first (`dynamic_light::select`); empty when off.
      pub dynamic_lights: &'a [[f32; 4]],
      pub colored_lights: &'a [crate::dynamic_light::Colored],
-@@ -927,6 +931,12 @@ pub struct Renderer {
+@@ -896,6 +901,8 @@ pub struct Renderer {
+     frame_scale: Option<frame_scale::FrameScale>,
+     #[cfg(target_os = "android")]
+     opaque_output: Option<opaque_output::OpaqueOutput>,
++    /// ZaRust R39: the depth reset of a hand drawn in the world's pass.
++    depth_reset: Option<hand_fold::DepthReset>,
+     #[cfg(target_os = "android")]
+     startup: Option<crate::android_runtime::graphics_startup::Startup>,
+     /// HDR output (Horizon setting): `Some` while the swapchain is HDR.
+@@ -927,6 +934,12 @@ pub struct Renderer {
      pub hud: HudRenderer,
      /// Vanilla's menu background blur, made on first use.
      menu_blur: Option<crate::menu_blur::MenuBlur>,
@@ -1913,7 +2160,7 @@ index fa98329..a9c55cd 100644
      /// `post_effect` chains, made on first use.
      post_effects: Option<crate::post_chain::PostEffects>,
      /// Where a screenshot's frame is drawn when the swapchain cannot be read back.
-@@ -963,6 +973,8 @@ pub struct Renderer {
+@@ -963,6 +976,8 @@ pub struct Renderer {
      pub gamma: f32,
      /// Optional full-light lightmap (Horizon Extras).
      pub fullbright: bool,
@@ -1922,7 +2169,7 @@ index fa98329..a9c55cd 100644
      /// The Improved transparency option (`GameRenderer.useImprovedTransparency`).
      pub improved_transparency: bool,
      /// Its passes and targets, made when first drawn with.
-@@ -1620,7 +1632,10 @@ async fn open_backend(
+@@ -1620,7 +1635,10 @@ async fn open_backend(
          }
          | oit::features(&adapter)
          | (adapter.features()
@@ -1934,7 +2181,7 @@ index fa98329..a9c55cd 100644
                  wgpu::Features::empty()
              } else {
                  wgpu::Features::INDIRECT_FIRST_INSTANCE
-@@ -1635,7 +1650,9 @@ async fn open_backend(
+@@ -1635,7 +1653,9 @@ async fn open_backend(
                  | wgpu::Features::SUBGROUP
                  | wgpu::Features::VERTEX_WRITABLE_STORAGE
                  | wgpu::Features::CLEAR_TEXTURE
@@ -1945,7 +2192,7 @@ index fa98329..a9c55cd 100644
      let driver = format!("{} {}", info.driver, info.driver_info);
      startup_step(format_args!(
          "requesting the device (driver {}) with features [{features}] and the adapter's \
-@@ -1687,6 +1704,8 @@ async fn open_backend(
+@@ -1687,6 +1707,8 @@ async fn open_backend(
                  );
                  lost.store(true, std::sync::atomic::Ordering::Relaxed);
              });
@@ -1954,7 +2201,7 @@ index fa98329..a9c55cd 100644
              Ok(Opened {
                  instance,
                  surface,
-@@ -1699,6 +1718,14 @@ async fn open_backend(
+@@ -1699,6 +1721,14 @@ async fn open_backend(
          Err(e) => Err(NoDevice::Failed(format!("{name} device: {e}"))),
      }
  }
@@ -1969,7 +2216,7 @@ index fa98329..a9c55cd 100644
  /// What to tell a player whose system offers no usable graphics adapter.
  /// Vulkan is loaded at run time (the game links no graphics library), so a
  /// missing driver shows here rather than as a missing-DLL dialog.
-@@ -1718,6 +1745,66 @@ const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon
+@@ -1718,6 +1748,66 @@ const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon
  fn startup_step(step: std::fmt::Arguments) {
      log::info!("Horizon renderer: {step}");
      log::logger().flush();
@@ -2036,7 +2283,7 @@ index fa98329..a9c55cd 100644
  }
  /// How far the first frame on a new device got, for `startup_step`.
  #[derive(Clone, Copy, PartialEq, Eq)]
-@@ -2143,7 +2230,7 @@ impl Renderer {
+@@ -2143,7 +2233,7 @@ impl Renderer {
                      })],
                  }),
                  multiview_mask: None,
@@ -2045,7 +2292,7 @@ index fa98329..a9c55cd 100644
              })
          };
          let pipeline_in = |layout: &wgpu::PipelineLayout,
-@@ -2724,6 +2811,7 @@ impl Renderer {
+@@ -2724,6 +2814,7 @@ impl Renderer {
          } else {
              entity_source
          };
@@ -2053,7 +2300,7 @@ index fa98329..a9c55cd 100644
          let entity_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
              label: Some("Horizon entities"),
              source: wgpu::ShaderSource::Wgsl(entity_source.into()),
-@@ -2973,7 +3061,7 @@ impl Renderer {
+@@ -2973,7 +3064,7 @@ impl Renderer {
                      })],
                  }),
                  multiview_mask: None,
@@ -2062,7 +2309,7 @@ index fa98329..a9c55cd 100644
              })
          };
          let entity_pipeline = |label, cull_mode, depth_write, compare, bias, blend, clouds| {
-@@ -3186,7 +3274,7 @@ impl Renderer {
+@@ -3186,7 +3277,7 @@ impl Renderer {
                  })],
              }),
              multiview_mask: None,
@@ -2071,7 +2318,7 @@ index fa98329..a9c55cd 100644
          };
          let additive_pipeline = device.create_render_pipeline(&additive_descriptor);
          // HDR output's mark on lightning bolts: fs_hdr_mark over the bolts' own vertex layout,
-@@ -3268,7 +3356,7 @@ impl Renderer {
+@@ -3268,7 +3359,7 @@ impl Renderer {
                  })],
              }),
              multiview_mask: None,
@@ -2080,7 +2327,7 @@ index fa98329..a9c55cd 100644
          };
          let celestial_pipeline = device.create_render_pipeline(&celestial_descriptor);
          let mut late_sky = opaque_terrain.as_ref().and_then(|_| {
-@@ -3429,6 +3517,7 @@ impl Renderer {
+@@ -3429,6 +3520,7 @@ impl Renderer {
              bind_group_layouts: &[Some(&border_bindings)],
              ..Default::default()
          });
@@ -2088,7 +2335,7 @@ index fa98329..a9c55cd 100644
          let border_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
              label: Some("Horizon world border"),
              source: wgpu::ShaderSource::Wgsl(include_str!("border.wgsl").into()),
-@@ -3487,8 +3576,9 @@ impl Renderer {
+@@ -3487,8 +3579,9 @@ impl Renderer {
                  })],
              }),
              multiview_mask: None,
@@ -2099,7 +2346,7 @@ index fa98329..a9c55cd 100644
          let screen_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
              label: Some("Horizon screen effects"),
              source: wgpu::ShaderSource::Wgsl(include_str!("screen.wgsl").into()),
-@@ -3554,7 +3644,7 @@ impl Renderer {
+@@ -3554,7 +3647,7 @@ impl Renderer {
                      })],
                  }),
                  multiview_mask: None,
@@ -2108,7 +2355,7 @@ index fa98329..a9c55cd 100644
              })
          });
          let screen_capacity = 64;
-@@ -3630,7 +3720,7 @@ impl Renderer {
+@@ -3630,7 +3723,7 @@ impl Renderer {
              .get_downlevel_capabilities()
              .flags
              .contains(wgpu::DownlevelFlags::BASE_VERTEX);
@@ -2117,7 +2364,15 @@ index fa98329..a9c55cd 100644
              && device
                  .features()
                  .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
-@@ -3901,6 +3991,9 @@ impl Renderer {
+@@ -3885,6 +3978,7 @@ impl Renderer {
+             frame_scale: None,
+             #[cfg(target_os = "android")]
+             opaque_output: None,
++            depth_reset: None,
+             #[cfg(target_os = "android")]
+             startup,
+             hdr: None,
+@@ -3901,6 +3995,9 @@ impl Renderer {
              pack_terrain_flat: false,
              hud,
              menu_blur: None,
@@ -2127,7 +2382,7 @@ index fa98329..a9c55cd 100644
              post_effects: None,
              readback: readback::Readback::default(),
              info,
-@@ -3921,6 +4014,7 @@ impl Renderer {
+@@ -3921,6 +4018,7 @@ impl Renderer {
              improved_transparency: false,
              oit: None,
              fullbright: false,
@@ -2135,7 +2390,7 @@ index fa98329..a9c55cd 100644
              animated_textures: true,
              present_modes,
          })
-@@ -4917,6 +5011,7 @@ impl Renderer {
+@@ -4917,6 +5015,7 @@ impl Renderer {
      ) {
          let (draws, pages) = (&self.draws[..], &self.draw_pages[..]);
          let (mut i, end) = (first as usize, (first + count) as usize);
@@ -2143,7 +2398,7 @@ index fa98329..a9c55cd 100644
          while i < end {
              let (page, index_page) = pages[i];
              let run = pages[i..end]
-@@ -4944,6 +5039,7 @@ impl Renderer {
+@@ -4944,6 +5043,7 @@ impl Renderer {
              }
              i += run;
          }
@@ -2151,7 +2406,7 @@ index fa98329..a9c55cd 100644
          if pages[first as usize..end]
              .iter()
              .any(|(_, sorted)| sorted.is_some())
-@@ -5405,6 +5501,18 @@ impl Renderer {
+@@ -5405,6 +5505,18 @@ impl Renderer {
          self.world_post.taa = taa;
          self.world_post.upscale = if taa { upscale.clamp(1.0, 4.0) } else { 1.0 };
      }
@@ -2170,7 +2425,16 @@ index fa98329..a9c55cd 100644
      pub fn world_render_size(&self) -> [u32; 2] {
          [self.config.width, self.config.height]
              .map(|v| ((v as f32 * self.world_post.scale).round() as u32).clamp(1, 8192))
-@@ -5799,38 +5907,20 @@ impl Renderer {
+@@ -5634,6 +5746,8 @@ impl Renderer {
+     /// with `HORIZON_SHADER_PACK_TIMING`.
+     /// Additional GPU scopes for opt-in Android reports; ordinary frames add no queries.
+     pub fn set_detailed_gpu_timing(&mut self, on: bool) {
++        // ZaRust R39: `far-rd.txt`'s `gpustages` keeps them on for `world cost`.
++        let on = on || crate::far_rd::gpu_stages();
+         if self.gpu_stages_enabled == on {
+             return;
+         }
+@@ -5799,38 +5913,20 @@ impl Renderer {
          flicker: f32,
          boss_darken: f32,
      ) {
@@ -2223,7 +2487,7 @@ index fa98329..a9c55cd 100644
          if self.fullbright {
              pixels.fill(255);
          }
-@@ -5866,6 +5956,11 @@ impl Renderer {
+@@ -5866,6 +5962,11 @@ impl Renderer {
              );
          }
      }
@@ -2235,7 +2499,7 @@ index fa98329..a9c55cd 100644
      pub fn render(&mut self, frame: &Frame) -> Result<bool> {
          let scaled = self.screenshot_size();
          let rendered = match scaled {
-@@ -5973,6 +6068,10 @@ impl Renderer {
+@@ -5973,6 +6074,10 @@ impl Renderer {
          }
          #[cfg(target_os = "android")]
          {
@@ -2246,7 +2510,7 @@ index fa98329..a9c55cd 100644
              let _ = self.device.poll(wgpu::PollType::Poll);
              let max_in_flight = if self.pack_post.as_ref().is_some_and(|p| p.1.is_some())
                  || self.native.is_some()
-@@ -5988,8 +6087,10 @@ impl Renderer {
+@@ -5988,8 +6093,10 @@ impl Renderer {
                      timeout: Some(std::time::Duration::from_millis(8)),
                  });
              }
@@ -2257,7 +2521,7 @@ index fa98329..a9c55cd 100644
          if self.first_frame == FirstFrame::Acquire {
              // Once: a minimized window acquires nothing for a while.
              startup_step(format_args!("acquiring the first frame"));
-@@ -6424,11 +6525,13 @@ impl Renderer {
+@@ -6424,11 +6531,13 @@ impl Renderer {
          // The occlusion search keeps the full radius: its graph answers `false` beyond the
          // radius it searched, so a radius that follows the fog would hide sections for the
          // frames a new search takes whenever the fog widens.
@@ -2271,7 +2535,30 @@ index fa98329..a9c55cd 100644
          let reachable = &self.occlusion;
          let cutout = &self.lod_cutout;
          // Sections fading out (`leave_section`) are past the render distance:
-@@ -6453,6 +6556,7 @@ impl Renderer {
+@@ -6440,12 +6549,21 @@ impl Renderer {
+             .collect();
+         let mut visible = std::mem::take(&mut self.visible);
+         visible.clear();
++        // R39, for `world cost`: sections in the view that the graph hides.
++        let count_occluded = crate::far_rd::measuring();
++        let occluded = std::cell::Cell::new(0u64);
+         crate::spans::time("visibility", || {
+             self.sections.visible(
+                 camera,
+                 visible_radius,
+                 &Frusta(view, mirror),
+-                |k| !culling || reachable.contains(k),
++                |k| {
++                    let seen = !culling || reachable.contains(k);
++                    if !seen && count_occluded {
++                        occluded.set(occluded.get() + 1);
++                    }
++                    seen
++                },
+                 |x, z| {
+                     (!cutout.is_empty() && cutout.contains(&(x, z)))
+                         || (!leaving.is_empty() && leaving.contains(&(x, z)))
+@@ -6453,6 +6571,7 @@ impl Renderer {
                  &mut visible,
              )
          });
@@ -2279,7 +2566,7 @@ index fa98329..a9c55cd 100644
          let now = std::time::Instant::now();
          let mut visible_lods = std::mem::take(&mut self.visible_lods);
          visible_lods.clear();
-@@ -6568,6 +6672,7 @@ impl Renderer {
+@@ -6568,6 +6687,7 @@ impl Renderer {
                  self.animate(&mut encoder, frame.ticks, !frame.title);
              }
          }
@@ -2287,7 +2574,7 @@ index fa98329..a9c55cd 100644
          self.drawn_sections = visible.len() + visible_lods.len();
          let instances = self.drawn_sections + shadow_visible.len();
          if instances as u64 > self.instance_capacity {
-@@ -7002,6 +7107,27 @@ impl Renderer {
+@@ -7002,6 +7122,27 @@ impl Renderer {
          } else {
              self.section_draws
          };
@@ -2315,7 +2602,7 @@ index fa98329..a9c55cd 100644
          let debug_depth = frame.debug_lines.len() as u32;
          let debug_top = frame.debug_lines_on_top.len() as u32;
          let crosshair = frame.debug_crosshair.len() as u32;
-@@ -7036,6 +7162,8 @@ impl Renderer {
+@@ -7036,6 +7177,8 @@ impl Renderer {
              &mut self.uploads,
              frame.weather,
              frame.weather_time,
@@ -2324,17 +2611,11 @@ index fa98329..a9c55cd 100644
          );
          let outline_edges = frame.outline.len().min(MAX_OUTLINE_EDGES as usize);
          if outline_edges > 0 {
-@@ -8630,6 +8758,22 @@ impl Renderer {
-         if let Some(hdr) = &self.hdr {
-             hdr.keep_world(&mut encoder);
-         }
-+        // ZaRust: F3's 3D crosshair is drawn after the hand and the screen
-+        // effects, in a pass of its own. When nothing is drawn between the
-+        // hand and it (no entity outline, post effect, screen effect, HDR
-+        // mark or world-icon grab), it goes at the end of the hand's pass
-+        // instead: the same target and depth buffer, a pipeline that neither
-+        // tests nor writes depth, so the same pixels, and one full-frame load
-+        // and store less on a tile GPU.
+@@ -7797,6 +7940,37 @@ impl Renderer {
+                 pass.set_bind_group(horizon_shader_api::stages::GROUP, group, &[]);
+             }
+         };
++        // (ZaRust R39: found here, before the world's pass, for the hand drawn in it.)
 +        let crosshair_with_hand = crosshair > 0
 +            && hand_quads > 0
 +            && !pack_draws_hand
@@ -2343,11 +2624,84 @@ index fa98329..a9c55cd 100644
 +            && !self.entity_outline.draws()
 +            && frame.screen.is_empty()
 +            && (frame.title || frame.post_effects.effects.is_empty());
++        // ZaRust R39 (`gfx::hand_fold`): the hand at the end of the world's pass.
++        let hand_folds = hand_fold::Frame {
++            on: crate::far_rd::hand_fold(),
++            hand: hand_quads > 0 && !pack_draws_hand,
++            scaled: scaled.is_some() || self.screenshot.is_some() || self.offscreen.is_some(),
++            hdr: self.hdr.is_some(),
++            gpu_stages: self.gpu_stages.is_some(),
++            hooks: native_render::renderers_installed(),
++            depth_kept: keep_depth || cull.is_some(),
++            oit: oit_on,
++            packs: self.native.is_some() || self.pack_post.is_some(),
++        }
++        .folds();
++        if hand_folds {
++            // The world's pass targets `config.format` without its sRGB suffix.
++            let format = self.config.format.remove_srgb_suffix();
++            if self.depth_reset.as_ref().is_none_or(|reset| reset.format != format) {
++                self.depth_reset = Some(hand_fold::DepthReset::new(&self.device, format));
++            }
++        }
++        let hand_reset = self.depth_reset.as_ref().filter(|_| hand_folds);
++        let hand_folds = hand_reset.is_some();
+         {
+             let attachments = [Some(wgpu::RenderPassColorAttachment {
+                 view: world_view,
+@@ -8461,6 +8635,28 @@ impl Renderer {
+                     0..1,
+                 );
+             }
++            // ZaRust R39 (`gfx::hand_fold`): the hand's own pass, below, as the
++            // last draws of this one: depth 0 everywhere as that pass clears it,
++            // then its draws as they are there.
++            if let Some(reset) = hand_reset {
++                reset.draw(&mut pass, [self.config.width, self.config.height]);
++                pass.set_pipeline(&self.entity_pipeline);
++                pass.set_bind_group(0, &self.hand_group, &[]);
++                pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
++                pass.set_vertex_buffer(0, self.entity_buffer.slice(..));
++                pass.draw_indexed(
++                    0..hand_quads * 6,
++                    ((world_quads + additive_quads) * 4) as i32,
++                    0..1,
++                );
++                if crosshair_with_hand {
++                    pass.set_pipeline(&self.debug_lines_on_top);
++                    pass.set_bind_group(0, &self.crosshair_group, &[]);
++                    pass.set_vertex_buffer(0, self.debug_line_buffer.slice(..));
++                    let first = debug_depth + debug_top;
++                    pass.draw(0..4, first..first + crosshair);
++                }
++            }
+         }
+         if let Some(stages) = &mut self.gpu_stages {
+             stages.screen(
+@@ -8630,7 +8826,21 @@ impl Renderer {
+         if let Some(hdr) = &self.hdr {
+             hdr.keep_world(&mut encoder);
+         }
+-        if hand_quads > 0 && !pack_draws_hand {
++        // ZaRust: F3's 3D crosshair is drawn after the hand and the screen
++        // effects, in a pass of its own. When nothing is drawn between the
++        // hand and it (no entity outline, post effect, screen effect, HDR
++        // mark or world-icon grab), it goes at the end of the hand's pass
++        // instead: the same target and depth buffer, a pipeline that neither
++        // tests nor writes depth, so the same pixels, and one full-frame load
++        // and store less on a tile GPU.
 +        self.crosshair_pass = crosshair > 0 && !crosshair_with_hand;
-         if hand_quads > 0 && !pack_draws_hand {
++        if !frame.title {
++            crate::far_rd::hand_and_occlusion(
++                (hand_quads > 0 && !pack_draws_hand).then_some(hand_folds),
++                occluded.get(),
++            );
++        }
++        if hand_quads > 0 && !pack_draws_hand && !hand_folds {
              let attachments = [Some(wgpu::RenderPassColorAttachment {
                  view: &view_target,
-@@ -8662,6 +8806,13 @@ impl Renderer {
+                 resolve_target: None,
+@@ -8662,6 +8872,13 @@ impl Renderer {
                  ((world_quads + additive_quads) * 4) as i32,
                  0..1,
              );
@@ -2361,7 +2715,7 @@ index fa98329..a9c55cd 100644
              drop(pass);
              if let Some(hdr) = &self.hdr {
                  hdr.mark_hand(&mut encoder);
-@@ -8732,7 +8883,7 @@ impl Renderer {
+@@ -8732,7 +8949,7 @@ impl Renderer {
          }
          // GameRenderer.render3dHud: the debug crosshair after the hand and
          // the screen effects.
@@ -2370,7 +2724,7 @@ index fa98329..a9c55cd 100644
              let attachments = [Some(wgpu::RenderPassColorAttachment {
                  view: &view_target,
                  resolve_target: None,
-@@ -8762,6 +8913,11 @@ impl Renderer {
+@@ -8762,6 +8979,11 @@ impl Renderer {
              pass.draw(0..4, first..first + crosshair);
          }
          let blur_at = menu_blur.map_or(0, |_| frame.hud.blur_at);
@@ -2382,7 +2736,7 @@ index fa98329..a9c55cd 100644
          self.hud.draw_range(
              &mut encoder,
              &view_target,
-@@ -8783,15 +8939,61 @@ impl Renderer {
+@@ -8783,15 +9005,61 @@ impl Renderer {
                      &view_target,
                      [self.config.width, self.config.height],
                      radius,
@@ -2445,7 +2799,7 @@ index fa98329..a9c55cd 100644
          );
          if culling && let Some(cull) = &mut self.cull {
              cull.end(&self.device, &mut encoder);
-@@ -8832,7 +9034,20 @@ impl Renderer {
+@@ -8832,7 +9100,20 @@ impl Renderer {
              scale.present(&mut encoder, &frame.texture);
          }
          #[cfg(target_os = "android")]
@@ -2466,7 +2820,7 @@ index fa98329..a9c55cd 100644
              && let Some(surface) = &surface_frame
          {
              // Sanitize only the final swapchain, after HDR/shader packs/scaling.
-@@ -8856,13 +9071,29 @@ impl Renderer {
+@@ -8856,13 +9137,29 @@ impl Renderer {
                  let size = [self.config.width, self.config.height];
                  Some(copy_frame(&self.device, &mut encoder, &texture, size))
              });
@@ -2496,7 +2850,17 @@ index fa98329..a9c55cd 100644
          #[cfg(target_os = "android")]
          // Reused devices start with FirstFrame::Drawn too; their new renderer
          // still has a startup marker that must complete after its first submit.
-@@ -9857,7 +10088,7 @@ mod tests {
+@@ -8879,6 +9176,9 @@ impl Renderer {
+         }
+         if let Some(stages) = &mut self.gpu_stages {
+             stages.submitted(&self.queue);
++            if crate::far_rd::gpu_stages_due() {
++                crate::far_rd::gpu_stage_medians(&stages.summaries());
++            }
+         }
+         if let Some(Some(timer)) = Self::pass_timer(&mut self.pack_post, &mut self.native) {
+             timer.submitted(&self.queue);
+@@ -9857,7 +10157,7 @@ mod tests {
          // Improved transparency's files are appended to terrain.wgsl and entity.wgsl.
          let mut sources: Vec<(std::path::PathBuf, String)> = Vec::new();
          for path in files {
@@ -2630,6 +2994,251 @@ index 959fb1d..010e2e9 100644
              })
          };
          let pipelines = Pipelines {
+diff --git a/crates/horizon-client-render/src/gfx/hand_fold.rs b/crates/horizon-client-render/src/gfx/hand_fold.rs
+new file mode 100644
+index 0000000..22dda7b
+--- /dev/null
++++ b/crates/horizon-client-render/src/gfx/hand_fold.rs
+@@ -0,0 +1,239 @@
++//! ZaRust R39: the first-person hand at the end of the world's render pass.
++//!
++//! The hand had a render pass of its own right after the world's: the same
++//! colour target loaded and stored again, the same depth buffer cleared to 0
++//! (the far plane, reversed Z). On a tile GPU that is one more load and store
++//! of the whole frame, every frame. When nothing is recorded between the two
++//! passes, the hand's draws go at the end of the world's pass instead, after
++//! this module's one triangle has written depth 0 to every pixel: the depth
++//! buffer then holds exactly what the hand's own pass cleared it to, the
++//! colour target holds exactly what that pass loaded, and the hand's draws,
++//! pipeline, bind group and order are the same. Same pixels, one pass less.
++pub(super) struct DepthReset {
++    pub(super) format: wgpu::TextureFormat,
++    pipeline: wgpu::RenderPipeline,
++}
++impl DepthReset {
++    /// For a pass with one colour target of `format` and the world's
++    /// `Depth32Float` depth buffer, one sample each.
++    pub(super) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
++        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
++            label: Some("Hand depth reset"),
++            source: wgpu::ShaderSource::Wgsl(
++                r#"
++                @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
++                    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
++                    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
++                }
++                @fragment fn fs() -> @location(0) vec4<f32> {
++                    return vec4<f32>(0.0);
++                }
++            "#
++                .into(),
++            ),
++        });
++        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
++            label: Some("Hand depth reset"),
++            layout: None,
++            vertex: wgpu::VertexState {
++                module: &module,
++                entry_point: Some("vs"),
++                compilation_options: Default::default(),
++                buffers: &[],
++            },
++            fragment: Some(wgpu::FragmentState {
++                module: &module,
++                entry_point: Some("fs"),
++                compilation_options: Default::default(),
++                targets: &[Some(wgpu::ColorTargetState {
++                    format,
++                    blend: None,
++                    // Depth only: no colour channel is written.
++                    write_mask: wgpu::ColorWrites::empty(),
++                })],
++            }),
++            primitive: Default::default(),
++            depth_stencil: Some(wgpu::DepthStencilState {
++                format: wgpu::TextureFormat::Depth32Float,
++                depth_write_enabled: Some(true),
++                depth_compare: Some(wgpu::CompareFunction::Always),
++                stencil: Default::default(),
++                bias: Default::default(),
++            }),
++            multisample: Default::default(),
++            multiview_mask: None,
++            cache: crate::gfx::pipeline_cache::get(),
++        });
++        Self { format, pipeline }
++    }
++    /// Depth 0 on every pixel of a target `size` wide and high: the full
++    /// viewport and scissor, then the one triangle.
++    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, size: [u32; 2]) {
++        pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
++        pass.set_scissor_rect(0, 0, size[0], size[1]);
++        pass.set_pipeline(&self.pipeline);
++        pass.draw(0..3, 0..1);
++    }
++}
++/// Whether the hand may go at the end of the world's pass: every way the frame
++/// records something between the two passes, or gives them different targets,
++/// keeps the hand's own pass.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) struct Frame {
++    /// The switch (`far_rd::hand_fold`).
++    pub on: bool,
++    /// The hand has quads and no shader pack draws it.
++    pub hand: bool,
++    /// The world is drawn to a target of its own (Resolution Scale, a post
++    /// stage, a shader pack): its pass does not end on the hand's target.
++    pub scaled: bool,
++    /// HDR marks the frame between the world and the hand.
++    pub hdr: bool,
++    /// GPU stage timing ends its world stage between the two.
++    pub gpu_stages: bool,
++    /// A native mod's `world_drawn` hook records there.
++    pub hooks: bool,
++    /// The world's depth is kept for a later reader (GPU culling, a shader
++    /// pack, a native mod, a material stage).
++    pub depth_kept: bool,
++    /// Order-independent transparency resolves after the world's pass.
++    pub oit: bool,
++    /// A native pack or a shader pack is loaded.
++    pub packs: bool,
++}
++impl Frame {
++    pub(super) fn folds(self) -> bool {
++        self.on
++            && self.hand
++            && !self.scaled
++            && !self.hdr
++            && !self.gpu_stages
++            && !self.hooks
++            && !self.depth_kept
++            && !self.oit
++            && !self.packs
++    }
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    const PLAIN: Frame = Frame {
++        on: true,
++        hand: true,
++        scaled: false,
++        hdr: false,
++        gpu_stages: false,
++        hooks: false,
++        depth_kept: false,
++        oit: false,
++        packs: false,
++    };
++    #[test]
++    fn only_the_plain_frame_folds() {
++        assert!(PLAIN.folds());
++        let others = [
++            Frame { on: false, ..PLAIN },
++            Frame { hand: false, ..PLAIN },
++            Frame { scaled: true, ..PLAIN },
++            Frame { hdr: true, ..PLAIN },
++            Frame { gpu_stages: true, ..PLAIN },
++            Frame { hooks: true, ..PLAIN },
++            Frame { depth_kept: true, ..PLAIN },
++            Frame { oit: true, ..PLAIN },
++            Frame { packs: true, ..PLAIN },
++        ];
++        for frame in others {
++            assert!(!frame.folds(), "{frame:?}");
++        }
++    }
++    /// wgpu's own validation, on its no-GPU backend: the reset is a valid draw
++    /// in a pass shaped like the world's (one colour target, `Depth32Float`),
++    /// after another pipeline's draw and before one.
++    #[test]
++    fn the_reset_is_valid_in_a_pass_like_the_worlds() {
++        let (device, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
++        let format = wgpu::TextureFormat::Rgba8Unorm;
++        let size = [64, 32];
++        let texture = |format, label| {
++            device
++                .create_texture(&wgpu::TextureDescriptor {
++                    label: Some(label),
++                    size: wgpu::Extent3d {
++                        width: size[0],
++                        height: size[1],
++                        depth_or_array_layers: 1,
++                    },
++                    mip_level_count: 1,
++                    sample_count: 1,
++                    dimension: wgpu::TextureDimension::D2,
++                    format,
++                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
++                    view_formats: &[],
++                })
++                .create_view(&Default::default())
++        };
++        let color = texture(format, "color");
++        let depth = texture(wgpu::TextureFormat::Depth32Float, "depth");
++        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
++        let reset = DepthReset::new(&device, format);
++        let mut encoder = device.create_command_encoder(&Default::default());
++        {
++            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++                label: Some("world"),
++                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
++                    view: &color,
++                    resolve_target: None,
++                    depth_slice: None,
++                    ops: wgpu::Operations {
++                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
++                        store: wgpu::StoreOp::Store,
++                    },
++                })],
++                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
++                    view: &depth,
++                    depth_ops: Some(wgpu::Operations {
++                        load: wgpu::LoadOp::Clear(0.0),
++                        store: wgpu::StoreOp::Discard,
++                    }),
++                    stencil_ops: None,
++                }),
++                ..Default::default()
++            });
++            pass.set_scissor_rect(3, 3, 5, 5);
++            reset.draw(&mut pass, size);
++            reset.draw(&mut pass, size);
++        }
++        let _ = encoder.finish();
++        assert!(pollster::block_on(scope.pop()).is_none());
++        // The same check does refuse a pipeline made for another target.
++        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
++        let wrong = DepthReset::new(&device, wgpu::TextureFormat::Bgra8Unorm);
++        let mut encoder = device.create_command_encoder(&Default::default());
++        {
++            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++                label: Some("world"),
++                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
++                    view: &color,
++                    resolve_target: None,
++                    depth_slice: None,
++                    ops: wgpu::Operations {
++                        load: wgpu::LoadOp::Load,
++                        store: wgpu::StoreOp::Store,
++                    },
++                })],
++                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
++                    view: &depth,
++                    depth_ops: Some(wgpu::Operations {
++                        load: wgpu::LoadOp::Clear(0.0),
++                        store: wgpu::StoreOp::Discard,
++                    }),
++                    stencil_ops: None,
++                }),
++                ..Default::default()
++            });
++            wrong.draw(&mut pass, size);
++        }
++        let _ = encoder.finish();
++        assert!(pollster::block_on(scope.pop()).is_some());
++    }
++}
 diff --git a/crates/horizon-client-render/src/gfx/hdr.rs b/crates/horizon-client-render/src/gfx/hdr.rs
 index 36625cb..6194833 100644
 --- a/crates/horizon-client-render/src/gfx/hdr.rs
@@ -2691,6 +3300,25 @@ index 79ae8d4..630c886 100644
              });
              if let Some(e) = pollster::block_on(scope.pop()) {
                  return Err(format!("{}: {e}", stage.file));
+diff --git a/crates/horizon-client-render/src/gfx/native_render.rs b/crates/horizon-client-render/src/gfx/native_render.rs
+index b23ab8e..d2dbf52 100644
+--- a/crates/horizon-client-render/src/gfx/native_render.rs
++++ b/crates/horizon-client-render/src/gfx/native_render.rs
+@@ -32,6 +32,14 @@ pub fn set_mods_built_in(on: bool) {
+     MODS_BUILT_IN.store(on, Ordering::Relaxed);
+ }
+ 
++/// ZaRust R39: whether a trait mod's renderer is installed: `native_world_drawn`
++/// and the other dispatches call nothing when none is.
++pub fn renderers_installed() -> bool {
++    RENDERERS
++        .get()
++        .is_some_and(|renderers| !renderers.is_empty())
++}
++
+ pub fn world_drawn_hooked() -> bool {
+     MODS_BUILT_IN.load(Ordering::Relaxed)
+         || RENDERERS
 diff --git a/crates/horizon-client-render/src/gfx/native_shadow.rs b/crates/horizon-client-render/src/gfx/native_shadow.rs
 index 99a650c..edf3917 100644
 --- a/crates/horizon-client-render/src/gfx/native_shadow.rs
@@ -6596,6 +7224,23 @@ index d8b15fa..2f6f9e3 100644
 +    }
 +    return sum;
 +}
+diff --git a/crates/horizon-client-render/src/mesher/sides.rs b/crates/horizon-client-render/src/mesher/sides.rs
+index 4119483..0f44432 100644
+--- a/crates/horizon-client-render/src/mesher/sides.rs
++++ b/crates/horizon-client-render/src/mesher/sides.rs
+@@ -153,8 +153,10 @@ impl Sides {
+         // visible face buckets in the same `Part` (`Opaque` or `Cutout`). Coalesce
+         // adjacent visible runs within the same `Part` when the intervening back-facing
+         // gap is small, while never bridging across `Opaque` <-> `Cutout` boundaries.
+-        const COALESCE_GAP_QUADS: u32 = if cfg!(all(target_os = "android", not(test))) {
+-            256
++        // ZaRust R39: `far-rd.txt`'s `splitsides` makes the gap 0 (`far_rd::side_gap`).
++        #[allow(non_snake_case)]
++        let COALESCE_GAP_QUADS: u32 = if cfg!(all(target_os = "android", not(test))) {
++            crate::far_rd::side_gap(256)
+         } else {
+             0
+         };
 diff --git a/crates/horizon-client-render/src/mod_list.rs b/crates/horizon-client-render/src/mod_list.rs
 index 5b1cff4..fc3630e 100644
 --- a/crates/horizon-client-render/src/mod_list.rs
@@ -78675,6 +79320,39 @@ index 0000000..443b003
 ++    <!-- LoadingOverlay.LOGO_BACKGROUND_COLOR (239, 50, 61) -->
 ++    <color name="zarust_mojang_loading">#FFEF323D</color>
 ++</resources>
+diff --git a/third_party/wgpu-hal/src/vulkan/swapchain/native.rs b/third_party/wgpu-hal/src/vulkan/swapchain/native.rs
+index ef7231b..f1b38fd 100644
+--- a/third_party/wgpu-hal/src/vulkan/swapchain/native.rs
++++ b/third_party/wgpu-hal/src/vulkan/swapchain/native.rs
+@@ -264,6 +264,28 @@ impl Surface for NativeSurface {
+             conv::map_present_mode(config.present_mode),
+         );
+ 
++        // ZaRust Round 39: one line per swapchain, so a phone log says whether the display
++        // system has to rotate every frame (the surface's current transform is not IDENTITY
++        // while the swapchain is created with IDENTITY below). Reading only; nothing changes.
++        #[cfg(target_os = "android")]
++        match unsafe {
++            self.functor
++                .get_physical_device_surface_capabilities(device.shared.physical_device, self.raw)
++        } {
++            Ok(caps) => log::info!(
++                "ZaRust swapchain: surface currentTransform {:?}, supportedTransforms {:?}, currentExtent {}x{}; asked: extent {}x{}, preTransform IDENTITY, present mode {:?}, images {}",
++                caps.current_transform,
++                caps.supported_transforms,
++                caps.current_extent.width,
++                caps.current_extent.height,
++                config.extent.width,
++                config.extent.height,
++                vk_present_mode,
++                min_image_count,
++            ),
++            Err(e) => log::info!("ZaRust swapchain: surface capabilities not readable: {e}"),
++        }
++
+         let mut info = vk::SwapchainCreateInfoKHR::default()
+             .flags(raw_flags)
+             .surface(self.raw)
 diff --git a/third_party/winit/src/platform/android.rs b/third_party/winit/src/platform/android.rs
 index 42038b5..ed1c7e3 100644
 --- a/third_party/winit/src/platform/android.rs

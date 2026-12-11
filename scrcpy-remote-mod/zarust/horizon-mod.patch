@@ -21062,7 +21062,7 @@ index bc5570f..bf2ed86 100644
          let cls = env.get_object_class(activity)?;
          env.call_static_method(
 diff --git a/crates/horizon-client/src/android_main.rs b/crates/horizon-client/src/android_main.rs
-index 0aacf3f..53fe2b5 100644
+index 0aacf3f..a50c922 100644
 --- a/crates/horizon-client/src/android_main.rs
 +++ b/crates/horizon-client/src/android_main.rs
 @@ -7,6 +7,8 @@ pub use horizon_client::mod_list;
@@ -21134,7 +21134,28 @@ index 0aacf3f..53fe2b5 100644
      if let Err(error) =
          unsafe { native_ime::initialize(state.vm_as_ptr().cast(), state.activity_as_ptr().cast()) }
      {
-@@ -197,6 +235,32 @@ fn init_logging() {
+@@ -180,7 +218,19 @@ fn init_logging() {
+                 return;
+             }
+             log::Log::log(&self.0, record);
+-            diagnostics::log_line(record.level(), record.target(), &record.args().to_string());
++            let message = record.args().to_string();
++            // ZaRust R41: the game's log file only holds what `host::log` sends the
++            // launcher; a plain log line stops at logcat. The Round 39 swapchain
++            // line is written inside the graphics library, which cannot call the
++            // host, so it is passed on from here: once per swapchain configure.
++            // The copy `host::log` logs starts with "Horizon engine:", not with
++            // this prefix, so it is not passed on again.
++            if message.starts_with("ZaRust swapchain:")
++                && horizon_client::android_runtime::host_mode()
++            {
++                host::log(&format!("Horizon engine: {message}"));
++            }
++            diagnostics::log_line(record.level(), record.target(), &message);
+         }
+         fn flush(&self) {
+             diagnostics::request_flush();
+@@ -197,6 +247,32 @@ fn init_logging() {
      }
  }
  
@@ -21167,7 +21188,7 @@ index 0aacf3f..53fe2b5 100644
  #[unsafe(no_mangle)]
  fn android_main(app: AndroidApp) {
      horizon_client::mod_api::install_runtime_hooks(Default::default());
-@@ -210,7 +274,14 @@ fn android_main(app: AndroidApp) {
+@@ -210,7 +286,14 @@ fn android_main(app: AndroidApp) {
          app.enable_motion_axis(axis);
      }
      init_logging();
@@ -21183,7 +21204,7 @@ index 0aacf3f..53fe2b5 100644
          log::error!("Android supplied no application data directory");
          return;
      };
-@@ -225,6 +296,10 @@ fn android_main(app: AndroidApp) {
+@@ -225,6 +308,10 @@ fn android_main(app: AndroidApp) {
      struct ProcessExitGuard;
      impl Drop for ProcessExitGuard {
          fn drop(&mut self) {
@@ -21194,7 +21215,7 @@ index 0aacf3f..53fe2b5 100644
              diagnostics::finish();
              platform::finish();
              APP.with(|slot| *slot.borrow_mut() = None);
-@@ -233,13 +308,28 @@ fn android_main(app: AndroidApp) {
+@@ -233,13 +320,28 @@ fn android_main(app: AndroidApp) {
      }
      let _exit_guard = ProcessExitGuard;
      let engine_data = app.asset_manager().open(c"engine-data.zip");
@@ -21224,7 +21245,7 @@ index 0aacf3f..53fe2b5 100644
      horizon_client::android_runtime::install_clipboard(
          horizon_client::android_runtime::ClipboardHooks {
              get: platform::clipboard_get,
-@@ -259,10 +349,24 @@ fn android_main(app: AndroidApp) {
+@@ -259,10 +361,24 @@ fn android_main(app: AndroidApp) {
      horizon_client::crash::install(home.clone(), "client");
      exit_reports::install(&home);
      let _ = std::fs::remove_file(home.join("android-error.txt"));
@@ -21251,7 +21272,7 @@ index 0aacf3f..53fe2b5 100644
              drop(file);
              std::fs::rename(
                  home.join("engine-data.partial"),
-@@ -272,6 +376,12 @@ fn android_main(app: AndroidApp) {
+@@ -272,6 +388,12 @@ fn android_main(app: AndroidApp) {
          if let Err(error) = copied {
              log::error!("Cannot unpack engine data: {error}");
          }
@@ -21764,7 +21785,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..81e46e8 100644
+index d45b62a..c5a9b01 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -55,6 +55,7 @@ mod agent;
@@ -23458,7 +23479,7 @@ index d45b62a..81e46e8 100644
 +                            );
 +                            // ZaRust (B15): the frame-time split while a container
 +                            // screen is open, one line every five seconds.
-                             #[cfg(target_os = "android")]
++                            #[cfg(target_os = "android")]
 +                            if horizon_client::android_runtime::host_mode()
 +                                && let Some(line) = container_perf::frame(
 +                                    self.title.is_none()
@@ -23498,7 +23519,7 @@ index d45b62a..81e46e8 100644
 +                                        wait: ms(r.last_wait),
 +                                    },
 +                                )
-                             {
++                            {
 +                                crate::host::log(&line);
 +                            }
 +                            // ZaRust far render distance (R29): the plain world's own
@@ -23518,8 +23539,8 @@ index d45b62a..81e46e8 100644
 +                                        gpu: r.gpu_times.last().copied(),
 +                                    },
 +                                );
-+                            #[cfg(target_os = "android")]
-+                            {
+                             #[cfg(target_os = "android")]
+                             {
 +                                world_cost_line = world_cost_due;
                                  performance_sample = crate::performance::record(
                                      ms(elapsed),
@@ -24085,7 +24106,17 @@ index d45b62a..81e46e8 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19487,6 +20781,188 @@ struct GameplayTables {
+@@ -19467,7 +20761,8 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
+ /// `load_resources` binds them into the pack tables and `WorldCore`.
+ struct CoreTables {
+     assets: Assets,
+-    render: RenderAssets,
++    /// Shared from the start: the early world textures are keyed by it.
++    render: Arc<RenderAssets>,
+     item_renderer: horizon_client::item_render::ItemRenderer,
+     visibility: horizon_world::block_render::FaceVisibility,
+     gameplay: GameplayTables,
+@@ -19487,6 +20782,188 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -24274,11 +24305,12 @@ index d45b62a..81e46e8 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19495,8 +20971,31 @@ fn load_core(
+@@ -19495,8 +20972,32 @@ fn load_core(
      headless: bool,
      parallel: bool,
      progress: &Progress,
 +    packs: bool,
++    early_textures: bool,
  ) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
 -    let assets = match Assets::load(root) {
 +    #[cfg(target_os = "android")]
@@ -24307,7 +24339,7 @@ index d45b62a..81e46e8 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,16 +21007,25 @@ fn load_core(
+@@ -19508,17 +21009,45 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -24330,19 +24362,40 @@ index d45b62a..81e46e8 100644
 -                    root,
 -                    render.model_library.clone(),
 -                )
+-                .map_err(|e| e.to_string());
 +                if let Some(split) = horizon_client::assets::take_stage_split() {
 +                    stage_line(format!("Horizon: {split}"));
 +                }
-+                let item_renderer = sub_timed("item renderer", || {
-+                    horizon_client::item_render::ItemRenderer::load_with_library(
-+                        root,
-+                        render.model_library.clone(),
-+                    )
-+                })
-                 .map_err(|e| e.to_string());
++                let render = Arc::new(render);
++                // ZaRust start-up R41: the world's textures are prepared here,
++                // beside the item renderer, instead of after every core table,
++                // so the idle event thread can give them to the renderer while
++                // the tables still load (`Loading::give_world_assets_early`).
++                // The same function over the same sprites; joined before this
++                // step ends.
++                let item_renderer = std::thread::scope(|beside| {
++                    if early_textures && parallel && EARLY_WORLD_TEXTURES {
++                        let render = render.clone();
++                        beside.spawn(move || {
++                            sub_timed("renderer textures (early, beside the core tables)", || {
++                                let forcefield = Arc::new(load_forcefield(root));
++                                let prepared = prepare_world_textures(&render, &forcefield);
++                                EARLY_WORLD.offer(render, EarlyWorld { forcefield, prepared });
++                            });
++                        });
++                    }
++                    sub_timed("item renderer", || {
++                        horizon_client::item_render::ItemRenderer::load_with_library(
++                            root,
++                            render.model_library.clone(),
++                        )
++                    })
++                    .map_err(|e| e.to_string())
++                });
                  Ok((render, item_renderer))
              });
-@@ -19527,18 +21035,22 @@ fn load_core(
+             // Nor the face visibility the mesher and the block entity
+@@ -19527,18 +21056,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -24370,7 +24423,7 @@ index d45b62a..81e46e8 100644
              (
                  render.join(),
                  gameplay,
-@@ -19566,21 +21078,57 @@ fn load_core(
+@@ -19566,21 +21099,69 @@ fn load_core(
          render,
      }))
  }
@@ -24380,6 +24433,18 @@ index d45b62a..81e46e8 100644
 +/// ZaRust start-up R29: `false` prepares the renderer's textures after the game's
 +/// own CPU resources, as before, instead of beside them.
 +const HANDOFF_CPU_TOGETHER: bool = true;
++/// ZaRust start-up R41: `false` prepares the world's textures at the hand-over
++/// step and gives them to the renderer in the hand-over itself, as before.
++const EARLY_WORLD_TEXTURES: bool = true;
++
++/// The world's textures prepared early, with the world border's image they hold.
++struct EarlyWorld {
++    forcefield: Arc<(u32, u32, Vec<u8>)>,
++    prepared: horizon_client::gfx::PreparedTextures,
++}
++/// ZaRust start-up R41: from the loader to whichever uses them, once.
++static EARLY_WORLD: horizon_core::early_slot::Slot<RenderAssets, EarlyWorld> =
++    horizon_core::early_slot::Slot::new();
 +
 +/// `block-behaviours.json`, parsed.
 +fn read_behaviour_json(root: &std::path::Path) -> std::result::Result<serde_json::Value, String> {
@@ -24435,7 +24500,7 @@ index d45b62a..81e46e8 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19589,15 +21137,23 @@ fn gameplay_tables(
+@@ -19589,15 +21170,23 @@ fn gameplay_tables(
      );
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
@@ -24464,7 +24529,7 @@ index d45b62a..81e46e8 100644
          motion: motion?,
          behaviour_json,
          facts,
-@@ -19621,6 +21177,33 @@ fn load_resources(
+@@ -19621,6 +21210,33 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -24498,16 +24563,31 @@ index d45b62a..81e46e8 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19663,7 +21246,7 @@ fn load_resources(
+@@ -19663,7 +21279,14 @@ fn load_resources(
      let (core, loaded_gui) = loop {
          let (ui, core) = std::thread::scope(|scope| {
              let core = Step::spawn(scope, parallel, || {
 -                load_core(&root, headless, parallel, progress)
-+                load_core(&root, headless, parallel, progress, root != vanilla_root)
++                load_core(
++                    &root,
++                    headless,
++                    parallel,
++                    progress,
++                    root != vanilla_root,
++                    menu && !headless,
++                )
              });
              let ui = load_ui(&root).map(|ui| offer(ui, &root));
              (ui, core.join())
-@@ -19746,16 +21329,45 @@ fn load_resources(
+@@ -19707,7 +21330,6 @@ fn load_resources(
+         collision,
+     } = core;
+     let assets = Arc::new(assets);
+-    let render = Arc::new(render);
+     let biomes = Arc::new(biomes);
+     if let Some(folder) = launch_world {
+         world_loading::preload_launch_world(folder, &root, assets.registry, biomes.clone());
+@@ -19746,16 +21368,77 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -24534,7 +24614,39 @@ index d45b62a..81e46e8 100644
 -    let renderer_cpu = menu.then(|| prepare_renderer_textures(&pack));
 +    // ZaRust start-up R29: the two do not read each other's work, so the textures
 +    // are prepared on a thread of their own while this one loads the game's part.
-+    let (game_cpu, renderer_cpu) = if menu && parallel && HANDOFF_CPU_TOGETHER {
++    // ZaRust start-up R41: the textures prepared early. Unclaimed: carried along
++    // as the ones made here were. Claimed: the event thread gave them to the
++    // loading renderer (or is doing so), and `Loading::finish` knows.
++    let early = EARLY_WORLD.settle(&pack.render);
++    let early_claimed = matches!(early, horizon_core::early_slot::Settled::Claimed);
++    if menu {
++        stage_line(format!(
++            "Horizon: world textures prepared early: {}",
++            match &early {
++                horizon_core::early_slot::Settled::Prepared(_) =>
++                    "ready, not yet taken by the event thread (carried to the hand-over)",
++                horizon_core::early_slot::Settled::Claimed => "taken by the event thread",
++                horizon_core::early_slot::Settled::Nothing => "none (made now)",
++            }
++        ));
++    }
++    let (game_cpu, renderer_cpu) = if let (true, horizon_core::early_slot::Settled::Prepared(early)) =
++        (menu, early)
++    {
++        (
++            Some(sub_timed("game CPU resources (handoff CPU)", || {
++                GameCpuResources::load(&root)
++            })?),
++            Some(early.prepared),
++        )
++    } else if menu && early_claimed {
++        (
++            Some(sub_timed("game CPU resources (handoff CPU)", || {
++                GameCpuResources::load(&root)
++            })?),
++            None,
++        )
++    } else if menu && parallel && HANDOFF_CPU_TOGETHER {
 +        let (game_cpu, textures) = std::thread::scope(|scope| {
 +            let pack = &pack;
 +            let textures = scope.spawn(move || {
@@ -24557,7 +24669,7 @@ index d45b62a..81e46e8 100644
      if menu {
          log::info!(
              "Horizon: handoff CPU resources prepared on worker in {} ms",
-@@ -19767,7 +21379,14 @@ fn load_resources(
+@@ -19767,7 +21450,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -24573,7 +24685,7 @@ index d45b62a..81e46e8 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19793,10 +21412,11 @@ fn load_resources(
+@@ -19793,10 +21483,11 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -24587,7 +24699,7 @@ index d45b62a..81e46e8 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +21443,11 @@ fn load_resources(
+@@ -19823,10 +21514,11 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -24601,7 +24713,7 @@ index d45b62a..81e46e8 100644
          }
          None
      };
-@@ -19864,49 +21485,62 @@ fn load_world_rest(
+@@ -19864,49 +21556,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -24680,7 +24792,7 @@ index d45b62a..81e46e8 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +21580,21 @@ fn load_world_rest(
+@@ -19946,14 +21651,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -24704,7 +24816,29 @@ index d45b62a..81e46e8 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -20144,6 +21785,7 @@ fn hwnd(window: &Window) -> Option<isize> {
+@@ -19980,13 +21692,19 @@ fn load_world_rest(
+ 
+ /// CPU mip chains for the block sprites and world border.
+ fn prepare_renderer_textures(pack: &PackResources) -> horizon_client::gfx::PreparedTextures {
+-    let assets = &pack.render;
++    prepare_world_textures(&pack.render, &pack.forcefield)
++}
++/// [`prepare_renderer_textures`] from its two inputs.
++fn prepare_world_textures(
++    assets: &RenderAssets,
++    forcefield: &(u32, u32, Vec<u8>),
++) -> horizon_client::gfx::PreparedTextures {
+     horizon_client::gfx::PreparedTextures::new(
+         &assets.pixels,
+         assets.sprite_size,
+         assets.texture_layers,
+         &assets.sprite_mips,
+-        (&pack.forcefield.2, pack.forcefield.0),
++        (&forcefield.2, forcefield.0),
+     )
+     .with_pbr(
+         &assets.pbr_normals,
+@@ -20144,6 +21862,7 @@ fn hwnd(window: &Window) -> Option<isize> {
  pub(crate) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
      Frame {
          weather: &[],
@@ -24712,7 +24846,86 @@ index d45b62a..81e46e8 100644
          weather_time: horizon_client::weather::Time::new(0, 0.0),
          camera: glam::DVec3::new(0.5, 100.0, 0.5),
          yaw: 0.0,
-@@ -20527,10 +22169,10 @@ impl Loading {
+@@ -20450,6 +22169,9 @@ struct Loading {
+     loaded: Option<std::result::Result<Loaded, String>>,
+     renderer_job: Option<JoinHandle<std::result::Result<Renderer, String>>>,
+     prepared_renderer: Option<Renderer>,
++    /// ZaRust start-up R41: the assets whose world textures `renderer` already
++    /// holds, given under the loading screen (`give_world_assets_early`).
++    world_assets_given: Option<Arc<RenderAssets>>,
+     /// The loader's `Done` arrived: its channel closing afterwards is expected.
+     delivered: bool,
+     handle: Option<JoinHandle<()>>,
+@@ -20458,6 +22180,68 @@ struct Loading {
+     error: Option<Box<dyn std::error::Error>>,
+ }
+ impl Loading {
++    /// ZaRust start-up R41: what the hand-over's `set_world_assets` did on this
++    /// thread while the title waited, done as soon as the loader has the block
++    /// sprites' textures ready, while it still loads its tables and this thread
++    /// only redraws the loading screen. The same call with the same arguments on
++    /// the same renderer; `finish` then skips it for these assets. Only where
++    /// `finish` would take that route (the loading renderer fits the sprites),
++    /// once, after the loading screen's first frame and the title artwork, and never while a pack reload, a
++    /// background renderer or a missing surface is in the way. A failure leaves
++    /// everything to `finish`, as before.
++    fn give_world_assets_early(&mut self) {
++        if self.world_assets_given.is_some()
++            // Never before the loading screen's first frame is on screen.
++            || !self.shown
++            || self.loaded.is_some()
++            || self.gui.is_none()
++            || self.menu.reload_packs
++            || self.renderer_job.is_some()
++            || self.prepared_renderer.is_some()
++            || self.options.as_ref().is_none_or(|o| o.offscreen)
++        {
++            return;
++        }
++        let Some(renderer) = &mut self.renderer else {
++            return;
++        };
++        #[cfg(target_os = "android")]
++        if renderer.suspended {
++            return;
++        }
++        let Some((assets, early)) =
++            EARLY_WORLD.claim(|assets| renderer.matches_sprite_layout(assets.texture_layers))
++        else {
++            return;
++        };
++        let at = Instant::now();
++        let given = renderer.set_world_assets(
++            &assets.pixels,
++            assets.sprite_size,
++            assets.sprite_minimum_size,
++            assets.texture_layers,
++            &assets.sprite_mips,
++            &assets.animations,
++            (&early.forcefield.2, early.forcefield.0),
++            Some(early.prepared),
++        );
++        let text = match &given {
++            Ok(()) => format!(
++                "world textures given to the loading renderer early (took {} ms)",
++                at.elapsed().as_millis()
++            ),
++            Err(e) => format!(
++                "world textures not given early ({e}); the hand-over gives them (after {} ms)",
++                at.elapsed().as_millis()
++            ),
++        };
++        log::info!("Horizon: {text}");
++        #[cfg(target_os = "android")]
++        crate::host::timing(&text);
++        if given.is_ok() {
++            self.world_assets_given = Some(assets);
++        }
++    }
+     /// Keep window/input/lifecycle events flowing while Vulkan creates the
+     /// full game's textures and pipelines. The worker never owns a surface.
+     fn prepare_renderer(&mut self) -> Result<()> {
+@@ -20527,10 +22311,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -24725,7 +24938,7 @@ index d45b62a..81e46e8 100644
                      result
                  })?,
          );
-@@ -20583,6 +22225,8 @@ impl Loading {
+@@ -20583,6 +22367,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -24734,7 +24947,7 @@ index d45b62a..81e46e8 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20606,6 +22250,12 @@ impl Loading {
+@@ -20606,6 +22392,12 @@ impl Loading {
              stop
          });
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
@@ -24747,7 +24960,7 @@ index d45b62a..81e46e8 100644
          match loading_renderer(
              window.clone(),
              offscreen,
-@@ -20616,6 +22266,32 @@ impl Loading {
+@@ -20616,7 +22408,34 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -24778,9 +24991,11 @@ index d45b62a..81e46e8 100644
 +                    }
 +                }
                  self.renderer = Some(r);
++                self.world_assets_given = None;
              }
              Err(e) => {
-@@ -20663,11 +22339,18 @@ impl Loading {
+                 #[cfg(target_os = "windows")]
+@@ -20663,11 +22482,18 @@ impl Loading {
          };
          let bundle = self.gui.as_ref().expect("the menu bundle was just set");
          if let Some(renderer) = &mut self.renderer {
@@ -24799,15 +25014,24 @@ index d45b62a..81e46e8 100644
              return;
          }
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-@@ -20716,6 +22399,7 @@ impl Loading {
+@@ -20683,6 +22509,7 @@ impl Loading {
+                 r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
+                 horizon_client::hud::GUI_SCALE.store(self.settings.gui_scale, Ordering::Relaxed);
+                 self.renderer = Some(r);
++                self.world_assets_given = None;
+             }
+             Err(e) => self.error = Some(e),
+         }
+@@ -20716,6 +22543,8 @@ impl Loading {
              crate::game::exit_app(event_loop);
              return;
          }
 +        self.poll_menu_realms(event_loop);
++        self.give_world_assets_early();
          #[cfg(target_os = "android")]
          if self.shown
              && self
-@@ -20734,6 +22418,25 @@ impl Loading {
+@@ -20734,6 +22563,25 @@ impl Loading {
              ));
              return;
          }
@@ -24833,7 +25057,7 @@ index d45b62a..81e46e8 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,6 +22490,13 @@ impl Loading {
+@@ -20787,6 +22635,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -24847,7 +25071,7 @@ index d45b62a..81e46e8 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20818,6 +22528,13 @@ impl Loading {
+@@ -20818,6 +22673,14 @@ impl Loading {
      }
      fn finish(&mut self, loaded: Loaded) -> Result<Option<split::Split<'static>>> {
          let handoff_at = Instant::now();
@@ -24858,10 +25082,50 @@ index d45b62a..81e46e8 100644
 +            self.shown,
 +            self.prepared_renderer.is_some()
 +        ));
++        EARLY_WORLD.clear();
          let mut options = self.options.take().ok_or("loading already finished")?;
          options.resources = loaded.root.clone();
          // StartupMenu owns world selection until it can hand it to Game.
-@@ -20937,6 +22654,11 @@ impl Loading {
+@@ -20848,16 +22711,28 @@ impl Loading {
+             .filter(|r| r.matches_sprite_layout(loaded.pack.render.texture_layers))
+         {
+             let assets = &loaded.pack.render;
+-            renderer.set_world_assets(
+-                &assets.pixels,
+-                assets.sprite_size,
+-                assets.sprite_minimum_size,
+-                assets.texture_layers,
+-                &assets.sprite_mips,
+-                &assets.animations,
+-                (&loaded.pack.forcefield.2, loaded.pack.forcefield.0),
+-                loaded.renderer_cpu,
+-            )?;
++            // ZaRust start-up R41: already done under the loading screen for
++            // these very assets.
++            let given = self
++                .world_assets_given
++                .take()
++                .is_some_and(|given| Arc::ptr_eq(&given, assets));
++            #[cfg(target_os = "android")]
++            crate::host::timing(&format!(
++                "hand-over: world textures already in the renderer = {given}"
++            ));
++            if !given {
++                renderer.set_world_assets(
++                    &assets.pixels,
++                    assets.sprite_size,
++                    assets.sprite_minimum_size,
++                    assets.texture_layers,
++                    &assets.sprite_mips,
++                    &assets.animations,
++                    (&loaded.pack.forcefield.2, loaded.pack.forcefield.0),
++                    loaded.renderer_cpu,
++                )?;
++            }
+             renderer.hud.sprite_animations = gui
+                 .atlas
+                 .sprite_animations
+@@ -20937,6 +22812,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -24873,7 +25137,7 @@ index d45b62a..81e46e8 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +22758,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +22916,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -24886,7 +25150,7 @@ index d45b62a..81e46e8 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +22794,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +22952,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -24897,7 +25161,7 @@ index d45b62a..81e46e8 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +22825,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +22983,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -24927,7 +25191,7 @@ index d45b62a..81e46e8 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21111,7 +22864,7 @@ fn loading_app(
+@@ -21111,7 +23022,7 @@ fn loading_app(
      let loading = Loading {
          window: None,
          renderer: None,
@@ -24936,7 +25200,15 @@ index d45b62a..81e46e8 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21171,7 +22924,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21126,6 +23037,7 @@ fn loading_app(
+         loaded: None,
+         renderer_job: None,
+         prepared_renderer: None,
++        world_assets_given: None,
+         delivered: false,
+         handle: Some(loader),
+         shown: false,
+@@ -21171,7 +23083,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -24948,7 +25220,7 @@ index d45b62a..81e46e8 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +23046,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +23205,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -24957,7 +25229,7 @@ index d45b62a..81e46e8 100644
      if !synchronous_startup(&options) {
          return run_loading(options, early_settings, vanilla_root, None, started);
      }
-@@ -22237,4 +23993,5 @@ fn write_level_for_role(
+@@ -22237,4 +24152,5 @@ fn write_level_for_role(
  #[cfg(target_os = "android")]
  pub(crate) fn android_reset_bundled_mods() {
      android_bundled::reset();
@@ -51649,19 +51921,185 @@ index 0000000..155aa92
 +        let _ = std::fs::remove_file(&file);
 +    }
 +}
+diff --git a/crates/horizon-core/src/early_slot.rs b/crates/horizon-core/src/early_slot.rs
+new file mode 100644
+index 0000000..586629c
+--- /dev/null
++++ b/crates/horizon-core/src/early_slot.rs
+@@ -0,0 +1,157 @@
++//! ZaRust start-up R41: a hand-off slot for work one thread prepares early and
++//! exactly one of two others uses.
++//!
++//! The loader prepares the world's textures as soon as the block sprites exist
++//! and [`Slot::offer`]s them. The event thread, idle under the loading screen
++//! while the loader finishes its tables, may [`Slot::claim`] them and give them
++//! to the renderer then; otherwise the loader [`Slot::settle`]s the slot at its
++//! hand-over step and carries the prepared work along as it always did. Either
++//! way the work is used once, for the assets it was prepared from (`Arc`
++//! identity), and never after a newer offer replaced it.
++use std::sync::{Arc, Mutex};
++
++enum State<K, P> {
++    Empty,
++    /// Prepared and unclaimed.
++    Ready(Arc<K>, P),
++    /// The event thread took it for these assets.
++    Claimed(Arc<K>),
++}
++
++/// What the loader finds at its hand-over step.
++#[derive(Debug, PartialEq, Eq)]
++pub enum Settled<P> {
++    /// Nobody claimed it: the prepared work, to carry along as before.
++    Prepared(P),
++    /// The event thread claimed it for these same assets.
++    Claimed,
++    /// Nothing was offered for these assets.
++    Nothing,
++}
++
++pub struct Slot<K, P> {
++    state: Mutex<State<K, P>>,
++}
++impl<K, P> Default for Slot<K, P> {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++impl<K, P> Slot<K, P> {
++    pub const fn new() -> Self {
++        Self {
++            state: Mutex::new(State::Empty),
++        }
++    }
++    fn lock(&self) -> std::sync::MutexGuard<'_, State<K, P>> {
++        self.state.lock().unwrap_or_else(|e| e.into_inner())
++    }
++    /// The loader: `prepared` is ready for `key`. Replaces whatever was there
++    /// (a load that started over, e.g. without a failing resource pack).
++    pub fn offer(&self, key: Arc<K>, prepared: P) {
++        *self.lock() = State::Ready(key, prepared);
++    }
++    /// The event thread: take the prepared work if `accept` says so for its
++    /// key. Declined or absent work stays where it is.
++    pub fn claim(&self, accept: impl FnOnce(&K) -> bool) -> Option<(Arc<K>, P)> {
++        let mut state = self.lock();
++        match &*state {
++            State::Ready(key, _) if accept(key) => {}
++            _ => return None,
++        }
++        let State::Ready(key, prepared) = std::mem::replace(&mut *state, State::Empty) else {
++            unreachable!("matched above under the same lock");
++        };
++        *state = State::Claimed(key.clone());
++        Some((key, prepared))
++    }
++    /// The loader's hand-over step for `key`: empties the slot.
++    pub fn settle(&self, key: &Arc<K>) -> Settled<P> {
++        match std::mem::replace(&mut *self.lock(), State::Empty) {
++            State::Ready(k, prepared) if Arc::ptr_eq(&k, key) => Settled::Prepared(prepared),
++            State::Claimed(k) if Arc::ptr_eq(&k, key) => Settled::Claimed,
++            _ => Settled::Nothing,
++        }
++    }
++    /// Drop whatever is left.
++    pub fn clear(&self) {
++        *self.lock() = State::Empty;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn unclaimed_work_goes_back_to_the_loader_once() {
++        let slot = Slot::<u32, &str>::new();
++        let key = Arc::new(1);
++        assert_eq!(slot.settle(&key), Settled::Nothing);
++        slot.offer(key.clone(), "textures");
++        assert_eq!(slot.settle(&key), Settled::Prepared("textures"));
++        assert_eq!(slot.settle(&key), Settled::Nothing);
++        // Settled work cannot be claimed afterwards.
++        assert!(slot.claim(|_| true).is_none());
++    }
++
++    #[test]
++    fn claimed_work_is_used_once_and_the_loader_is_told() {
++        let slot = Slot::<u32, &str>::new();
++        let key = Arc::new(1);
++        slot.offer(key.clone(), "textures");
++        let (claimed, prepared) = slot.claim(|k| *k == 1).unwrap();
++        assert!(Arc::ptr_eq(&claimed, &key));
++        assert_eq!(prepared, "textures");
++        assert!(slot.claim(|_| true).is_none());
++        assert_eq!(slot.settle(&key), Settled::Claimed);
++        assert_eq!(slot.settle(&key), Settled::Nothing);
++    }
++
++    #[test]
++    fn declined_work_stays_for_the_loader() {
++        let slot = Slot::<u32, &str>::new();
++        let key = Arc::new(1);
++        slot.offer(key.clone(), "textures");
++        assert!(slot.claim(|_| false).is_none());
++        assert_eq!(slot.settle(&key), Settled::Prepared("textures"));
++    }
++
++    #[test]
++    fn work_for_other_assets_is_never_handed_out() {
++        let slot = Slot::<u32, &str>::new();
++        let (old, new) = (Arc::new(1), Arc::new(1));
++        // Equal values, different assets: identity decides.
++        slot.offer(old.clone(), "old");
++        assert_eq!(slot.settle(&new), Settled::Nothing);
++        // A claim for the old assets, then the load starts over.
++        slot.offer(old.clone(), "old");
++        assert!(slot.claim(|_| true).is_some());
++        assert_eq!(slot.settle(&new), Settled::Nothing);
++        slot.offer(old.clone(), "old");
++        slot.offer(new.clone(), "new");
++        assert_eq!(slot.settle(&new), Settled::Prepared("new"));
++        slot.offer(new.clone(), "new");
++        slot.clear();
++        assert_eq!(slot.settle(&new), Settled::Nothing);
++    }
++
++    #[test]
++    fn one_of_two_racing_threads_gets_the_work() {
++        for _ in 0..200 {
++            let slot = Slot::<u32, u32>::new();
++            let key = Arc::new(7);
++            slot.offer(key.clone(), 42);
++            let (claimed, settled) = std::thread::scope(|scope| {
++                let claim = scope.spawn(|| slot.claim(|_| true).map(|(_, p)| p));
++                let settle = scope.spawn(|| slot.settle(&key));
++                (claim.join().unwrap(), settle.join().unwrap())
++            });
++            match (claimed, settled) {
++                (Some(42), Settled::Claimed) => {}
++                (None, Settled::Prepared(42)) => {}
++                other => panic!("the work was lost or used twice: {other:?}"),
++            }
++        }
++    }
++}
 diff --git a/crates/horizon-core/src/lib.rs b/crates/horizon-core/src/lib.rs
-index f04ec21..3fd5fa8 100644
+index f04ec21..75a0a99 100644
 --- a/crates/horizon-core/src/lib.rs
 +++ b/crates/horizon-core/src/lib.rs
-@@ -5,6 +5,7 @@
+@@ -5,8 +5,10 @@
  #![forbid(unsafe_code)]
  
  pub mod biome;
 +pub mod boot_progress;
  pub mod carving;
  pub mod density;
++pub mod early_slot;
  pub mod fast_hash;
-@@ -17,7 +18,9 @@ pub mod player_texture;
+ pub mod geometry;
+ pub mod jmath;
+@@ -17,7 +19,9 @@ pub mod player_texture;
  pub mod position;
  pub mod prepared_files;
  pub mod random;
@@ -54064,7 +54502,7 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..2bc2e15
+index 0000000..12b87b6
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
 @@ -0,0 +1,26288 @@
@@ -70588,7 +71026,7 @@ index 0000000..2bc2e15
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustUpdater.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustUpdater.kt
 +new file mode 100644
-+index 0000000..8f0a696
++index 0000000..b81aaef
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustUpdater.kt
 +@@ -0,0 +1,83 @@
@@ -70618,7 +71056,7 @@ index 0000000..2bc2e15
 ++
 ++    /** The network half, keeping its files in the app's cache. */
 ++    val download: ZaRustDownload by lazy {
-++        ZaRustDownload(PathManager.DIR_CACHE) { Logger.info(TAG, it) }
+++        ZaRustDownload(PathManager.DIR_CACHE, log = { message -> Logger.info(TAG, message) })
 ++    }
 ++
 ++    /** The commit this app was built from, or blank when the build did not record it. */

@@ -7243,10 +7243,10 @@ index 4119483..0f44432 100644
              0
          };
 diff --git a/crates/horizon-client-render/src/mod_list.rs b/crates/horizon-client-render/src/mod_list.rs
-index 5b1cff4..fc3630e 100644
+index 5b1cff4..e11d316 100644
 --- a/crates/horizon-client-render/src/mod_list.rs
 +++ b/crates/horizon-client-render/src/mod_list.rs
-@@ -12,6 +12,31 @@ use std::{
+@@ -12,6 +12,54 @@ use std::{
  
  pub const FILE: &str = "horizon-mods.txt";
  
@@ -7275,10 +7275,33 @@ index 5b1cff4..fc3630e 100644
 +    }
 +}
 +
++/// ZaRust Round 42: AppleSkin, Mouse Tweaks, Inventory Sorter and Dynamic Lights are on until
++/// the player turns them off (they shipped off since Rounds 25/26). Same rule as the head mods:
++/// a `horizon-mods.txt` without [`ZARUST_BUILTIN_MARK`] is from before, so an "off" in it is the
++/// old default and not the player's choice, and is turned on once. Only the mods' own on/off
++/// changes; their sub-options keep their defaults.
++pub const ZARUST_BUILTIN_DEFAULT_ON: [&str; 4] =
++    ["appleskin", "mousetweaks", "inventorysorter", ZARUST_DYNAMIC_LIGHTS];
++pub const ZARUST_BUILTIN_MARK: &str = "builtinDefaultOn:true";
++
++/// Applies the Round 42 default to the sets read from a file that is `marked` or not.
++pub fn zarust_builtin_default_on(
++    enabled: &mut BTreeSet<String>,
++    disabled: &mut BTreeSet<String>,
++    marked: bool,
++) {
++    for id in ZARUST_BUILTIN_DEFAULT_ON {
++        if !marked || !disabled.contains(id) {
++            disabled.remove(id);
++            enabled.insert(id.to_owned());
++        }
++    }
++}
++
  static LIVE_MOD_STATE: OnceLock<Mutex<(BTreeSet<String>, BTreeSet<String>)>> = OnceLock::new();
  
  fn live_state() -> &'static Mutex<(BTreeSet<String>, BTreeSet<String>)> {
-@@ -40,7 +65,7 @@ pub fn is_live_disabled(mod_id: &str) -> Option<bool> {
+@@ -40,7 +88,7 @@ pub fn is_live_disabled(mod_id: &str) -> Option<bool> {
  }
  
  /// Fixed native modules compiled into Android APKs, all opt-in.
@@ -7287,7 +7310,7 @@ index 5b1cff4..fc3630e 100644
      (
          "zoom",
          "Zoom",
-@@ -61,6 +86,33 @@ pub const ANDROID_BUNDLED: [(&str, &str, &str); 4] = [
+@@ -61,6 +109,33 @@ pub const ANDROID_BUNDLED: [(&str, &str, &str); 4] = [
          "SmartF3",
          "Configurable modules for the F3 debug screen",
      ),
@@ -7321,7 +7344,7 @@ index 5b1cff4..fc3630e 100644
  ];
  
  /// The folder holding `.hmod` files, beside `options.txt`.
-@@ -119,7 +171,7 @@ pub struct NativePage {
+@@ -119,7 +194,7 @@ pub struct NativePage {
  
  impl ModList {
      pub fn load(dir: &Path) -> Self {
@@ -7330,19 +7353,21 @@ index 5b1cff4..fc3630e 100644
          sync_live_state(&loaded.enabled, &loaded.disabled);
          loaded
      }
-@@ -143,6 +195,11 @@ impl ModList {
+@@ -143,6 +218,13 @@ impl ModList {
              }
          }
          #[cfg(target_os = "android")]
 +        {
 +            let marked = text.lines().any(|l| l.trim() == ZARUST_HEADS_MARK);
 +            zarust_heads_default_on(&mut enabled, &mut disabled, marked);
++            let marked = text.lines().any(|l| l.trim() == ZARUST_BUILTIN_MARK);
++            zarust_builtin_default_on(&mut enabled, &mut disabled, marked);
 +        }
 +        #[cfg(target_os = "android")]
          let disabled = {
              let mut disabled = disabled;
              for (id, _, _) in ANDROID_BUNDLED {
-@@ -150,6 +207,10 @@ impl ModList {
+@@ -150,6 +232,10 @@ impl ModList {
                      disabled.insert(id.to_owned());
                  }
              }
@@ -7353,7 +7378,7 @@ index 5b1cff4..fc3630e 100644
              disabled
          };
          let mut keys: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-@@ -178,7 +239,11 @@ impl ModList {
+@@ -178,7 +264,11 @@ impl ModList {
              keys.iter()
                  .map(move |(name, key)| format!("key.{id}.{name}:{key}\n"))
          });
@@ -7361,12 +7386,12 @@ index 5b1cff4..fc3630e 100644
 +        let text: String = on.chain(off).chain(keys).collect();
 +        // Round 38: says the two head mods' lines are the player's own choice from here on.
 +        #[cfg(target_os = "android")]
-+        let text = format!("{text}{ZARUST_HEADS_MARK}\n");
++        let text = format!("{text}{ZARUST_HEADS_MARK}\n{ZARUST_BUILTIN_MARK}\n");
 +        text
      }
      /// Mod `id`'s chosen keys, for `Mods::set_bindings`.
      pub fn keys_of(&self, id: &str) -> Vec<(&str, &str)> {
-@@ -252,6 +317,30 @@ mod tests {
+@@ -252,6 +342,60 @@ mod tests {
          assert_eq!(ModList::default().serialize(), "");
      }
  
@@ -7392,6 +7417,36 @@ index 5b1cff4..fc3630e 100644
 +        assert!(on.contains("locatorheads"));
 +        // The mark is not a mod line.
 +        assert!(!ModList::parse("headsDefaultOn:true\n").enabled.contains("headsDefaultOn"));
++    }
++
++    #[test]
++    fn four_built_in_mods_are_on_once_and_a_later_off_sticks() {
++        let sets = |text: &str| {
++            let list = ModList::parse(text);
++            let (mut on, mut off) = (list.enabled, list.disabled);
++            let marked = text.lines().any(|l| l.trim() == ZARUST_BUILTIN_MARK);
++            zarust_builtin_default_on(&mut on, &mut off, marked);
++            (on, off)
++        };
++        // The stored old default (off), also in a file the head round already marked, and a
++        // fresh install: all four on, nothing else.
++        for text in [
++            "mod.appleskin:false\nmod.mousetweaks:false\nmod.inventorysorter:false\nmod.dynamiclights:false\nmod.zoom:false\nheadsDefaultOn:true\n",
++            "mod.appleskin:false\nmod.zoom:false\n",
++            "",
++        ] {
++            let (on, off) = sets(text);
++            for id in ZARUST_BUILTIN_DEFAULT_ON {
++                assert!(on.contains(id) && !off.contains(id), "{id} in {text:?}");
++            }
++            assert!(!on.contains("zoom") && !on.contains("minimap"));
++        }
++        // Turned off after this round: stays off; the others stay on.
++        let (on, off) = sets("mod.dynamiclights:false\nmod.appleskin:true\nbuiltinDefaultOn:true\n");
++        assert!(off.contains("dynamiclights") && !on.contains("dynamiclights"));
++        assert!(on.contains("appleskin") && on.contains("mousetweaks") && on.contains("inventorysorter"));
++        // The mark is not a mod line.
++        assert!(!ModList::parse("builtinDefaultOn:true\n").enabled.contains("builtinDefaultOn"));
 +    }
 +
      #[test]
@@ -54502,10 +54557,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..12b87b6
+index 0000000..8c78824
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,26288 @@
+@@ -0,0 +1,26341 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +index 8d067e6..c52d064 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
@@ -60278,12 +60333,77 @@ index 0000000..12b87b6
 ++        true
 ++    }.getOrDefault(false)
 ++}
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/download/horizon/HorizonBuiltInDefaults.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/download/horizon/HorizonBuiltInDefaults.kt
++new file mode 100644
++index 0000000..da68cc9
++--- /dev/null
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/download/horizon/HorizonBuiltInDefaults.kt
++@@ -0,0 +1,59 @@
+++package com.movtery.zalithlauncher.game.download.horizon
+++
+++/**
+++ * ZaRust Round 42: which built-in mods are on, read from the lines of `horizon-mods.txt`.
+++ * Mirrors `horizon-client-render/src/mod_list.rs` (`zarust_builtin_default_on`): AppleSkin,
+++ * Mouse Tweaks, Inventory Sorter and Dynamic Lights are on until the player turns them off.
+++ * A file without [MARK] is from before that default, so an "off" in it is the old default
+++ * and counts as on. Plain Kotlin, no Android classes, so it can be tested on a JVM.
+++ */
+++object HorizonBuiltInDefaults {
+++    val DEFAULT_ON: Set<String> = setOf("appleskin", "mousetweaks", "inventorysorter", "dynamiclights")
+++    const val MARK = "builtinDefaultOn:true"
+++
+++    private fun modLine(raw: String): Pair<String, String>? {
+++        val line = raw.trim()
+++        val key = line.substringBefore(':', "").trim()
+++        if (!key.startsWith("mod.")) return null
+++        return key.removePrefix("mod.") to line.substringAfter(':', "").trim()
+++    }
+++
+++    private fun marked(lines: List<String>) = lines.any { it.trim() == MARK }
+++
+++    /** Ids of the built-in mods that are on. */
+++    fun enabled(lines: List<String>): Set<String> {
+++        val on = mutableSetOf<String>()
+++        val off = mutableSetOf<String>()
+++        for (raw in lines) {
+++            val (id, value) = modLine(raw) ?: continue
+++            if (value == "true") on += id else if (value == "false") off += id
+++        }
+++        val marked = marked(lines)
+++        for (id in DEFAULT_ON) {
+++            if (!marked || id !in off) {
+++                on += id
+++            } else {
+++                on -= id
+++            }
+++        }
+++        return on
+++    }
+++
+++    /**
+++     * The file's lines after switching [id]. Only that mod's line changes; when the file is
+++     * not marked yet, the old default "off" lines of the default-on mods are dropped first and
+++     * the mark is added, so the switch that was just made is the player's own choice from here on.
+++     */
+++    fun switched(lines: List<String>, id: String, on: Boolean): List<String> {
+++        val marked = marked(lines)
+++        val kept = lines.filter { raw ->
+++            val mod = modLine(raw) ?: return@filter raw.isNotBlank()
+++            when {
+++                mod.first == id -> false
+++                !marked && mod.first in DEFAULT_ON && mod.second == "false" -> false
+++                else -> true
+++            }
+++        }
+++        return kept + "mod.$id:$on" + (if (marked) emptyList() else listOf(MARK))
+++    }
+++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/download/horizon/HorizonRegistry.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/download/horizon/HorizonRegistry.kt
 +new file mode 100644
-+index 0000000..b08a70b
++index 0000000..9e46688
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/download/horizon/HorizonRegistry.kt
-+@@ -0,0 +1,252 @@
++@@ -0,0 +1,240 @@
 ++/*
 ++ * Zalith Launcher 2
 ++ * Copyright (C) 2025-2026 MovTery <movtery228@qq.com> and contributors
@@ -60508,32 +60628,20 @@ index 0000000..12b87b6
 ++        return digest.digest().joinToString("") { "%02x".format(it) }
 ++    }
 ++
-++    /** Ids of the built-in mods that are switched on in `horizon-mods.txt`. */
+++    /** Ids of the built-in mods that are switched on (`horizon-mods.txt` + the defaults). */
 ++    fun builtInEnabled(gameDir: File): Set<String> {
 ++        val file = File(gameDir, MOD_LIST)
-++        if (!file.isFile) return emptySet()
-++        return runCatching {
-++            file.readLines().mapNotNull { raw ->
-++                val line = raw.trim()
-++                val key = line.substringBefore(':', "").trim()
-++                val value = line.substringAfter(':', "").trim()
-++                if (key.startsWith("mod.") && value == "true") key.removePrefix("mod.") else null
-++            }.toSet()
-++        }.getOrDefault(emptySet())
+++        val lines = if (file.isFile) runCatching { file.readLines() }.getOrDefault(emptyList()) else emptyList()
+++        return HorizonBuiltInDefaults.enabled(lines)
 ++    }
 ++
 ++    /** Rewrites only the `mod.<id>` line; every other line of the file is kept as it is. */
 ++    fun setBuiltIn(gameDir: File, id: String, on: Boolean) {
 ++        if (BUILT_IN.none { it.first == id }) return
 ++        val file = File(gameDir, MOD_LIST)
-++        val kept = if (file.isFile) {
-++            file.readLines().filter { raw ->
-++                val line = raw.trim()
-++                line.substringBefore(':', line).trim() != "mod.$id"
-++            }
-++        } else emptyList()
+++        val lines = if (file.isFile) file.readLines() else emptyList()
 ++        if (!gameDir.isDirectory) gameDir.mkdirs()
-++        file.writeText((kept + "mod.$id:$on").joinToString("\n", postfix = "\n"))
+++        file.writeText(HorizonBuiltInDefaults.switched(lines, id, on).joinToString("\n", postfix = "\n"))
 ++    }
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/download/jvm_server/JvmService.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/download/jvm_server/JvmService.kt

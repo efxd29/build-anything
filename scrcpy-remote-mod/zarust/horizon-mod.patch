@@ -9,7 +9,7 @@ index 777813a..379c2f5 100644
 +# ZaRust: wgpu's validation without a GPU, for the render-pass tests of hud.rs and menu_blur.rs.
 +wgpu = { version = "30.0.1", default-features = false, features = ["noop"] }
 diff --git a/crates/horizon-client-render/src/android_runtime.rs b/crates/horizon-client-render/src/android_runtime.rs
-index 97da450..7a251e9 100644
+index 97da450..07220bd 100644
 --- a/crates/horizon-client-render/src/android_runtime.rs
 +++ b/crates/horizon-client-render/src/android_runtime.rs
 @@ -17,9 +17,312 @@ static INPUT_MODE: std::sync::Mutex<(InputMode, InputMode)> =
@@ -325,7 +325,7 @@ index 97da450..7a251e9 100644
  pub fn active_input() -> InputMode {
      INPUT_MODE.lock().unwrap().1
  }
-@@ -190,6 +493,128 @@ pub fn compatibility() -> bool {
+@@ -190,6 +493,142 @@ pub fn compatibility() -> bool {
  
  pub use crate::clipboard::{ClipboardHooks, clipboard_get, clipboard_set, install_clipboard};
  
@@ -343,6 +343,8 @@ index 97da450..7a251e9 100644
 +    static WAIT_APPLY: [AtomicI64; 2] = [AtomicI64::new(0), AtomicI64::new(0)];
 +    static WAIT_FRAME: [AtomicI64; 2] = [AtomicI64::new(0), AtomicI64::new(0)];
 +    static LAST_REPORT: AtomicI64 = AtomicI64::new(0);
++    /// ZaRust R31: event time of the event the game handled last (any source).
++    static LAST_APPLIED: AtomicI64 = AtomicI64::new(0);
 +    #[allow(clippy::declare_interior_mutable_const)]
 +    const ZERO: AtomicU64 = AtomicU64::new(0);
 +    // per source: count, sum (ms), max (ms) for: event -> engine, event -> handled,
@@ -392,7 +394,19 @@ index 97da450..7a251e9 100644
 +        let event_ms = WAIT_APPLY[source].swap(0, Ordering::AcqRel);
 +        if event_ms > 0 {
 +            add(source, 1, event_ms, uptime_ms());
++            LAST_APPLIED.store(event_ms, Ordering::Relaxed);
 +        }
++    }
++    /// ZaRust R31 (measuring only): how long ago Android stamped the host event the
++    /// game handled last; `None` when there was none in the last two seconds. A
++    /// press on a menu button reads it to say how old its touch was when handled.
++    pub fn last_applied_age_ms() -> Option<u64> {
++        let event_ms = LAST_APPLIED.load(Ordering::Relaxed);
++        if event_ms <= 0 {
++            return None;
++        }
++        let age = uptime_ms() - event_ms;
++        (0..=2_000).contains(&age).then_some(age as u64)
 +    }
 +    /// A frame was presented (engine thread). Returns a log line at most every ten
 +    /// seconds, and only when events arrived since the last one.
@@ -16867,10 +16881,10 @@ index 0282883..f6887a3 100644
      }
 diff --git a/crates/horizon-client/src/android/host.rs b/crates/horizon-client/src/android/host.rs
 new file mode 100644
-index 0000000..9c3d278
+index 0000000..fdccd88
 --- /dev/null
 +++ b/crates/horizon-client/src/android/host.rs
-@@ -0,0 +1,1900 @@
+@@ -0,0 +1,1934 @@
 +//! Host mode: the engine runs inside another launcher's Activity.
 +//!
 +//! The embedding launcher (a Kotlin/Java app) owns the Activity, the surface, every
@@ -17119,6 +17133,20 @@ index 0000000..9c3d278
 +/// Game frames that reached the surface since the start, for the host's FPS display.
 +static PRESENTED: AtomicUsize = AtomicUsize::new(0);
 +const EVENT_BACK: i32 = 7;
++/// ZaRust R31: Quit Game was pressed and the engine begins to close (value: ms since
++/// the press). The host shows the launcher now; `EVENT_EXIT` follows when the saves
++/// are written and the engine has ended.
++const EVENT_QUITTING: i32 = 8;
++/// When the title's Quit Game button was pressed (`quit_pressed`).
++static QUIT_PRESSED: Mutex<Option<Instant>> = Mutex::new(None);
++
++/// The title's Quit Game button was pressed (the game's own handling of it follows).
++pub(crate) fn quit_pressed() {
++    let mut pressed = QUIT_PRESSED.lock().unwrap_or_else(|e| e.into_inner());
++    if pressed.is_none() {
++        *pressed = Some(Instant::now());
++    }
++}
 +/// What the host was last told about its Back button: -1 nothing yet.
 +static BACK_NEEDED: AtomicI32 = AtomicI32::new(-1);
 +
@@ -17637,12 +17665,32 @@ index 0000000..9c3d278
 +        if !horizon_client::android_runtime::take_launcher_return() {
 +            return;
 +        }
++        // ZaRust R31: Quit Game. The host is told first, so the launcher comes up
++        // while the game writes what it has to (a world still saving behind the
++        // title is waited for in `exiting`, as before) and takes itself apart.
++        let pressed = QUIT_PRESSED
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .take();
++        let asked_ms = pressed.map(|at| at.elapsed().as_millis());
++        if let Some(ms) = asked_ms {
++            notify(EVENT_QUITTING, ms.min(i32::MAX as u128) as i32, "");
++        }
++        let mut saved_ms = None;
 +        if let Some(mut game) = self.game.take() {
 +            game.exiting(events);
++            saved_ms = pressed.map(|at| at.elapsed().as_millis());
 +            drop(game);
 +        }
 +        crate::document_store::set_game_active(false);
 +        grab(false);
++        if let (Some(at), Some(asked)) = (pressed, asked_ms) {
++            log(&format!(
++                "Horizon engine: quit game: press -> launcher asked for {asked} ms -> saves written {} ms -> engine ended {} ms after the press (the game process ends right after this line).",
++                saved_ms.unwrap_or(asked),
++                at.elapsed().as_millis()
++            ));
++        }
 +        log("Horizon engine: game closed.");
 +        send_exit(0);
 +        events.exit();
@@ -19482,7 +19530,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..080dbf8 100644
+index d45b62a..9112dbd 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -55,6 +55,7 @@ mod agent;
@@ -19523,7 +19571,16 @@ index d45b62a..080dbf8 100644
  mod minecarts;
  mod mob_blocks;
  mod mob_gear;
-@@ -256,6 +262,7 @@ mod pumpkin;
+@@ -234,6 +240,8 @@ mod nether_portal;
+ mod no_resources;
+ mod ominous_item_spawner;
+ mod options;
++#[cfg(target_os = "android")]
++mod options_warm;
+ mod packs;
+ mod pad;
+ mod pad_menu;
+@@ -256,6 +264,7 @@ mod pumpkin;
  mod quick_actions;
  mod raids;
  mod recipe_book;
@@ -19531,7 +19588,7 @@ index d45b62a..080dbf8 100644
  mod remote;
  mod remote_camera;
  mod remote_chat;
-@@ -314,6 +321,14 @@ mod text_displays;
+@@ -314,6 +323,14 @@ mod text_displays;
  mod titles;
  mod tnt;
  mod totem;
@@ -19546,7 +19603,7 @@ index d45b62a..080dbf8 100644
  mod trading;
  mod transient_blocks;
  mod trial_spawner;
-@@ -328,6 +343,9 @@ mod wandering_trader;
+@@ -328,6 +345,9 @@ mod wandering_trader;
  mod win;
  mod wind;
  mod wither;
@@ -19556,7 +19613,7 @@ index d45b62a..080dbf8 100644
  mod world_loading;
  mod zombie_reinforcements;
  mod zombie_villagers;
-@@ -409,6 +427,9 @@ use winit::{
+@@ -409,6 +429,9 @@ use winit::{
  
  /// The time a frame spends uploading chunk meshes when the player set no
  /// Chunk Updates or Upload Budget: a burst past it waits for the next frames.
@@ -19566,7 +19623,7 @@ index d45b62a..080dbf8 100644
  /// A frame's finished meshes up to this many upload at once, unqueued.
  const AUTO_UPLOADS_AT_ONCE: usize = 8;
  
-@@ -2132,6 +2153,9 @@ struct Game<'a> {
+@@ -2132,6 +2155,9 @@ struct Game<'a> {
      res: Arc<Resources>,
      rest_loader: Option<WorldRestLoader>,
      pending_entry: Option<PendingWorldEntry>,
@@ -19576,7 +19633,7 @@ index d45b62a..080dbf8 100644
      world_loader: Option<world_loading::WorldLoader>,
      /// `DebugEntryChunkGeneration`'s `lastPos` and `result`: F3's `Density` line is sampled
      /// again only when the feet block (or the dimension) changes.
-@@ -2202,6 +2226,15 @@ struct Game<'a> {
+@@ -2202,6 +2228,15 @@ struct Game<'a> {
      craft_table: Option<[i32; 3]>,
      /// A quick craft drag over inventory slots: (button, game slots so far).
      inv_drag: Option<(i32, Vec<usize>)>,
@@ -19592,7 +19649,7 @@ index d45b62a..080dbf8 100644
      /// `AbstractContainerScreen`'s quick craft and skip-release state.
      inv_clicks: horizon_client::container_screen::Clicks,
      /// The Mouse Tweaks extra's drag and wheel (`tweaks`).
-@@ -2226,6 +2259,13 @@ struct Game<'a> {
+@@ -2226,6 +2261,13 @@ struct Game<'a> {
      destroying: HashMap<i32, ([i32; 3], u8, i64)>,
      destroy_delay: u32,
      use_delay: u32,
@@ -19606,7 +19663,7 @@ index d45b62a..080dbf8 100644
      creative: bool,
      /// The game mode; `creative` mirrors `mode == Creative`.
      mode: horizon_client::command::args::GameMode,
-@@ -2492,6 +2532,10 @@ struct Game<'a> {
+@@ -2492,6 +2534,10 @@ struct Game<'a> {
      flash: u32,
      /// `ClientLevel.rainSoundTime`: ticks of rain since the last rain sound.
      rain_sound_time: i32,
@@ -19617,7 +19674,7 @@ index d45b62a..080dbf8 100644
      /// Bolts that struck here and sky flashes they made, in total (`status`).
      lightning_seen: [u32; 2],
      /// The head of the bed while sleeping; the visual timer also survives waking.
-@@ -2610,6 +2654,8 @@ struct Game<'a> {
+@@ -2610,6 +2656,8 @@ struct Game<'a> {
      /// `ProfileResolver.Cached`: `Dynamic` profiles (name- or id-only heads
      /// and mannequins) resolve through the services in the background.
      skin_profiles: RefCell<horizon_client::skins::Resolver>,
@@ -19626,7 +19683,7 @@ index d45b62a..080dbf8 100644
      skin_slots: horizon_client::skins::SkinSlots,
      /// Atlas trim slots in use: (sprite name, slot), least recently drawn first.
      trim_slots: Vec<(String, usize)>,
-@@ -2768,6 +2814,11 @@ struct Game<'a> {
+@@ -2768,6 +2816,11 @@ struct Game<'a> {
      /// The world was saved for the application ending (`save_for_exit`).
      saved_for_exit: bool,
      pending_save: Option<saving::ClosingSave>,
@@ -19638,7 +19695,7 @@ index d45b62a..080dbf8 100644
      /// The world list's icon in progress (`GameRenderer.tryTakeScreenshotIfNeeded`):
      /// `None` without a local world, or once the save has its icon.png.
      world_icon: Option<WorldIcon>,
-@@ -3168,7 +3219,13 @@ impl Game<'_> {
+@@ -3168,7 +3221,13 @@ impl Game<'_> {
      fn interaction_direction(&self) -> [f64; 3] {
          let forward = view_vector(self.yaw, self.pitch);
          #[cfg(target_os = "android")]
@@ -19653,7 +19710,7 @@ index d45b62a..080dbf8 100644
              let fov = self.locator_camera.map_or(70.0, |c| c.3);
              let size = self.window.as_ref().map(|w| w.inner_size());
              let aspect = size.map_or(16.0 / 9.0, |s| s.width as f64 / s.height.max(1) as f64);
-@@ -6848,6 +6905,7 @@ impl Game<'_> {
+@@ -6848,6 +6907,7 @@ impl Game<'_> {
          self.block_reach = self.interaction_range("minecraft:block_interaction_range", 4.5, 5.0);
          self.tick_debug_keys()?;
          self.tick_debug_charts();
@@ -19661,7 +19718,7 @@ index d45b62a..080dbf8 100644
          self.tick_tutorial();
          if self.screen == Screen::Creative {
              self.refresh_creative_tabs();
-@@ -6952,14 +7010,14 @@ impl Game<'_> {
+@@ -6952,14 +7012,14 @@ impl Game<'_> {
          let riding = self.riding.is_some();
          let entity_collisions = self.player_entity_collisions();
          let spin_targets = self.spin_targets();
@@ -19678,7 +19735,7 @@ index d45b62a..080dbf8 100644
              }
              return Ok(());
          };
-@@ -7289,14 +7347,14 @@ impl Game<'_> {
+@@ -7289,14 +7349,14 @@ impl Game<'_> {
                  self.throw_from_eyes(stack, eye, false);
              }
          }
@@ -19695,7 +19752,7 @@ index d45b62a..080dbf8 100644
          horizon_client::spans::time("tick_effects", || self.tick_effects(running));
          self.tick_sign_editor();
          // Player.tick's ItemCooldowns.tick for the window's player (a
-@@ -7430,7 +7488,7 @@ impl Game<'_> {
+@@ -7430,7 +7490,7 @@ impl Game<'_> {
      /// screen, which is why the on-screen Sneak and Sprint buttons went dead.
      fn hold_toggle(&mut self, slot: usize, down: bool) -> Result<()> {
          use horizon_client::keymapping::KeyAction;
@@ -19704,7 +19761,7 @@ index d45b62a..080dbf8 100644
          let action = if down {
              KeyAction::Press
          } else {
-@@ -7497,7 +7555,7 @@ impl Game<'_> {
+@@ -7497,7 +7557,7 @@ impl Game<'_> {
          }
          for (slot, mapping, needs_toggle) in [
              (0, "key.sneak", self.settings.toggle_crouch),
@@ -19713,7 +19770,7 @@ index d45b62a..080dbf8 100644
          ] {
              let held = match horizon_client::keybinds::key_code(self.settings.keys.get(mapping)) {
                  Some(KeyCode::ShiftLeft | KeyCode::ShiftRight) => shift,
-@@ -7525,7 +7583,7 @@ impl Game<'_> {
+@@ -7525,7 +7585,7 @@ impl Game<'_> {
          // behind a screen (KeyboardHandler.keyPress).
          let toggle = match key {
              KeyCode::ShiftLeft => Some((0, self.settings.toggle_crouch)),
@@ -19722,7 +19779,7 @@ index d45b62a..080dbf8 100644
              _ => None,
          };
          if let Some((slot, option)) = toggle {
-@@ -7567,7 +7625,7 @@ impl Game<'_> {
+@@ -7567,7 +7627,7 @@ impl Game<'_> {
          self.was_playing = playing;
          let options = [
              self.settings.toggle_crouch,
@@ -19731,7 +19788,7 @@ index d45b62a..080dbf8 100644
              self.settings.toggle_attack,
              self.settings.toggle_use,
          ];
-@@ -7672,7 +7730,10 @@ impl Game<'_> {
+@@ -7672,7 +7732,10 @@ impl Game<'_> {
      /// toggles keeps its toggle state (`shouldSetOnIngameFocus`).
      fn restore_held_keys(&mut self) {
          let held: Vec<KeyCode> = self.physical_keys.iter().copied().collect();
@@ -19743,7 +19800,7 @@ index d45b62a..080dbf8 100644
          for key in held {
              for mapped in self.settings.keys.translate_all(key) {
                  match mapped {
-@@ -7866,8 +7927,12 @@ impl Game<'_> {
+@@ -7866,8 +7929,12 @@ impl Game<'_> {
      fn draw_item(&self, batch: &mut HudBatch, stack: &ItemStack, x: f32, y: f32) {
          // `GuiGraphics.renderItem`: the resolved item model (tints, foil and
          // special renderers included), then the decorations.
@@ -19756,7 +19813,7 @@ index d45b62a..080dbf8 100644
      }
      /// `extractSlot` of slot `slot` holding `stack` at (x, y): during a quick
      /// craft drag a dragged slot shows what it would hold over a white
-@@ -7882,6 +7947,29 @@ impl Game<'_> {
+@@ -7882,6 +7949,29 @@ impl Game<'_> {
          x: f32,
          y: f32,
      ) {
@@ -19786,7 +19843,7 @@ index d45b62a..080dbf8 100644
          let carried;
          let (stack, capped) = match drag.and_then(|d| d.slots.get(&slot)) {
              Some(None) => return,
-@@ -7904,6 +7992,7 @@ impl Game<'_> {
+@@ -7904,6 +7994,7 @@ impl Game<'_> {
      /// `extractCarriedItem`: the carried stack at the cursor, showing what a
      /// quick craft drag over several slots leaves in hand.
      fn draw_carried(&mut self, batch: &mut HudBatch) {
@@ -19794,7 +19851,7 @@ index d45b62a..080dbf8 100644
          let Some(mut stack) = self.carried.clone() else {
              return;
          };
-@@ -8043,9 +8132,22 @@ impl Game<'_> {
+@@ -8043,9 +8134,22 @@ impl Game<'_> {
                  (b.height * b.scale).round() as u32,
              ];
              self.draw_debug_overlay(b, safe_size);
@@ -19819,7 +19876,7 @@ index d45b62a..080dbf8 100644
          self.draw_pad_cursor(&mut batch);
          self.resolve_inline_profiles(&batch.inline_profiles);
          batch
-@@ -8129,6 +8231,20 @@ impl Game<'_> {
+@@ -8129,6 +8233,20 @@ impl Game<'_> {
                  self.poll_native_builds();
                  self.draw_native_builds(&mut batch);
              }
@@ -19840,7 +19897,7 @@ index d45b62a..080dbf8 100644
              return batch;
          }
          let atlas_ptr: *const HudAtlas = &self.gui.atlas;
-@@ -8184,9 +8300,16 @@ impl Game<'_> {
+@@ -8184,9 +8302,16 @@ impl Game<'_> {
                  let draws = hud_layout::crosshair(wi, hi, attack, full);
                  hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
              }
@@ -19858,7 +19915,7 @@ index d45b62a..080dbf8 100644
                  let partial = self.clock.fraction() as f32;
                  let inputs = hud_layout::HotbarInputs {
                      selected: self.selected as i32,
-@@ -8227,6 +8350,12 @@ impl Game<'_> {
+@@ -8227,6 +8352,12 @@ impl Game<'_> {
                      }
                  }
              }
@@ -19871,7 +19928,7 @@ index d45b62a..080dbf8 100644
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_effect_icons(b));
              // Hud: the action bar and titles draw over the hotbar (nextStratum).
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_boss_bars(b));
-@@ -8245,6 +8374,12 @@ impl Game<'_> {
+@@ -8245,6 +8376,12 @@ impl Game<'_> {
                  self.experience_recent(),
              );
              use horizon_client::locator_bar::ContextualBar;
@@ -19884,7 +19941,7 @@ index d45b62a..080dbf8 100644
              // The mount's hearts (and the jump bar).
              let vehicle_hearts = if spectator {
                  0
-@@ -8354,8 +8489,46 @@ impl Game<'_> {
+@@ -8354,8 +8491,46 @@ impl Game<'_> {
                  let draws = self.locator_bar_draws(wi, hi);
                  hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
              }
@@ -19932,7 +19989,7 @@ index d45b62a..080dbf8 100644
              }
          }
          // Hud.extractSleepOverlay: over all health/food bars, under titles and chat.
-@@ -8377,6 +8550,9 @@ impl Game<'_> {
+@@ -8377,6 +8552,9 @@ impl Game<'_> {
              batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
          }
          self.draw_chat(&mut batch);
@@ -19942,7 +19999,7 @@ index d45b62a..080dbf8 100644
          self.draw_tab_list(&mut batch);
          // Screen.extractBlurredBackground blurs the world and HUD, while the
          // screen's background, widgets, toasts and debug overlay stay sharp.
-@@ -8388,6 +8564,8 @@ impl Game<'_> {
+@@ -8388,6 +8566,8 @@ impl Game<'_> {
          } else {
              self.screen
          };
@@ -19951,7 +20008,7 @@ index d45b62a..080dbf8 100644
          match screen {
              Screen::Paused if self.pause_menu => self.draw_pause_menu(&mut batch),
              // PauseScreen(false): only its title, at the top.
-@@ -8429,6 +8607,8 @@ impl Game<'_> {
+@@ -8429,6 +8609,8 @@ impl Game<'_> {
              Screen::Mod => self.draw_mod_screen(&mut batch),
              Screen::Playing | Screen::Options | Screen::Win => {}
          }
@@ -19960,7 +20017,7 @@ index d45b62a..080dbf8 100644
          self.fire_screen_render_post(&mut batch);
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_saving_indicator(b));
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_toasts(b, !show_hud));
-@@ -8967,6 +9147,15 @@ impl Game<'_> {
+@@ -8967,6 +9149,15 @@ impl Game<'_> {
                      if self.craft_size == 3 {
                          let inventory = self.translate("container.inventory", "Inventory");
                          batch.text(atlas, &inventory, ox + 8.0, oy + 72.0, grey, false);
@@ -19976,7 +20033,7 @@ index d45b62a..080dbf8 100644
                      }
                  }
              }
-@@ -8974,6 +9163,9 @@ impl Game<'_> {
+@@ -8974,6 +9165,9 @@ impl Game<'_> {
          if self.container.is_none() && self.craft_size != 3 && !self.mount_active() {
              self.draw_inventory_player(batch, ox, oy);
          }
@@ -19986,7 +20043,7 @@ index d45b62a..080dbf8 100644
          self.draw_hovered_slot_highlight(batch, false, ox, oy);
          self.draw_inventory_slots(batch, ox, oy);
          self.draw_hovered_slot_highlight(batch, true, ox, oy);
-@@ -9055,6 +9247,18 @@ impl Game<'_> {
+@@ -9055,6 +9249,18 @@ impl Game<'_> {
          slot: Option<usize>,
          button: i32,
          input: horizon_client::menu::Input,
@@ -20005,7 +20062,7 @@ index d45b62a..080dbf8 100644
      ) -> bool {
          if let Some(slot) = slot
              && slot >= Creative::DISPLAY
-@@ -9830,10 +10034,7 @@ impl Game<'_> {
+@@ -9830,10 +10036,7 @@ impl Game<'_> {
              return;
          }
          let (slot, outside) = self.inventory_target();
@@ -20017,7 +20074,7 @@ index d45b62a..080dbf8 100644
          let shift = self.has_shift_down();
          let target = Target::of(slot, outside);
          let input = self.inv_clicks.press(
-@@ -10238,7 +10439,62 @@ impl Game<'_> {
+@@ -10238,7 +10441,62 @@ impl Game<'_> {
              self.container_changed(key);
          }
      }
@@ -20080,7 +20137,7 @@ index d45b62a..080dbf8 100644
          if self.mod_browser_press(right) || self.mount_click(right) {
              return;
          }
-@@ -10862,6 +11118,8 @@ impl Game<'_> {
+@@ -10862,6 +11120,8 @@ impl Game<'_> {
          // Particles (ParticleEngine.extract): camera-facing quads.
          self.mark_stage(out.len(), "PARTICLES");
          let world = &self.world;
@@ -20089,7 +20146,7 @@ index d45b62a..080dbf8 100644
          self.particles.render(
              camera,
              self.yaw,
-@@ -10870,6 +11128,8 @@ impl Game<'_> {
+@@ -10870,6 +11130,8 @@ impl Game<'_> {
              &|b| world.light(b[0], b[1], b[2]),
              &mut out,
          );
@@ -20098,7 +20155,21 @@ index d45b62a..080dbf8 100644
          // Breaking progress overlays (destroy_stage_0..9): ours and the other players'.
          self.mark_stage(out.len(), "DESTROY");
          for &(pos, stage) in &cracks {
-@@ -11541,15 +11801,25 @@ impl Game<'_> {
+@@ -11524,7 +11786,12 @@ impl Game<'_> {
+         match action {
+             // A splitscreen player's title never ends the process (P1's does).
+             Action::Quit if self.options.split_guest => {}
+-            Action::Quit => crate::game::exit_app(event_loop),
++            Action::Quit => {
++                // ZaRust R31: the host shows the launcher as the game begins to close.
++                #[cfg(target_os = "android")]
++                crate::host::quit_pressed();
++                crate::game::exit_app(event_loop)
++            }
+             Action::Options => self.open_options(true),
+             Action::Accessibility => {
+                 self.open_options_at(true, horizon_client::options_ui::Page::Accessibility)
+@@ -11541,15 +11808,25 @@ impl Game<'_> {
                  use horizon_client::clipboard::Clipboard;
                  self.clipboard.set(&text);
              }
@@ -20126,7 +20197,7 @@ index d45b62a..080dbf8 100644
                  self.connect_server_with_options(&address, &self.options.player_name(), None, lan)?
              }
              Action::DataPacks { dir, selected } => {
-@@ -11572,6 +11842,18 @@ impl Game<'_> {
+@@ -11572,6 +11849,18 @@ impl Game<'_> {
          creative: bool,
          create: Option<&horizon_client::title::WorldOptions>,
      ) -> Result<()> {
@@ -20145,7 +20216,7 @@ index d45b62a..080dbf8 100644
          // openWorldLoadLevelData: an existing world whose level data does not read opens
          // RecoverWorldDataScreen instead.
          if create.is_none()
-@@ -11591,6 +11873,12 @@ impl Game<'_> {
+@@ -11591,6 +11880,12 @@ impl Game<'_> {
              return Ok(());
          }
          self.join_world_rest()?;
@@ -20158,7 +20229,7 @@ index d45b62a..080dbf8 100644
          // Create World's data packs, in the world before it opens.
          if let Some(dir) = create.and_then(|o| o.pack_dir.as_deref()) {
              let world = std::env::current_dir()?.join("saves").join(folder);
-@@ -12103,6 +12391,9 @@ impl Game<'_> {
+@@ -12103,6 +12398,9 @@ impl Game<'_> {
                  std::thread::sleep(Duration::from_millis(1));
              }
          }
@@ -20168,7 +20239,7 @@ index d45b62a..080dbf8 100644
          if self.title.is_some() || self.saved_for_exit {
              return Ok(());
          }
-@@ -13589,7 +13880,12 @@ impl Game<'_> {
+@@ -13589,7 +13887,12 @@ impl Game<'_> {
                  self.settings.touch.auto_jump = self.settings.auto_jump;
                  let _ = self.settings.touch.save();
              }
@@ -20182,7 +20253,7 @@ index d45b62a..080dbf8 100644
                  let s = self.settings.toggle_sprint || self.settings.touch.sprint_toggle;
                  self.settings.touch.sprint_toggle = s;
                  self.settings.touch.toggle_sprint = s;
-@@ -13701,6 +13997,10 @@ impl Game<'_> {
+@@ -13701,6 +14004,10 @@ impl Game<'_> {
          } else {
              15
          };
@@ -20193,7 +20264,7 @@ index d45b62a..080dbf8 100644
          let radius = self.settings.weather_radius.clamp(0, max_radius);
          let side = (radius * 2 + 1).max(0) as usize;
          let eye = camera.to_array();
-@@ -14174,6 +14474,15 @@ impl Game<'_> {
+@@ -14174,6 +14481,15 @@ impl Game<'_> {
              }
              search.draw(batch, atlas, None);
          }
@@ -20209,7 +20280,7 @@ index d45b62a..080dbf8 100644
          // The hovered stack, and whether it is a grid slot (`CustomCreativeSlot`).
          let mut hovered: Option<(ItemStack, bool)> = None;
          if tab.inventory {
-@@ -14197,6 +14506,8 @@ impl Game<'_> {
+@@ -14197,6 +14513,8 @@ impl Game<'_> {
                  self.draw_slot_highlight(batch, true, ox + tx, oy + ty);
              }
              self.draw_hovered_slot_highlight(batch, true, ox, oy);
@@ -20218,7 +20289,7 @@ index d45b62a..080dbf8 100644
          } else {
              let items = self.creative_screen.items(&self.pack.names);
              let first = self.creative_screen.first_row(&self.pack.names);
-@@ -14372,6 +14683,11 @@ impl Game<'_> {
+@@ -14372,6 +14690,11 @@ impl Game<'_> {
          let batch = HudBatch::new(size);
          let (ox, oy) = Self::creative_origin(&batch);
          let (cx, cy) = self.cursor;
@@ -20230,7 +20301,7 @@ index d45b62a..080dbf8 100644
          // NeoForge's page buttons, when mods add tabs.
          if let Some(step) =
              Self::creative_page_button(ox, oy, (cx, cy), self.creative_screen.pages())
-@@ -14387,6 +14703,19 @@ impl Game<'_> {
+@@ -14387,6 +14710,19 @@ impl Game<'_> {
              }
              return;
          }
@@ -20250,7 +20321,7 @@ index d45b62a..080dbf8 100644
          let tabs = self.creative_screen.tabs.clone();
          for (i, t) in tabs.iter().enumerate() {
              if !self.creative_screen.on_page(t) {
-@@ -14405,7 +14734,11 @@ impl Game<'_> {
+@@ -14405,7 +14741,11 @@ impl Game<'_> {
          }
          if self.creative_inventory_open() {
              if Self::creative_trash_hovered(&batch, self.cursor) {
@@ -20263,7 +20334,7 @@ index d45b62a..080dbf8 100644
                      let before = self.player_equipment();
                      self.inventory.fill(None);
                      self.armor.fill(None);
-@@ -14813,6 +15146,20 @@ impl Game<'_> {
+@@ -14813,6 +15153,20 @@ impl Game<'_> {
                  );
                  return renderer.render(&loading_frame(&hud));
              }
@@ -20284,7 +20355,7 @@ index d45b62a..080dbf8 100644
              return Ok(false);
          }
          // A pack reload covers the frame with its progress
-@@ -14838,20 +15185,24 @@ impl Game<'_> {
+@@ -14838,20 +15192,24 @@ impl Game<'_> {
          else {
              return Ok(false);
          };
@@ -20315,7 +20386,7 @@ index d45b62a..080dbf8 100644
          #[cfg(not(target_os = "android"))]
          let in_world_stationary_overlay = false;
          let menu_blur = if in_world_stationary_overlay {
-@@ -14859,7 +15210,10 @@ impl Game<'_> {
+@@ -14859,7 +15217,10 @@ impl Game<'_> {
          } else {
              raw_menu_blur
          };
@@ -20327,7 +20398,7 @@ index d45b62a..080dbf8 100644
              && !self.shows_panorama()
              && menu_blur.is_some())
              || in_world_stationary_overlay;
-@@ -15091,8 +15445,34 @@ impl Game<'_> {
+@@ -15091,8 +15452,34 @@ impl Game<'_> {
          } else {
              Vec::new()
          };
@@ -20362,7 +20433,7 @@ index d45b62a..080dbf8 100644
          {
              self.pad.touch.auxiliary_only =
                  self.settings.keypad.enabled && self.pad.touch.editor.is_none();
-@@ -15131,10 +15511,53 @@ impl Game<'_> {
+@@ -15131,10 +15518,53 @@ impl Game<'_> {
              self.pad.touch.in_menu = hud_in_menu;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -20416,7 +20487,7 @@ index d45b62a..080dbf8 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -15147,10 +15570,32 @@ impl Game<'_> {
+@@ -15147,10 +15577,32 @@ impl Game<'_> {
                      self.pad.touch.settings.contextual_interact && self.touch_context_use();
                  self.pad.touch.vertical_movement = self.player.as_ref().is_some_and(|p| p.flying);
                  self.pad.touch.swimming = self.player.as_ref().is_some_and(|p| p.swimming);
@@ -20449,7 +20520,7 @@ index d45b62a..080dbf8 100644
                  self.pad.touch.draw(&mut hud, &self.gui.atlas);
              }
              if !self.settings.keypad.enabled && (in_menu || !self.ui.hide_gui) {
-@@ -15245,6 +15690,13 @@ impl Game<'_> {
+@@ -15245,6 +15697,13 @@ impl Game<'_> {
          self.see_through_vertices.clear();
          self.glowing_vertices.get_mut().clear();
          self.shadow_only_vertices.get_mut().clear();
@@ -20463,7 +20534,7 @@ index d45b62a..080dbf8 100644
          let skip_world = title || skip_world_for_blur;
          if !skip_world {
              entities = horizon_client::spans::time("entity_geometry", || {
-@@ -15303,10 +15755,19 @@ impl Game<'_> {
+@@ -15303,10 +15762,19 @@ impl Game<'_> {
          }
          let weather = if !skip_world && self.dim == Dim::Overworld && self.settings.horizon.weather
          {
@@ -20484,7 +20555,7 @@ index d45b62a..080dbf8 100644
          let border = (!skip_world)
              .then(|| self.border_draw(camera.to_array(), alpha as f32))
              .flatten();
-@@ -15330,6 +15791,7 @@ impl Game<'_> {
+@@ -15330,6 +15798,7 @@ impl Game<'_> {
          let shadow_only = std::mem::take(self.shadow_only_vertices.get_mut());
          let frame = Frame {
              weather: &weather,
@@ -20492,7 +20563,7 @@ index d45b62a..080dbf8 100644
              weather_time: horizon_client::weather::Time::new(self.world.game_time, alpha as f32),
              nether_lighting: self.dim == Dim::Nether,
              camera,
-@@ -15483,6 +15945,13 @@ impl Game<'_> {
+@@ -15483,6 +15952,13 @@ impl Game<'_> {
                  self.settings.chunk_fade
              },
          };
@@ -20506,7 +20577,7 @@ index d45b62a..080dbf8 100644
          let result = match self.renderer.as_mut() {
              Some(renderer) => {
                  renderer.set_pass_timing(self.debug);
-@@ -15490,6 +15959,8 @@ impl Game<'_> {
+@@ -15490,6 +15966,8 @@ impl Game<'_> {
              }
              None => Err("renderer".into()),
          };
@@ -20515,7 +20586,7 @@ index d45b62a..080dbf8 100644
          // Restore storage even when rendering fails (for example, a lost surface).
          self.entity_vertices = entities;
          *self.entity_spans.get_mut() = entity_spans;
-@@ -15587,6 +16058,85 @@ impl Game<'_> {
+@@ -15587,6 +16065,85 @@ impl Game<'_> {
              .chain(self.spectated_post_effect.map(str::to_owned))
              .collect()
      }
@@ -20601,7 +20672,7 @@ index d45b62a..080dbf8 100644
      /// `Screen.extractBlurredBackground` over the panorama or the world and
      /// HUD, when `menuBackgroundBlurriness` is at least 1.
      fn menu_blur(&self) -> Option<f32> {
-@@ -16206,6 +16756,10 @@ impl Game<'_> {
+@@ -16206,6 +16763,10 @@ impl Game<'_> {
  impl ApplicationHandler for Game<'_> {
      #[cfg(target_os = "android")]
      fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
@@ -20612,7 +20683,7 @@ index d45b62a..080dbf8 100644
          // Android may recreate the surface while the IME changes window size.
          // Preserve the text session; Android hides its window on real backgrounding.
          self.android_release_touch_keys(true);
-@@ -16313,6 +16867,10 @@ impl ApplicationHandler for Game<'_> {
+@@ -16313,6 +16874,10 @@ impl ApplicationHandler for Game<'_> {
          {
              // MouseHandler.onMove with the pointer grabbed; applied once per frame.
              #[cfg(target_os = "android")]
@@ -20623,7 +20694,7 @@ index d45b62a..080dbf8 100644
              let (x, y) = {
                  if !horizon_client::android_runtime::note_input(
                      horizon_client::android_gamepad::InputMode::KeyboardMouse,
-@@ -16371,6 +16929,13 @@ impl Game<'_> {
+@@ -16371,6 +16936,13 @@ impl Game<'_> {
          if !ours {
              return;
          }
@@ -20637,7 +20708,7 @@ index d45b62a..080dbf8 100644
          #[cfg(target_os = "android")]
          if let WindowEvent::KeyboardInput { event, .. } = &mut event
              && !matches!(event.physical_key, PhysicalKey::Code(_))
-@@ -16494,6 +17059,19 @@ impl Game<'_> {
+@@ -16494,6 +17066,19 @@ impl Game<'_> {
          {
              return;
          }
@@ -20657,7 +20728,7 @@ index d45b62a..080dbf8 100644
          #[cfg(target_os = "android")]
          if matches!(&event,WindowEvent::KeyboardInput {event,..} if event.state==ElementState::Pressed && event.logical_key==winit::keyboard::Key::Named(winit::keyboard::NamedKey::BrowserBack))
          {
-@@ -16606,6 +17184,42 @@ impl Game<'_> {
+@@ -16606,6 +17191,42 @@ impl Game<'_> {
              }
          }
          #[cfg(target_os = "android")]
@@ -20700,7 +20771,7 @@ index d45b62a..080dbf8 100644
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
              && (self
-@@ -16649,6 +17263,7 @@ impl Game<'_> {
+@@ -16649,6 +17270,7 @@ impl Game<'_> {
          if let WindowEvent::Touch(touch) = &event {
              use winit::event::TouchPhase;
              self.last_input = Instant::now();
@@ -20708,7 +20779,7 @@ index d45b62a..080dbf8 100644
              self.pad.menu.keyboard_focus = false;
              let size = if let Some(r) = self.renderer.as_ref() {
                  winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
-@@ -16658,6 +17273,27 @@ impl Game<'_> {
+@@ -16658,6 +17280,27 @@ impl Game<'_> {
                  return;
              };
              self.pad.touch.viewport(size.width, size.height);
@@ -20736,7 +20807,7 @@ index d45b62a..080dbf8 100644
              if self.pad.touch.editor.is_some() {
                  let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
                  let mut b = HudBatch::new([size.width, size.height]);
-@@ -16703,6 +17339,9 @@ impl Game<'_> {
+@@ -16703,6 +17346,9 @@ impl Game<'_> {
              self.pad.touch.in_menu = in_menu && !waiting_for_key;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -20746,7 +20817,7 @@ index d45b62a..080dbf8 100644
              let touch_controls_hidden = !crate::touch_visible()
                  && self.pad.touch.hud_opacity_scale <= 0.01
                  && self.pad.touch.editor.is_none();
-@@ -16779,6 +17418,17 @@ impl Game<'_> {
+@@ -16779,6 +17425,17 @@ impl Game<'_> {
                  {
                      return;
                  }
@@ -20764,7 +20835,7 @@ index d45b62a..080dbf8 100644
                  self.pad.in_use = true;
                  if !self.pad_in_menu() && !self.captured && self.focused {
                      self.capture(true);
-@@ -16791,7 +17441,9 @@ impl Game<'_> {
+@@ -16791,7 +17448,9 @@ impl Game<'_> {
                      ];
                      if let Some(slot) =
                          horizon_client::touch::hotbar_slot(batch.width, batch.height, point)
@@ -20775,7 +20846,7 @@ index d45b62a..080dbf8 100644
                              touch.location.x as f32 / size.width.max(1) as f32,
                              touch.location.y as f32 / size.height.max(1) as f32,
                          ])
-@@ -16849,8 +17501,18 @@ impl Game<'_> {
+@@ -16849,8 +17508,18 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -20795,7 +20866,7 @@ index d45b62a..080dbf8 100644
                      self.pad.touch.clear();
                      if let Err(error) = self.key_pressed(KeyCode::KeyT) {
                          log::warn!("Touch chat: {error}");
-@@ -16861,19 +17523,34 @@ impl Game<'_> {
+@@ -16861,19 +17530,34 @@ impl Game<'_> {
                      self.audio.play_button_click();
                      self.open_options(false);
                  } else if std::mem::take(&mut self.pad.touch.debug_requested) {
@@ -20832,7 +20903,7 @@ index d45b62a..080dbf8 100644
                  if !self.android_inventory_controls() {
                      self.pad.touch.clear_world_gesture();
                  }
-@@ -16886,6 +17563,22 @@ impl Game<'_> {
+@@ -16886,6 +17570,22 @@ impl Game<'_> {
                      self.android_virtual_touch(touch, event_loop, id);
                      return;
                  }
@@ -20855,7 +20926,7 @@ index d45b62a..080dbf8 100644
                  self.handle_window_event(
                      event_loop,
                      id,
-@@ -16894,7 +17587,19 @@ impl Game<'_> {
+@@ -16894,7 +17594,19 @@ impl Game<'_> {
                          position: touch.location,
                      },
                  );
@@ -20876,7 +20947,7 @@ index d45b62a..080dbf8 100644
                      self.handle_window_event(
                          event_loop,
                          id,
-@@ -16954,6 +17659,10 @@ impl Game<'_> {
+@@ -16954,6 +17666,10 @@ impl Game<'_> {
              }
          }
          if let WindowEvent::Focused(false) = &event {
@@ -20887,7 +20958,7 @@ index d45b62a..080dbf8 100644
              #[cfg(target_os = "android")]
              {
                  self.os_mouse_captured = false;
-@@ -16972,7 +17681,10 @@ impl Game<'_> {
+@@ -16972,7 +17688,10 @@ impl Game<'_> {
                  &mut self.physical_keys,
                  &self.settings.keys,
                  &mut self.toggles,
@@ -20899,20 +20970,31 @@ index d45b62a..080dbf8 100644
                  [
                      self.pad
                          .holds_action(&self.settings.controller, "key.sneak"),
-@@ -17124,12 +17836,37 @@ impl Game<'_> {
+@@ -17124,9 +17843,48 @@ impl Game<'_> {
          {
              return;
          }
 -        if self.pending_save.is_some() {
 -            match event {
 -                WindowEvent::CloseRequested => {
--                    if !self.settings.quit_shortcuts
--                        && horizon_client::input::is_quit_shortcut_down(
--                            self.modifiers,
 +        // ZaRust Round 24: while the world just left is saved behind the title, the
-+        // title takes no input (that world cannot be opened, renamed or deleted
-+        // under its save). A left press is kept and done when the save has ended.
++        // world screens take no input (that world cannot be opened, renamed or
++        // deleted under its save). A left press is kept and done when the save has
++        // ended. Round 31: the title's main screen, Options and the server list
++        // touch no world and take their input at once (`title_input_under_save`);
++        // entering a world or server from there waits under the loading screen
++        // (`hold_entry_for_save`), and Quit Game waits for the save as before.
 +        if self.saving_behind.is_some()
++            && !self.title_input_under_save()
++            // A release ends what an earlier press began (a press let through on
++            // the main screen may have opened a screen that waits).
++            && !matches!(
++                &event,
++                WindowEvent::MouseInput {
++                    state: ElementState::Released,
++                    ..
++                }
++            )
 +            && matches!(
 +                &event,
 +                WindowEvent::MouseInput { .. }
@@ -20937,13 +21019,10 @@ index d45b62a..080dbf8 100644
 +        if self.pending_save.is_some() {
 +            match event {
 +                WindowEvent::CloseRequested => {
-+                    if !self.settings.quit_shortcuts
-+                        && horizon_client::input::is_quit_shortcut_down(
-+                            self.modifiers,
-                             &self.physical_keys,
-                         )
-                     {
-@@ -17322,7 +18059,7 @@ impl Game<'_> {
+                     if !self.settings.quit_shortcuts
+                         && horizon_client::input::is_quit_shortcut_down(
+                             self.modifiers,
+@@ -17322,7 +18080,7 @@ impl Game<'_> {
                          // player sneaking or sprinting until the key is tapped.
                          for (slot, needs_toggle) in [
                              self.settings.toggle_crouch,
@@ -20952,7 +21031,7 @@ index d45b62a..080dbf8 100644
                              self.settings.toggle_attack,
                              self.settings.toggle_use,
                          ]
-@@ -17481,7 +18218,11 @@ impl Game<'_> {
+@@ -17481,7 +18239,11 @@ impl Game<'_> {
                      let bundle = bundles::takes_bundle_wheel(self.screen)
                          && d != 0.0
                          && self.bundle_scroll(scaled(raw_x), scaled(raw_y));
@@ -20965,7 +21044,7 @@ index d45b62a..080dbf8 100644
                          self.creative_screen.wheel(f64::from(d), &self.pack.names);
                      }
                      if self.screen == Screen::Inventory
-@@ -17572,26 +18313,7 @@ impl Game<'_> {
+@@ -17572,26 +18334,7 @@ impl Game<'_> {
                      button: MouseButton::Left,
                      ..
                  } if self.title.is_some() && state == ElementState::Pressed => {
@@ -20993,7 +21072,7 @@ index d45b62a..080dbf8 100644
                  }
                  WindowEvent::MouseInput { .. } if self.title.is_some() => {}
                  WindowEvent::MouseInput { state, button, .. } if self.book.is_some() => {
-@@ -18166,12 +18888,34 @@ impl Game<'_> {
+@@ -18166,12 +18909,34 @@ impl Game<'_> {
                      self.mods_frame(elapsed);
                      self.poll_moved_extras();
                      self.extras_retry()?;
@@ -21028,7 +21107,7 @@ index d45b62a..080dbf8 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18196,6 +18940,10 @@ impl Game<'_> {
+@@ -18196,6 +18961,10 @@ impl Game<'_> {
                      }
                      #[cfg(target_os = "android")]
                      let mut performance_sample = None;
@@ -21039,7 +21118,7 @@ index d45b62a..080dbf8 100644
                      if let Some(r) = self.renderer.as_mut() {
                          let cpu = now.elapsed().saturating_sub(r.last_wait);
                          if rendered {
-@@ -18218,8 +18966,78 @@ impl Game<'_> {
+@@ -18218,8 +18987,78 @@ impl Game<'_> {
                                  ms(render),
                              ];
                              self.frame_stats.record_phases(phases);
@@ -21052,7 +21131,7 @@ index d45b62a..080dbf8 100644
 +                            );
 +                            // ZaRust (B15): the frame-time split while a container
 +                            // screen is open, one line every five seconds.
-                             #[cfg(target_os = "android")]
++                            #[cfg(target_os = "android")]
 +                            if horizon_client::android_runtime::host_mode()
 +                                && let Some(line) = container_perf::frame(
 +                                    self.title.is_none()
@@ -21072,7 +21151,7 @@ index d45b62a..080dbf8 100644
 +                                    ui_cost_kind == ui_cost::Kind::World,
 +                                    ui_cost_kind == ui_cost::Kind::Away,
 +                                )
-                             {
++                            {
 +                                crate::host::log(&line);
 +                            }
 +                            // ZaRust: an open F3 screen, inventory or blurred menu
@@ -21112,13 +21191,13 @@ index d45b62a..080dbf8 100644
 +                                        gpu: r.gpu_times.last().copied(),
 +                                    },
 +                                );
-+                            #[cfg(target_os = "android")]
-+                            {
+                             #[cfg(target_os = "android")]
+                             {
 +                                world_cost_line = world_cost_due;
                                  performance_sample = crate::performance::record(
                                      ms(elapsed),
                                      ms(cpu),
-@@ -18235,6 +19053,11 @@ impl Game<'_> {
+@@ -18235,6 +19074,11 @@ impl Game<'_> {
                      if let Some(sample) = performance_sample {
                          crate::performance::submit(sample, self.android_performance_context());
                      }
@@ -21130,7 +21209,7 @@ index d45b62a..080dbf8 100644
                      self.limit_frame();
                      self.pause = self.pauses_game();
                      if let Some(server) = &self.integrated {
-@@ -18277,12 +19100,63 @@ impl Game<'_> {
+@@ -18277,12 +19121,63 @@ impl Game<'_> {
                      if !consumed && let Some(Err(error)) = finished {
                          log::warn!("Horizon: couldn't save the world icon: {error}");
                      }
@@ -21194,7 +21273,7 @@ index d45b62a..080dbf8 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18360,6 +19234,16 @@ impl Game<'_> {
+@@ -18360,6 +19255,16 @@ impl Game<'_> {
                  return;
              }
          }
@@ -21211,7 +21290,7 @@ index d45b62a..080dbf8 100644
          if self.pending_save.is_some() {
              match self.poll_closing_save() {
                  Ok(true) => crate::game::exit_app(event_loop),
-@@ -18379,7 +19263,12 @@ impl Game<'_> {
+@@ -18379,7 +19284,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -21225,7 +21304,7 @@ index d45b62a..080dbf8 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18392,12 +19281,23 @@ impl Game<'_> {
+@@ -18392,12 +19302,23 @@ impl Game<'_> {
              event_loop.exit();
              return;
          }
@@ -21250,7 +21329,7 @@ index d45b62a..080dbf8 100644
          self.pause_if_inactive();
          if self.options.frames.is_some() && self.started.elapsed() > self.options.timeout {
              self.error = Some("frame-limited run timed out".into());
-@@ -18433,6 +19333,17 @@ impl Game<'_> {
+@@ -18433,6 +19354,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -21268,7 +21347,7 @@ index d45b62a..080dbf8 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +19412,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +19433,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -21276,7 +21355,7 @@ index d45b62a..080dbf8 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +19457,10 @@ impl<'a> Game<'a> {
+@@ -18545,6 +19478,10 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -21287,7 +21366,7 @@ index d45b62a..080dbf8 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -18558,6 +19474,8 @@ impl<'a> Game<'a> {
+@@ -18558,6 +19495,8 @@ impl<'a> Game<'a> {
              destroying: HashMap::new(),
              destroy_delay: 0,
              use_delay: 0,
@@ -21296,7 +21375,7 @@ index d45b62a..080dbf8 100644
              creative,
              mode: if creative {
                  horizon_client::command::args::GameMode::Creative
-@@ -18719,6 +19637,8 @@ impl<'a> Game<'a> {
+@@ -18719,6 +19658,8 @@ impl<'a> Game<'a> {
              avatar: Default::default(),
              flash: 0,
              rain_sound_time: 0,
@@ -21305,7 +21384,7 @@ index d45b62a..080dbf8 100644
              lightning_seen: [0; 2],
              sleeping: None,
              sleep_timer: 0,
-@@ -18795,6 +19715,11 @@ impl<'a> Game<'a> {
+@@ -18795,6 +19736,11 @@ impl<'a> Game<'a> {
                  downloads
              }),
              skin_profiles: RefCell::new(horizon_client::skins::Resolver::new()),
@@ -21317,7 +21396,7 @@ index d45b62a..080dbf8 100644
              skin_slots: horizon_client::skins::SkinSlots::new(horizon_client::hud::SKIN_SLOTS),
              trim_slots: Vec::new(),
              cart_models: prepared.cart_models,
-@@ -18885,6 +19810,8 @@ impl<'a> Game<'a> {
+@@ -18885,6 +19831,8 @@ impl<'a> Game<'a> {
              text_selection: Default::default(),
              saved_for_exit: false,
              pending_save: None,
@@ -21326,7 +21405,7 @@ index d45b62a..080dbf8 100644
              world_icon: None,
              forced_hit: None,
              tick_hit: None,
-@@ -19054,10 +19981,165 @@ impl WorldRestLoader {
+@@ -19054,10 +20002,204 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -21347,16 +21426,34 @@ index d45b62a..080dbf8 100644
 +            && self.pending_entry.is_none()
 +            && self.integrated_starting.is_none()
 +            && self.pack_reload.is_none()
-+            && !self.saving_behind_active()
 +            && self.screen != Screen::Options
 +            && self.screen != Screen::Mod
 +            && self.focused;
++        // Round 31: the read also runs while the world just left is still being
++        // saved (the press right after Save and Quit read on its own frame);
++        // such a list shows that world as it will be and is read again after
++        // the save (`Title::poll_world_relist`).
++        let saving = self.saving_behind_active();
++        let warm_options = quiet && !saving && self.screen == Screen::Playing;
++        let mut relisted = None;
++        let mut on_main = false;
 +        if let Some(title) = self.title.as_mut() {
++            title.set_world_saving(saving);
++            relisted = title.poll_world_relist();
++            on_main = matches!(title.mode, horizon_client::title::Mode::Main);
 +            if quiet {
 +                title.prepare_world_list();
 +            } else {
 +                title.forget_world_list();
 +            }
++        }
++        if let Some(count) = relisted {
++            crate::host::log(&format!(
++                "Horizon engine: world list read again after the save behind the title: {count} worlds, rows replaced."
++            ));
++        }
++        if warm_options && on_main {
++            self.warm_options();
 +        }
 +    }
 +    /// Which world or server loading screen `render` draws this frame, for the
@@ -21403,6 +21500,27 @@ index d45b62a..080dbf8 100644
 +            crate::host::join_event(
 +                "entry held: the world left before is still being saved behind the title",
 +            );
++        }
++    }
++
++    /// ZaRust Round 31: whether what is on screen takes input while the world
++    /// just left is still being saved behind the title: Options (and the Mods
++    /// screen), the title's main screen and the server list. Every screen that
++    /// lists or changes worlds waits for the save.
++    fn title_input_under_save(&self) -> bool {
++        use horizon_client::title::Mode;
++        if self.pending_save.is_some() {
++            return false;
++        }
++        match self.screen {
++            Screen::Options | Screen::Mod => true,
++            Screen::Playing => self.title.as_ref().is_some_and(|t| {
++                matches!(
++                    t.mode,
++                    Mode::Main | Mode::Multiplayer(_) | Mode::MultiplayerWarning { .. }
++                )
++            }),
++            _ => false,
 +        }
 +    }
 +
@@ -21493,7 +21611,7 @@ index d45b62a..080dbf8 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19071,6 +20153,17 @@ impl Game<'_> {
+@@ -19071,6 +20213,17 @@ impl Game<'_> {
          }
          self.pending_entry = Some(entry);
          log::info!("Horizon: world entry waiting for world resources");
@@ -21511,7 +21629,7 @@ index d45b62a..080dbf8 100644
          Ok(true)
      }
  
-@@ -19094,6 +20187,20 @@ impl Game<'_> {
+@@ -19094,6 +20247,20 @@ impl Game<'_> {
                  self.finish_open_world(prepared?)?;
              }
          }
@@ -21532,7 +21650,7 @@ index d45b62a..080dbf8 100644
          if self.rest_loader.is_some() {
              return Ok(());
          }
-@@ -19103,6 +20210,12 @@ impl Game<'_> {
+@@ -19103,6 +20270,12 @@ impl Game<'_> {
                  horizon_client::title::Mode::Main | horizon_client::title::Mode::Multiplayer(_)
              )
          });
@@ -21545,7 +21663,7 @@ index d45b62a..080dbf8 100644
          world_loading::preload_world_data(
              on_world_screens,
              &self.options.resources,
-@@ -19111,6 +20224,34 @@ impl Game<'_> {
+@@ -19111,6 +20284,34 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -21580,7 +21698,7 @@ index d45b62a..080dbf8 100644
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +20301,31 @@ impl Game<'_> {
+@@ -19160,14 +20361,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -21615,7 +21733,7 @@ index d45b62a..080dbf8 100644
              return;
          }
          if !self
-@@ -19403,6 +20561,24 @@ impl Progress {
+@@ -19403,6 +20621,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -21640,7 +21758,7 @@ index d45b62a..080dbf8 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19487,6 +20663,188 @@ struct GameplayTables {
+@@ -19487,6 +20723,188 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -21829,7 +21947,7 @@ index d45b62a..080dbf8 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19495,8 +20853,31 @@ fn load_core(
+@@ -19495,8 +20913,31 @@ fn load_core(
      headless: bool,
      parallel: bool,
      progress: &Progress,
@@ -21862,7 +21980,7 @@ index d45b62a..080dbf8 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,16 +20889,25 @@ fn load_core(
+@@ -19508,16 +20949,25 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -21897,7 +22015,7 @@ index d45b62a..080dbf8 100644
                  .map_err(|e| e.to_string());
                  Ok((render, item_renderer))
              });
-@@ -19527,18 +20917,22 @@ fn load_core(
+@@ -19527,18 +20977,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -21925,7 +22043,7 @@ index d45b62a..080dbf8 100644
              (
                  render.join(),
                  gameplay,
-@@ -19566,21 +20960,57 @@ fn load_core(
+@@ -19566,21 +21020,57 @@ fn load_core(
          render,
      }))
  }
@@ -21990,7 +22108,7 @@ index d45b62a..080dbf8 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19589,15 +21019,23 @@ fn gameplay_tables(
+@@ -19589,15 +21079,23 @@ fn gameplay_tables(
      );
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
@@ -22019,7 +22137,7 @@ index d45b62a..080dbf8 100644
          motion: motion?,
          behaviour_json,
          facts,
-@@ -19621,6 +21059,33 @@ fn load_resources(
+@@ -19621,6 +21119,33 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -22053,7 +22171,7 @@ index d45b62a..080dbf8 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19663,7 +21128,7 @@ fn load_resources(
+@@ -19663,7 +21188,7 @@ fn load_resources(
      let (core, loaded_gui) = loop {
          let (ui, core) = std::thread::scope(|scope| {
              let core = Step::spawn(scope, parallel, || {
@@ -22062,7 +22180,7 @@ index d45b62a..080dbf8 100644
              });
              let ui = load_ui(&root).map(|ui| offer(ui, &root));
              (ui, core.join())
-@@ -19746,16 +21211,45 @@ fn load_resources(
+@@ -19746,16 +21271,45 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -22112,7 +22230,7 @@ index d45b62a..080dbf8 100644
      if menu {
          log::info!(
              "Horizon: handoff CPU resources prepared on worker in {} ms",
-@@ -19767,7 +21261,14 @@ fn load_resources(
+@@ -19767,7 +21321,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -22128,7 +22246,7 @@ index d45b62a..080dbf8 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19793,10 +21294,11 @@ fn load_resources(
+@@ -19793,10 +21354,11 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -22142,7 +22260,7 @@ index d45b62a..080dbf8 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +21325,11 @@ fn load_resources(
+@@ -19823,10 +21385,11 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -22156,7 +22274,7 @@ index d45b62a..080dbf8 100644
          }
          None
      };
-@@ -19864,49 +21367,62 @@ fn load_world_rest(
+@@ -19864,49 +21427,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -22235,7 +22353,7 @@ index d45b62a..080dbf8 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +21462,21 @@ fn load_world_rest(
+@@ -19946,14 +21522,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -22259,7 +22377,7 @@ index d45b62a..080dbf8 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -20144,6 +21667,7 @@ fn hwnd(window: &Window) -> Option<isize> {
+@@ -20144,6 +21727,7 @@ fn hwnd(window: &Window) -> Option<isize> {
  pub(crate) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
      Frame {
          weather: &[],
@@ -22267,7 +22385,7 @@ index d45b62a..080dbf8 100644
          weather_time: horizon_client::weather::Time::new(0, 0.0),
          camera: glam::DVec3::new(0.5, 100.0, 0.5),
          yaw: 0.0,
-@@ -20527,10 +22051,10 @@ impl Loading {
+@@ -20527,10 +22111,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -22280,7 +22398,7 @@ index d45b62a..080dbf8 100644
                      result
                  })?,
          );
-@@ -20583,6 +22107,8 @@ impl Loading {
+@@ -20583,6 +22167,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -22289,7 +22407,7 @@ index d45b62a..080dbf8 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20606,6 +22132,12 @@ impl Loading {
+@@ -20606,6 +22192,12 @@ impl Loading {
              stop
          });
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
@@ -22302,7 +22420,7 @@ index d45b62a..080dbf8 100644
          match loading_renderer(
              window.clone(),
              offscreen,
-@@ -20616,6 +22148,32 @@ impl Loading {
+@@ -20616,6 +22208,32 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -22335,7 +22453,7 @@ index d45b62a..080dbf8 100644
                  self.renderer = Some(r);
              }
              Err(e) => {
-@@ -20663,11 +22221,18 @@ impl Loading {
+@@ -20663,11 +22281,18 @@ impl Loading {
          };
          let bundle = self.gui.as_ref().expect("the menu bundle was just set");
          if let Some(renderer) = &mut self.renderer {
@@ -22354,7 +22472,7 @@ index d45b62a..080dbf8 100644
              return;
          }
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-@@ -20716,6 +22281,7 @@ impl Loading {
+@@ -20716,6 +22341,7 @@ impl Loading {
              crate::game::exit_app(event_loop);
              return;
          }
@@ -22362,7 +22480,7 @@ index d45b62a..080dbf8 100644
          #[cfg(target_os = "android")]
          if self.shown
              && self
-@@ -20734,6 +22300,25 @@ impl Loading {
+@@ -20734,6 +22360,25 @@ impl Loading {
              ));
              return;
          }
@@ -22388,7 +22506,7 @@ index d45b62a..080dbf8 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,6 +22372,13 @@ impl Loading {
+@@ -20787,6 +22432,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -22402,7 +22520,7 @@ index d45b62a..080dbf8 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20818,6 +22410,13 @@ impl Loading {
+@@ -20818,6 +22470,13 @@ impl Loading {
      }
      fn finish(&mut self, loaded: Loaded) -> Result<Option<split::Split<'static>>> {
          let handoff_at = Instant::now();
@@ -22416,7 +22534,7 @@ index d45b62a..080dbf8 100644
          let mut options = self.options.take().ok_or("loading already finished")?;
          options.resources = loaded.root.clone();
          // StartupMenu owns world selection until it can hand it to Game.
-@@ -20937,6 +22536,11 @@ impl Loading {
+@@ -20937,6 +22596,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -22428,7 +22546,7 @@ index d45b62a..080dbf8 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +22640,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +22700,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -22441,7 +22559,7 @@ index d45b62a..080dbf8 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +22676,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +22736,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -22452,7 +22570,7 @@ index d45b62a..080dbf8 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +22707,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +22767,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -22482,7 +22600,7 @@ index d45b62a..080dbf8 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21111,7 +22746,7 @@ fn loading_app(
+@@ -21111,7 +22806,7 @@ fn loading_app(
      let loading = Loading {
          window: None,
          renderer: None,
@@ -22491,7 +22609,7 @@ index d45b62a..080dbf8 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21171,7 +22806,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,7 +22866,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -22503,7 +22621,7 @@ index d45b62a..080dbf8 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +22928,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +22988,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -22512,7 +22630,7 @@ index d45b62a..080dbf8 100644
      if !synchronous_startup(&options) {
          return run_loading(options, early_settings, vanilla_root, None, started);
      }
-@@ -22237,4 +23875,5 @@ fn write_level_for_role(
+@@ -22237,4 +23935,5 @@ fn write_level_for_role(
  #[cfg(target_os = "android")]
  pub(crate) fn android_reset_bundled_mods() {
      android_bundled::reset();
@@ -23912,10 +24030,10 @@ index 0000000..c9bfe44
 +SOFTWARE.
 diff --git a/crates/horizon-client/src/game/android_bundled/inventorysorter/runtime.rs b/crates/horizon-client/src/game/android_bundled/inventorysorter/runtime.rs
 new file mode 100644
-index 0000000..24d697d
+index 0000000..7493cb7
 --- /dev/null
 +++ b/crates/horizon-client/src/game/android_bundled/inventorysorter/runtime.rs
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,494 @@
 +// ZaRust Round 25: Inventory Sorter as a fixed built-in mod (id `inventorysorter`), off
 +// by default. A Rust re-implementation of the client-visible behaviour of Inventory
 +// Sorter (meza/Inventory-Sorter, commit 82f51ff06e98e1d3b5062a2d19ba94e9c8d5e0ab; MIT
@@ -24014,6 +24132,18 @@ index 0000000..24d697d
 +    pub scroll_behaviour: ScrollBehaviour,
 +}
 +
++/// ZaRust Round 31: the file that says the stored `showTooltips` was already
++/// moved to the new default once (`tooltip_default_moved`).
++pub const TOOLTIP_DEFAULT_MARK: &str = "zarustTooltipDefaultOff";
++
++/// The stored `showTooltips` after the default changed to off. Every write of
++/// these settings stores all nine keys, so a stored `true` from before cannot
++/// be told from a choice: it is turned off once, and the mark keeps a later
++/// "On" as it is. `None` = nothing to write.
++pub fn tooltip_default_moved(marked: bool) -> Option<[(&'static str, &'static str); 2]> {
++    (!marked).then_some([(KEYS[1], "false"), (TOOLTIP_DEFAULT_MARK, "1")])
++}
++
 +pub const KEYS: [&str; 9] = [
 +    "showSortButton",
 +    "showTooltips",
@@ -24030,7 +24160,9 @@ index 0000000..24d697d
 +    fn default() -> Self {
 +        Self {
 +            show_sort_button: true,
-+            show_tooltips: true,
++            // ZaRust Round 31 (the owner's order): the sort button's tooltip is off
++            // unless switched on; the mod's own default is on.
++            show_tooltips: false,
 +            separate_button: true,
 +            sort_player_inventory: false,
 +            allow_player_inventory_sorting: true,
@@ -24293,7 +24425,13 @@ index 0000000..24d697d
 +    fn defaults_are_the_mods() {
 +        let s = Settings::read(|_| None);
 +        assert_eq!(s, Settings::default());
-+        assert!(s.show_sort_button && s.show_tooltips && s.separate_button);
++        // Round 31: the tooltip is the one default that is not the mod's.
++        assert!(s.show_sort_button && !s.show_tooltips && s.separate_button);
++        assert_eq!(
++            tooltip_default_moved(false),
++            Some([("showTooltips", "false"), (TOOLTIP_DEFAULT_MARK, "1")])
++        );
++        assert_eq!(tooltip_default_moved(true), None);
 +        assert!(!s.sort_player_inventory);
 +        assert!(s.allow_player_inventory_sorting && s.enable_double_click_sort);
 +        assert!(s.sort_highlighted_item);
@@ -24778,10 +24916,10 @@ index 0000000..12ea4af
 +}
 diff --git a/crates/horizon-client/src/game/android_bundled/r25_settings.rs b/crates/horizon-client/src/game/android_bundled/r25_settings.rs
 new file mode 100644
-index 0000000..52f6cf2
+index 0000000..05f5bba
 --- /dev/null
 +++ b/crates/horizon-client/src/game/android_bundled/r25_settings.rs
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,129 @@
 +// ZaRust Round 25: the three ported mods' rows in Options > Mods, their settings pages
 +// and the in-memory copy of their settings (a setting is a file; the hooks must not
 +// read files).
@@ -24814,6 +24952,16 @@ index 0000000..52f6cf2
 +        && let Some(s) = *cache
 +    {
 +        return s;
++    }
++    // Round 31: the tooltip's default is off now; a value stored under the old
++    // default is turned off once (`tooltip_default_moved`).
++    let marked = game
++        .native_setting(sorter::ID, sorter::TOOLTIP_DEFAULT_MARK)
++        .is_some();
++    if let Some(writes) = sorter::tooltip_default_moved(marked) {
++        for (key, value) in writes {
++            game.native_set_setting(sorter::ID, key, value);
++        }
 +    }
 +    let s = sorter::Settings::read(|key| game.native_setting(sorter::ID, key));
 +    if let Ok(mut cache) = SORTER.lock() {
@@ -26608,10 +26756,10 @@ index 0000000..276b8b2
 +}
 diff --git a/crates/horizon-client/src/game/host_fps.rs b/crates/horizon-client/src/game/host_fps.rs
 new file mode 100644
-index 0000000..e76cd6a
+index 0000000..331403c
 --- /dev/null
 +++ b/crates/horizon-client/src/game/host_fps.rs
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,177 @@
 +//! ZaRust host mode: the "Overlay FPS" badge, a small "FPS n" plate at the top
 +//! left of the game (Graphics: Advanced > Overlay > Overlay FPS, on by default),
 +//! the "DAY n" badge under it (Overlay Day, on by default) and the block
@@ -26652,6 +26800,13 @@ index 0000000..e76cd6a
 +const PADDING: f32 = 17.0;
 +/// The text's top inside the badge, in texels (capitals on rows 5..=11).
 +const TEXT_TOP: f32 = 5.0;
++/// Round 31 (his order: both badges "a little" smaller; the amount is ours,
++/// within the 15-20 % asked for): plate and text together are drawn at 5/6 of
++/// their size (16.7 % smaller), scaled about the FPS badge's top-left corner,
++/// so that corner stays where it was and the day badge stays under the FPS
++/// badge with the same gap in proportion. A 56 x 19 plate ("FPS 248") becomes
++/// 46.7 x 15.8 GUI pixels; the text's capitals 7 -> 5.8.
++const SIZE: f32 = 5.0 / 6.0;
 +/// What stands before the numbers.
 +const PREFIX: &str = "FPS ";
 +const DAY_PREFIX: &str = "DAY ";
@@ -26729,9 +26884,11 @@ index 0000000..e76cd6a
 +                texts.2 = day;
 +                texts.3 = format!("{DAY_PREFIX}{day}");
 +            }
++            // Round 31: both are made smaller about the FPS badge's corner.
++            let corner = ((TOP * size[1]).round() / scale - NUDGE).max(0.0);
++            let start = batch.vertices.len();
 +            if fps_on {
-+                let y = ((TOP * size[1]).round() / scale - NUDGE).max(0.0);
-+                badge(batch, atlas, x, y, &texts.1);
++                badge(batch, atlas, x, corner, &texts.1);
 +            }
 +            if day_on {
 +                // Without the FPS badge the day badge takes its place.
@@ -26739,6 +26896,7 @@ index 0000000..e76cd6a
 +                let y = ((top * size[1]).round() / scale - NUDGE).max(0.0);
 +                badge(batch, atlas, x, y, &texts.3);
 +            }
++            batch.scale_since(start, x, corner, SIZE, SIZE);
 +        });
 +    }
 +
@@ -28093,12 +28251,12 @@ index 5d8c7ae..95e17a9 100644
          let Some(l) = self.station.as_mut().map(|s| &mut s.loom) else {
 diff --git a/crates/horizon-client/src/game/menu_press.rs b/crates/horizon-client/src/game/menu_press.rs
 new file mode 100644
-index 0000000..099745d
+index 0000000..fe5b24c
 --- /dev/null
 +++ b/crates/horizon-client/src/game/menu_press.rs
-@@ -0,0 +1,169 @@
-+//! ZaRust R30: how long a press on the title's main screen takes to show the
-+//! screen it opens, one line in the host's log per press. Singleplayer is the
+@@ -0,0 +1,257 @@
++//! ZaRust R30/R31: how long a press on the title's main screen takes to show the
++//! screen it opens (up to its second frame), one line in the host's log per press. Singleplayer is the
 +//! one under study; Multiplayer and Options are logged the same way to compare.
 +use horizon_client::title::Mode;
 +
@@ -28131,15 +28289,39 @@ index 0000000..099745d
 +    }
 +}
 +
-+/// The log line: `on_screen_ms` from the press being handled to the first
-+/// presented frame after it, `handled_ms` of that spent in the press itself.
++/// What one timed press cost (ZaRust R31: up to the second frame, with the
++/// longest frame around the switch). All in milliseconds; the frame times count
++/// from the press being handled.
 +#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-+pub(super) fn line(
-+    opened: Opened,
-+    on_screen_ms: u128,
-+    handled_ms: u128,
-+    note: Option<&str>,
-+) -> String {
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(super) struct Timing {
++    /// Android's time stamp of the host event the game handled last, to the
++    /// press being handled; `None` when there was none (see `line`).
++    pub event_ms: Option<u64>,
++    /// The press itself (the button's action).
++    pub handled_ms: u128,
++    /// The first and the second presented frame of the new screen.
++    pub first_ms: u128,
++    pub second_ms: u128,
++    /// The last frame presented before the press was this long before it.
++    pub before_ms: Option<u128>,
++}
++
++impl Timing {
++    /// The longest gap between two presented frames around the switch: the last
++    /// frame of the old screen to the first of the new one, and that to the second.
++    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
++    pub(super) fn longest_frame_ms(&self) -> u128 {
++        let into = self.first_ms + self.before_ms.unwrap_or(0);
++        into.max(self.second_ms.saturating_sub(self.first_ms))
++    }
++}
++
++/// The log line of one press. With Zalith's Default controls the host sends the
++/// click when the finger lifts (its own tap rule), with the MCPE controls when
++/// it touches down: "touch event" is that event.
++#[cfg_attr(not(target_os = "android"), allow(dead_code))]
++pub(super) fn line(opened: Opened, t: Timing, note: Option<&str>) -> String {
 +    let (button, screen) = match opened {
 +        Opened::WorldList => ("singleplayer", "world list"),
 +        Opened::CreateWorld => ("singleplayer", "create world"),
@@ -28147,8 +28329,20 @@ index 0000000..099745d
 +        Opened::MultiplayerWarning => ("multiplayer", "multiplayer warning"),
 +        Opened::Options => ("options", "options"),
 +    };
++    let event = match t.event_ms {
++        Some(ms) => format!("touch event -> press handled {ms} ms"),
++        None => "touch event time unknown".to_string(),
++    };
++    let before = match t.before_ms {
++        Some(ms) => format!("{ms} ms"),
++        None => "unknown".to_string(),
++    };
 +    let mut line = format!(
-+        "Horizon engine: {button} press -> {screen} on screen {on_screen_ms} ms (handling the press took {handled_ms} ms of it"
++        "Horizon engine: {button} press -> {screen}: {event}, press took {} ms, first frame {} ms, second frame {} ms after the press; longest frame around the switch {} ms (last frame before the press {before} earlier",
++        t.handled_ms,
++        t.first_ms,
++        t.second_ms,
++        t.longest_frame_ms()
 +    );
 +    if let Some(note) = note {
 +        line.push_str("; ");
@@ -28160,7 +28354,7 @@ index 0000000..099745d
 +
 +#[cfg(target_os = "android")]
 +mod waiting {
-+    use super::Opened;
++    use super::{Opened, Timing};
 +    use std::sync::{
 +        Mutex,
 +        atomic::{AtomicBool, Ordering},
@@ -28170,36 +28364,70 @@ index 0000000..099745d
 +    struct Press {
 +        opened: Opened,
 +        at: Instant,
-+        handled_ms: u128,
++        timing: Timing,
++        first: bool,
 +        note: Option<String>,
 +    }
-+    /// Whether a press waits for its frame: the only thing a frame looks at.
++    /// Whether a press waits for its frames: the only thing a frame looks at
++    /// besides its own time.
 +    static WAITING: AtomicBool = AtomicBool::new(false);
 +    static PRESS: Mutex<Option<Press>> = Mutex::new(None);
++    /// When the last frame was presented.
++    static LAST_FRAME: Mutex<Option<Instant>> = Mutex::new(None);
 +
 +    /// The press that began at `at` is handled and opened `opened`.
 +    pub(in super::super) fn set(opened: Opened, at: Instant, note: Option<String>) {
++        let handled_ms = at.elapsed().as_millis();
++        let before_ms = LAST_FRAME
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .and_then(|frame| at.checked_duration_since(frame))
++            .map(|d| d.as_millis());
++        let event_ms = horizon_client::android_runtime::touch_latency::last_applied_age_ms()
++            .map(|age| age.saturating_sub(handled_ms as u64));
 +        *PRESS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Press {
 +            opened,
 +            at,
-+            handled_ms: at.elapsed().as_millis(),
++            timing: Timing {
++                event_ms,
++                handled_ms,
++                before_ms,
++                ..Timing::default()
++            },
++            first: false,
 +            note,
 +        });
 +        WAITING.store(true, Ordering::Release);
 +    }
 +
-+    /// Once per game frame, after it was drawn: the first one that reached the
++    /// Once per game frame, after it was drawn: the second one that reached the
 +    /// surface after a press writes that press's line.
 +    pub(in super::super) fn frame(presented: bool) {
-+        if !presented || !WAITING.swap(false, Ordering::AcqRel) {
++        if !presented {
 +            return;
 +        }
-+        let press = PRESS.lock().unwrap_or_else(|e| e.into_inner()).take();
++        *LAST_FRAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
++        if !WAITING.load(Ordering::Acquire) {
++            return;
++        }
++        let mut slot = PRESS.lock().unwrap_or_else(|e| e.into_inner());
++        let Some(press) = slot.as_mut() else {
++            WAITING.store(false, Ordering::Release);
++            return;
++        };
++        if !press.first {
++            press.first = true;
++            press.timing.first_ms = press.at.elapsed().as_millis();
++            return;
++        }
++        press.timing.second_ms = press.at.elapsed().as_millis();
++        let press = slot.take();
++        drop(slot);
++        WAITING.store(false, Ordering::Release);
 +        if let Some(press) = press {
 +            crate::host::log(&super::line(
 +                press.opened,
-+                press.at.elapsed().as_millis(),
-+                press.handled_ms,
++                press.timing,
 +                press.note.as_deref(),
 +            ));
 +        }
@@ -28248,21 +28476,39 @@ index 0000000..099745d
 +
 +    #[test]
 +    fn the_line_says_which_press_which_screen_and_how_long() {
++        let t = Timing {
++            event_ms: Some(9),
++            handled_ms: 3,
++            first_ms: 12,
++            second_ms: 29,
++            before_ms: Some(6),
++        };
++        // 6 ms before the press + 12 ms after it: the frame the switch fell in.
++        assert_eq!(t.longest_frame_ms(), 18);
 +        assert_eq!(
-+            line(Opened::WorldList, 12, 3, Some("2 worlds read on the press in 3 ms")),
-+            "Horizon engine: singleplayer press -> world list on screen 12 ms (handling the press took 3 ms of it; 2 worlds read on the press in 3 ms)"
++            line(Opened::WorldList, t, Some("2 worlds read on the press in 3 ms")),
++            "Horizon engine: singleplayer press -> world list: touch event -> press handled 9 ms, press took 3 ms, first frame 12 ms, second frame 29 ms after the press; longest frame around the switch 18 ms (last frame before the press 6 ms earlier; 2 worlds read on the press in 3 ms)"
 +        );
++        let slow_second = Timing {
++            event_ms: None,
++            handled_ms: 1,
++            first_ms: 5,
++            second_ms: 95,
++            before_ms: None,
++        };
++        // The second frame of the new screen was the long one.
++        assert_eq!(slow_second.longest_frame_ms(), 90);
 +        assert_eq!(
-+            line(Opened::CreateWorld, 40, 1, None),
-+            "Horizon engine: singleplayer press -> create world on screen 40 ms (handling the press took 1 ms of it)"
++            line(Opened::CreateWorld, slow_second, None),
++            "Horizon engine: singleplayer press -> create world: touch event time unknown, press took 1 ms, first frame 5 ms, second frame 95 ms after the press; longest frame around the switch 90 ms (last frame before the press unknown earlier)"
 +        );
 +        assert!(
-+            line(Opened::ServerList, 5, 0, None)
-+                .starts_with("Horizon engine: multiplayer press -> server list on screen 5 ms")
++            line(Opened::ServerList, t, None)
++                .starts_with("Horizon engine: multiplayer press -> server list: ")
 +        );
 +        assert!(
-+            line(Opened::Options, 7, 2, None)
-+                .starts_with("Horizon engine: options press -> options on screen 7 ms")
++            line(Opened::Options, t, None)
++                .starts_with("Horizon engine: options press -> options: ")
 +        );
 +    }
 +}
@@ -28420,6 +28666,124 @@ index 25f791d..2b83b70 100644
              return;
          }
          let limit = self.framerate_limit();
+diff --git a/crates/horizon-client/src/game/options_warm.rs b/crates/horizon-client/src/game/options_warm.rs
+new file mode 100644
+index 0000000..1a7e5a8
+--- /dev/null
++++ b/crates/horizon-client/src/game/options_warm.rs
+@@ -0,0 +1,112 @@
++//! ZaRust R31 (host mode): what the first Options press reads from disk (the
++//! language list and the Resource Packs screen's pack list, `open_options_at`)
++//! is read on a low-priority worker behind the idle title instead, after the
++//! title is up, so that press opens the screen without reading. What is put in
++//! place is exactly what the first open would have read; a later open finds
++//! both lists there as it does after any first open.
++use super::{Game, packs};
++use horizon_client::{lang, pack_screen::PackInfo};
++use std::{
++    path::PathBuf,
++    sync::{Mutex, mpsc},
++    time::{Duration, Instant},
++};
++
++struct Read {
++    languages: Vec<lang::LanguageInfo>,
++    packs: Vec<PackInfo>,
++    took: Duration,
++}
++enum State {
++    Running(mpsc::Receiver<Read>),
++    /// Read and put in place, or given up: never started again.
++    Done,
++}
++static STATE: Mutex<Option<State>> = Mutex::new(None);
++
++fn spawn(root: PathBuf, vanilla: PathBuf) -> std::io::Result<mpsc::Receiver<Read>> {
++    let (send, receive) = mpsc::channel();
++    std::thread::Builder::new()
++        .name("Options lists".into())
++        .spawn(move || {
++            // Behind the frames and ticks, as the world list read is.
++            horizon_threads::behind_server();
++            let started = Instant::now();
++            let languages = lang::available(&[&root]);
++            let packs = packs::pack_infos(&vanilla, &[]);
++            let _ = send.send(Read {
++                languages,
++                packs,
++                took: started.elapsed(),
++            });
++        })?;
++    Ok(receive)
++}
++
++impl Game<'_> {
++    /// Once a presented frame while the title's main screen is idle.
++    pub(super) fn warm_options(&mut self) {
++        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
++        match &*state {
++            Some(State::Done) => {}
++            None => {
++                let o = &self.ui.options;
++                if !o.languages.is_empty() && !o.pack_infos.is_empty() {
++                    // Options was opened already: nothing left to read ahead.
++                    *state = Some(State::Done);
++                    return;
++                }
++                // A server's or world's packs are part of the list; none is
++                // active on the title, and with one the first open reads.
++                if !self.server_packs.active.is_empty() {
++                    return;
++                }
++                *state = Some(
++                    match spawn(self.options.resources.clone(), self.vanilla_root()) {
++                        Ok(job) => State::Running(job),
++                        Err(e) => {
++                            log::warn!("Horizon: options lists read behind the title: {e}");
++                            State::Done
++                        }
++                    },
++                );
++            }
++            Some(State::Running(job)) => {
++                let read = match job.try_recv() {
++                    Ok(read) => read,
++                    Err(mpsc::TryRecvError::Empty) => return,
++                    Err(mpsc::TryRecvError::Disconnected) => {
++                        *state = Some(State::Done);
++                        return;
++                    }
++                };
++                *state = Some(State::Done);
++                let selection = self.settings.resource_packs.clone();
++                let o = &mut self.ui.options;
++                let mut placed = Vec::new();
++                if o.languages.is_empty() {
++                    placed.push(format!("{} languages", read.languages.len()));
++                    o.languages = read.languages;
++                }
++                if o.pack_infos.is_empty() && self.server_packs.active.is_empty() {
++                    placed.push(format!("{} resource packs", read.packs.len()));
++                    // `refresh_pack_lists`.
++                    o.pack_infos = read.packs;
++                    o.pack_selection = selection;
++                    o.pack_screen = None;
++                }
++                #[cfg(target_os = "android")]
++                crate::host::log(&format!(
++                    "Horizon engine: options lists read behind the title in {} ms ({}); the first Options press reads nothing.",
++                    read.took.as_millis(),
++                    if placed.is_empty() {
++                        "already there, nothing replaced".to_string()
++                    } else {
++                        placed.join(", ")
++                    }
++                ));
++                let _ = (read.took, placed);
++            }
++        }
++    }
++}
 diff --git a/crates/horizon-client/src/game/packs.rs b/crates/horizon-client/src/game/packs.rs
 index d307ccc..30051c8 100644
 --- a/crates/horizon-client/src/game/packs.rs
@@ -31993,10 +32357,10 @@ index 5ff21b8..5e05f37 100644
          let camera = self.particles.camera;
          for (name, at, volume, pitch, delayed) in std::mem::take(&mut self.particles.sounds) {
 diff --git a/crates/horizon-client/src/game/saving.rs b/crates/horizon-client/src/game/saving.rs
-index 4513d08..1e2fa54 100644
+index 4513d08..e41923b 100644
 --- a/crates/horizon-client/src/game/saving.rs
 +++ b/crates/horizon-client/src/game/saving.rs
-@@ -23,6 +23,48 @@ enum Stage {
+@@ -23,6 +23,49 @@ enum Stage {
      Quit,
  }
  
@@ -32026,9 +32390,10 @@ index 4513d08..1e2fa54 100644
 +}
 +
 +/// A world still being saved by its server thread while the title is up.
-+/// Until it is done no world or server is entered, the title takes no input
-+/// (so that world cannot be opened, renamed or deleted), and the application
-+/// does not close.
++/// Until it is done no world or server is entered, the title's world screens
++/// take no input (so that world cannot be opened, renamed or deleted; Round 31:
++/// the main screen, Options and the server list do), and the application does
++/// not close.
 +pub(super) struct SavingBehind {
 +    server: super::integrated::Integrated,
 +    /// The window's end of the connection, kept open until the server has
@@ -32045,7 +32410,7 @@ index 4513d08..1e2fa54 100644
  // Bound the work in both sparse and block-entity-heavy worlds. A single chunk
  // is indivisible; check the time budget after each snapshot, not each batch.
  const SNAPSHOTS_PER_FRAME: usize = 16;
-@@ -123,8 +165,56 @@ impl Game<'_> {
+@@ -123,8 +166,56 @@ impl Game<'_> {
          };
          let result = (|| -> Result<bool> {
              match &mut save.stage {
@@ -32095,7 +32460,7 @@ index 4513d08..1e2fa54 100644
 +                        }
 +                        #[cfg(target_os = "android")]
 +                        crate::host::join_event(&format!(
-+                            "leave: title shown {} ms after Save and Quit, the world is still being saved behind it (no world or server opens and the title takes no input until it is done)",
++                            "leave: title shown {} ms after Save and Quit, the world is still being saved behind it (no world or server opens and the world screens take no input until it is done; the main screen, Options and the server list do)",
 +                            title_after.as_millis()
 +                        ));
 +                        return Ok(true);
@@ -32103,7 +32468,7 @@ index 4513d08..1e2fa54 100644
                      let server = self
                          .integrated
                          .as_ref()
-@@ -132,6 +222,12 @@ impl Game<'_> {
+@@ -132,6 +223,12 @@ impl Game<'_> {
                      if !server.stopped() {
                          return Ok(false);
                      }
@@ -32116,7 +32481,7 @@ index 4513d08..1e2fa54 100644
                      // Drop/join only after completion; leave_server's teardown
                      // can then run without blocking on the server's writes.
                      if save.quit {
-@@ -236,6 +332,68 @@ impl Game<'_> {
+@@ -236,6 +333,68 @@ impl Game<'_> {
          }
      }
  
@@ -32185,7 +32550,7 @@ index 4513d08..1e2fa54 100644
      pub(super) fn render_closing_save(&mut self) -> Result<()> {
          if matches!(
              self.pending_save.as_ref().map(|save| &save.stage),
-@@ -272,3 +430,21 @@ impl Game<'_> {
+@@ -272,3 +431,21 @@ impl Game<'_> {
          Ok(())
      }
  }
@@ -40669,7 +41034,7 @@ index 315478b..74414f1 100644
              {
                  let id = format!(
 diff --git a/crates/horizon-client/src/title.rs b/crates/horizon-client/src/title.rs
-index 3e65c63..6b0206f 100644
+index 3e65c63..0564b02 100644
 --- a/crates/horizon-client/src/title.rs
 +++ b/crates/horizon-client/src/title.rs
 @@ -23,6 +23,7 @@ mod onboarding;
@@ -40698,17 +41063,23 @@ index 3e65c63..6b0206f 100644
      /// EditWorldScreen's and WorldOpenFlows' `SystemToast` and its slide.
      toast: Option<(crate::toasts::Slide, WorldToast)>,
      icons: RefCell<std::collections::HashMap<PathBuf, (std::time::SystemTime, Option<Vec<u8>>)>>,
-@@ -451,6 +456,9 @@ pub struct Title {
+@@ -451,6 +456,15 @@ pub struct Title {
      preparing: bool,
      /// The confirm screen's Back: the Data Packs screen reopens.
      reopen_data_packs: bool,
 +    /// ZaRust R30: the world list read behind the main screen, for the
 +    /// Singleplayer press (`prepare_world_list`).
 +    world_scan: world_scan::WorldScan,
++    /// ZaRust R31: the world just left is still being saved behind this title
++    /// (`set_world_saving`).
++    world_saving: bool,
++    /// ZaRust R31: the list on screen was read under that save and is read
++    /// again once it is done (`poll_world_relist`).
++    relist_due: bool,
  }
  pub(crate) struct Button {
      x: f32,
-@@ -698,6 +706,7 @@ impl Title {
+@@ -698,6 +712,7 @@ impl Title {
              optimize: None,
              erase_check: Cell::new([0.0; 4]),
              open_request: None,
@@ -40716,11 +41087,13 @@ index 3e65c63..6b0206f 100644
              toast: None,
              icons: RefCell::new(std::collections::HashMap::new()),
              uploaded_icon_slots: RefCell::new(std::collections::HashMap::new()),
-@@ -711,14 +720,62 @@ impl Title {
+@@ -711,14 +726,139 @@ impl Title {
              confirm_experiments: RefCell::new(None),
              preparing: false,
              reopen_data_packs: false,
 +            world_scan: world_scan::WorldScan::default(),
++            world_saving: false,
++            relist_due: false,
          }
      }
 +    /// ZaRust R30: once a frame while nothing else is going on. On the main
@@ -40729,7 +41102,70 @@ index 3e65c63..6b0206f 100644
 +    /// Never calling this leaves the press reading the saves itself.
 +    pub fn prepare_world_list(&mut self) {
 +        if matches!(self.mode, Mode::Main) {
-+            self.world_scan.idle(&self.saves);
++            self.world_scan.idle(&self.saves, self.world_saving);
++        }
++    }
++    /// ZaRust R31: whether the world just left is still being saved behind
++    /// this title. While it is, a list read for the Singleplayer press shows
++    /// that world as it will be (`world_scan::as_after_save`); once it is not,
++    /// a list shown meanwhile is read again (`poll_world_relist`).
++    pub fn set_world_saving(&mut self, saving: bool) {
++        self.world_saving = saving;
++    }
++    /// ZaRust R31: once a frame. A Select World list that was read while the
++    /// world just left was still being saved is read again on a worker when
++    /// the save is done, and its rows are replaced (the selection stays on
++    /// its world). Returns how many worlds the new list has when it came in.
++    pub fn poll_world_relist(&mut self) -> Option<usize> {
++        if !self.relist_due {
++            return None;
++        }
++        if !matches!(self.mode, Mode::Select { .. }) {
++            // The list was left; any way back to it reads it again.
++            self.relist_due = false;
++            return None;
++        }
++        if self.world_saving {
++            return None;
++        }
++        if !self.world_scan.relisting() {
++            self.world_scan.relist(&self.saves);
++            if !self.world_scan.relisting() {
++                // No worker: the read the list would have made, here.
++                self.relist_due = false;
++                let folder = self.selected_folder();
++                self.return_to_list(folder.as_deref());
++                return None;
++            }
++        }
++        let listing = self.world_scan.relisted()?;
++        self.relist_due = false;
++        let folder = self.selected_folder();
++        let count = listing.worlds.len();
++        if listing.worlds.is_empty() {
++            self.return_to_list(None);
++            return Some(0);
++        }
++        let selected = folder
++            .and_then(|folder| listing.worlds.iter().position(|w| w.folder == folder));
++        let icons = self.icons.get_mut();
++        for (path, icon) in listing.icons {
++            icons.insert(path, icon);
++        }
++        *self.recent.borrow_mut() = None;
++        self.mode = Mode::Select {
++            worlds: listing.worlds,
++            selected,
++        };
++        Some(count)
++    }
++    fn selected_folder(&self) -> Option<String> {
++        match &self.mode {
++            Mode::Select {
++                worlds,
++                selected: Some(i),
++            } => worlds.get(*i).map(|w| w.folder.clone()),
++            _ => None,
 +        }
 +    }
 +    /// ZaRust R30: the saves may change now (a world opens or is saved, the
@@ -40750,8 +41186,10 @@ index 3e65c63..6b0206f 100644
 +        // ZaRust R30: the list read behind the title when it still describes
 +        // the saves folder, else `list_worlds` here as before.
 +        let started = std::time::Instant::now();
-+        let worlds = match self.world_scan.take(&self.saves) {
++        let mut under_save = self.world_saving;
++        let mut worlds = match self.world_scan.take(&self.saves) {
 +            Ok(listing) => {
++                under_save |= listing.under_save;
 +                let read = listing.describe();
 +                // The icons `icon` would read on the first frame; one already
 +                // read by a row stays.
@@ -40777,10 +41215,20 @@ index 3e65c63..6b0206f 100644
 +                worlds
 +            }
 +        };
++        // ZaRust R31: a list read while the world just left was still being
++        // saved shows that world as it will be, and is read again after it.
++        self.relist_due = false;
++        if under_save {
++            world_scan::as_after_save(&mut worlds, std::time::SystemTime::now());
++            self.relist_due = !worlds.is_empty();
++            if let Some(note) = &mut self.world_scan.note {
++                note.push_str("; read while the world left before was still being saved, read again after it");
++            }
++        }
          self.create_return_to_main = worlds.is_empty();
          self.mode = if worlds.is_empty() {
              Self::new_world()
-@@ -742,6 +799,7 @@ impl Title {
+@@ -742,6 +882,7 @@ impl Title {
      /// back empty (the last world deleted, say) opens a fresh Create New
      /// World, whose Cancel goes to the title screen.
      fn return_to_list(&mut self, folder: Option<&str>) {
@@ -40788,7 +41236,7 @@ index 3e65c63..6b0206f 100644
          let worlds = list_worlds(&self.saves);
          *self.recent.borrow_mut() = None;
          if worlds.is_empty() {
-@@ -1070,6 +1128,7 @@ impl Title {
+@@ -1070,6 +1211,7 @@ impl Title {
      }
      /// Polling is done once per rendered frame so filesystem work never blocks drawing.
      pub fn poll_backup(&mut self) {
@@ -40796,7 +41244,7 @@ index 3e65c63..6b0206f 100644
          self.poll_onboarding(std::time::Instant::now());
          self.poll_account();
          self.poll_optimize();
-@@ -1145,6 +1204,23 @@ impl Title {
+@@ -1145,6 +1287,23 @@ impl Title {
          self.toast.is_some()
      }
      /// The world a finished backup made before its upgrade opens next.
@@ -40820,7 +41268,7 @@ index 3e65c63..6b0206f 100644
      pub fn take_open_request(&mut self) -> Option<String> {
          self.open_request.take()
      }
-@@ -1447,17 +1523,7 @@ impl Title {
+@@ -1447,17 +1606,7 @@ impl Title {
          let path = self.saves.join(&world.folder).join("icon.png");
          let mut icons = self.icons.borrow_mut();
          if !icons.contains_key(&path) {
@@ -40839,7 +41287,7 @@ index 3e65c63..6b0206f 100644
              icons.insert(path.clone(), entry);
          }
          let entry_ref = icons.get(&path);
-@@ -1491,6 +1557,7 @@ impl Title {
+@@ -1491,6 +1640,7 @@ impl Title {
      /// Saves changed behind the screens' back (agent control renamed or deleted a world): the
      /// list shows them again.
      pub fn worlds_changed(&mut self) {
@@ -40847,7 +41295,7 @@ index 3e65c63..6b0206f 100644
          if matches!(self.mode, Mode::Select { .. }) {
              self.return_to_list(None);
          }
-@@ -1595,8 +1662,10 @@ impl Title {
+@@ -1595,8 +1745,10 @@ impl Title {
                          y + 48.0,
                          200.0,
                          &lang::get_or("menu.online", "Minecraft Realms"),
@@ -40860,7 +41308,7 @@ index 3e65c63..6b0206f 100644
                      ),
                      b(
                          cx - 100.0,
-@@ -2023,6 +2092,15 @@ impl Title {
+@@ -2023,6 +2175,15 @@ impl Title {
                  .into_iter()
                  .map(|(x, y, bw, label, enabled, id)| b(x, y, bw, &label, enabled, id))
                  .collect(),
@@ -40876,7 +41324,7 @@ index 3e65c63..6b0206f 100644
          }
      }
      /// The screen this mode is, as the narrator reads it: its id and
-@@ -2202,6 +2280,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -2202,6 +2363,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                  ),
              ),
              Mode::Multiplayer(_) => return None,
@@ -40884,7 +41332,7 @@ index 3e65c63..6b0206f 100644
          };
          Some(info)
      }
-@@ -2329,10 +2408,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -2329,10 +2491,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                      }
                  }
                  #[cfg(target_os = "android")]
@@ -40896,7 +41344,7 @@ index 3e65c63..6b0206f 100644
                  #[cfg(not(target_os = "android"))]
                  let version = format!("Horizon {} (Rust)", horizon_core::VANILLA_VERSION);
                  batch.text(atlas, &version, 2.0, h - 10.0, u32::MAX, true);
-@@ -2960,6 +3036,15 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -2960,6 +3119,15 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                  self.started,
                  cursor,
              ),
@@ -40912,7 +41360,7 @@ index 3e65c63..6b0206f 100644
          }
          for b in self.buttons(w, h) {
              crate::widgets::record(&b.label, [b.x, b.y, b.w, 20.0], b.enabled);
-@@ -3216,6 +3301,22 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -3216,6 +3384,22 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                  self.mode = Mode::Multiplayer(crate::multiplayer::Screen::list(&self.saves));
                  Action::None
              }
@@ -40935,7 +41383,7 @@ index 3e65c63..6b0206f 100644
              (Mode::MultiplayerWarning { .. }, Some(71)) => {
                  self.mode = Mode::Main;
                  Action::None
-@@ -3546,6 +3647,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -3546,6 +3730,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
          }
          match &mut self.mode {
              Mode::Multiplayer(screen) => screen.focused_text(),
@@ -40943,7 +41391,7 @@ index 3e65c63..6b0206f 100644
              mode => caret_field(mode, self.search_focused, &mut self.search),
          }
      }
-@@ -3615,6 +3717,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -3615,6 +3800,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                  .filter(|(id, _)| id == focus)
                  .map(|(_, rect)| rect),
              Mode::Multiplayer(screen) => screen.focused_box((w, h)),
@@ -40951,7 +41399,7 @@ index 3e65c63..6b0206f 100644
              _ => None,
          }
      }
-@@ -3753,6 +3856,10 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -3753,6 +3939,10 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
      }
      /// Tab navigation through widgets and fields in either forward or reverse order.
      pub fn tab_dir(&mut self, reverse: bool, size: (f32, f32)) {
@@ -40962,7 +41410,7 @@ index 3e65c63..6b0206f 100644
          if self.rules.get_mut().is_some() {
              return;
          }
-@@ -4226,6 +4333,11 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -4226,6 +4416,11 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
          {
              return;
          }
@@ -40974,7 +41422,7 @@ index 3e65c63..6b0206f 100644
          match &self.mode {
              // OptimizeWorldScreen: `shouldCloseOnEsc` is false; the Backup wait takes no input.
              Mode::Backup { .. } | Mode::Optimize { .. } => {}
-@@ -4321,6 +4433,7 @@ fn caret_field<'a>(
+@@ -4321,6 +4516,7 @@ fn caret_field<'a>(
              _ => None,
          },
          Mode::Multiplayer(screen) => screen.focused_text(),
@@ -40984,10 +41432,10 @@ index 3e65c63..6b0206f 100644
          }
 diff --git a/crates/horizon-client/src/title/world_scan.rs b/crates/horizon-client/src/title/world_scan.rs
 new file mode 100644
-index 0000000..922fd1c
+index 0000000..cc7fd75
 --- /dev/null
 +++ b/crates/horizon-client/src/title/world_scan.rs
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,474 @@
 +//! ZaRust R30: the Select World list read ahead, behind the title screen.
 +//!
 +//! `Title::enter_singleplayer` used to read the saves folder on the press:
@@ -41049,6 +41497,10 @@ index 0000000..922fd1c
 +    pub(super) worlds: Vec<WorldEntry>,
 +    /// The first worlds' icons, by the path `Title::icon` looks them up with.
 +    pub(super) icons: Vec<(PathBuf, Icon)>,
++    /// R31: read while the world just left was still being saved behind the
++    /// title; its row is shown as it will be (`as_after_save`) and the list
++    /// is read again once the save is done.
++    pub(super) under_save: bool,
 +}
 +impl Listing {
 +    /// For the log: how long the read took and how long ago it ended.
@@ -41098,7 +41550,7 @@ index 0000000..922fd1c
 +
 +/// The whole read, on the calling thread: the stamp first, so a change made
 +/// while the list is read shows as a different stamp afterwards.
-+fn read(saves: &Path) -> Listing {
++fn read(saves: &Path, under_save: bool) -> Listing {
 +    let started = Instant::now();
 +    let stamp = stamp(saves);
 +    let worlds = list_worlds(saves);
@@ -41117,7 +41569,41 @@ index 0000000..922fd1c
 +        took: started.elapsed(),
 +        worlds,
 +        icons,
++        under_save,
 +    }
++}
++
++/// R31: a list read while the world just left is still being saved, as it
++/// reads once the save is done: that world's row (the one whose session lock
++/// the saving server still holds) is not locked and was played last, so it is
++/// first. Whether any row changed. The list is read again after the save
++/// (`WorldScan::relist`), which brings the saved name, mode and time.
++pub(super) fn as_after_save(worlds: &mut [WorldEntry], now: SystemTime) -> bool {
++    let mut changed = false;
++    for world in worlds.iter_mut().filter(|world| world.locked) {
++        world.locked = false;
++        world.modified = now;
++        changed = true;
++    }
++    if changed {
++        // `list_worlds`' own order; the sort is stable.
++        worlds.sort_by_key(|w| std::cmp::Reverse(w.modified));
++    }
++    changed
++}
++
++/// Starts `read` on the low-priority worker.
++fn spawn(saves: &Path, under_save: bool) -> std::io::Result<mpsc::Receiver<Listing>> {
++    let (send, receive) = mpsc::channel();
++    let saves = saves.to_owned();
++    std::thread::Builder::new()
++        .name("World list".into())
++        .spawn(move || {
++            // Behind the frames and ticks, as the world data preload is.
++            horizon_threads::behind_server();
++            let _ = send.send(read(&saves, under_save));
++        })?;
++    Ok(receive)
 +}
 +
 +/// The read behind the title and its last result.
@@ -41130,6 +41616,8 @@ index 0000000..922fd1c
 +    failed: bool,
 +    /// What the last Singleplayer press used, for the log.
 +    pub(super) note: Option<String>,
++    /// R31: the read that replaces a shown list read under a save.
++    relist: Option<mpsc::Receiver<Listing>>,
 +}
 +impl WorldScan {
 +    /// Takes in a finished read.
@@ -41152,40 +41640,63 @@ index 0000000..922fd1c
 +    /// Once a frame while the title's main screen is idle: starts a read when
 +    /// no fresh list is at hand and takes in a finished one. With a fresh list
 +    /// this is two checks and no system call.
-+    pub(super) fn idle(&mut self, saves: &Path) {
++    pub(super) fn idle(&mut self, saves: &Path, saving: bool) {
 +        self.poll();
 +        if self.job.is_some() || self.failed {
 +            return;
 +        }
-+        if self
-+            .ready
-+            .as_ref()
-+            .is_some_and(|listing| listing.read_at.elapsed() < REFRESH)
-+        {
++        // A list read under a save that has ended is read again at once.
++        if self.ready.as_ref().is_some_and(|listing| {
++            listing.read_at.elapsed() < REFRESH && (saving || !listing.under_save)
++        }) {
 +            return;
 +        }
-+        let (send, receive) = mpsc::channel();
-+        let saves = saves.to_owned();
-+        let spawned = std::thread::Builder::new()
-+            .name("World list".into())
-+            .spawn(move || {
-+                // Behind the frames and ticks, as the world data preload is.
-+                horizon_threads::behind_server();
-+                let _ = send.send(read(&saves));
-+            });
-+        match spawned {
-+            Ok(_) => self.job = Some(receive),
++        match spawn(saves, saving) {
++            Ok(job) => self.job = Some(job),
 +            Err(e) => {
 +                log::warn!("Horizon: world list read behind the title: {e}");
 +                self.failed = true;
 +            }
 +        }
 +    }
++    /// R31: reads the saves again for a list that is on screen (it was read
++    /// while a world was still being saved).
++    pub(super) fn relist(&mut self, saves: &Path) {
++        if self.relist.is_none() {
++            self.relist = spawn(saves, false).ok();
++        }
++    }
++    /// R31: the finished read `relist` started, once.
++    pub(super) fn relisted(&mut self) -> Option<Listing> {
++        match self.relist.as_ref()?.try_recv() {
++            Ok(listing) => {
++                self.relist = None;
++                Some(listing)
++            }
++            Err(mpsc::TryRecvError::Empty) => None,
++            Err(mpsc::TryRecvError::Disconnected) => {
++                self.relist = None;
++                None
++            }
++        }
++    }
++    pub(super) fn relisting(&self) -> bool {
++        self.relist.is_some()
++    }
 +    /// The Singleplayer press: the finished list, if it still describes the
 +    /// saves folder. Either way nothing read before this call is kept, so the
 +    /// next press never sees a list older than this one.
 +    pub(super) fn take(&mut self, saves: &Path) -> Result<Listing, Miss> {
 +        self.poll();
++        // R31: a first read still running is waited for (it began before the
++        // press and is the same read the press would make) instead of being
++        // thrown away for a second one.
++        if self.ready.is_none()
++            && let Some(job) = self.job.take()
++            && let Ok(listing) = job.recv()
++        {
++            self.ready = Some(listing);
++        }
 +        let running = self.job.take().is_some();
 +        let Some(listing) = self.ready.take() else {
 +            return Err(if running { Miss::Running } else { Miss::Absent });
@@ -41197,6 +41708,7 @@ index 0000000..922fd1c
 +    pub(super) fn forget(&mut self) {
 +        self.ready = None;
 +        self.job = None;
++        self.relist = None;
 +        self.failed = false;
 +    }
 +    #[cfg(test)]
@@ -41242,6 +41754,25 @@ index 0000000..922fd1c
 +    }
 +
 +    #[test]
++    fn a_list_read_under_a_save_shows_the_saved_world_first_and_open() {
++        let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
++        let mut worlds = vec![
++            WorldEntry::corrupted("b".into(), at(30)),
++            WorldEntry::corrupted("a".into(), at(20)),
++            WorldEntry::corrupted("c".into(), at(10)),
++        ];
++        // Nothing locked: nothing changes.
++        assert!(!as_after_save(&mut worlds, at(100)));
++        assert_eq!(worlds[0].folder, "b");
++        worlds[2].locked = true;
++        assert!(as_after_save(&mut worlds, at(100)));
++        let order: Vec<&str> = worlds.iter().map(|w| w.folder.as_str()).collect();
++        assert_eq!(order, ["c", "b", "a"]);
++        assert!(!worlds[0].locked);
++        assert_eq!(worlds[0].modified, at(100));
++    }
++
++    #[test]
 +    fn a_list_is_used_only_for_the_folder_it_was_read_from() {
 +        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
 +        let later = t + Duration::from_secs(1);
@@ -41266,10 +41797,10 @@ index 0000000..922fd1c
 +        world(&saves, "B");
 +        let mut scan = WorldScan::default();
 +        assert_eq!(scan.take(&saves).err(), Some(Miss::Absent));
-+        scan.idle(&saves);
++        scan.idle(&saves, false);
 +        scan.wait();
 +        // A fresh list: idle starts nothing more.
-+        scan.idle(&saves);
++        scan.idle(&saves, false);
 +        assert!(scan.job.is_none());
 +        let listing = scan.take(&saves).expect("the list read ahead");
 +        assert_eq!(folders(&listing.worlds), folders(&list_worlds(&saves)));
@@ -41289,7 +41820,7 @@ index 0000000..922fd1c
 +        let saves = saves();
 +        world(&saves, "A");
 +        let mut scan = WorldScan::default();
-+        scan.idle(&saves);
++        scan.idle(&saves, false);
 +        scan.wait();
 +        // Let the folder's modification time move on, then add a world.
 +        std::thread::sleep(Duration::from_millis(50));
@@ -41301,10 +41832,10 @@ index 0000000..922fd1c
 +    fn forgetting_drops_the_list_and_the_running_read() {
 +        let saves = saves();
 +        let mut scan = WorldScan::default();
-+        scan.idle(&saves);
++        scan.idle(&saves, false);
 +        scan.forget();
 +        assert_eq!(scan.take(&saves).err(), Some(Miss::Absent));
-+        scan.idle(&saves);
++        scan.idle(&saves, false);
 +        scan.wait();
 +        scan.forget();
 +        assert_eq!(scan.take(&saves).err(), Some(Miss::Absent));
@@ -47633,10 +48164,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..d08ac51
+index 0000000..1981c66
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,24207 @@
+@@ -0,0 +1,24338 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +index 8d067e6..c52d064 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
@@ -50983,10 +51514,10 @@ index 0000000..d08ac51
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
 +new file mode 100644
-+index 0000000..1c6c742
++index 0000000..8f1f773
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
-+@@ -0,0 +1,1001 @@
++@@ -0,0 +1,1031 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -51064,6 +51595,8 @@ index 0000000..d08ac51
 ++    private const val EVENT_MCPE_VISIBLE = 6
 ++    /** A game screen without a control of its own to leave it opened or closed (value 1 / 0). */
 ++    private const val EVENT_BACK = 7
+++    /** ZaRust R31: Quit Game was pressed, the engine begins to close (value: ms since the press). */
+++    private const val EVENT_QUITTING = 8
 ++
 ++    /**
 ++     * Parts of the engine's log lines that are only written when Minecraft resources
@@ -51334,6 +51867,23 @@ index 0000000..d08ac51
 ++    /** The engine accepted its start and has not reported its exit yet. */
 ++    @JvmStatic
 ++    fun isRunning(): Boolean = started
+++
+++    /**
+++     * ZaRust R31: told when Quit Game was pressed in the engine, before the engine
+++     * writes its saves and ends (the exit follows). Not told when the game is closing
+++     * with its task. Called on the engine's thread.
+++     */
+++    @Volatile
+++    var quitListener: ((Int) -> Unit)? = null
+++
+++    /**
+++     * ZaRust R31: set once the launcher was shown for a Quit Game. Run on the engine's
+++     * thread when the engine has ended with exit code 0: ends the game screen and the
+++     * game process there, because the game screen's own thread may be waiting for the
+++     * engine (its surface is taken away behind the launcher).
+++     */
+++    @Volatile
+++    var endAfterQuit: (() -> Unit)? = null
 ++
 ++    /** The game task was removed or the game activity is closing: no launcher restart. */
 ++    @Volatile
@@ -51782,12 +52332,23 @@ index 0000000..d08ac51
 ++            }
 ++            EVENT_MCPE_VISIBLE -> mcpeControlsVisible.value = value != 0
 ++            EVENT_BACK -> backNeeded.value = value != 0
+++            EVENT_QUITTING -> if (!closing) try {
+++                quitListener?.invoke(value)
+++            } catch (_: Throwable) {
+++            }
 ++            EVENT_FIRST_FRAME -> {
 ++                bootDone = true
 ++                CallbackBridge.horizonGraphicOutput()
 ++            }
 ++            EVENT_EXIT -> {
 ++                started = false
+++                val end = endAfterQuit
+++                if (end != null && value == 0 && !closing) {
+++                    try {
+++                        end()
+++                    } catch (_: Throwable) {
+++                    }
+++                }
 ++                exitSignal?.complete(value)
 ++            }
 ++        }
@@ -55643,7 +56204,7 @@ index 0000000..d08ac51
 + 
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
-+index f97b65f..1ad4f51 100644
++index f97b65f..8482081 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
 +@@ -32,6 +32,7 @@ import android.os.SystemClock
@@ -55767,14 +56328,22 @@ index 0000000..d08ac51
 + 
 +     private val errorViewModel: ErrorViewModel by viewModels()
 + 
-+@@ -464,46 +490,31 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -464,46 +490,59 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +     private var nativeWindowHovered = 0
 + 
 + 
 +-    private var magnifierBitmap: Bitmap? = null
 +-    private var magnifierFrame by mutableStateOf<ImageBitmap?>(null)
 +-    private var magnifierFrameVersion by mutableLongStateOf(0L)
-+-
+++    //ZaRust R31: Quit Game in the Rust engine. The launcher is shown as soon as the
+++    //engine says it begins to close, while this game process still writes its saves;
+++    //when the engine has ended, this screen and this process end (no restart of the
+++    //launcher is needed then). When showing the launcher failed, the exit restarts
+++    //it as before
+++    @Volatile
+++    private var launcherShownAhead = false
+++    private var launcherShownAheadAt = 0L
++ 
 +-    private fun captureMagnifierFrame() {
 +-        if (!vmViewModel.inputMagnifierState.isVisible) return
 +-        val textureView = gameTextureView ?: return
@@ -55787,17 +56356,33 @@ index 0000000..d08ac51
 +-            ?: createBitmap(width, height).also {
 +-                magnifierBitmap = it
 +-                magnifierFrame = it.asImageBitmap()
-+-            }
+++    private fun showLauncherAhead(sincePressMs: Int) {
+++        if (launcherShownAhead || isFinishing || isDestroyed) return
+++        runCatching {
+++            markGameQuitting(this)
+++            startActivity(Intent(this, SplashActivity::class.java))
+++            launcherShownAhead = true
+++            launcherShownAheadAt = SystemClock.uptimeMillis()
+++            HorizonBridge.endAfterQuit = {
+++                runCatching { stopAllService() }
+++                runCatching { finish() }
+++                killProgress()
++             }
 +-        val captured = runCatching {
 +-            textureView.getBitmap(bitmap)
 +-        }.getOrNull() ?: return
 +-
 +-        if (magnifierFrame == null) magnifierFrame = captured.asImageBitmap()
 +-        magnifierFrameVersion++
-+-    }
-+-
+++            LoggerBridge.append("quit game: launcher asked to show $sincePressMs ms after the press")
+++        }
++     }
++ 
 +     override fun onCreate(savedInstanceState: Bundle?) {
 ++        gameScreenCreatedInProcess = true
+++        HorizonBridge.quitListener = { sincePressMs ->
+++            runOnUiThread { showLauncherAhead(sincePressMs) }
+++        }
 ++        GameStartTrace.mark("game screen: onCreate begins")
 +         super.onCreate(savedInstanceState)
 ++        GameStartTrace.mark("game screen: base onCreate done")
@@ -55825,7 +56410,7 @@ index 0000000..d08ac51
 +             if (RendererSettings.sustainedPerformance.getValue()) {
 +                 setSustainedPerformanceMode(true)
 +             }
-+@@ -536,6 +547,9 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -536,6 +575,9 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +                         noteWeaverViewModel.openPlayer()
 +                     }
 +                     is EventViewModel.Event.Game.SwitchIme -> {
@@ -55835,7 +56420,7 @@ index 0000000..d08ac51
 +                         vmViewModel.textInputMode = event.mode ?: vmViewModel.textInputMode.switch()
 +                     }
 +                     is EventViewModel.Event.Game.KeyHandle -> {
-+@@ -569,17 +583,12 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -569,17 +611,12 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         })
 + 
 +         //关闭菜单之后，每次启动游戏都提醒，防止部分人误触了不知道怎么解决 >:(
@@ -55856,7 +56441,7 @@ index 0000000..d08ac51
 +                 //游戏内菜单切换“请求最高刷新率”后自动重应用策略
 +                 LaunchedEffect(RendererSettings.requestMaxRefreshRate.state) {
 +                     applyMaxRefreshRatePolicy()
-+@@ -629,6 +638,38 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -629,6 +666,38 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         }
 + 
 +         startInitialization()
@@ -55895,7 +56480,7 @@ index 0000000..d08ac51
 +     }
 + 
 +     private fun startInitialization() {
-+@@ -644,12 +685,18 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -644,12 +713,18 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +             val (session, logFile) = withContext(Dispatchers.IO) {
 +                 val bundle = intent.extras ?: throw IllegalStateException("Unknown VM launch state!")
 +                 vmInitializationMutex.withLock {
@@ -55915,7 +56500,7 @@ index 0000000..d08ac51
 + 
 +                     val session = vmViewModel.createSession(
 +                         activity = this@VMActivity,
-+@@ -660,14 +707,17 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -660,14 +735,17 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +                         exitListener = ::onLauncherExit
 +                     )
 + 
@@ -55933,7 +56518,7 @@ index 0000000..d08ac51
 +                     session to logFile
 +                 }
 +             }
-+@@ -676,7 +726,25 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -676,7 +754,25 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 + 
 +             // LoggerBridge 的初始化必须保持在主线程
 +             withContext(Dispatchers.Main) {
@@ -55959,7 +56544,7 @@ index 0000000..d08ac51
 +             }
 + 
 +             val layout = vmViewModel.publishSession(session)
-+@@ -684,8 +752,45 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -684,8 +780,45 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         }
 +     }
 + 
@@ -56005,7 +56590,7 @@ index 0000000..d08ac51
 +             session.handler.onGraphicOutput()
 +         }
 +         CallbackBridge.setDirectGamepadEnableHandler {
-+@@ -709,10 +814,53 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -709,10 +842,53 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         if (vmViewModel.currentLayout == null) return
 +         CallbackBridge.nativeSetWindowAttrib(LwjglGlfwKeycode.GLFW_FOCUSED, nativeWindowFocused)
 +         CallbackBridge.nativeSetWindowAttrib(LwjglGlfwKeycode.GLFW_HOVERED, nativeWindowHovered)
@@ -56059,7 +56644,7 @@ index 0000000..d08ac51
 +         if (exitCode != 0) {
 +             val session = vmViewModel.currentLayout?.session
 +                 ?: error("LaunchSession not initialized")
-+@@ -722,6 +870,10 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -722,7 +898,18 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +                 isSignal,
 +                 session.launcher.getLogFile().absolutePath
 +             )
@@ -56068,9 +56653,17 @@ index 0000000..d08ac51
 ++            //fail at once ("the engine is already running in this process"), every time
 ++            if (HorizonBridge.isActive()) killProgress()
 +         } else {
+++            if (launcherShownAhead) {
+++                //ZaRust R31: the launcher is on screen already, only this screen and
+++                //this game process are left to end
+++                runCatching { finish() }
+++                killProgress()
+++                return
+++            }
 +             //重启启动器
 +             ProcessPhoenix.triggerRebirth(this@VMActivity)
-+@@ -732,8 +884,41 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++         }
++@@ -732,8 +919,41 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         return vmViewModel.currentLayout?.session?.activityTitle
 +     }
 + 
@@ -56112,7 +56705,7 @@ index 0000000..d08ac51
 +         nativeWindowFocused = 1
 +         nativeWindowHovered = 1
 +         vmViewModel.currentLayout?.session?.handler?.onResume()
-+@@ -743,6 +928,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -743,6 +963,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 + 
 +     override fun onPause() {
 +         super.onPause()
@@ -56120,7 +56713,19 @@ index 0000000..d08ac51
 +         cancelPendingSurfaceLaunch()
 +         nativeWindowFocused = 0
 +         nativeWindowHovered = 0
-+@@ -767,6 +953,8 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -761,12 +982,20 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++ 
++     override fun onStop() {
++         super.onStop()
+++        if (launcherShownAhead && launcherShownAheadAt != 0L) {
+++            runCatching {
+++                LoggerBridge.append("quit game: game screen gone ${SystemClock.uptimeMillis() - launcherShownAheadAt} ms after the launcher was asked to show")
+++            }
+++            launcherShownAheadAt = 0L
+++        }
++         nativeWindowHovered = 0
++         applyNativeWindowState()
++     }
 + 
 +     override fun onWindowFocusChanged(hasFocus: Boolean) {
 +         super.onWindowFocusChanged(hasFocus)
@@ -56129,7 +56734,7 @@ index 0000000..d08ac51
 +         nativeWindowFocused = if (hasFocus) 1 else 0
 +         if (!hasFocus && vmViewModel.currentLayout != null) {
 +             CallbackBridge.resetInputState()
-+@@ -832,6 +1020,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -832,6 +1061,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +             // 在确认仍满足条件后，将启动视为已开始
 +             // 后续 Surface 重建走复用路径
 +             vmViewModel.isRunning = true
@@ -56137,7 +56742,7 @@ index 0000000..d08ac51
 +             val surface = Surface(surfaceTexture)
 +             lifecycleScope.launch(Dispatchers.Default) {
 +                 layout.session.handler.execute(
-+@@ -906,6 +1095,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -906,6 +1136,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +     }
 + 
 +     override fun onDestroy() {
@@ -56149,7 +56754,7 @@ index 0000000..d08ac51
 +         cancelPendingSurfaceLaunch()
 +         availableSurfaceTexture = null
 +         surfaceGeneration++
-+@@ -915,6 +1109,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -915,6 +1150,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         SdlBridge.reset()
 +         FliteTts.shutdown()
 +         super.onDestroy()
@@ -56157,7 +56762,7 @@ index 0000000..d08ac51
 +     }
 + 
 +     private fun stopAllService() {
-+@@ -938,6 +1133,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -938,6 +1174,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         if (isPressed && code != null && event.keyCode == code) {
 +             //用户按下了绑定呼出输入法的按键
 +             //开启或关闭输入法
@@ -56165,7 +56770,7 @@ index 0000000..d08ac51
 +             vmViewModel.textInputMode = vmViewModel.textInputMode.switch()
 +             return true
 +         }
-+@@ -1065,6 +1261,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1065,6 +1302,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
 +         surfaceGeneration++
 +         availableSurfaceTexture = surface
@@ -56173,7 +56778,7 @@ index 0000000..d08ac51
 + 
 +         val nativeSurface = Surface(surface)
 +         SdlBridge.prepareSurface(this, nativeSurface, gameTextureView?.parent as? ViewGroup, surface)
-+@@ -1072,7 +1269,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1072,7 +1310,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         val layout = vmViewModel.currentLayout
 +         if (vmViewModel.isRunning) {
 +             val runningLayout = layout ?: error("Running game without a launch session")
@@ -56186,7 +56791,7 @@ index 0000000..d08ac51
 +             // surface 重建后新 SurfaceTexture 的渲染 buffer 回落视图尺寸，须重新恢复渲染状态；
 +             // 复用分支若不重置销毁标记，后续尺寸回调会被持续阻塞，错位状态将无法自愈
 +             runningLayout.session.handler.mIsSurfaceDestroyed = false
-+@@ -1103,11 +1304,12 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1103,11 +1345,12 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +             SdlBridge.unregisterSurface(nativeSurface)
 +         }
 +         vmViewModel.currentLayout?.session?.handler?.mIsSurfaceDestroyed = true
@@ -56200,7 +56805,7 @@ index 0000000..d08ac51
 +     }
 + 
 +     @Composable
-+@@ -1175,118 +1377,91 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1175,118 +1418,91 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +                         }
 +                     }.also { texture ->
 +                         gameTextureView = texture
@@ -56384,7 +56989,64 @@ index 0000000..d08ac51
 + }
 + 
 + /**
-+@@ -1302,6 +1477,8 @@ fun runGame(
++@@ -1297,11 +1513,65 @@ fun runGame(
++     context: Context,
++     version: Version,
++     account: Account,
+++) {
+++    //ZaRust R31: a game process that was quit a moment ago may still write its saves
+++    //behind the launcher. The new game must not land in it: wait for it to end first
+++    val quitting = quittingGamePid(context)
+++    if (quitting != null) {
+++        Thread(Runnable {
+++            val deadline = SystemClock.uptimeMillis() + 15_000L
+++            while (File("/proc/$quitting").exists() && SystemClock.uptimeMillis() < deadline) {
+++                try {
+++                    Thread.sleep(20)
+++                } catch (_: InterruptedException) {
+++                    break
+++                }
+++            }
+++            runCatching { File(context.cacheDir, GAME_QUITTING_MARK).delete() }
+++            android.os.Handler(android.os.Looper.getMainLooper()).post {
+++                runCatching { startGame(context, version, account) }
+++            }
+++        }, "wait-for-quit").start()
+++        return
+++    }
+++    startGame(context, version, account)
+++}
+++
+++private const val GAME_QUITTING_MARK = "zarust-game-quitting.pid"
+++
+++/** Game process: Quit Game was pressed, this process ends once its saves are written. */
+++private fun markGameQuitting(context: Context) {
+++    runCatching {
+++        File(context.cacheDir, GAME_QUITTING_MARK).writeText(android.os.Process.myPid().toString())
+++    }
+++}
+++
+++/** Launcher process: the pid of a quit game process that is still alive, if any. */
+++private fun quittingGamePid(context: Context): Int? {
+++    return runCatching {
+++        val mark = File(context.cacheDir, GAME_QUITTING_MARK)
+++        if (!mark.exists()) return null
+++        val pid = mark.readText().trim().toIntOrNull()
+++        if (pid != null && pid != android.os.Process.myPid() && File("/proc/$pid").exists()) {
+++            pid
+++        } else {
+++            mark.delete()
+++            null
+++        }
+++    }.getOrNull()
+++}
+++
+++private fun startGame(
+++    context: Context,
+++    version: Version,
+++    account: Account,
++ ) {
++     startGameService(context)
 +     val intent = Intent(context, VMActivity::class.java).apply {
 +         putExtra(INTENT_RUN_GAME, true)
 +         putExtra(INTENT_GAME_CONFIG, LaunchConfig(version, account))

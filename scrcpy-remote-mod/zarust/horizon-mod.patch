@@ -962,7 +962,7 @@ index 086a519..33c4760 100644
                      Some((
                          format!(
 diff --git a/crates/horizon-client-render/src/chat.rs b/crates/horizon-client-render/src/chat.rs
-index fd541c9..da65216 100644
+index fd541c9..68a9e75 100644
 --- a/crates/horizon-client-render/src/chat.rs
 +++ b/crates/horizon-client-render/src/chat.rs
 @@ -506,7 +506,7 @@ impl Chat {
@@ -974,6 +974,37 @@ index fd541c9..da65216 100644
              self.commands = text.lines().map(str::to_owned).collect();
              self.recent.extend(self.commands.iter().cloned());
          }
+@@ -562,7 +562,10 @@ impl Chat {
+         }
+         let o = &self.options;
+         let scale = o.scale as f32;
+-        let max_width = hud_layout::ceil(o.width_px() as f32 / scale);
++        // ZaRust R37 (Chat Heads, Before Line with its offset; 0 otherwise): the chat is
++        // a head wider and a line without a head starts a head further right.
++        let head_offset = crate::zarust_chat_heads::get().line_offset();
++        let max_width = hud_layout::ceil(o.width_px() as f32 / scale) + head_offset;
+         let chat_bottom = hud_layout::floor((height - 40) as f32 / scale);
+         let text_opacity = o.opacity as f32 * 0.9 + 0.1;
+         let background_opacity = o.background_opacity as f32;
+@@ -604,9 +607,17 @@ impl Chat {
+             let opacity = alpha * text_opacity;
+             let color = hud_layout::white(opacity);
+             if color >> 24 != 0 {
++                let starts_with_head = head_offset != 0
++                    && line.content.chars().next().is_some_and(|(c, style)| {
++                        c == '\u{fffc}'
++                            && matches!(
++                                style.inline_object,
++                                Some(crate::text::InlineObject::Player { .. })
++                            )
++                    });
+                 out.push(GuiDraw::Text {
+                     text: line.content.clone(),
+-                    x: 0,
++                    x: if starts_with_head { 0 } else { head_offset },
+                     y: bottom - bottom_to_text,
+                     color,
+                     shadow: true,
 diff --git a/crates/horizon-client-render/src/crash.rs b/crates/horizon-client-render/src/crash.rs
 index cbdd3cf..59e9825 100644
 --- a/crates/horizon-client-render/src/crash.rs
@@ -4176,7 +4207,7 @@ index 61d5ef2..1c08daa 100644
                      | H::Pacing
                      | H::PresentMode
 diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
-index 49c8a4d..33711d9 100644
+index 49c8a4d..341c79d 100644
 --- a/crates/horizon-client-render/src/hud.rs
 +++ b/crates/horizon-client-render/src/hud.rs
 @@ -113,7 +113,7 @@ pub const PACK_ICON_SIZE: u32 = 128;
@@ -4321,7 +4352,135 @@ index 49c8a4d..33711d9 100644
              Self::slots(&mut images, crate::trims::slot_size(root));
              // MissingTextureAtlasSprite.generateMissingImage: 16x16, magenta
              // and black quarters.
-@@ -1781,6 +1809,18 @@ pub struct HudRenderer {
+@@ -1472,6 +1500,12 @@ impl HudBatch {
+         let mut glyphs = Vec::new();
+         let mut cursor = x;
+         let mut previous = None;
++        // ZaRust R37 (Chat Heads, off unless the mod is on): GUI text only.
++        let heads = if world {
++            crate::zarust_chat_heads::Style::default()
++        } else {
++            crate::zarust_chat_heads::get()
++        };
+         for (i, (ch, style)) in text.chars().enumerate() {
+             let object = (ch == '\u{fffc}')
+                 .then_some(style.inline_object.as_ref())
+@@ -1488,14 +1522,19 @@ impl HudBatch {
+             let first = i == 0 || world && previous != Some(style);
+             previous = Some(style);
+             // The style's font (`Style.getFont`), the default one unless set.
+-            let mut g = if object.is_some() {
++            let mut g = if let Some(object) = object {
++                // PaddedChatGlyph: a player head's padding (and 3Dness) in the GUI.
++                let extra = match object {
++                    crate::text::InlineObject::Player { .. } => heads.extra_advance(),
++                    crate::text::InlineObject::Atlas { .. } => 0.0,
++                };
+                 crate::font::Glyph {
+                     rect: None,
+                     left: 0.0,
+                     top: 0.0,
+                     right: 0.0,
+                     bottom: 8.0,
+-                    advance: 8.0,
++                    advance: 8.0 + extra,
+                     offset: 0.0,
+                 }
+             } else {
+@@ -1559,7 +1598,26 @@ impl HudBatch {
+             ) in &glyphs
+             {
+                 if let Some(object) = object {
+-                    if !is_shadow {
++                    let player = matches!(object, crate::text::InlineObject::Player { .. });
++                    if heads.on && player {
++                        // PlainTextRenderable.render with Chat Heads: the head's own
++                        // shadow (one pixel right and down, a quarter as bright) where
++                        // the text has one; with "Render Shadow" off no shadow and the
++                        // head a pixel lower.
++                        let shadowed = custom_shadow.is_some_and(|argb| argb != 0)
++                            || custom_shadow.is_none() && shadow;
++                        let t = heads.three_dee_ness();
++                        if is_shadow {
++                            if shadowed && heads.shadow {
++                                let dark = shade(rgba(255, 255, 255, alpha));
++                                self.draw_inline_head(atlas, object, *gx + 1.0, y + 1.0, dark, t);
++                            }
++                        } else {
++                            let down = if shadowed && !heads.shadow { 1.0 } else { 0.0 };
++                            let tint = rgba(255, 255, 255, alpha);
++                            self.draw_inline_head(atlas, object, *gx, y + down, tint, t);
++                        }
++                    } else if !is_shadow {
+                         self.draw_inline_object(atlas, object, *gx, y, alpha);
+                     }
+                     continue;
+@@ -1662,9 +1720,22 @@ impl HudBatch {
+         x: f32,
+         y: f32,
+         alpha: u8,
++    ) {
++        self.draw_inline_head(atlas, object, x, y, rgba(255, 255, 255, alpha), 0.0);
++    }
++    /// `draw_inline_object` in `tint`; `three_dee` is Chat Heads' 3Dness (0 = none):
++    /// the face moves right by it and the hat layer grows by it on every side
++    /// (PlayerGlyphProviderInstanceMixin).
++    fn draw_inline_head(
++        &mut self,
++        atlas: &HudAtlas,
++        object: &crate::text::InlineObject,
++        x: f32,
++        y: f32,
++        tint: u32,
++        three_dee: f32,
+     ) {
+         use crate::text::InlineObject;
+-        let tint = rgba(255, 255, 255, alpha);
+         match object {
+             InlineObject::Player { profile, hat, .. } => {
+                 let id = crate::skins::parse_profile(profile).id;
+@@ -1675,11 +1746,19 @@ impl HudBatch {
+                         .object_skins
+                         .get(&format!("name:{}", name.to_ascii_lowercase()))
+                 });
+-                let resolved = if profile.get("id").is_some() {
++                let resolved = if let Some(key) = crate::zarust_chat_heads::head_key(profile) {
++                    // ZaRust R37: a head Chat Heads added shows the listed player's skin.
++                    atlas.object_skins.get(&key)
++                } else if profile.get("id").is_some() {
+                     by_id.or(by_name)
+                 } else {
+                     by_name.or(by_id)
+                 };
++                let id = profile
++                    .get("zarust_head")
++                    .and_then(serde_json::Value::as_str)
++                    .and_then(|hex| u128::from_str_radix(hex, 16).ok())
++                    .unwrap_or(id);
+                 let default = crate::tab_list::default_skin(id);
+                 let skin = resolved
+                     .filter(|path| atlas.sprites.contains_key(*path))
+@@ -1690,11 +1769,17 @@ impl HudBatch {
+                 for u in [8.0, 40.0].into_iter().take(if *hat { 2 } else { 1 }) {
+                     let du = (rect.u1 - rect.u0) / 64.0;
+                     let dv = (rect.v1 - rect.v0) / 64.0;
++                    let t = three_dee;
++                    let (x, y, w, h) = if u == 8.0 {
++                        (x + t, y, 8.0, 8.0)
++                    } else {
++                        (x, y - t, 8.0 + 2.0 * t, 8.0 + 2.0 * t)
++                    };
+                     self.rect_uv(
+                         x,
+                         y,
+-                        8.0,
+-                        8.0,
++                        w,
++                        h,
+                         Rect {
+                             u0: rect.u0 + du * u,
+                             v0: rect.v0 + dv * 8.0,
+@@ -1781,6 +1866,18 @@ pub struct HudRenderer {
      depth_pipeline: wgpu::RenderPipeline,
      vignette_pipeline: wgpu::RenderPipeline,
      end_portal_pipeline: wgpu::RenderPipeline,
@@ -4340,7 +4499,7 @@ index 49c8a4d..33711d9 100644
      group: wgpu::BindGroup,
      uniform: wgpu::Buffer,
      buffer: wgpu::Buffer,
-@@ -1929,7 +1969,7 @@ impl HudRenderer {
+@@ -1929,7 +2026,7 @@ impl HudRenderer {
                      })],
                  }),
                  multiview_mask: None,
@@ -4349,7 +4508,7 @@ index 49c8a4d..33711d9 100644
              })
          };
          let pipeline = create("HUD", wgpu::BlendState::ALPHA_BLENDING, "fs_main", false);
-@@ -2014,6 +2054,11 @@ impl HudRenderer {
+@@ -2014,6 +2111,11 @@ impl HudRenderer {
              depth_pipeline,
              vignette_pipeline,
              end_portal_pipeline,
@@ -4361,7 +4520,7 @@ index 49c8a4d..33711d9 100644
              group,
              uniform,
              buffer,
-@@ -2133,6 +2178,7 @@ impl HudRenderer {
+@@ -2133,6 +2235,7 @@ impl HudRenderer {
          if batch.vertices.is_empty() || size.contains(&0) {
              return;
          }
@@ -4369,7 +4528,7 @@ index 49c8a4d..33711d9 100644
          let count = batch.vertices.len() as u64;
          if count > self.capacity {
              self.capacity = count.next_power_of_two();
-@@ -2167,6 +2213,192 @@ impl HudRenderer {
+@@ -2167,6 +2270,192 @@ impl HudRenderer {
              pack_text.prepare(uploads, encoder, batch, size, batch.scale * self.zoom);
          }
      }
@@ -4562,7 +4721,7 @@ index 49c8a4d..33711d9 100644
      /// Draw the batch `prepare` staged.
      pub fn draw(
          &self,
-@@ -2195,9 +2427,33 @@ impl HudRenderer {
+@@ -2195,9 +2484,33 @@ impl HudRenderer {
          size: [u32; 2],
          vertices: std::ops::Range<u32>,
      ) {
@@ -4597,7 +4756,7 @@ index 49c8a4d..33711d9 100644
          let attachments = [Some(wgpu::RenderPassColorAttachment {
              view: target,
              resolve_target: None,
-@@ -2208,6 +2464,10 @@ impl HudRenderer {
+@@ -2208,6 +2521,10 @@ impl HudRenderer {
              },
          })];
          let runs = batch.runs_in(vertices);
@@ -4608,7 +4767,7 @@ index 49c8a4d..33711d9 100644
          let mut at = 0;
          while at < runs.len() {
              let clip = match runs[at].1 {
-@@ -2238,13 +2498,10 @@ impl HudRenderer {
+@@ -2238,13 +2555,10 @@ impl HudRenderer {
              pass.set_bind_group(0, &self.group, &[]);
              pass.set_vertex_buffer(0, self.buffer.slice(..));
              if let Some(clip) = clip {
@@ -4624,7 +4783,7 @@ index 49c8a4d..33711d9 100644
                  pass.set_scissor_rect(x, y, w, h);
              }
              for (range, blend) in &runs[at..end] {
-@@ -2274,14 +2531,347 @@ impl HudRenderer {
+@@ -2274,14 +2588,347 @@ impl HudRenderer {
                      }
                  }
              }
@@ -5218,7 +5377,7 @@ index 5c13bc7..decf53d 100644
  /// like `LevelLoadingScreen`'s text and bar.
  pub fn draw_progress(batch: &mut HudBatch, atlas: &HudAtlas, line: &str, progress: f32) {
 diff --git a/crates/horizon-client-render/src/lib.rs b/crates/horizon-client-render/src/lib.rs
-index 446dcfa..13244da 100644
+index 446dcfa..77e4c43 100644
 --- a/crates/horizon-client-render/src/lib.rs
 +++ b/crates/horizon-client-render/src/lib.rs
 @@ -27,9 +27,11 @@ pub mod containers;
@@ -5233,6 +5392,14 @@ index 446dcfa..13244da 100644
  pub mod fast_hash;
  pub mod file_lock;
  pub mod fog;
+@@ -94,6 +96,7 @@ pub mod sprites;
+ pub mod streaming;
+ pub mod structure_block;
+ pub mod tab_list;
++pub mod zarust_chat_heads;
+ pub mod telemetry;
+ pub mod test_block;
+ pub mod test_instance_block;
 diff --git a/crates/horizon-client-render/src/light.rs b/crates/horizon-client-render/src/light.rs
 index b6d47b0..546cc92 100644
 --- a/crates/horizon-client-render/src/light.rs
@@ -6430,7 +6597,7 @@ index d8b15fa..2f6f9e3 100644
 +    return sum;
 +}
 diff --git a/crates/horizon-client-render/src/mod_list.rs b/crates/horizon-client-render/src/mod_list.rs
-index 5b1cff4..1a3fe0d 100644
+index 5b1cff4..c75caf9 100644
 --- a/crates/horizon-client-render/src/mod_list.rs
 +++ b/crates/horizon-client-render/src/mod_list.rs
 @@ -12,6 +12,10 @@ use std::{
@@ -6449,11 +6616,11 @@ index 5b1cff4..1a3fe0d 100644
  
  /// Fixed native modules compiled into Android APKs, all opt-in.
 -pub const ANDROID_BUNDLED: [(&str, &str, &str); 4] = [
-+pub const ANDROID_BUNDLED: [(&str, &str, &str); 7] = [
++pub const ANDROID_BUNDLED: [(&str, &str, &str); 9] = [
      (
          "zoom",
          "Zoom",
-@@ -61,6 +65,22 @@ pub const ANDROID_BUNDLED: [(&str, &str, &str); 4] = [
+@@ -61,6 +65,33 @@ pub const ANDROID_BUNDLED: [(&str, &str, &str); 4] = [
          "SmartF3",
          "Configurable modules for the F3 debug screen",
      ),
@@ -6473,10 +6640,21 @@ index 5b1cff4..1a3fe0d 100644
 +        "Inventory Sorter",
 +        "A sort button, key and double click for containers",
 +    ),
++    // ZaRust Round 37: two more, off unless switched on.
++    (
++        "locatorheads",
++        "Locator Heads",
++        "Player heads instead of dots on the locator bar",
++    ),
++    (
++        "chatheads",
++        "Chat Heads",
++        "Player heads next to their chat messages",
++    ),
  ];
  
  /// The folder holding `.hmod` files, beside `options.txt`.
-@@ -119,7 +139,7 @@ pub struct NativePage {
+@@ -119,7 +150,7 @@ pub struct NativePage {
  
  impl ModList {
      pub fn load(dir: &Path) -> Self {
@@ -6485,7 +6663,7 @@ index 5b1cff4..1a3fe0d 100644
          sync_live_state(&loaded.enabled, &loaded.disabled);
          loaded
      }
-@@ -150,6 +170,10 @@ impl ModList {
+@@ -150,6 +181,10 @@ impl ModList {
                      disabled.insert(id.to_owned());
                  }
              }
@@ -17717,6 +17895,79 @@ index f15ae02..9d24211 100644
 +    }
 +
  }
+diff --git a/crates/horizon-client-render/src/zarust_chat_heads.rs b/crates/horizon-client-render/src/zarust_chat_heads.rs
+new file mode 100644
+index 0000000..fa1de36
+--- /dev/null
++++ b/crates/horizon-client-render/src/zarust_chat_heads.rs
+@@ -0,0 +1,67 @@
++//! ZaRust Round 37: how the built-in Chat Heads mod (Rust port of dzwdz/chat_heads
++//! 1.3.3) wants player heads inside GUI text drawn. All zero while the mod is off, and
++//! then nothing in the text or chat code changes.
++use std::sync::atomic::{AtomicU32, Ordering};
++
++/// bit 0 on, bit 1 shadow, bit 2 Before Line offset, bits 8..16 right padding,
++/// bits 16..24 3Dness in percent.
++static STYLE: AtomicU32 = AtomicU32::new(0);
++
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct Style {
++    pub on: bool,
++    /// "Render Shadow".
++    pub shadow: bool,
++    /// Before Line with "Offset non-player chat text".
++    pub offset: bool,
++    pub right_padding: u8,
++    /// 0 to 100.
++    pub three_dee: u8,
++}
++impl Style {
++    pub fn three_dee_ness(&self) -> f32 {
++        f32::from(self.three_dee) / 100.0
++    }
++    /// `PaddedChatGlyph.getAdvance` beyond the head's own 8.
++    pub fn extra_advance(&self) -> f32 {
++        if self.on {
++            f32::from(self.right_padding) + (2.0 * self.three_dee_ness()).round()
++        } else {
++            0.0
++        }
++    }
++    /// `ChatHeads.getTextWidthDifference`.
++    pub fn line_offset(&self) -> i32 {
++        if self.on && self.offset {
++            8 + self.extra_advance() as i32
++        } else {
++            0
++        }
++    }
++}
++pub fn set(style: Style) {
++    let bits = u32::from(style.on)
++        | u32::from(style.shadow) << 1
++        | u32::from(style.offset) << 2
++        | u32::from(style.right_padding) << 8
++        | u32::from(style.three_dee) << 16;
++    STYLE.store(bits, Ordering::Relaxed);
++}
++pub fn get() -> Style {
++    let bits = STYLE.load(Ordering::Relaxed);
++    Style {
++        on: bits & 1 != 0,
++        shadow: bits & 2 != 0,
++        offset: bits & 4 != 0,
++        right_padding: (bits >> 8) as u8,
++        three_dee: (bits >> 16) as u8,
++    }
++}
++/// The profile of a head the mod put into a chat line: `{"zarust_head": "<uuid hex>",
++/// "name": ...}`. The skin is the one the player list shows for that player.
++pub fn head_key(profile: &serde_json::Value) -> Option<String> {
++    profile
++        .get("zarust_head")
++        .and_then(serde_json::Value::as_str)
++        .map(|hex| format!("zh:{hex}"))
++}
 diff --git a/crates/horizon-client/assets/horizon/lang/en_us.json b/crates/horizon-client/assets/horizon/lang/en_us.json
 index 4cc3840..43b667f 100644
 --- a/crates/horizon-client/assets/horizon/lang/en_us.json
@@ -20750,7 +21001,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..f9b88ef 100644
+index d45b62a..81e46e8 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -55,6 +55,7 @@ mod agent;
@@ -21109,7 +21360,7 @@ index d45b62a..f9b88ef 100644
          let Some(mut stack) = self.carried.clone() else {
              return;
          };
-@@ -8043,9 +8154,22 @@ impl Game<'_> {
+@@ -8043,10 +8154,24 @@ impl Game<'_> {
                  (b.height * b.scale).round() as u32,
              ];
              self.draw_debug_overlay(b, safe_size);
@@ -21132,9 +21383,11 @@ index d45b62a..f9b88ef 100644
 +            self.draw_host_fps(&mut batch);
 +        }
          self.draw_pad_cursor(&mut batch);
++        self.zarust_chat_heads_frame();
          self.resolve_inline_profiles(&batch.inline_profiles);
          batch
-@@ -8129,6 +8253,20 @@ impl Game<'_> {
+     }
+@@ -8129,6 +8254,20 @@ impl Game<'_> {
                  self.poll_native_builds();
                  self.draw_native_builds(&mut batch);
              }
@@ -21155,7 +21408,7 @@ index d45b62a..f9b88ef 100644
              return batch;
          }
          let atlas_ptr: *const HudAtlas = &self.gui.atlas;
-@@ -8184,9 +8322,16 @@ impl Game<'_> {
+@@ -8184,9 +8323,16 @@ impl Game<'_> {
                  let draws = hud_layout::crosshair(wi, hi, attack, full);
                  hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
              }
@@ -21173,7 +21426,7 @@ index d45b62a..f9b88ef 100644
                  let partial = self.clock.fraction() as f32;
                  let inputs = hud_layout::HotbarInputs {
                      selected: self.selected as i32,
-@@ -8227,6 +8372,12 @@ impl Game<'_> {
+@@ -8227,6 +8373,12 @@ impl Game<'_> {
                      }
                  }
              }
@@ -21186,8 +21439,13 @@ index d45b62a..f9b88ef 100644
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_effect_icons(b));
              // Hud: the action bar and titles draw over the hotbar (nextStratum).
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_boss_bars(b));
-@@ -8245,6 +8396,12 @@ impl Game<'_> {
-                 self.experience_recent(),
+@@ -8242,9 +8394,16 @@ impl Game<'_> {
+                 !spectator && self.jumpable_mount(),
+                 self.mount_jumping(),
+                 has_experience,
+-                self.experience_recent(),
++                // ZaRust R37 (Locator Heads' "Always Show XP Bar", off by default).
++                self.experience_recent() || self.zarust_always_xp(),
              );
              use horizon_client::locator_bar::ContextualBar;
 +            // Round 18, host MCPE controls: the status bars (hearts, armour, hunger,
@@ -21199,10 +21457,25 @@ index d45b62a..f9b88ef 100644
              // The mount's hearts (and the jump bar).
              let vehicle_hearts = if spectator {
                  0
-@@ -8354,8 +8511,46 @@ impl Game<'_> {
-                 let draws = self.locator_bar_draws(wi, hi);
+@@ -8350,12 +8509,59 @@ impl Game<'_> {
+                     self.audio.capture = capture;
+                 }
+             }
+-            if contextual == ContextualBar::Locator {
+-                let draws = self.locator_bar_draws(wi, hi);
++            // ZaRust R37 (Locator Heads, off by default): heads for listed players'
++            // dots, the markers over the experience bar with "Always Show XP Bar",
++            // and the compass letters.
++            if contextual == ContextualBar::Locator
++                || contextual == ContextualBar::Experience && self.zarust_always_xp()
++            {
++                let draws = self.zarust_locator_draws(wi, hi);
                  hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
              }
++            let compass = self.zarust_compass_draws(wi, hi);
++            if !compass.is_empty() {
++                hud_layout::paint(&mut batch, &self.gui.atlas, &compass);
++            }
 +            #[cfg(target_os = "android")]
 +            {
 +                let status_alpha = self.pad.touch.host_inventory_alpha_hud();
@@ -21247,7 +21520,7 @@ index d45b62a..f9b88ef 100644
              }
          }
          // Hud.extractSleepOverlay: over all health/food bars, under titles and chat.
-@@ -8377,6 +8572,9 @@ impl Game<'_> {
+@@ -8377,6 +8583,9 @@ impl Game<'_> {
              batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
          }
          self.draw_chat(&mut batch);
@@ -21257,7 +21530,7 @@ index d45b62a..f9b88ef 100644
          self.draw_tab_list(&mut batch);
          // Screen.extractBlurredBackground blurs the world and HUD, while the
          // screen's background, widgets, toasts and debug overlay stay sharp.
-@@ -8388,6 +8586,8 @@ impl Game<'_> {
+@@ -8388,6 +8597,8 @@ impl Game<'_> {
          } else {
              self.screen
          };
@@ -21266,7 +21539,7 @@ index d45b62a..f9b88ef 100644
          match screen {
              Screen::Paused if self.pause_menu => self.draw_pause_menu(&mut batch),
              // PauseScreen(false): only its title, at the top.
-@@ -8429,6 +8629,8 @@ impl Game<'_> {
+@@ -8429,6 +8640,8 @@ impl Game<'_> {
              Screen::Mod => self.draw_mod_screen(&mut batch),
              Screen::Playing | Screen::Options | Screen::Win => {}
          }
@@ -21275,7 +21548,7 @@ index d45b62a..f9b88ef 100644
          self.fire_screen_render_post(&mut batch);
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_saving_indicator(b));
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_toasts(b, !show_hud));
-@@ -8967,6 +9169,15 @@ impl Game<'_> {
+@@ -8967,6 +9180,15 @@ impl Game<'_> {
                      if self.craft_size == 3 {
                          let inventory = self.translate("container.inventory", "Inventory");
                          batch.text(atlas, &inventory, ox + 8.0, oy + 72.0, grey, false);
@@ -21291,7 +21564,7 @@ index d45b62a..f9b88ef 100644
                      }
                  }
              }
-@@ -8974,6 +9185,9 @@ impl Game<'_> {
+@@ -8974,6 +9196,9 @@ impl Game<'_> {
          if self.container.is_none() && self.craft_size != 3 && !self.mount_active() {
              self.draw_inventory_player(batch, ox, oy);
          }
@@ -21301,7 +21574,7 @@ index d45b62a..f9b88ef 100644
          self.draw_hovered_slot_highlight(batch, false, ox, oy);
          self.draw_inventory_slots(batch, ox, oy);
          self.draw_hovered_slot_highlight(batch, true, ox, oy);
-@@ -9055,6 +9269,18 @@ impl Game<'_> {
+@@ -9055,6 +9280,18 @@ impl Game<'_> {
          slot: Option<usize>,
          button: i32,
          input: horizon_client::menu::Input,
@@ -21320,7 +21593,7 @@ index d45b62a..f9b88ef 100644
      ) -> bool {
          if let Some(slot) = slot
              && slot >= Creative::DISPLAY
-@@ -9830,10 +10056,7 @@ impl Game<'_> {
+@@ -9830,10 +10067,7 @@ impl Game<'_> {
              return;
          }
          let (slot, outside) = self.inventory_target();
@@ -21332,7 +21605,7 @@ index d45b62a..f9b88ef 100644
          let shift = self.has_shift_down();
          let target = Target::of(slot, outside);
          let input = self.inv_clicks.press(
-@@ -10238,7 +10461,62 @@ impl Game<'_> {
+@@ -10238,7 +10472,62 @@ impl Game<'_> {
              self.container_changed(key);
          }
      }
@@ -21395,7 +21668,7 @@ index d45b62a..f9b88ef 100644
          if self.mod_browser_press(right) || self.mount_click(right) {
              return;
          }
-@@ -10862,6 +11140,8 @@ impl Game<'_> {
+@@ -10862,6 +11151,8 @@ impl Game<'_> {
          // Particles (ParticleEngine.extract): camera-facing quads.
          self.mark_stage(out.len(), "PARTICLES");
          let world = &self.world;
@@ -21404,7 +21677,7 @@ index d45b62a..f9b88ef 100644
          self.particles.render(
              camera,
              self.yaw,
-@@ -10870,6 +11150,8 @@ impl Game<'_> {
+@@ -10870,6 +11161,8 @@ impl Game<'_> {
              &|b| world.light(b[0], b[1], b[2]),
              &mut out,
          );
@@ -21413,7 +21686,7 @@ index d45b62a..f9b88ef 100644
          // Breaking progress overlays (destroy_stage_0..9): ours and the other players'.
          self.mark_stage(out.len(), "DESTROY");
          for &(pos, stage) in &cracks {
-@@ -11524,7 +11806,12 @@ impl Game<'_> {
+@@ -11524,7 +11817,12 @@ impl Game<'_> {
          match action {
              // A splitscreen player's title never ends the process (P1's does).
              Action::Quit if self.options.split_guest => {}
@@ -21427,7 +21700,7 @@ index d45b62a..f9b88ef 100644
              Action::Options => self.open_options(true),
              Action::Accessibility => {
                  self.open_options_at(true, horizon_client::options_ui::Page::Accessibility)
-@@ -11541,15 +11828,25 @@ impl Game<'_> {
+@@ -11541,15 +11839,25 @@ impl Game<'_> {
                  use horizon_client::clipboard::Clipboard;
                  self.clipboard.set(&text);
              }
@@ -21455,7 +21728,7 @@ index d45b62a..f9b88ef 100644
                  self.connect_server_with_options(&address, &self.options.player_name(), None, lan)?
              }
              Action::DataPacks { dir, selected } => {
-@@ -11572,6 +11869,18 @@ impl Game<'_> {
+@@ -11572,6 +11880,18 @@ impl Game<'_> {
          creative: bool,
          create: Option<&horizon_client::title::WorldOptions>,
      ) -> Result<()> {
@@ -21474,7 +21747,7 @@ index d45b62a..f9b88ef 100644
          // openWorldLoadLevelData: an existing world whose level data does not read opens
          // RecoverWorldDataScreen instead.
          if create.is_none()
-@@ -11591,6 +11900,12 @@ impl Game<'_> {
+@@ -11591,6 +11911,12 @@ impl Game<'_> {
              return Ok(());
          }
          self.join_world_rest()?;
@@ -21487,7 +21760,7 @@ index d45b62a..f9b88ef 100644
          // Create World's data packs, in the world before it opens.
          if let Some(dir) = create.and_then(|o| o.pack_dir.as_deref()) {
              let world = std::env::current_dir()?.join("saves").join(folder);
-@@ -12103,6 +12418,9 @@ impl Game<'_> {
+@@ -12103,6 +12429,9 @@ impl Game<'_> {
                  std::thread::sleep(Duration::from_millis(1));
              }
          }
@@ -21497,7 +21770,7 @@ index d45b62a..f9b88ef 100644
          if self.title.is_some() || self.saved_for_exit {
              return Ok(());
          }
-@@ -13589,7 +13907,12 @@ impl Game<'_> {
+@@ -13589,7 +13918,12 @@ impl Game<'_> {
                  self.settings.touch.auto_jump = self.settings.auto_jump;
                  let _ = self.settings.touch.save();
              }
@@ -21511,7 +21784,7 @@ index d45b62a..f9b88ef 100644
                  let s = self.settings.toggle_sprint || self.settings.touch.sprint_toggle;
                  self.settings.touch.sprint_toggle = s;
                  self.settings.touch.toggle_sprint = s;
-@@ -13701,6 +14024,10 @@ impl Game<'_> {
+@@ -13701,6 +14035,10 @@ impl Game<'_> {
          } else {
              15
          };
@@ -21522,7 +21795,7 @@ index d45b62a..f9b88ef 100644
          let radius = self.settings.weather_radius.clamp(0, max_radius);
          let side = (radius * 2 + 1).max(0) as usize;
          let eye = camera.to_array();
-@@ -14174,6 +14501,15 @@ impl Game<'_> {
+@@ -14174,6 +14512,15 @@ impl Game<'_> {
              }
              search.draw(batch, atlas, None);
          }
@@ -21538,7 +21811,7 @@ index d45b62a..f9b88ef 100644
          // The hovered stack, and whether it is a grid slot (`CustomCreativeSlot`).
          let mut hovered: Option<(ItemStack, bool)> = None;
          if tab.inventory {
-@@ -14197,6 +14533,8 @@ impl Game<'_> {
+@@ -14197,6 +14544,8 @@ impl Game<'_> {
                  self.draw_slot_highlight(batch, true, ox + tx, oy + ty);
              }
              self.draw_hovered_slot_highlight(batch, true, ox, oy);
@@ -21547,7 +21820,7 @@ index d45b62a..f9b88ef 100644
          } else {
              let items = self.creative_screen.items(&self.pack.names);
              let first = self.creative_screen.first_row(&self.pack.names);
-@@ -14372,6 +14710,11 @@ impl Game<'_> {
+@@ -14372,6 +14721,11 @@ impl Game<'_> {
          let batch = HudBatch::new(size);
          let (ox, oy) = Self::creative_origin(&batch);
          let (cx, cy) = self.cursor;
@@ -21559,7 +21832,7 @@ index d45b62a..f9b88ef 100644
          // NeoForge's page buttons, when mods add tabs.
          if let Some(step) =
              Self::creative_page_button(ox, oy, (cx, cy), self.creative_screen.pages())
-@@ -14387,6 +14730,19 @@ impl Game<'_> {
+@@ -14387,6 +14741,19 @@ impl Game<'_> {
              }
              return;
          }
@@ -21579,7 +21852,7 @@ index d45b62a..f9b88ef 100644
          let tabs = self.creative_screen.tabs.clone();
          for (i, t) in tabs.iter().enumerate() {
              if !self.creative_screen.on_page(t) {
-@@ -14405,7 +14761,11 @@ impl Game<'_> {
+@@ -14405,7 +14772,11 @@ impl Game<'_> {
          }
          if self.creative_inventory_open() {
              if Self::creative_trash_hovered(&batch, self.cursor) {
@@ -21592,7 +21865,7 @@ index d45b62a..f9b88ef 100644
                      let before = self.player_equipment();
                      self.inventory.fill(None);
                      self.armor.fill(None);
-@@ -14813,6 +15173,20 @@ impl Game<'_> {
+@@ -14813,6 +15184,20 @@ impl Game<'_> {
                  );
                  return renderer.render(&loading_frame(&hud));
              }
@@ -21613,7 +21886,7 @@ index d45b62a..f9b88ef 100644
              return Ok(false);
          }
          // A pack reload covers the frame with its progress
-@@ -14838,20 +15212,24 @@ impl Game<'_> {
+@@ -14838,20 +15223,24 @@ impl Game<'_> {
          else {
              return Ok(false);
          };
@@ -21644,7 +21917,7 @@ index d45b62a..f9b88ef 100644
          #[cfg(not(target_os = "android"))]
          let in_world_stationary_overlay = false;
          let menu_blur = if in_world_stationary_overlay {
-@@ -14859,7 +15237,10 @@ impl Game<'_> {
+@@ -14859,7 +15248,10 @@ impl Game<'_> {
          } else {
              raw_menu_blur
          };
@@ -21656,7 +21929,7 @@ index d45b62a..f9b88ef 100644
              && !self.shows_panorama()
              && menu_blur.is_some())
              || in_world_stationary_overlay;
-@@ -15091,8 +15472,34 @@ impl Game<'_> {
+@@ -15091,8 +15483,34 @@ impl Game<'_> {
          } else {
              Vec::new()
          };
@@ -21691,7 +21964,7 @@ index d45b62a..f9b88ef 100644
          {
              self.pad.touch.auxiliary_only =
                  self.settings.keypad.enabled && self.pad.touch.editor.is_none();
-@@ -15131,10 +15538,53 @@ impl Game<'_> {
+@@ -15131,10 +15549,53 @@ impl Game<'_> {
              self.pad.touch.in_menu = hud_in_menu;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -21745,7 +22018,7 @@ index d45b62a..f9b88ef 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -15147,10 +15597,32 @@ impl Game<'_> {
+@@ -15147,10 +15608,32 @@ impl Game<'_> {
                      self.pad.touch.settings.contextual_interact && self.touch_context_use();
                  self.pad.touch.vertical_movement = self.player.as_ref().is_some_and(|p| p.flying);
                  self.pad.touch.swimming = self.player.as_ref().is_some_and(|p| p.swimming);
@@ -21778,7 +22051,7 @@ index d45b62a..f9b88ef 100644
                  self.pad.touch.draw(&mut hud, &self.gui.atlas);
              }
              if !self.settings.keypad.enabled && (in_menu || !self.ui.hide_gui) {
-@@ -15245,6 +15717,13 @@ impl Game<'_> {
+@@ -15245,6 +15728,13 @@ impl Game<'_> {
          self.see_through_vertices.clear();
          self.glowing_vertices.get_mut().clear();
          self.shadow_only_vertices.get_mut().clear();
@@ -21792,7 +22065,7 @@ index d45b62a..f9b88ef 100644
          let skip_world = title || skip_world_for_blur;
          if !skip_world {
              entities = horizon_client::spans::time("entity_geometry", || {
-@@ -15303,10 +15782,19 @@ impl Game<'_> {
+@@ -15303,10 +15793,19 @@ impl Game<'_> {
          }
          let weather = if !skip_world && self.dim == Dim::Overworld && self.settings.horizon.weather
          {
@@ -21813,7 +22086,7 @@ index d45b62a..f9b88ef 100644
          let border = (!skip_world)
              .then(|| self.border_draw(camera.to_array(), alpha as f32))
              .flatten();
-@@ -15330,6 +15818,7 @@ impl Game<'_> {
+@@ -15330,6 +15829,7 @@ impl Game<'_> {
          let shadow_only = std::mem::take(self.shadow_only_vertices.get_mut());
          let frame = Frame {
              weather: &weather,
@@ -21821,7 +22094,7 @@ index d45b62a..f9b88ef 100644
              weather_time: horizon_client::weather::Time::new(self.world.game_time, alpha as f32),
              nether_lighting: self.dim == Dim::Nether,
              camera,
-@@ -15483,6 +15972,13 @@ impl Game<'_> {
+@@ -15483,6 +15983,13 @@ impl Game<'_> {
                  self.settings.chunk_fade
              },
          };
@@ -21835,7 +22108,7 @@ index d45b62a..f9b88ef 100644
          let result = match self.renderer.as_mut() {
              Some(renderer) => {
                  renderer.set_pass_timing(self.debug);
-@@ -15490,6 +15986,8 @@ impl Game<'_> {
+@@ -15490,6 +15997,8 @@ impl Game<'_> {
              }
              None => Err("renderer".into()),
          };
@@ -21844,7 +22117,7 @@ index d45b62a..f9b88ef 100644
          // Restore storage even when rendering fails (for example, a lost surface).
          self.entity_vertices = entities;
          *self.entity_spans.get_mut() = entity_spans;
-@@ -15587,6 +16085,97 @@ impl Game<'_> {
+@@ -15587,6 +16096,97 @@ impl Game<'_> {
              .chain(self.spectated_post_effect.map(str::to_owned))
              .collect()
      }
@@ -21942,7 +22215,7 @@ index d45b62a..f9b88ef 100644
      /// `Screen.extractBlurredBackground` over the panorama or the world and
      /// HUD, when `menuBackgroundBlurriness` is at least 1.
      fn menu_blur(&self) -> Option<f32> {
-@@ -16206,6 +16795,10 @@ impl Game<'_> {
+@@ -16206,6 +16806,10 @@ impl Game<'_> {
  impl ApplicationHandler for Game<'_> {
      #[cfg(target_os = "android")]
      fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
@@ -21953,7 +22226,7 @@ index d45b62a..f9b88ef 100644
          // Android may recreate the surface while the IME changes window size.
          // Preserve the text session; Android hides its window on real backgrounding.
          self.android_release_touch_keys(true);
-@@ -16313,6 +16906,10 @@ impl ApplicationHandler for Game<'_> {
+@@ -16313,6 +16917,10 @@ impl ApplicationHandler for Game<'_> {
          {
              // MouseHandler.onMove with the pointer grabbed; applied once per frame.
              #[cfg(target_os = "android")]
@@ -21964,7 +22237,7 @@ index d45b62a..f9b88ef 100644
              let (x, y) = {
                  if !horizon_client::android_runtime::note_input(
                      horizon_client::android_gamepad::InputMode::KeyboardMouse,
-@@ -16371,6 +16968,13 @@ impl Game<'_> {
+@@ -16371,6 +16979,13 @@ impl Game<'_> {
          if !ours {
              return;
          }
@@ -21978,7 +22251,7 @@ index d45b62a..f9b88ef 100644
          #[cfg(target_os = "android")]
          if let WindowEvent::KeyboardInput { event, .. } = &mut event
              && !matches!(event.physical_key, PhysicalKey::Code(_))
-@@ -16494,6 +17098,19 @@ impl Game<'_> {
+@@ -16494,6 +17109,19 @@ impl Game<'_> {
          {
              return;
          }
@@ -21998,7 +22271,7 @@ index d45b62a..f9b88ef 100644
          #[cfg(target_os = "android")]
          if matches!(&event,WindowEvent::KeyboardInput {event,..} if event.state==ElementState::Pressed && event.logical_key==winit::keyboard::Key::Named(winit::keyboard::NamedKey::BrowserBack))
          {
-@@ -16606,6 +17223,42 @@ impl Game<'_> {
+@@ -16606,6 +17234,42 @@ impl Game<'_> {
              }
          }
          #[cfg(target_os = "android")]
@@ -22041,7 +22314,7 @@ index d45b62a..f9b88ef 100644
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
              && (self
-@@ -16649,6 +17302,7 @@ impl Game<'_> {
+@@ -16649,6 +17313,7 @@ impl Game<'_> {
          if let WindowEvent::Touch(touch) = &event {
              use winit::event::TouchPhase;
              self.last_input = Instant::now();
@@ -22049,7 +22322,7 @@ index d45b62a..f9b88ef 100644
              self.pad.menu.keyboard_focus = false;
              let size = if let Some(r) = self.renderer.as_ref() {
                  winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
-@@ -16658,6 +17312,27 @@ impl Game<'_> {
+@@ -16658,6 +17323,27 @@ impl Game<'_> {
                  return;
              };
              self.pad.touch.viewport(size.width, size.height);
@@ -22077,7 +22350,7 @@ index d45b62a..f9b88ef 100644
              if self.pad.touch.editor.is_some() {
                  let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
                  let mut b = HudBatch::new([size.width, size.height]);
-@@ -16691,6 +17366,13 @@ impl Game<'_> {
+@@ -16691,6 +17377,13 @@ impl Game<'_> {
                  }
              }
              if touch.phase == TouchPhase::Cancelled {
@@ -22091,7 +22364,7 @@ index d45b62a..f9b88ef 100644
                  self.pad.touch.clear();
                  return;
              }
-@@ -16703,6 +17385,9 @@ impl Game<'_> {
+@@ -16703,6 +17396,9 @@ impl Game<'_> {
              self.pad.touch.in_menu = in_menu && !waiting_for_key;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -22101,7 +22374,7 @@ index d45b62a..f9b88ef 100644
              let touch_controls_hidden = !crate::touch_visible()
                  && self.pad.touch.hud_opacity_scale <= 0.01
                  && self.pad.touch.editor.is_none();
-@@ -16779,6 +17464,25 @@ impl Game<'_> {
+@@ -16779,6 +17475,25 @@ impl Game<'_> {
                  {
                      return;
                  }
@@ -22127,7 +22400,7 @@ index d45b62a..f9b88ef 100644
                  self.pad.in_use = true;
                  if !self.pad_in_menu() && !self.captured && self.focused {
                      self.capture(true);
-@@ -16791,7 +17495,9 @@ impl Game<'_> {
+@@ -16791,7 +17506,9 @@ impl Game<'_> {
                      ];
                      if let Some(slot) =
                          horizon_client::touch::hotbar_slot(batch.width, batch.height, point)
@@ -22138,7 +22411,7 @@ index d45b62a..f9b88ef 100644
                              touch.location.x as f32 / size.width.max(1) as f32,
                              touch.location.y as f32 / size.height.max(1) as f32,
                          ])
-@@ -16849,8 +17555,18 @@ impl Game<'_> {
+@@ -16849,8 +17566,18 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -22158,7 +22431,7 @@ index d45b62a..f9b88ef 100644
                      self.pad.touch.clear();
                      if let Err(error) = self.key_pressed(KeyCode::KeyT) {
                          log::warn!("Touch chat: {error}");
-@@ -16861,19 +17577,34 @@ impl Game<'_> {
+@@ -16861,19 +17588,34 @@ impl Game<'_> {
                      self.audio.play_button_click();
                      self.open_options(false);
                  } else if std::mem::take(&mut self.pad.touch.debug_requested) {
@@ -22195,10 +22468,14 @@ index d45b62a..f9b88ef 100644
                  if !self.android_inventory_controls() {
                      self.pad.touch.clear_world_gesture();
                  }
-@@ -16886,6 +17617,22 @@ impl Game<'_> {
+@@ -16886,15 +17628,43 @@ impl Game<'_> {
                      self.android_virtual_touch(touch, event_loop, id);
                      return;
                  }
+-                self.handle_window_event(
+-                    event_loop,
+-                    id,
+-                    WindowEvent::CursorMoved {
 +                // ZaRust MCPE controls: a finger on a scrollable list scrolls it, and
 +                // clicks only when it is let go without having moved.
 +                let list_touch = match self.gui_scale() {
@@ -22215,10 +22492,11 @@ index d45b62a..f9b88ef 100644
 +                if list_touch == touch_scroll::TouchScrollEvent::Taken {
 +                    return;
 +                }
-                 self.handle_window_event(
-                     event_loop,
-                     id,
-@@ -16894,7 +17641,19 @@ impl Game<'_> {
++                self.handle_window_event(
++                    event_loop,
++                    id,
++                    WindowEvent::CursorMoved {
+                         device_id: touch.device_id,
                          position: touch.location,
                      },
                  );
@@ -22239,7 +22517,7 @@ index d45b62a..f9b88ef 100644
                      self.handle_window_event(
                          event_loop,
                          id,
-@@ -16954,6 +17713,10 @@ impl Game<'_> {
+@@ -16954,6 +17724,10 @@ impl Game<'_> {
              }
          }
          if let WindowEvent::Focused(false) = &event {
@@ -22250,7 +22528,7 @@ index d45b62a..f9b88ef 100644
              #[cfg(target_os = "android")]
              {
                  self.os_mouse_captured = false;
-@@ -16972,7 +17735,10 @@ impl Game<'_> {
+@@ -16972,7 +17746,10 @@ impl Game<'_> {
                  &mut self.physical_keys,
                  &self.settings.keys,
                  &mut self.toggles,
@@ -22262,7 +22540,7 @@ index d45b62a..f9b88ef 100644
                  [
                      self.pad
                          .holds_action(&self.settings.controller, "key.sneak"),
-@@ -17124,6 +17890,45 @@ impl Game<'_> {
+@@ -17124,6 +17901,45 @@ impl Game<'_> {
          {
              return;
          }
@@ -22308,7 +22586,7 @@ index d45b62a..f9b88ef 100644
          if self.pending_save.is_some() {
              match event {
                  WindowEvent::CloseRequested => {
-@@ -17322,7 +18127,7 @@ impl Game<'_> {
+@@ -17322,7 +18138,7 @@ impl Game<'_> {
                          // player sneaking or sprinting until the key is tapped.
                          for (slot, needs_toggle) in [
                              self.settings.toggle_crouch,
@@ -22317,7 +22595,7 @@ index d45b62a..f9b88ef 100644
                              self.settings.toggle_attack,
                              self.settings.toggle_use,
                          ]
-@@ -17481,7 +18286,11 @@ impl Game<'_> {
+@@ -17481,7 +18297,11 @@ impl Game<'_> {
                      let bundle = bundles::takes_bundle_wheel(self.screen)
                          && d != 0.0
                          && self.bundle_scroll(scaled(raw_x), scaled(raw_y));
@@ -22330,7 +22608,7 @@ index d45b62a..f9b88ef 100644
                          self.creative_screen.wheel(f64::from(d), &self.pack.names);
                      }
                      if self.screen == Screen::Inventory
-@@ -17572,26 +18381,7 @@ impl Game<'_> {
+@@ -17572,26 +18392,7 @@ impl Game<'_> {
                      button: MouseButton::Left,
                      ..
                  } if self.title.is_some() && state == ElementState::Pressed => {
@@ -22358,7 +22636,7 @@ index d45b62a..f9b88ef 100644
                  }
                  WindowEvent::MouseInput { .. } if self.title.is_some() => {}
                  WindowEvent::MouseInput { state, button, .. } if self.book.is_some() => {
-@@ -18166,12 +18956,34 @@ impl Game<'_> {
+@@ -18166,12 +18967,34 @@ impl Game<'_> {
                      self.mods_frame(elapsed);
                      self.poll_moved_extras();
                      self.extras_retry()?;
@@ -22393,7 +22671,7 @@ index d45b62a..f9b88ef 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18196,6 +19008,10 @@ impl Game<'_> {
+@@ -18196,6 +19019,10 @@ impl Game<'_> {
                      }
                      #[cfg(target_os = "android")]
                      let mut performance_sample = None;
@@ -22404,7 +22682,7 @@ index d45b62a..f9b88ef 100644
                      if let Some(r) = self.renderer.as_mut() {
                          let cpu = now.elapsed().saturating_sub(r.last_wait);
                          if rendered {
-@@ -18218,8 +19034,78 @@ impl Game<'_> {
+@@ -18218,8 +19045,78 @@ impl Game<'_> {
                                  ms(render),
                              ];
                              self.frame_stats.record_phases(phases);
@@ -22417,7 +22695,7 @@ index d45b62a..f9b88ef 100644
 +                            );
 +                            // ZaRust (B15): the frame-time split while a container
 +                            // screen is open, one line every five seconds.
-+                            #[cfg(target_os = "android")]
+                             #[cfg(target_os = "android")]
 +                            if horizon_client::android_runtime::host_mode()
 +                                && let Some(line) = container_perf::frame(
 +                                    self.title.is_none()
@@ -22457,7 +22735,7 @@ index d45b62a..f9b88ef 100644
 +                                        wait: ms(r.last_wait),
 +                                    },
 +                                )
-+                            {
+                             {
 +                                crate::host::log(&line);
 +                            }
 +                            // ZaRust far render distance (R29): the plain world's own
@@ -22477,13 +22755,13 @@ index d45b62a..f9b88ef 100644
 +                                        gpu: r.gpu_times.last().copied(),
 +                                    },
 +                                );
-                             #[cfg(target_os = "android")]
-                             {
++                            #[cfg(target_os = "android")]
++                            {
 +                                world_cost_line = world_cost_due;
                                  performance_sample = crate::performance::record(
                                      ms(elapsed),
                                      ms(cpu),
-@@ -18235,6 +19121,11 @@ impl Game<'_> {
+@@ -18235,6 +19132,11 @@ impl Game<'_> {
                      if let Some(sample) = performance_sample {
                          crate::performance::submit(sample, self.android_performance_context());
                      }
@@ -22495,7 +22773,7 @@ index d45b62a..f9b88ef 100644
                      self.limit_frame();
                      self.pause = self.pauses_game();
                      if let Some(server) = &self.integrated {
-@@ -18277,12 +19168,63 @@ impl Game<'_> {
+@@ -18277,12 +19179,63 @@ impl Game<'_> {
                      if !consumed && let Some(Err(error)) = finished {
                          log::warn!("Horizon: couldn't save the world icon: {error}");
                      }
@@ -22559,7 +22837,7 @@ index d45b62a..f9b88ef 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18360,6 +19302,16 @@ impl Game<'_> {
+@@ -18360,6 +19313,16 @@ impl Game<'_> {
                  return;
              }
          }
@@ -22576,7 +22854,7 @@ index d45b62a..f9b88ef 100644
          if self.pending_save.is_some() {
              match self.poll_closing_save() {
                  Ok(true) => crate::game::exit_app(event_loop),
-@@ -18379,7 +19331,12 @@ impl Game<'_> {
+@@ -18379,7 +19342,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -22590,7 +22868,7 @@ index d45b62a..f9b88ef 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18392,12 +19349,23 @@ impl Game<'_> {
+@@ -18392,12 +19360,23 @@ impl Game<'_> {
              event_loop.exit();
              return;
          }
@@ -22615,7 +22893,7 @@ index d45b62a..f9b88ef 100644
          self.pause_if_inactive();
          if self.options.frames.is_some() && self.started.elapsed() > self.options.timeout {
              self.error = Some("frame-limited run timed out".into());
-@@ -18433,6 +19401,17 @@ impl Game<'_> {
+@@ -18433,6 +19412,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -22633,7 +22911,7 @@ index d45b62a..f9b88ef 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +19480,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +19491,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -22641,7 +22919,7 @@ index d45b62a..f9b88ef 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +19525,10 @@ impl<'a> Game<'a> {
+@@ -18545,6 +19536,10 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -22652,7 +22930,7 @@ index d45b62a..f9b88ef 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -18558,6 +19542,8 @@ impl<'a> Game<'a> {
+@@ -18558,6 +19553,8 @@ impl<'a> Game<'a> {
              destroying: HashMap::new(),
              destroy_delay: 0,
              use_delay: 0,
@@ -22661,7 +22939,7 @@ index d45b62a..f9b88ef 100644
              creative,
              mode: if creative {
                  horizon_client::command::args::GameMode::Creative
-@@ -18719,6 +19705,8 @@ impl<'a> Game<'a> {
+@@ -18719,6 +19716,8 @@ impl<'a> Game<'a> {
              avatar: Default::default(),
              flash: 0,
              rain_sound_time: 0,
@@ -22670,7 +22948,7 @@ index d45b62a..f9b88ef 100644
              lightning_seen: [0; 2],
              sleeping: None,
              sleep_timer: 0,
-@@ -18795,6 +19783,11 @@ impl<'a> Game<'a> {
+@@ -18795,6 +19794,11 @@ impl<'a> Game<'a> {
                  downloads
              }),
              skin_profiles: RefCell::new(horizon_client::skins::Resolver::new()),
@@ -22682,7 +22960,7 @@ index d45b62a..f9b88ef 100644
              skin_slots: horizon_client::skins::SkinSlots::new(horizon_client::hud::SKIN_SLOTS),
              trim_slots: Vec::new(),
              cart_models: prepared.cart_models,
-@@ -18885,6 +19878,8 @@ impl<'a> Game<'a> {
+@@ -18885,6 +19889,8 @@ impl<'a> Game<'a> {
              text_selection: Default::default(),
              saved_for_exit: false,
              pending_save: None,
@@ -22691,7 +22969,7 @@ index d45b62a..f9b88ef 100644
              world_icon: None,
              forced_hit: None,
              tick_hit: None,
-@@ -19054,10 +20049,204 @@ impl WorldRestLoader {
+@@ -19054,10 +20060,204 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -22897,7 +23175,7 @@ index d45b62a..f9b88ef 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19071,6 +20260,17 @@ impl Game<'_> {
+@@ -19071,6 +20271,17 @@ impl Game<'_> {
          }
          self.pending_entry = Some(entry);
          log::info!("Horizon: world entry waiting for world resources");
@@ -22915,7 +23193,7 @@ index d45b62a..f9b88ef 100644
          Ok(true)
      }
  
-@@ -19094,6 +20294,20 @@ impl Game<'_> {
+@@ -19094,6 +20305,20 @@ impl Game<'_> {
                  self.finish_open_world(prepared?)?;
              }
          }
@@ -22936,7 +23214,7 @@ index d45b62a..f9b88ef 100644
          if self.rest_loader.is_some() {
              return Ok(());
          }
-@@ -19103,6 +20317,12 @@ impl Game<'_> {
+@@ -19103,6 +20328,12 @@ impl Game<'_> {
                  horizon_client::title::Mode::Main | horizon_client::title::Mode::Multiplayer(_)
              )
          });
@@ -22949,7 +23227,7 @@ index d45b62a..f9b88ef 100644
          world_loading::preload_world_data(
              on_world_screens,
              &self.options.resources,
-@@ -19111,6 +20331,34 @@ impl Game<'_> {
+@@ -19111,6 +20342,34 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -22984,7 +23262,7 @@ index d45b62a..f9b88ef 100644
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +20408,31 @@ impl Game<'_> {
+@@ -19160,14 +20419,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -23019,7 +23297,7 @@ index d45b62a..f9b88ef 100644
              return;
          }
          if !self
-@@ -19403,6 +20668,24 @@ impl Progress {
+@@ -19403,6 +20679,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -23044,7 +23322,7 @@ index d45b62a..f9b88ef 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19487,6 +20770,188 @@ struct GameplayTables {
+@@ -19487,6 +20781,188 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -23233,7 +23511,7 @@ index d45b62a..f9b88ef 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19495,8 +20960,31 @@ fn load_core(
+@@ -19495,8 +20971,31 @@ fn load_core(
      headless: bool,
      parallel: bool,
      progress: &Progress,
@@ -23266,7 +23544,7 @@ index d45b62a..f9b88ef 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,16 +20996,25 @@ fn load_core(
+@@ -19508,16 +21007,25 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -23301,7 +23579,7 @@ index d45b62a..f9b88ef 100644
                  .map_err(|e| e.to_string());
                  Ok((render, item_renderer))
              });
-@@ -19527,18 +21024,22 @@ fn load_core(
+@@ -19527,18 +21035,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -23329,7 +23607,7 @@ index d45b62a..f9b88ef 100644
              (
                  render.join(),
                  gameplay,
-@@ -19566,21 +21067,57 @@ fn load_core(
+@@ -19566,21 +21078,57 @@ fn load_core(
          render,
      }))
  }
@@ -23394,7 +23672,7 @@ index d45b62a..f9b88ef 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19589,15 +21126,23 @@ fn gameplay_tables(
+@@ -19589,15 +21137,23 @@ fn gameplay_tables(
      );
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
@@ -23423,7 +23701,7 @@ index d45b62a..f9b88ef 100644
          motion: motion?,
          behaviour_json,
          facts,
-@@ -19621,6 +21166,33 @@ fn load_resources(
+@@ -19621,6 +21177,33 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -23457,7 +23735,7 @@ index d45b62a..f9b88ef 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19663,7 +21235,7 @@ fn load_resources(
+@@ -19663,7 +21246,7 @@ fn load_resources(
      let (core, loaded_gui) = loop {
          let (ui, core) = std::thread::scope(|scope| {
              let core = Step::spawn(scope, parallel, || {
@@ -23466,7 +23744,7 @@ index d45b62a..f9b88ef 100644
              });
              let ui = load_ui(&root).map(|ui| offer(ui, &root));
              (ui, core.join())
-@@ -19746,16 +21318,45 @@ fn load_resources(
+@@ -19746,16 +21329,45 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -23516,7 +23794,7 @@ index d45b62a..f9b88ef 100644
      if menu {
          log::info!(
              "Horizon: handoff CPU resources prepared on worker in {} ms",
-@@ -19767,7 +21368,14 @@ fn load_resources(
+@@ -19767,7 +21379,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -23532,7 +23810,7 @@ index d45b62a..f9b88ef 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19793,10 +21401,11 @@ fn load_resources(
+@@ -19793,10 +21412,11 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -23546,7 +23824,7 @@ index d45b62a..f9b88ef 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +21432,11 @@ fn load_resources(
+@@ -19823,10 +21443,11 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -23560,7 +23838,7 @@ index d45b62a..f9b88ef 100644
          }
          None
      };
-@@ -19864,49 +21474,62 @@ fn load_world_rest(
+@@ -19864,49 +21485,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -23639,7 +23917,7 @@ index d45b62a..f9b88ef 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +21569,21 @@ fn load_world_rest(
+@@ -19946,14 +21580,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -23663,7 +23941,7 @@ index d45b62a..f9b88ef 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -20144,6 +21774,7 @@ fn hwnd(window: &Window) -> Option<isize> {
+@@ -20144,6 +21785,7 @@ fn hwnd(window: &Window) -> Option<isize> {
  pub(crate) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
      Frame {
          weather: &[],
@@ -23671,7 +23949,7 @@ index d45b62a..f9b88ef 100644
          weather_time: horizon_client::weather::Time::new(0, 0.0),
          camera: glam::DVec3::new(0.5, 100.0, 0.5),
          yaw: 0.0,
-@@ -20527,10 +22158,10 @@ impl Loading {
+@@ -20527,10 +22169,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -23684,7 +23962,7 @@ index d45b62a..f9b88ef 100644
                      result
                  })?,
          );
-@@ -20583,6 +22214,8 @@ impl Loading {
+@@ -20583,6 +22225,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -23693,7 +23971,7 @@ index d45b62a..f9b88ef 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20606,6 +22239,12 @@ impl Loading {
+@@ -20606,6 +22250,12 @@ impl Loading {
              stop
          });
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
@@ -23706,7 +23984,7 @@ index d45b62a..f9b88ef 100644
          match loading_renderer(
              window.clone(),
              offscreen,
-@@ -20616,6 +22255,32 @@ impl Loading {
+@@ -20616,6 +22266,32 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -23739,7 +24017,7 @@ index d45b62a..f9b88ef 100644
                  self.renderer = Some(r);
              }
              Err(e) => {
-@@ -20663,11 +22328,18 @@ impl Loading {
+@@ -20663,11 +22339,18 @@ impl Loading {
          };
          let bundle = self.gui.as_ref().expect("the menu bundle was just set");
          if let Some(renderer) = &mut self.renderer {
@@ -23758,7 +24036,7 @@ index d45b62a..f9b88ef 100644
              return;
          }
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-@@ -20716,6 +22388,7 @@ impl Loading {
+@@ -20716,6 +22399,7 @@ impl Loading {
              crate::game::exit_app(event_loop);
              return;
          }
@@ -23766,7 +24044,7 @@ index d45b62a..f9b88ef 100644
          #[cfg(target_os = "android")]
          if self.shown
              && self
-@@ -20734,6 +22407,25 @@ impl Loading {
+@@ -20734,6 +22418,25 @@ impl Loading {
              ));
              return;
          }
@@ -23792,7 +24070,7 @@ index d45b62a..f9b88ef 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,6 +22479,13 @@ impl Loading {
+@@ -20787,6 +22490,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -23806,7 +24084,7 @@ index d45b62a..f9b88ef 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20818,6 +22517,13 @@ impl Loading {
+@@ -20818,6 +22528,13 @@ impl Loading {
      }
      fn finish(&mut self, loaded: Loaded) -> Result<Option<split::Split<'static>>> {
          let handoff_at = Instant::now();
@@ -23820,7 +24098,7 @@ index d45b62a..f9b88ef 100644
          let mut options = self.options.take().ok_or("loading already finished")?;
          options.resources = loaded.root.clone();
          // StartupMenu owns world selection until it can hand it to Game.
-@@ -20937,6 +22643,11 @@ impl Loading {
+@@ -20937,6 +22654,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -23832,7 +24110,7 @@ index d45b62a..f9b88ef 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +22747,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +22758,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -23845,7 +24123,7 @@ index d45b62a..f9b88ef 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +22783,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +22794,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -23856,7 +24134,7 @@ index d45b62a..f9b88ef 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +22814,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +22825,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -23886,7 +24164,7 @@ index d45b62a..f9b88ef 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21111,7 +22853,7 @@ fn loading_app(
+@@ -21111,7 +22864,7 @@ fn loading_app(
      let loading = Loading {
          window: None,
          renderer: None,
@@ -23895,7 +24173,7 @@ index d45b62a..f9b88ef 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21171,7 +22913,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,7 +22924,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -23907,7 +24185,7 @@ index d45b62a..f9b88ef 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +23035,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +23046,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -23916,7 +24194,7 @@ index d45b62a..f9b88ef 100644
      if !synchronous_startup(&options) {
          return run_loading(options, early_settings, vanilla_root, None, started);
      }
-@@ -22237,4 +23982,5 @@ fn write_level_for_role(
+@@ -22237,4 +23993,5 @@ fn write_level_for_role(
  #[cfg(target_os = "android")]
  pub(crate) fn android_reset_bundled_mods() {
      android_bundled::reset();
@@ -23948,10 +24226,10 @@ index 995a041..dcfca7e 100644
                  json!({ "mode": "multiplayer-warning", "check": check })
              }
 diff --git a/crates/horizon-client/src/game/android_bundled.rs b/crates/horizon-client/src/game/android_bundled.rs
-index 19c3a0a..0d83ffa 100644
+index 19c3a0a..baadc42 100644
 --- a/crates/horizon-client/src/game/android_bundled.rs
 +++ b/crates/horizon-client/src/game/android_bundled.rs
-@@ -21,6 +21,18 @@ use std::path::PathBuf;
+@@ -21,6 +21,23 @@ use std::path::PathBuf;
  use std::sync::{Mutex, OnceLock};
  use std::time::{Duration, Instant};
  
@@ -23966,11 +24244,16 @@ index 19c3a0a..0d83ffa 100644
 +pub(super) mod r25_inventorysorter;
 +#[path = "android_bundled/r25_settings.rs"]
 +pub(super) mod r25_settings;
++// ZaRust Round 37: Locator Heads and Chat Heads, the same way (off unless switched on).
++#[path = "android_bundled/locatorheads/runtime.rs"]
++pub(super) mod r37_locatorheads;
++#[path = "android_bundled/chatheads/runtime.rs"]
++pub(super) mod r37_chatheads;
 +
  #[cfg(target_os = "android")]
  #[path = "android_bundled/zoom/runtime.rs"]
  pub(super) mod official_zoom;
-@@ -547,7 +559,13 @@ fn ensure_dynamic_mods_loaded(game: &Game<'_>, force: bool) {
+@@ -547,7 +564,15 @@ fn ensure_dynamic_mods_loaded(game: &Game<'_>, force: bool) {
          if let Some(mut parsed) = parsed_opt {
              if matches!(
                  parsed.id.as_str(),
@@ -23982,10 +24265,12 @@ index 19c3a0a..0d83ffa 100644
 +                    | "appleskin"
 +                    | "mousetweaks"
 +                    | "inventorysorter"
++                    | "locatorheads"
++                    | "chatheads"
              ) {
                  continue;
              }
-@@ -1010,6 +1028,7 @@ pub(super) fn native_mods(game: &mut Game<'_>, mods: &mut Vec<NativeMod>) {
+@@ -1010,6 +1035,7 @@ pub(super) fn native_mods(game: &mut Game<'_>, mods: &mut Vec<NativeMod>) {
          minimap_list::run(&mut *mods);
          recipes_list::run(&mut *mods);
          smartf3_list::run(&mut *mods);
@@ -23993,7 +24278,7 @@ index 19c3a0a..0d83ffa 100644
      }
  
      ensure_dynamic_mods_loaded(game, true);
-@@ -1036,6 +1055,7 @@ pub(super) fn native_settings(game: &mut Game<'_>, mod_id: &str, buttons: &mut V
+@@ -1036,6 +1062,7 @@ pub(super) fn native_settings(game: &mut Game<'_>, mod_id: &str, buttons: &mut V
          minimap_settings::run(&mut *game, mod_id, &mut *buttons);
          recipes_settings::run(&mut *game, mod_id, &mut *buttons);
          smartf3_settings::run(&mut *game, mod_id, &mut *buttons);
@@ -24001,7 +24286,7 @@ index 19c3a0a..0d83ffa 100644
      }
      if !buttons.is_empty() {
          return;
-@@ -1268,6 +1288,7 @@ pub(super) fn native_settings_click(game: &mut Game<'_>, mod_id: &str, button: u
+@@ -1268,6 +1295,7 @@ pub(super) fn native_settings_click(game: &mut Game<'_>, mod_id: &str, button: u
          minimap_click::run(&mut *game, mod_id, button);
          recipes_click::run(&mut *game, mod_id, button);
          smartf3_click::run(&mut *game, mod_id, button);
@@ -24009,7 +24294,7 @@ index 19c3a0a..0d83ffa 100644
      }
  
      let features_and_custom = runtime()
-@@ -2828,4 +2849,5 @@ pub(super) fn reset() {
+@@ -2828,4 +2856,5 @@ pub(super) fn reset() {
      official_minimap::reset();
      official_recipes::set_viewer(None);
      smartf3_native::reset();
@@ -25287,6 +25572,774 @@ index 0000000..6c9465b
 +        assert_eq!(debug_line(7, 2.25, None), "hunger: 7, sat: 2.25, exh: ?/4");
 +    }
 +}
+diff --git a/crates/horizon-client/src/game/android_bundled/chatheads/LICENSE b/crates/horizon-client/src/game/android_bundled/chatheads/LICENSE
+new file mode 100644
+index 0000000..9766d40
+--- /dev/null
++++ b/crates/horizon-client/src/game/android_bundled/chatheads/LICENSE
+@@ -0,0 +1,380 @@
++Copyright (c) 2020 dzwdz
++
++This Source Code Form is subject to the terms of the Mozilla Public
++License, v. 2.0. If a copy of the MPL was not distributed with this
++file, You can obtain one at http://mozilla.org/MPL/2.0/.
++
++Mozilla Public License Version 2.0
++==================================
++
++1. Definitions
++--------------
++
++1.1. "Contributor"
++    means each individual or legal entity that creates, contributes to
++    the creation of, or owns Covered Software.
++
++1.2. "Contributor Version"
++    means the combination of the Contributions of others (if any) used
++    by a Contributor and that particular Contributor's Contribution.
++
++1.3. "Contribution"
++    means Covered Software of a particular Contributor.
++
++1.4. "Covered Software"
++    means Source Code Form to which the initial Contributor has attached
++    the notice in Exhibit A, the Executable Form of such Source Code
++    Form, and Modifications of such Source Code Form, in each case
++    including portions thereof.
++
++1.5. "Incompatible With Secondary Licenses"
++    means
++
++    (a) that the initial Contributor has attached the notice described
++        in Exhibit B to the Covered Software; or
++
++    (b) that the Covered Software was made available under the terms of
++        version 1.1 or earlier of the License, but not also under the
++        terms of a Secondary License.
++
++1.6. "Executable Form"
++    means any form of the work other than Source Code Form.
++
++1.7. "Larger Work"
++    means a work that combines Covered Software with other material, in
++    a separate file or files, that is not Covered Software.
++
++1.8. "License"
++    means this document.
++
++1.9. "Licensable"
++    means having the right to grant, to the maximum extent possible,
++    whether at the time of the initial grant or subsequently, any and
++    all of the rights conveyed by this License.
++
++1.10. "Modifications"
++    means any of the following:
++
++    (a) any file in Source Code Form that results from an addition to,
++        deletion from, or modification of the contents of Covered
++        Software; or
++
++    (b) any new file in Source Code Form that contains any Covered
++        Software.
++
++1.11. "Patent Claims" of a Contributor
++    means any patent claim(s), including without limitation, method,
++    process, and apparatus claims, in any patent Licensable by such
++    Contributor that would be infringed, but for the grant of the
++    License, by the making, using, selling, offering for sale, having
++    made, import, or transfer of either its Contributions or its
++    Contributor Version.
++
++1.12. "Secondary License"
++    means either the GNU General Public License, Version 2.0, the GNU
++    Lesser General Public License, Version 2.1, the GNU Affero General
++    Public License, Version 3.0, or any later versions of those
++    licenses.
++
++1.13. "Source Code Form"
++    means the form of the work preferred for making modifications.
++
++1.14. "You" (or "Your")
++    means an individual or a legal entity exercising rights under this
++    License. For legal entities, "You" includes any entity that
++    controls, is controlled by, or is under common control with You. For
++    purposes of this definition, "control" means (a) the power, direct
++    or indirect, to cause the direction or management of such entity,
++    whether by contract or otherwise, or (b) ownership of more than
++    fifty percent (50%) of the outstanding shares or beneficial
++    ownership of such entity.
++
++2. License Grants and Conditions
++--------------------------------
++
++2.1. Grants
++
++Each Contributor hereby grants You a world-wide, royalty-free,
++non-exclusive license:
++
++(a) under intellectual property rights (other than patent or trademark)
++    Licensable by such Contributor to use, reproduce, make available,
++    modify, display, perform, distribute, and otherwise exploit its
++    Contributions, either on an unmodified basis, with Modifications, or
++    as part of a Larger Work; and
++
++(b) under Patent Claims of such Contributor to make, use, sell, offer
++    for sale, have made, import, and otherwise transfer either its
++    Contributions or its Contributor Version.
++
++2.2. Effective Date
++
++The licenses granted in Section 2.1 with respect to any Contribution
++become effective for each Contribution on the date the Contributor first
++distributes such Contribution.
++
++2.3. Limitations on Grant Scope
++
++The licenses granted in this Section 2 are the only rights granted under
++this License. No additional rights or licenses will be implied from the
++distribution or licensing of Covered Software under this License.
++Notwithstanding Section 2.1(b) above, no patent license is granted by a
++Contributor:
++
++(a) for any code that a Contributor has removed from Covered Software;
++    or
++
++(b) for infringements caused by: (i) Your and any other third party's
++    modifications of Covered Software, or (ii) the combination of its
++    Contributions with other software (except as part of its Contributor
++    Version); or
++
++(c) under Patent Claims infringed by Covered Software in the absence of
++    its Contributions.
++
++This License does not grant any rights in the trademarks, service marks,
++or logos of any Contributor (except as may be necessary to comply with
++the notice requirements in Section 3.4).
++
++2.4. Subsequent Licenses
++
++No Contributor makes additional grants as a result of Your choice to
++distribute the Covered Software under a subsequent version of this
++License (see Section 10.2) or under the terms of a Secondary License (if
++permitted under the terms of Section 3.3).
++
++2.5. Representation
++
++Each Contributor represents that the Contributor believes its
++Contributions are its original creation(s) or it has sufficient rights
++to grant the rights to its Contributions conveyed by this License.
++
++2.6. Fair Use
++
++This License is not intended to limit any rights You have under
++applicable copyright doctrines of fair use, fair dealing, or other
++equivalents.
++
++2.7. Conditions
++
++Sections 3.1, 3.2, 3.3, and 3.4 are conditions of the licenses granted
++in Section 2.1.
++
++3. Responsibilities
++-------------------
++
++3.1. Distribution of Source Form
++
++All distribution of Covered Software in Source Code Form, including any
++Modifications that You create or to which You contribute, must be under
++the terms of this License. You must inform recipients that the Source
++Code Form of the Covered Software is governed by the terms of this
++License, and how they can obtain a copy of this License. You may not
++attempt to alter or restrict the recipients' rights in the Source Code
++Form.
++
++3.2. Distribution of Executable Form
++
++If You distribute Covered Software in Executable Form then:
++
++(a) such Covered Software must also be made available in Source Code
++    Form, as described in Section 3.1, and You must inform recipients of
++    the Executable Form how they can obtain a copy of such Source Code
++    Form by reasonable means in a timely manner, at a charge no more
++    than the cost of distribution to the recipient; and
++
++(b) You may distribute such Executable Form under the terms of this
++    License, or sublicense it under different terms, provided that the
++    license for the Executable Form does not attempt to limit or alter
++    the recipients' rights in the Source Code Form under this License.
++
++3.3. Distribution of a Larger Work
++
++You may create and distribute a Larger Work under terms of Your choice,
++provided that You also comply with the requirements of this License for
++the Covered Software. If the Larger Work is a combination of Covered
++Software with a work governed by one or more Secondary Licenses, and the
++Covered Software is not Incompatible With Secondary Licenses, this
++License permits You to additionally distribute such Covered Software
++under the terms of such Secondary License(s), so that the recipient of
++the Larger Work may, at their option, further distribute the Covered
++Software under the terms of either this License or such Secondary
++License(s).
++
++3.4. Notices
++
++You may not remove or alter the substance of any license notices
++(including copyright notices, patent notices, disclaimers of warranty,
++or limitations of liability) contained within the Source Code Form of
++the Covered Software, except that You may alter any license notices to
++the extent required to remedy known factual inaccuracies.
++
++3.5. Application of Additional Terms
++
++You may choose to offer, and to charge a fee for, warranty, support,
++indemnity or liability obligations to one or more recipients of Covered
++Software. However, You may do so only on Your own behalf, and not on
++behalf of any Contributor. You must make it absolutely clear that any
++such warranty, support, indemnity, or liability obligation is offered by
++You alone, and You hereby agree to indemnify every Contributor for any
++liability incurred by such Contributor as a result of warranty, support,
++indemnity or liability terms You offer. You may include additional
++disclaimers of warranty and limitations of liability specific to any
++jurisdiction.
++
++4. Inability to Comply Due to Statute or Regulation
++---------------------------------------------------
++
++If it is impossible for You to comply with any of the terms of this
++License with respect to some or all of the Covered Software due to
++statute, judicial order, or regulation then You must: (a) comply with
++the terms of this License to the maximum extent possible; and (b)
++describe the limitations and the code they affect. Such description must
++be placed in a text file included with all distributions of the Covered
++Software under this License. Except to the extent prohibited by statute
++or regulation, such description must be sufficiently detailed for a
++recipient of ordinary skill to be able to understand it.
++
++5. Termination
++--------------
++
++5.1. The rights granted under this License will terminate automatically
++if You fail to comply with any of its terms. However, if You become
++compliant, then the rights granted under this License from a particular
++Contributor are reinstated (a) provisionally, unless and until such
++Contributor explicitly and finally terminates Your grants, and (b) on an
++ongoing basis, if such Contributor fails to notify You of the
++non-compliance by some reasonable means prior to 60 days after You have
++come back into compliance. Moreover, Your grants from a particular
++Contributor are reinstated on an ongoing basis if such Contributor
++notifies You of the non-compliance by some reasonable means, this is the
++first time You have received notice of non-compliance with this License
++from such Contributor, and You become compliant prior to 30 days after
++Your receipt of the notice.
++
++5.2. If You initiate litigation against any entity by asserting a patent
++infringement claim (excluding declaratory judgment actions,
++counter-claims, and cross-claims) alleging that a Contributor Version
++directly or indirectly infringes any patent, then the rights granted to
++You by any and all Contributors for the Covered Software under Section
++2.1 of this License shall terminate.
++
++5.3. In the event of termination under Sections 5.1 or 5.2 above, all
++end user license agreements (excluding distributors and resellers) which
++have been validly granted by You or Your distributors under this License
++prior to termination shall survive termination.
++
++************************************************************************
++*                                                                      *
++*  6. Disclaimer of Warranty                                           *
++*  -------------------------                                           *
++*                                                                      *
++*  Covered Software is provided under this License on an "as is"       *
++*  basis, without warranty of any kind, either expressed, implied, or  *
++*  statutory, including, without limitation, warranties that the       *
++*  Covered Software is free of defects, merchantable, fit for a        *
++*  particular purpose or non-infringing. The entire risk as to the     *
++*  quality and performance of the Covered Software is with You.        *
++*  Should any Covered Software prove defective in any respect, You     *
++*  (not any Contributor) assume the cost of any necessary servicing,   *
++*  repair, or correction. This disclaimer of warranty constitutes an   *
++*  essential part of this License. No use of any Covered Software is   *
++*  authorized under this License except under this disclaimer.         *
++*                                                                      *
++************************************************************************
++
++************************************************************************
++*                                                                      *
++*  7. Limitation of Liability                                          *
++*  --------------------------                                          *
++*                                                                      *
++*  Under no circumstances and under no legal theory, whether tort      *
++*  (including negligence), contract, or otherwise, shall any           *
++*  Contributor, or anyone who distributes Covered Software as          *
++*  permitted above, be liable to You for any direct, indirect,         *
++*  special, incidental, or consequential damages of any character      *
++*  including, without limitation, damages for lost profits, loss of    *
++*  goodwill, work stoppage, computer failure or malfunction, or any    *
++*  and all other commercial damages or losses, even if such party      *
++*  shall have been informed of the possibility of such damages. This   *
++*  limitation of liability shall not apply to liability for death or   *
++*  personal injury resulting from such party's negligence to the       *
++*  extent applicable law prohibits such limitation. Some               *
++*  jurisdictions do not allow the exclusion or limitation of           *
++*  incidental or consequential damages, so this exclusion and          *
++*  limitation may not apply to You.                                    *
++*                                                                      *
++************************************************************************
++
++8. Litigation
++-------------
++
++Any litigation relating to this License may be brought only in the
++courts of a jurisdiction where the defendant maintains its principal
++place of business and such litigation shall be governed by laws of that
++jurisdiction, without reference to its conflict-of-law provisions.
++Nothing in this Section shall prevent a party's ability to bring
++cross-claims or counter-claims.
++
++9. Miscellaneous
++----------------
++
++This License represents the complete agreement concerning the subject
++matter hereof. If any provision of this License is held to be
++unenforceable, such provision shall be reformed only to the extent
++necessary to make it enforceable. Any law or regulation which provides
++that the language of a contract shall be construed against the drafter
++shall not be used to construe this License against a Contributor.
++
++10. Versions of the License
++---------------------------
++
++10.1. New Versions
++
++Mozilla Foundation is the license steward. Except as provided in Section
++10.3, no one other than the license steward has the right to modify or
++publish new versions of this License. Each version will be given a
++distinguishing version number.
++
++10.2. Effect of New Versions
++
++You may distribute the Covered Software under the terms of the version
++of the License under which You originally received the Covered Software,
++or under the terms of any subsequent version published by the license
++steward.
++
++10.3. Modified Versions
++
++If you create software not governed by this License, and you want to
++create a new license for such software, you may create and use a
++modified version of this License if you rename the license and remove
++any references to the name of the license steward (except to note that
++such modified license differs from this License).
++
++10.4. Distributing Source Code Form that is Incompatible With Secondary
++Licenses
++
++If You choose to distribute Source Code Form that is Incompatible With
++Secondary Licenses under the terms of this version of the License, the
++notice described in Exhibit B of this License must be attached.
++
++Exhibit A - Source Code Form License Notice
++-------------------------------------------
++
++  This Source Code Form is subject to the terms of the Mozilla Public
++  License, v. 2.0. If a copy of the MPL was not distributed with this
++  file, You can obtain one at http://mozilla.org/MPL/2.0/.
++
++If it is not possible or desirable to put the notice in a particular
++file, then You may include the notice in a location (such as a LICENSE
++file in a relevant directory) where a recipient would be likely to look
++for such a notice.
++
++You may add additional accurate notices of copyright ownership.
++
++Exhibit B - "Incompatible With Secondary Licenses" Notice
++---------------------------------------------------------
++
++  This Source Code Form is "Incompatible With Secondary Licenses", as
++  defined by the Mozilla Public License, v. 2.0.
++
+diff --git a/crates/horizon-client/src/game/android_bundled/chatheads/runtime.rs b/crates/horizon-client/src/game/android_bundled/chatheads/runtime.rs
+new file mode 100644
+index 0000000..478b43a
+--- /dev/null
++++ b/crates/horizon-client/src/game/android_bundled/chatheads/runtime.rs
+@@ -0,0 +1,376 @@
++// ZaRust Round 37: Chat Heads (dzwdz/chat_heads 1.3.3, MPL-2.0), written again in Rust
++// from reading the mod's source; no Java or asset of the mod is in here. This file is
++// the mod's settings and its text logic only (std, no engine types), so it is tested on
++// its own with `rustc --test`.
++#![allow(dead_code)]
++
++pub const ID: &str = "chatheads";
++pub const VERSION: &str = "1.3.3";
++pub const DESCRIPTION: &str =
++    "Player heads next to their chat messages (Chat Heads, Rust port)";
++
++pub const KEYS: [&str; 10] = [
++    "renderPosition",
++    "offsetNonPlayerText",
++    "senderDetection",
++    "smartHeuristics",
++    "handleSystemMessages",
++    "drawShadow",
++    "threeDeeNess",
++    "rightPadding",
++    "detectNameAliases",
++    "nameAliases",
++];
++pub const DETECTION: [&str; 3] = ["UUID and heuristic", "UUID only", "Heuristic only"];
++
++/// `ChatHeadsConfigDefaults`.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Settings {
++    /// `RenderPosition.BEFORE_LINE` (false = BEFORE_NAME, the default).
++    pub before_line: bool,
++    pub offset_non_player_text: bool,
++    /// 0 UUID_AND_HEURISTIC, 1 UUID_ONLY, 2 HEURISTIC_ONLY.
++    pub sender_detection: u8,
++    pub smart_heuristics: bool,
++    pub handle_system_messages: bool,
++    pub draw_shadow: bool,
++    /// 3Dness in percent, 0 to 100 (the mod's slider).
++    pub three_dee: u8,
++    /// 0 to 16.
++    pub right_padding: u8,
++    pub detect_name_aliases: bool,
++    /// nickname -> profile name.
++    pub aliases: Vec<(String, String)>,
++}
++impl Default for Settings {
++    fn default() -> Self {
++        Self {
++            before_line: false,
++            offset_non_player_text: true,
++            sender_detection: 0,
++            smart_heuristics: true,
++            handle_system_messages: true,
++            draw_shadow: true,
++            three_dee: 0,
++            right_padding: 1,
++            detect_name_aliases: true,
++            aliases: Vec::new(),
++        }
++    }
++}
++impl Settings {
++    pub fn read(get: impl Fn(&str) -> Option<String>) -> Self {
++        let d = Self::default();
++        let flag = |key: &str, default: bool| {
++            get(key).map_or(default, |v| matches!(v.trim(), "1" | "true"))
++        };
++        let num = |key: &str, default: u32| {
++            get(key)
++                .and_then(|v| v.trim().parse::<u32>().ok())
++                .unwrap_or(default)
++        };
++        Self {
++            before_line: flag(KEYS[0], d.before_line),
++            offset_non_player_text: flag(KEYS[1], d.offset_non_player_text),
++            sender_detection: num(KEYS[2], 0).min(2) as u8,
++            smart_heuristics: flag(KEYS[3], d.smart_heuristics),
++            handle_system_messages: flag(KEYS[4], d.handle_system_messages),
++            draw_shadow: flag(KEYS[5], d.draw_shadow),
++            three_dee: num(KEYS[6], 0).min(100) as u8,
++            right_padding: num(KEYS[7], 1).min(16) as u8,
++            detect_name_aliases: flag(KEYS[8], d.detect_name_aliases),
++            aliases: get(KEYS[9]).map_or_else(Vec::new, |v| {
++                v.lines()
++                    .filter_map(|l| l.split_once('\t'))
++                    .map(|(a, b)| (a.to_owned(), b.to_owned()))
++                    .collect()
++            }),
++        }
++    }
++    pub fn stored(&self) -> [(&'static str, String); 10] {
++        let n = |b: bool| u8::from(b).to_string();
++        [
++            (KEYS[0], n(self.before_line)),
++            (KEYS[1], n(self.offset_non_player_text)),
++            (KEYS[2], self.sender_detection.to_string()),
++            (KEYS[3], n(self.smart_heuristics)),
++            (KEYS[4], n(self.handle_system_messages)),
++            (KEYS[5], n(self.draw_shadow)),
++            (KEYS[6], self.three_dee.to_string()),
++            (KEYS[7], self.right_padding.to_string()),
++            (KEYS[8], n(self.detect_name_aliases)),
++            (
++                KEYS[9],
++                self.aliases
++                    .iter()
++                    .map(|(a, b)| format!("{a}\t{b}\n"))
++                    .collect(),
++            ),
++        ]
++    }
++    /// The page's buttons, in the mod's own order; the last one empties the aliases
++    /// (the mod has an editable list there).
++    pub fn labels(&self) -> Vec<String> {
++        let on = |b: bool| if b { "ON" } else { "OFF" };
++        vec![
++            format!(
++                "Render Position: {}",
++                if self.before_line {
++                    "Before Line"
++                } else {
++                    "Before Name"
++                }
++            ),
++            format!(
++                "Offset non-player chat text: {}",
++                on(self.offset_non_player_text)
++            ),
++            format!(
++                "Sender Detection: {}",
++                DETECTION[usize::from(self.sender_detection.min(2))]
++            ),
++            format!("Smart heuristics: {}", on(self.smart_heuristics)),
++            format!(
++                "Handle system messages: {}",
++                on(self.handle_system_messages)
++            ),
++            format!("Render Shadow: {}", on(self.draw_shadow)),
++            format!("3Dness: {} %", self.three_dee),
++            format!("Chat Heads Right Padding: {}", self.right_padding),
++            format!(
++                "Auto-detect Name Aliases: {}",
++                on(self.detect_name_aliases)
++            ),
++            format!("Name Aliases: {} (tap to clear)", self.aliases.len()),
++        ]
++    }
++    pub fn click(&mut self, i: usize) {
++        match i {
++            0 => self.before_line = !self.before_line,
++            1 => self.offset_non_player_text = !self.offset_non_player_text,
++            2 => self.sender_detection = (self.sender_detection + 1) % 3,
++            3 => self.smart_heuristics = !self.smart_heuristics,
++            4 => self.handle_system_messages = !self.handle_system_messages,
++            5 => self.draw_shadow = !self.draw_shadow,
++            6 => self.three_dee = if self.three_dee >= 100 { 0 } else { self.three_dee + 10 },
++            7 => self.right_padding = (self.right_padding + 1) % 17,
++            8 => self.detect_name_aliases = !self.detect_name_aliases,
++            9 => self.aliases.clear(),
++            _ => {}
++        }
++    }
++    pub fn three_dee_ness(&self) -> f32 {
++        f32::from(self.three_dee) / 100.0
++    }
++    /// `ChatHeads.headWidth`.
++    pub fn head_width(&self) -> i32 {
++        8 + i32::from(self.right_padding) + (2.0 * self.three_dee_ness()).round() as i32
++    }
++    /// `ChatHeadsConfigData.addNameAlias`: the first alias of a nickname stays.
++    /// Returns whether one was added.
++    pub fn add_alias(&mut self, nickname: &str, profile_name: &str) -> bool {
++        if self.aliases.len() >= 256 || self.aliases.iter().any(|(n, _)| n == nickname) {
++            return false;
++        }
++        self.aliases.push((nickname.to_owned(), profile_name.to_owned()));
++        true
++    }
++}
++
++/// `ChatHeads.isWordCharacter`.
++pub fn is_word_char(c: char) -> bool {
++    c.is_alphanumeric() || c == '_'
++}
++/// `FORMAT_REGEX` removed: every `§` and the character after it.
++pub fn strip_format(name: &str) -> String {
++    let mut out = String::with_capacity(name.len());
++    let mut chars = name.chars();
++    while let Some(c) = chars.next() {
++        if c == '\u{a7}' {
++            if chars.next().is_none() {
++                out.push(c);
++            }
++        } else {
++            out.push(c);
++        }
++    }
++    out
++}
++/// `ChatHeads.autoDetectAlias`: "<nickname> is <profile name>", as EssentialsX answers
++/// `/realname`.
++pub fn detect_alias(text: &str) -> Option<(&str, &str)> {
++    let i = text.find(' ')?;
++    let nickname = &text[..i];
++    let profile_name = text[i..].strip_prefix(" is ")?;
++    (!profile_name.contains(' ')).then_some((nickname, profile_name))
++}
++/// `ChatHeads.scanForPlayerName`: the first place (in characters) where one of `names`
++/// stands in `message`, not starting inside a word and, when the name ends in a word
++/// character, not followed by one. Returns (index into `names`, character index).
++/// Among names matching at the same place the longest wins (the mod takes whichever
++/// its hash map gives first).
++pub fn scan_for_name(message: &str, names: &[String]) -> Option<(usize, usize)> {
++    let message: Vec<char> = message.chars().collect();
++    let names: Vec<Vec<char>> = names.iter().map(|n| n.chars().collect()).collect();
++    let mut inside_word = false;
++    for i in 0..message.len() {
++        let c = message[i];
++        if inside_word && is_word_char(c) {
++            continue;
++        }
++        let mut best: Option<usize> = None;
++        for (n, name) in names.iter().enumerate() {
++            if name.is_empty() || name[0] != c || i + name.len() > message.len() {
++                continue;
++            }
++            let ends_as_word = is_word_char(name[name.len() - 1]);
++            let followed_by_word =
++                i + name.len() < message.len() && is_word_char(message[i + name.len()]);
++            if ends_as_word && followed_by_word {
++                continue;
++            }
++            if message[i..i + name.len()] == name[..]
++                && best.is_none_or(|b| names[b].len() < name.len())
++            {
++                best = Some(n);
++            }
++        }
++        if let Some(n) = best {
++            return Some((n, i));
++        }
++        inside_word = is_word_char(c);
++    }
++    None
++}
++/// `ComponentProcessor.getTellReceiver`: the name a `/tell <name> ` suggestion is for.
++pub fn tell_receiver(command: &str) -> Option<&str> {
++    command.strip_prefix("/tell ").map(str::trim)
++}
++
++/// What `ChatHeads.handleAddedMessage` decides before it looks at the text.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Detect {
++    /// No head.
++    None,
++    /// Look for the given sender's names; the head goes at the front when none is found.
++    Sender,
++    /// Look for any listed player's name.
++    Anyone,
++}
++/// `known_sender`: the packet named a sender who is in the player list.
++/// `server_sent_uuid`: a message with such a sender arrived on this connection before
++/// (set by the caller when this returns `Sender` for a known sender, as the mod does).
++pub fn detect(s: &Settings, known_sender: bool, server_sent_uuid: bool) -> Detect {
++    if s.sender_detection == 2 {
++        return Detect::Anyone;
++    }
++    if known_sender {
++        return Detect::Sender;
++    }
++    if s.sender_detection == 1 || server_sent_uuid && s.smart_heuristics {
++        return Detect::None;
++    }
++    Detect::Anyone
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn names(n: &[&str]) -> Vec<String> {
++        n.iter().map(|s| (*s).to_owned()).collect()
++    }
++    #[test]
++    fn defaults_are_the_mods() {
++        let s = Settings::read(|_| None);
++        assert_eq!(s, Settings::default());
++        assert!(!s.before_line && s.offset_non_player_text && s.smart_heuristics);
++        assert!(s.handle_system_messages && s.draw_shadow && s.detect_name_aliases);
++        assert_eq!((s.sender_detection, s.three_dee, s.right_padding), (0, 0, 1));
++        assert_eq!(s.head_width(), 9);
++    }
++    #[test]
++    fn stored_values_read_back() {
++        let mut s = Settings::default();
++        for i in 0..9 {
++            s.click(i);
++        }
++        assert!(s.add_alias("Nick", "Ben"));
++        assert!(!s.add_alias("Nick", "Other"));
++        let stored = s.stored();
++        let back = Settings::read(|k| stored.iter().find(|e| e.0 == k).map(|e| e.1.clone()));
++        assert_eq!(back, s);
++        assert_eq!(back.aliases, [("Nick".to_owned(), "Ben".to_owned())]);
++        // 3Dness 10 % and padding 2: 8 + 2 + round(0.2).
++        assert_eq!((back.three_dee, back.right_padding, back.head_width()), (10, 2, 10));
++        s.three_dee = 100;
++        assert_eq!(s.head_width(), 12);
++        s.click(6);
++        assert_eq!(s.three_dee, 0);
++        s.right_padding = 16;
++        s.click(7);
++        assert_eq!(s.right_padding, 0);
++        s.click(9);
++        assert!(s.aliases.is_empty());
++    }
++    #[test]
++    fn names_are_found_at_word_starts() {
++        let n = names(&["Ben", "Alex"]);
++        assert_eq!(scan_for_name("<Ben> hi", &n), Some((0, 1)));
++        assert_eq!(scan_for_name("[Admin] Alex: hi Ben", &n), Some((1, 8)));
++        // Not inside a word, not followed by a word character.
++        assert_eq!(scan_for_name("xBen says", &n), None);
++        assert_eq!(scan_for_name("Benny says", &n), None);
++        assert_eq!(scan_for_name("Ben_ says", &n), None);
++        assert_eq!(scan_for_name("Ben joined the game", &n), Some((0, 0)));
++        assert_eq!(scan_for_name("hello", &n), None);
++        assert_eq!(scan_for_name("", &n), None);
++        // At the very end.
++        assert_eq!(scan_for_name("hi Ben", &n), Some((0, 3)));
++    }
++    #[test]
++    fn names_ending_in_a_symbol_may_touch_a_word() {
++        let n = names(&["[VIP]"]);
++        assert_eq!(scan_for_name("[VIP]Ben: hi", &n), Some((0, 0)));
++        // The longest of two names at one place.
++        let n = names(&["Ben", "Ben Ten"]);
++        assert_eq!(scan_for_name("Ben Ten: hi", &n), Some((1, 0)));
++    }
++    #[test]
++    fn character_indices_count_characters_not_bytes() {
++        let n = names(&["Ben"]);
++        assert_eq!(scan_for_name("\u{2764}\u{2764} Ben", &n), Some((0, 3)));
++    }
++    #[test]
++    fn aliases_are_read_from_realname_answers() {
++        assert_eq!(detect_alias("~Nick is Ben"), Some(("~Nick", "Ben")));
++        assert_eq!(detect_alias("Ben is not here"), None);
++        assert_eq!(detect_alias("Ben joined"), None);
++        assert_eq!(detect_alias("word"), None);
++    }
++    #[test]
++    fn format_codes_are_stripped() {
++        assert_eq!(strip_format("\u{a7}cBen\u{a7}r"), "Ben");
++        assert_eq!(strip_format("Ben"), "Ben");
++    }
++    #[test]
++    fn tell_suggestions_name_the_receiver() {
++        assert_eq!(tell_receiver("/tell Ben "), Some("Ben"));
++        assert_eq!(tell_receiver("/msg Ben "), None);
++    }
++    #[test]
++    fn sender_detection_modes() {
++        let mut s = Settings::default();
++        // UUID and heuristic, smart: guesses only until the server has sent a UUID.
++        assert_eq!(detect(&s, true, false), Detect::Sender);
++        assert_eq!(detect(&s, false, false), Detect::Anyone);
++        assert_eq!(detect(&s, false, true), Detect::None);
++        s.smart_heuristics = false;
++        assert_eq!(detect(&s, false, true), Detect::Anyone);
++        s.sender_detection = 1;
++        assert_eq!(detect(&s, true, true), Detect::Sender);
++        assert_eq!(detect(&s, false, false), Detect::None);
++        s.sender_detection = 2;
++        assert_eq!(detect(&s, true, true), Detect::Anyone);
++    }
++}
 diff --git a/crates/horizon-client/src/game/android_bundled/inventorysorter/LICENSE b/crates/horizon-client/src/game/android_bundled/inventorysorter/LICENSE
 new file mode 100644
 index 0000000..c9bfe44
@@ -25814,6 +26867,654 @@ index 0000000..7493cb7
 +        assert_eq!(BUTTON_FOCUSED[2], 0xFF040535);
 +    }
 +}
+diff --git a/crates/horizon-client/src/game/android_bundled/locatorheads/LICENSE b/crates/horizon-client/src/game/android_bundled/locatorheads/LICENSE
+new file mode 100644
+index 0000000..0e7b97c
+--- /dev/null
++++ b/crates/horizon-client/src/game/android_bundled/locatorheads/LICENSE
+@@ -0,0 +1,56 @@
++GNU LESSER GENERAL PUBLIC LICENSE
++Version 3, 29 June 2007
++
++Copyright (C) 2007 Free Software Foundation, Inc. https://fsf.org/
++
++Everyone is permitted to copy and distribute verbatim copies of this license document, but changing it is not allowed.
++
++This version of the GNU Lesser General Public License incorporates the terms and conditions of version 3 of the GNU General Public License, supplemented by the additional permissions listed below.
++
++0. Additional Definitions.
++As used herein, "this License" refers to version 3 of the GNU Lesser General Public License, and the "GNU GPL" refers to version 3 of the GNU General Public License.
++
++"The Library" refers to a covered work governed by this License, other than an Application or a Combined Work as defined below.
++
++An "Application" is any work that makes use of an interface provided by the Library, but which is not otherwise based on the Library. Defining a subclass of a class defined by the Library is deemed a mode of using an interface provided by the Library.
++
++A "Combined Work" is a work produced by combining or linking an Application with the Library. The particular version of the Library with which the Combined Work was made is also called the "Linked Version".
++
++The "Minimal Corresponding Source" for a Combined Work means the Corresponding Source for the Combined Work, excluding any source code for portions of the Combined Work that, considered in isolation, are based on the Application, and not on the Linked Version.
++
++The "Corresponding Application Code" for a Combined Work means the object code and/or source code for the Application, including any data and utility programs needed for reproducing the Combined Work from the Application, but excluding the System Libraries of the Combined Work.
++
++1. Exception to Section 3 of the GNU GPL.
++You may convey a covered work under sections 3 and 4 of this License without being bound by section 3 of the GNU GPL.
++
++2. Conveying Modified Versions.
++If you modify a copy of the Library, and, in your modifications, a facility refers to a function or data to be supplied by an Application that uses the facility (other than as an argument passed when the facility is invoked), then you may convey a copy of the modified version:
++
++a) under this License, provided that you make a good faith effort to ensure that, in the event an Application does not supply the function or data, the facility still operates, and performs whatever part of its purpose remains meaningful, or
++b) under the GNU GPL, with none of the additional permissions of this License applicable to that copy.
++3. Object Code Incorporating Material from Library Header Files.
++The object code form of an Application may incorporate material from a header file that is part of the Library. You may convey such object code under terms of your choice, provided that, if the incorporated material is not limited to numerical parameters, data structure layouts and accessors, or small macros, inline functions and templates (ten or fewer lines in length), you do both of the following:
++
++a) Give prominent notice with each copy of the object code that the Library is used in it and that the Library and its use are covered by this License.
++b) Accompany the object code with a copy of the GNU GPL and this license document.
++4. Combined Works.
++You may convey a Combined Work under terms of your choice that, taken together, effectively do not restrict modification of the portions of the Library contained in the Combined Work and reverse engineering for debugging such modifications, if you also do each of the following:
++
++a) Give prominent notice with each copy of the Combined Work that the Library is used in it and that the Library and its use are covered by this License.
++b) Accompany the Combined Work with a copy of the GNU GPL and this license document.
++c) For a Combined Work that displays copyright notices during execution, include the copyright notice for the Library among these notices, as well as a reference directing the user to the copies of the GNU GPL and this license document.
++d) Do one of the following:
++Convey the Minimal Corresponding Source under the terms of this License, and the Corresponding Application Code in a form suitable for, and under terms that permit, the user to recombine or relink the Application with a modified version of the Linked Version to produce a modified Combined Work, in the manner specified by section 6 of the GNU GPL for conveying Corresponding Source.
++Use a suitable shared library mechanism for linking with the Library. A suitable mechanism is one that (a) uses at run time a copy of the Library already present on the user's computer system, and (b) will operate properly with a modified version of the Library that is interface-compatible with the Linked Version.
++e) Provide Installation Information, but only if you would otherwise be required to provide such information under section 6 of the GNU GPL, and only to the extent that such information is necessary to install and execute a modified version of the Combined Work produced by recombining or relinking the Application with a modified version of the Linked Version. (If you use option 4d0, the Installation Information must accompany the Minimal Corresponding Source and Corresponding Application Code. If you use option 4d1, you must provide the Installation Information in the manner specified by section 6 of the GNU GPL for conveying Corresponding Source.)
++5. Combined Libraries.
++You may place library facilities that are a work based on the Library side by side in a single library together with other library facilities that are not Applications and are not covered by this License, and convey such a combined library under terms of your choice, if you do both of the following:
++
++a) Accompany the combined library with a copy of the same work based on the Library, uncombined with any other library facilities, conveyed under the terms of this License.
++b) Give prominent notice with the combined library that part of it is a work based on the Library, and explaining where to find the accompanying uncombined form of the same work.
++6. Revised Versions of the GNU Lesser General Public License.
++The Free Software Foundation may publish revised and/or new versions of the GNU Lesser General Public License from time to time. Such new versions will be similar in spirit to the present version, but may differ in detail to address new problems or concerns.
++
++Each version is given a distinguishing version number. If the Library as you received it specifies that a certain numbered version of the GNU Lesser General Public License "or any later version" applies to it, you have the option of following the terms and conditions either of that published version or of any later version published by the Free Software Foundation. If the Library as you received it does not specify a version number of the GNU Lesser General Public License, you may choose any version of the GNU Lesser General Public License ever published by the Free Software Foundation.
++
++If the Library as you received it specifies that a proxy can decide whether future versions of the GNU Lesser General Public License shall apply, that proxy's public statement of acceptance of any version is permanent authorization for you to choose that version for the Library.
+\ No newline at end of file
+diff --git a/crates/horizon-client/src/game/android_bundled/locatorheads/runtime.rs b/crates/horizon-client/src/game/android_bundled/locatorheads/runtime.rs
+new file mode 100644
+index 0000000..d7817ce
+--- /dev/null
++++ b/crates/horizon-client/src/game/android_bundled/locatorheads/runtime.rs
+@@ -0,0 +1,579 @@
++// ZaRust Round 37: Locator Heads (Haage001/locator-heads 2.4.2, LGPL-3.0-only), written
++// again in Rust from reading the mod's source; no Java or asset of the mod is in here.
++// This file is the mod's settings and its arithmetic only (std, no engine types), so it
++// is tested on its own with `rustc --test`.
++#![allow(dead_code)]
++
++pub const ID: &str = "locatorheads";
++pub const VERSION: &str = "2.4.2";
++pub const DESCRIPTION: &str =
++    "Player heads instead of dots on the locator bar (Locator Heads, Rust port)";
++
++/// The 16 chat colours, for the two colour settings (the mod has a hex field there).
++pub const COLORS: [(&str, u32); 16] = [
++    ("Black", 0x000000),
++    ("Dark Blue", 0x0000AA),
++    ("Dark Green", 0x00AA00),
++    ("Dark Aqua", 0x00AAAA),
++    ("Dark Red", 0xAA0000),
++    ("Dark Purple", 0xAA00AA),
++    ("Gold", 0xFFAA00),
++    ("Gray", 0xAAAAAA),
++    ("Dark Gray", 0x555555),
++    ("Blue", 0x5555FF),
++    ("Green", 0x55FF55),
++    ("Aqua", 0x55FFFF),
++    ("Red", 0xFF5555),
++    ("Light Purple", 0xFF55FF),
++    ("Yellow", 0xFFFF55),
++    ("White", 0xFFFFFF),
++];
++/// `LocatorHeadsConfig.getHeadSizeMultiplier`: levels 1 to 9.
++pub const SIZES: [f64; 9] = [0.5, 0.6, 0.7, 0.8, 1.0, 1.1, 1.2, 1.3, 1.5];
++/// `BorderThickness`: THIN, MEDIUM, NORMAL, THICK.
++pub const THICKNESS: [(&str, f32); 4] =
++    [("Thin", 0.3), ("Medium", 0.5), ("Normal", 1.0), ("Thick", 2.0)];
++pub const NAME_MODES: [&str; 4] = ["Never", "Always", "When Looking At", "When Player List Open"];
++pub const FILTER_MODES: [&str; 3] = ["All Players", "Include Only", "Exclude Only"];
++/// `locatorHeads$ANIMATION_DURATION_MS`.
++pub const ANIMATION_MS: u64 = 150;
++
++pub const KEYS: [&str; 17] = [
++    "enableMod",
++    "renderHeads",
++    "alwaysShowXP",
++    "headSizeMultiplier",
++    "showPlayerNames",
++    "onlyShowNearbyPlayerHeads",
++    "showCompass",
++    "compassColor",
++    "compassShadow",
++    "useCoordinatesNotation",
++    "enableTeamBorder",
++    "teamBorderThickness",
++    "borderStyle",
++    "staticBorderColor",
++    "playerFilterMode",
++    "includedPlayers",
++    "excludedPlayers",
++];
++/// The fixed rows of the settings page; the players' rows follow.
++pub const FIXED_ROWS: usize = 15;
++
++/// `LocatorHeadsConfig`, with the mod's own defaults.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Settings {
++    pub enable_mod: bool,
++    pub render_heads: bool,
++    pub always_show_xp: bool,
++    /// 1 to 9.
++    pub head_size: u8,
++    /// 0 OFF, 1 ALWAYS, 2 LOOKING_AT, 3 PLAYER_LIST.
++    pub show_names: u8,
++    pub only_nearby: bool,
++    pub show_compass: bool,
++    pub compass_color: u32,
++    pub compass_shadow: bool,
++    pub coordinates_notation: bool,
++    pub team_border: bool,
++    /// Index into [`THICKNESS`].
++    pub thickness: u8,
++    /// 0 TEAM_COLOR, 1 STATIC_COLOR.
++    pub border_style: u8,
++    pub static_color: u32,
++    /// 0 ALL, 1 INCLUDE, 2 EXCLUDE.
++    pub filter_mode: u8,
++    pub included: String,
++    pub excluded: String,
++}
++impl Default for Settings {
++    fn default() -> Self {
++        Self {
++            enable_mod: true,
++            render_heads: true,
++            always_show_xp: false,
++            head_size: 5,
++            show_names: 0,
++            only_nearby: false,
++            show_compass: false,
++            compass_color: 0xFFFFFF,
++            compass_shadow: true,
++            coordinates_notation: false,
++            team_border: false,
++            thickness: 2,
++            border_style: 0,
++            static_color: 0xFFFFFF,
++            filter_mode: 0,
++            included: String::new(),
++            excluded: String::new(),
++        }
++    }
++}
++
++fn color_name(rgb: u32) -> String {
++    COLORS
++        .iter()
++        .find(|c| c.1 == rgb & 0xFFFFFF)
++        .map_or_else(|| format!("#{:06X}", rgb & 0xFFFFFF), |c| c.0.to_owned())
++}
++fn next_color(rgb: u32) -> u32 {
++    let at = COLORS.iter().position(|c| c.1 == rgb & 0xFFFFFF);
++    COLORS[at.map_or(0, |i| (i + 1) % COLORS.len())].1
++}
++
++impl Settings {
++    pub fn read(get: impl Fn(&str) -> Option<String>) -> Self {
++        let d = Self::default();
++        let flag = |key: &str, default: bool| {
++            get(key).map_or(default, |v| matches!(v.trim(), "1" | "true"))
++        };
++        let num = |key: &str, default: u32| {
++            get(key)
++                .and_then(|v| v.trim().parse::<u32>().ok())
++                .unwrap_or(default)
++        };
++        Self {
++            enable_mod: flag(KEYS[0], d.enable_mod),
++            render_heads: flag(KEYS[1], d.render_heads),
++            always_show_xp: flag(KEYS[2], d.always_show_xp),
++            head_size: num(KEYS[3], 5).clamp(1, 9) as u8,
++            show_names: num(KEYS[4], 0).min(3) as u8,
++            only_nearby: flag(KEYS[5], d.only_nearby),
++            show_compass: flag(KEYS[6], d.show_compass),
++            compass_color: num(KEYS[7], 0xFFFFFF) & 0xFFFFFF,
++            compass_shadow: flag(KEYS[8], d.compass_shadow),
++            coordinates_notation: flag(KEYS[9], d.coordinates_notation),
++            team_border: flag(KEYS[10], d.team_border),
++            thickness: num(KEYS[11], 2).min(3) as u8,
++            border_style: num(KEYS[12], 0).min(1) as u8,
++            static_color: num(KEYS[13], 0xFFFFFF) & 0xFFFFFF,
++            filter_mode: num(KEYS[14], 0).min(2) as u8,
++            included: get(KEYS[15]).unwrap_or_default(),
++            excluded: get(KEYS[16]).unwrap_or_default(),
++        }
++    }
++    pub fn stored(&self) -> [(&'static str, String); 17] {
++        let n = |b: bool| u8::from(b).to_string();
++        [
++            (KEYS[0], n(self.enable_mod)),
++            (KEYS[1], n(self.render_heads)),
++            (KEYS[2], n(self.always_show_xp)),
++            (KEYS[3], self.head_size.to_string()),
++            (KEYS[4], self.show_names.to_string()),
++            (KEYS[5], n(self.only_nearby)),
++            (KEYS[6], n(self.show_compass)),
++            (KEYS[7], self.compass_color.to_string()),
++            (KEYS[8], n(self.compass_shadow)),
++            (KEYS[9], n(self.coordinates_notation)),
++            (KEYS[10], n(self.team_border)),
++            (KEYS[11], self.thickness.to_string()),
++            (KEYS[12], self.border_style.to_string()),
++            (KEYS[13], self.static_color.to_string()),
++            (KEYS[14], self.filter_mode.to_string()),
++            (KEYS[15], self.included.clone()),
++            (KEYS[16], self.excluded.clone()),
++        ]
++    }
++    /// The page's buttons: the mod's options in its own order (General, Compass,
++    /// Borders, Player Filtering), then one row per listed player while a filter
++    /// mode that uses a list is chosen (the mod has a text field for the names).
++    pub fn labels(&self, online: &[String]) -> Vec<String> {
++        let on = |b: bool| if b { "ON" } else { "OFF" };
++        let mut rows = vec![
++            format!("Enable Mod: {}", on(self.enable_mod)),
++            format!("Render Heads: {}", on(self.render_heads)),
++            format!("Always Show XP Bar: {}", on(self.always_show_xp)),
++            format!("Head Size: {}", self.head_size),
++            format!(
++                "Show Player Names: {}",
++                NAME_MODES[usize::from(self.show_names.min(3))]
++            ),
++            format!("Only Show Nearby Player Heads: {}", on(self.only_nearby)),
++            format!("Show Compass: {}", on(self.show_compass)),
++            format!("Compass Colour: {}", color_name(self.compass_color)),
++            format!("Compass Shadow: {}", on(self.compass_shadow)),
++            format!(
++                "Switch Cardinal to Coordinates: {}",
++                on(self.coordinates_notation)
++            ),
++            format!("Enable Team Border: {}", on(self.team_border)),
++            format!(
++                "Team Border Thickness: {}",
++                THICKNESS[usize::from(self.thickness.min(3))].0
++            ),
++            format!(
++                "Border Style: {}",
++                if self.border_style == 0 {
++                    "Team Colour"
++                } else {
++                    "Static Colour"
++                }
++            ),
++            format!("Static Border Colour: {}", color_name(self.static_color)),
++            format!(
++                "Player Filter Mode: {}",
++                FILTER_MODES[usize::from(self.filter_mode.min(2))]
++            ),
++        ];
++        for name in self.list_rows(online) {
++            let listed = in_list(&name, self.list());
++            rows.push(match self.filter_mode {
++                1 => format!("Included: {name}: {}", on(listed)),
++                _ => format!("Excluded: {name}: {}", on(listed)),
++            });
++        }
++        rows
++    }
++    fn list(&self) -> &str {
++        if self.filter_mode == 1 {
++            &self.included
++        } else {
++            &self.excluded
++        }
++    }
++    /// The names the player rows are for: who is in the list, then who is online.
++    pub fn list_rows(&self, online: &[String]) -> Vec<String> {
++        if self.filter_mode == 0 {
++            return Vec::new();
++        }
++        let mut names: Vec<String> = split_list(self.list()).map(str::to_owned).collect();
++        for name in online {
++            if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
++                names.push(name.clone());
++            }
++        }
++        names.truncate(40);
++        names
++    }
++    pub fn click(&mut self, i: usize, online: &[String]) {
++        match i {
++            0 => self.enable_mod = !self.enable_mod,
++            1 => self.render_heads = !self.render_heads,
++            2 => self.always_show_xp = !self.always_show_xp,
++            3 => self.head_size = self.head_size % 9 + 1,
++            4 => self.show_names = (self.show_names + 1) % 4,
++            5 => self.only_nearby = !self.only_nearby,
++            6 => self.show_compass = !self.show_compass,
++            7 => self.compass_color = next_color(self.compass_color),
++            8 => self.compass_shadow = !self.compass_shadow,
++            9 => self.coordinates_notation = !self.coordinates_notation,
++            10 => self.team_border = !self.team_border,
++            11 => self.thickness = (self.thickness + 1) % 4,
++            12 => self.border_style = (self.border_style + 1) % 2,
++            13 => self.static_color = next_color(self.static_color),
++            14 => self.filter_mode = (self.filter_mode + 1) % 3,
++            _ => {
++                let rows = self.list_rows(online);
++                let Some(name) = rows.get(i - FIXED_ROWS) else {
++                    return;
++                };
++                let list = toggled(self.list(), name);
++                if self.filter_mode == 1 {
++                    self.included = list;
++                } else {
++                    self.excluded = list;
++                }
++            }
++        }
++    }
++    pub fn multiplier(&self) -> f64 {
++        SIZES[usize::from(self.head_size.clamp(1, 9)) - 1]
++    }
++    /// `locatorHeads$shouldShowPlayerHead`.
++    pub fn shows(&self, name: &str) -> bool {
++        match self.filter_mode {
++            1 => in_list(name, &self.included),
++            2 => !in_list(name, &self.excluded),
++            _ => true,
++        }
++    }
++    /// The border around a head, as (colour, thickness in 1/100 px): the team's colour
++    /// only for a player in a coloured (not white) team, or the static colour.
++    pub fn border(&self, team: Option<u32>) -> Option<(u32, i32)> {
++        if !(self.render_heads && self.team_border) {
++            return None;
++        }
++        let color = if self.border_style == 0 {
++            team.filter(|c| *c != 0xFFFFFF)?
++        } else {
++            self.static_color
++        };
++        let thickness = (THICKNESS[usize::from(self.thickness.min(3))].1 * 100.0) as i32;
++        (thickness > 0).then_some((color, thickness))
++    }
++    /// The name's colour without its alpha.
++    pub fn name_color(&self, team: Option<u32>) -> u32 {
++        if !self.team_border {
++            return 0xFFFFFF;
++        }
++        if self.border_style == 0 {
++            team.filter(|c| *c != 0xFFFFFF).unwrap_or(0xFFFFFF)
++        } else {
++            self.static_color & 0xFFFFFF
++        }
++    }
++}
++
++fn split_list(list: &str) -> impl Iterator<Item = &str> {
++    list.split([',', ';', ':', '.'])
++        .map(str::trim)
++        .filter(|p| !p.is_empty())
++}
++/// `locatorHeads$isPlayerInList`: split on `,;:.`, trimmed, case-insensitive.
++pub fn in_list(name: &str, list: &str) -> bool {
++    !list.trim().is_empty() && split_list(list).any(|p| p.eq_ignore_ascii_case(name))
++}
++fn toggled(list: &str, name: &str) -> String {
++    let mut names: Vec<&str> = split_list(list).collect();
++    match names.iter().position(|n| n.eq_ignore_ascii_case(name)) {
++        Some(i) => {
++            names.remove(i);
++        }
++        None => names.push(name),
++    }
++    names.join(",")
++}
++
++/// `Mth.lerpInt`.
++fn lerp_int(t: f32, a: i32, b: i32) -> i32 {
++    a + (t * (b - a) as f32).floor() as i32
++}
++/// The head's square in 1/100 GUI pixels, as (x, y, size), for the dot the bar would
++/// draw at (`x`, `y`) with `width`: 5 px far away, the dot's width when near, times
++/// the size multiplier, centred on the dot.
++pub fn head_rect(
++    x: i32,
++    y: i32,
++    width: i32,
++    distance: f32,
++    near: i32,
++    far: i32,
++    multiplier: f64,
++) -> (i32, i32, i32) {
++    let progress = 1.0 - ((distance - near as f32) / (far - near) as f32).clamp(0.0, 1.0);
++    let scaled = lerp_int(progress, 500, width * 100);
++    let scaled = (f64::from(scaled) * multiplier) as i32;
++    (
++        x * 100 + 450 - scaled / 2,
++        y * 100 + 450 - scaled / 2,
++        scaled,
++    )
++}
++
++/// A name's fade: when it started and whether it fades in.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Fade {
++    pub start: u64,
++    pub fading_in: bool,
++}
++/// One frame of a name's animation. `fade` is the name's state (none = not animating),
++/// `show` whether the name should show now. Returns the eased amount 0..=1 to draw
++/// with (none = nothing to draw) and updates `fade` as the mod's two maps.
++pub fn name_fade(fade: &mut Option<Fade>, show: bool, now: u64) -> Option<f32> {
++    let animating = fade.is_some();
++    if show && !animating {
++        *fade = Some(Fade {
++            start: now,
++            fading_in: true,
++        });
++    } else if !show
++        && let Some(f) = fade
++        && f.fading_in
++    {
++        let elapsed = now.saturating_sub(f.start);
++        let done = (elapsed as f32 / ANIMATION_MS as f32).min(1.0);
++        f.start = now.saturating_sub(((1.0 - done) * ANIMATION_MS as f32) as u64);
++        f.fading_in = false;
++    }
++    if !(show || animating) {
++        return None;
++    }
++    let f = (*fade)?;
++    let progress = (now.saturating_sub(f.start) as f32 / ANIMATION_MS as f32).min(1.0);
++    let effective = if f.fading_in { progress } else { 1.0 - progress };
++    let eased = 1.0 - (1.0 - effective).powi(3);
++    if !f.fading_in && progress >= 1.0 {
++        *fade = None;
++    }
++    Some(eased)
++}
++/// Where a name is drawn and how opaque, as (x, y, alpha), for the dot at (`x`, `y`)
++/// of `width` x `height`, the text `text_width` wide and the font 9 high.
++pub fn name_place(
++    x: i32,
++    y: i32,
++    width: i32,
++    height: i32,
++    text_width: i32,
++    eased: f32,
++    render_heads: bool,
++    multiplier: f64,
++) -> (i32, i32, u32) {
++    let base = if render_heads {
++        y - (12.0 * multiplier) as i32
++    } else {
++        y + (height - 9) / 2
++    };
++    (
++        x + width / 2 - text_width / 2,
++        base + (20.0 * (1.0 - eased)) as i32,
++        (191.0 * eased) as u32,
++    )
++}
++
++/// One compass letter: its x and alpha for the camera's yaw, none when outside the
++/// 120 degrees shown. `angle` is 0 south, 90 west, 180 north, 270 east.
++pub fn compass(center_x: i32, yaw: f32, angle: f32) -> Option<(i32, u32)> {
++    let normalized = ((yaw % 360.0) + 360.0) % 360.0;
++    let mut diff = angle - normalized;
++    while diff > 180.0 {
++        diff -= 360.0;
++    }
++    while diff < -180.0 {
++        diff += 360.0;
++    }
++    if diff.abs() > 60.0 {
++        return None;
++    }
++    let x = center_x + ((diff / 60.0) * 91.0) as i32;
++    let alpha = ((1.0 - diff.abs() / 60.0 * 0.5) * 255.0) as u32;
++    Some((x - 2, alpha))
++}
++pub fn compass_letters(coordinates: bool) -> [(&'static str, f32); 4] {
++    if coordinates {
++        [("+Z", 0.0), ("-X", 90.0), ("-Z", 180.0), ("+X", 270.0)]
++    } else {
++        [("S", 0.0), ("W", 90.0), ("N", 180.0), ("E", 270.0)]
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn defaults_are_the_mods() {
++        let s = Settings::read(|_| None);
++        assert_eq!(s, Settings::default());
++        assert!(s.enable_mod && s.render_heads && s.compass_shadow);
++        assert!(!s.always_show_xp && !s.show_compass && !s.team_border && !s.only_nearby);
++        assert_eq!((s.head_size, s.show_names, s.thickness), (5, 0, 2));
++        assert_eq!(s.multiplier(), 1.0);
++        assert_eq!(s.labels(&[]).len(), FIXED_ROWS);
++    }
++    #[test]
++    fn stored_values_read_back() {
++        let mut s = Settings::default();
++        for i in 0..FIXED_ROWS {
++            s.click(i, &[]);
++        }
++        s.click(FIXED_ROWS, &["Ben".into()]);
++        let stored = s.stored();
++        let back = Settings::read(|k| stored.iter().find(|e| e.0 == k).map(|e| e.1.clone()));
++        assert_eq!(back, s);
++        assert_eq!(back.head_size, 6);
++        assert_eq!(back.filter_mode, 1);
++        assert_eq!(back.included, "Ben");
++    }
++    #[test]
++    fn head_size_wraps_from_nine_to_one() {
++        let mut s = Settings::default();
++        for expected in [6, 7, 8, 9, 1, 2] {
++            s.click(3, &[]);
++            assert_eq!(s.head_size, expected);
++        }
++        assert_eq!(SIZES[0], 0.5);
++        assert_eq!(SIZES[8], 1.5);
++    }
++    #[test]
++    fn lists_split_like_the_mod() {
++        assert!(in_list("ben", "Alex, Ben;Carl"));
++        assert!(in_list("Carl", "Alex:Ben.Carl"));
++        assert!(!in_list("Be", "Alex,Ben"));
++        assert!(!in_list("Ben", "  "));
++        let mut s = Settings {
++            filter_mode: 2,
++            excluded: "Alex".into(),
++            ..Settings::default()
++        };
++        assert!(!s.shows("alex") && s.shows("Ben"));
++        let online = ["Ben".to_owned(), "Alex".to_owned()];
++        assert_eq!(s.list_rows(&online), ["Alex", "Ben"]);
++        s.click(FIXED_ROWS + 1, &online);
++        assert_eq!(s.excluded, "Alex,Ben");
++        s.click(FIXED_ROWS, &online);
++        assert_eq!(s.excluded, "Ben");
++        s.filter_mode = 1;
++        assert!(!s.shows("Ben"));
++    }
++    #[test]
++    fn head_is_five_pixels_far_and_the_dot_near() {
++        // Near (inside near_distance): the dot's 9 px; far: 5 px; centred on the dot.
++        assert_eq!(head_rect(100, 50, 9, 10.0, 128, 332, 1.0), (10000, 5000, 900));
++        assert_eq!(head_rect(100, 50, 9, 400.0, 128, 332, 1.0), (10200, 5200, 500));
++        // Halfway: 500 + floor(0.5 * 400).
++        assert_eq!(head_rect(0, 0, 9, 230.0, 128, 332, 1.0).2, 700);
++        // The multiplier scales the size, the centre stays.
++        assert_eq!(head_rect(100, 50, 9, 10.0, 128, 332, 1.5), (9775, 4775, 1350));
++        assert_eq!(head_rect(100, 50, 9, 10.0, 128, 332, 0.5), (10225, 5225, 450));
++    }
++    #[test]
++    fn border_needs_a_coloured_team_or_the_static_colour() {
++        let mut s = Settings {
++            team_border: true,
++            ..Settings::default()
++        };
++        assert_eq!(s.border(None), None);
++        assert_eq!(s.border(Some(0xFFFFFF)), None);
++        assert_eq!(s.border(Some(0xFF5555)), Some((0xFF5555, 100)));
++        assert_eq!(s.name_color(Some(0xFF5555)), 0xFF5555);
++        assert_eq!(s.name_color(None), 0xFFFFFF);
++        s.border_style = 1;
++        s.static_color = 0x55FF55;
++        s.thickness = 0;
++        assert_eq!(s.border(None), Some((0x55FF55, 30)));
++        assert_eq!(s.name_color(None), 0x55FF55);
++        s.render_heads = false;
++        assert_eq!(s.border(None), None);
++        s.team_border = false;
++        assert_eq!(s.name_color(Some(0xFF5555)), 0xFFFFFF);
++    }
++    #[test]
++    fn names_fade_in_and_out_over_150_ms() {
++        let mut fade = None;
++        assert_eq!(name_fade(&mut fade, false, 0), None);
++        assert_eq!(name_fade(&mut fade, true, 1000), Some(0.0));
++        let half = name_fade(&mut fade, true, 1075).unwrap();
++        assert!((half - 0.875).abs() < 1e-6);
++        assert_eq!(name_fade(&mut fade, true, 1150), Some(1.0));
++        assert_eq!(name_fade(&mut fade, true, 9000), Some(1.0));
++        // Hidden: fades out from full, then the state is dropped.
++        assert_eq!(name_fade(&mut fade, false, 9000), Some(1.0));
++        assert!(name_fade(&mut fade, false, 9075).unwrap() < 1.0);
++        assert_eq!(name_fade(&mut fade, false, 9150), Some(0.0));
++        assert_eq!(fade, None);
++        assert_eq!(name_fade(&mut fade, false, 9200), None);
++    }
++    #[test]
++    fn name_sits_above_the_head_and_slides_up() {
++        // Dot at (100, 200), 9 x 9, a 30 px name.
++        assert_eq!(name_place(100, 200, 9, 9, 30, 1.0, true, 1.0), (89, 188, 191));
++        assert_eq!(name_place(100, 200, 9, 9, 30, 0.0, true, 1.0), (89, 208, 0));
++        assert_eq!(name_place(100, 200, 9, 9, 30, 1.0, true, 1.5).1, 182);
++        assert_eq!(name_place(100, 200, 9, 9, 30, 1.0, false, 1.0).1, 200);
++    }
++    #[test]
++    fn compass_letters_follow_the_yaw() {
++        // Facing south (yaw 0): S in the middle, opaque; W and E at the 120 degree edge are out.
++        assert_eq!(compass(200, 0.0, 0.0), Some((198, 255)));
++        assert_eq!(compass(200, 0.0, 90.0), None);
++        assert_eq!(compass(200, 0.0, 180.0), None);
++        // 30 degrees to the left of a letter: half way out, three quarters opaque.
++        assert_eq!(compass(200, -30.0, 0.0), Some((200 + 45 - 2, 191)));
++        assert_eq!(compass(200, 30.0, 0.0), Some((200 - 45 - 2, 191)));
++        // Yaw wraps.
++        assert_eq!(compass(200, 720.0 + 180.0, 180.0), Some((198, 255)));
++        assert_eq!(compass_letters(true)[2].0, "-Z");
++        assert_eq!(compass_letters(false)[2], ("N", 180.0));
++    }
++}
 diff --git a/crates/horizon-client/src/game/android_bundled/mousetweaks/LICENSE b/crates/horizon-client/src/game/android_bundled/mousetweaks/LICENSE
 new file mode 100644
 index 0000000..a5eadb9
@@ -26202,10 +27903,10 @@ index 0000000..12ea4af
 +}
 diff --git a/crates/horizon-client/src/game/android_bundled/r25_settings.rs b/crates/horizon-client/src/game/android_bundled/r25_settings.rs
 new file mode 100644
-index 0000000..05f5bba
+index 0000000..12a2311
 --- /dev/null
 +++ b/crates/horizon-client/src/game/android_bundled/r25_settings.rs
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,160 @@
 +// ZaRust Round 25: the three ported mods' rows in Options > Mods, their settings pages
 +// and the in-memory copy of their settings (a setting is a file; the hooks must not
 +// read files).
@@ -26216,6 +27917,9 @@ index 0000000..05f5bba
 +use super::r25_appleskin as appleskin;
 +use super::r25_inventorysorter as sorter;
 +use super::r25_mousetweaks as mousetweaks;
++use super::r37_chatheads as chatheads;
++use super::r37_locatorheads as locatorheads;
++use super::super::remote::zarust_heads;
 +use std::sync::Mutex;
 +
 +static MOUSETWEAKS: Mutex<Option<mousetweaks::Settings>> = Mutex::new(None);
@@ -26296,6 +28000,19 @@ index 0000000..05f5bba
 +            sorter::DEFAULT_KEY.into(),
 +        ]],
 +    });
++    // ZaRust Round 37.
++    mods.push(NativeMod {
++        id: locatorheads::ID.into(),
++        title: format!("Locator Heads {}", locatorheads::VERSION),
++        description: locatorheads::DESCRIPTION.into(),
++        keys: Vec::new(),
++    });
++    mods.push(NativeMod {
++        id: chatheads::ID.into(),
++        title: format!("Chat Heads {}", chatheads::VERSION),
++        description: chatheads::DESCRIPTION.into(),
++        keys: Vec::new(),
++    });
 +}
 +
 +/// A mod's settings page: its buttons.
@@ -26306,6 +28023,11 @@ index 0000000..05f5bba
 +        buttons.extend(mousetweaks_settings(game).labels());
 +    } else if mod_id == sorter::ID {
 +        buttons.extend(sorter_settings(game).labels());
++    } else if mod_id == locatorheads::ID {
++        let online = game.zarust_online_names();
++        buttons.extend(zarust_heads::locator_settings(game).labels(&online));
++    } else if mod_id == chatheads::ID {
++        buttons.extend(zarust_heads::chat_settings(game).labels());
 +    }
 +}
 +
@@ -26323,10 +28045,20 @@ index 0000000..05f5bba
 +        let mut s = sorter_settings(game);
 +        s.click(button);
 +        set_sorter_settings(game, s);
++    } else if mod_id == locatorheads::ID {
++        let online = game.zarust_online_names();
++        let mut s = zarust_heads::locator_settings(game);
++        s.click(button, &online);
++        zarust_heads::set_locator_settings(game, s);
++    } else if mod_id == chatheads::ID {
++        let mut s = zarust_heads::chat_settings(game);
++        s.click(button);
++        zarust_heads::set_chat_settings(game, s);
 +    }
 +}
 +
 +pub(in crate::game) fn reset() {
++    zarust_heads::reset();
 +    appleskin::reset();
 +    if let Ok(mut cache) = MOUSETWEAKS.lock() {
 +        *cache = None;
@@ -29578,6 +31310,35 @@ index a0c23c9..67de0ab 100644
                      } else {
                          let running = running.unwrap_or_else(|| self.clock.world_runs());
                          if running {
+diff --git a/crates/horizon-client/src/game/locator_bar.rs b/crates/horizon-client/src/game/locator_bar.rs
+index aa69f7e..8214bcb 100644
+--- a/crates/horizon-client/src/game/locator_bar.rs
++++ b/crates/horizon-client/src/game/locator_bar.rs
+@@ -81,6 +81,16 @@ impl Game<'_> {
+     }
+     /// `LocatorBar.extractRenderState` from the last frame's camera.
+     pub(super) fn locator_bar_draws(&self, gui_width: i32, gui_height: i32) -> Vec<GuiDraw> {
++        self.locator_bar_draws_with(gui_width, gui_height, &mut |_, _| false)
++    }
++    /// `locator_bar_draws` with `dot` standing in for a waypoint's dot when it
++    /// returns true (ZaRust R37, the built-in Locator Heads mod).
++    pub(super) fn locator_bar_draws_with(
++        &self,
++        gui_width: i32,
++        gui_height: i32,
++        dot: &mut dyn FnMut(&horizon_client::locator_bar::Dot, &mut Vec<GuiDraw>) -> bool,
++    ) -> Vec<GuiDraw> {
+         let (Some((camera_pos, yaw, pitch, fov)), Some(p)) = (self.locator_camera, &self.player)
+         else {
+             return Vec::new();
+@@ -121,6 +131,6 @@ impl Game<'_> {
+             styles: &self.waypoint_styles,
+             tick: self.ticks,
+         };
+-        self.waypoints.draw(&view)
++        self.waypoints.draw_with(&view, dot)
+     }
+ }
 diff --git a/crates/horizon-client/src/game/loom.rs b/crates/horizon-client/src/game/loom.rs
 index 5d8c7ae..95e17a9 100644
 --- a/crates/horizon-client/src/game/loom.rs
@@ -33159,10 +34920,20 @@ index 470799b..76be1b6 100644
      pub(super) fn recipe_search_value(&mut self) -> String {
          if let Some(edit) = self.recipe_ui.search.as_mut() {
 diff --git a/crates/horizon-client/src/game/remote.rs b/crates/horizon-client/src/game/remote.rs
-index ade68e8..c3ac006 100644
+index ade68e8..0ec394c 100644
 --- a/crates/horizon-client/src/game/remote.rs
 +++ b/crates/horizon-client/src/game/remote.rs
-@@ -554,6 +554,14 @@ pub(super) struct Remote {
+@@ -6,6 +6,9 @@
+ //! clicks). The player still moves with the local physics, as the vanilla
+ //! client predicts its own movement; the server stays authoritative for
+ //! everything else.
++// ZaRust Round 37: Locator Heads and Chat Heads (built-in mods, off by default).
++#[path = "zarust_heads.rs"]
++pub(in crate::game) mod zarust_heads;
+ use super::remote_chunks::{ChunkDecoder, ChunkFormat, Next};
+ use super::{Dim, Game, Mining, Screen};
+ use horizon_client::first_person::{Hand, SwingAnimation};
+@@ -554,6 +557,17 @@ pub(super) struct Remote {
      skin_textures: HashMap<u128, horizon_client::skins::Textures>,
      /// Active skin and cape from the services profile when the server sent none.
      own_profile: OwnProfile,
@@ -33171,13 +34942,16 @@ index ade68e8..c3ac006 100644
 +    /// ZaRust R36: the launcher's cape choice (`ZARUST_CAPE`), and who still has to hear of it.
 +    zarust_cape: Option<String>,
 +    zarust_cape_tell: horizon_client::skins::zarust_cape::Announcer,
++    /// ZaRust R37 (Chat Heads' `serverSentUuid`): a chat message on this connection
++    /// named a listed sender.
++    zarust_chat_uuid: bool,
 +    /// ZaRust (skins-r21): players listed without a `textures` property whose lookup by
 +    /// name (`skins::NameLookup`) is out (`false`) or has answered (`true`).
 +    name_skins: HashMap<u128, bool>,
      /// The skin texture each profile's players show, once its download is ready.
      skins: HashMap<u128, String>,
      listed: std::collections::HashSet<u128>,
-@@ -638,6 +646,36 @@ pub(super) struct Remote {
+@@ -638,6 +652,36 @@ pub(super) struct Remote {
      pub(super) debug_query: super::debug_keys::DebugQuery,
  }
  
@@ -33214,7 +34988,7 @@ index ade68e8..c3ac006 100644
  /// The time a frame spends on chunk packets before it leaves the rest of
  /// the received events for the next frame. A batch of 25 to 60 columns
  /// (0.1 ms each on an M4 Pro) all in one frame was a 3 to 8 ms frame every
-@@ -648,6 +686,10 @@ const CHUNK_PACKETS_PER_FRAME: Duration = Duration::from_millis(1);
+@@ -648,6 +692,10 @@ const CHUNK_PACKETS_PER_FRAME: Duration = Duration::from_millis(1);
  /// decoding. Android boosts its chunk budget while retaining a frame bound;
  /// the queue continues progressing in order instead of causing a long burst.
  const BACKLOG_LIMIT: Duration = Duration::from_millis(50);
@@ -33225,7 +34999,7 @@ index ade68e8..c3ac006 100644
  /// The open menu name of a server's horse inventory, then its chest's
  /// columns (the packet names no `MenuType`).
  const MOUNT_MENU: &str = "horizon:mount";
-@@ -732,6 +774,16 @@ impl Game<'_> {
+@@ -732,6 +780,16 @@ impl Game<'_> {
          cookies: Option<horizon_client::net::Cookies>,
          lan: bool,
      ) -> Result<()> {
@@ -33242,7 +35016,7 @@ index ade68e8..c3ac006 100644
          super::world_loading::preload_server_loot(&self.options.resources);
          if self.defer_world_entry(super::PendingWorldEntry::Server {
              address: address.to_owned(),
-@@ -780,12 +832,15 @@ impl Game<'_> {
+@@ -780,12 +838,15 @@ impl Game<'_> {
      ) -> Result<()> {
          self.reset_tutorial();
          self.perf.world_opening();
@@ -33260,7 +35034,7 @@ index ade68e8..c3ac006 100644
              .ok_or("Resources are incomplete: registries.json is missing or invalid. Click \"Prepare again\" in the launcher (or run horizon-prepare), then try again.")?;
          let lang = Arc::new(horizon_client::net::load_language(&root));
          // Options.createInformation: what the server learns about this player,
-@@ -946,7 +1001,7 @@ impl Game<'_> {
+@@ -946,7 +1007,7 @@ impl Game<'_> {
              brand: "unknown".into(),
              quiet_commands: false,
              mod_net: false,
@@ -33269,18 +35043,19 @@ index ade68e8..c3ac006 100644
              status: lang
                  .get("connect.connecting")
                  .cloned()
-@@ -1012,6 +1067,10 @@ impl Game<'_> {
+@@ -1012,6 +1073,11 @@ impl Game<'_> {
              tab_players: HashMap::new(),
              skin_textures: HashMap::new(),
              own_profile: OwnProfile::Idle,
 +            zarust_capes: HashMap::new(),
 +            zarust_cape: horizon_client::skins::zarust_cape::own_choice(),
 +            zarust_cape_tell: Default::default(),
++            zarust_chat_uuid: false,
 +            name_skins: HashMap::new(),
              skins: HashMap::new(),
              listed: Default::default(),
              online_mode: false,
-@@ -1056,15 +1115,37 @@ impl Game<'_> {
+@@ -1056,15 +1122,37 @@ impl Game<'_> {
          // The player's advancements and statistics are the server's.
          self.adv = Default::default();
          self.stats = Default::default();
@@ -33318,7 +35093,7 @@ index ade68e8..c3ac006 100644
          if reason.is_none() {
              // Leaving on purpose: nothing for auto-reconnect to retry.
              self.extras_left();
-@@ -1085,8 +1166,12 @@ impl Game<'_> {
+@@ -1085,8 +1173,12 @@ impl Game<'_> {
              r.session.disconnect();
          }
          super::lan::forget_sync_data();
@@ -33331,7 +35106,7 @@ index ade68e8..c3ac006 100644
          self.code_of_conduct = None;
          self.reset_tutorial();
          self.close_dialogs();
-@@ -1101,11 +1186,29 @@ impl Game<'_> {
+@@ -1101,11 +1193,29 @@ impl Game<'_> {
          // Single player's server thread saves the world before the title shows.
          let single_player = match self.integrated.take() {
              Some(server) => {
@@ -33361,7 +35136,7 @@ index ade68e8..c3ac006 100644
          // A splitscreen player leaving says nothing of where P1 plays.
          if !self.options.split_guest {
              horizon_client::crash::clear_detail("Server");
-@@ -1116,7 +1219,11 @@ impl Game<'_> {
+@@ -1116,7 +1226,11 @@ impl Game<'_> {
          self.score.board = Default::default();
          self.streaming = Streaming::new(Arc::new(NoTerrain), self.pack.context.clone(), 1);
          self.streaming.paused = true;
@@ -33373,7 +35148,7 @@ index ade68e8..c3ac006 100644
          self.player = None;
          self.potions = Default::default();
          // The vehicle went with the level: an id kept here would seat the
-@@ -1136,16 +1243,29 @@ impl Game<'_> {
+@@ -1136,16 +1250,29 @@ impl Game<'_> {
          self.border = Default::default();
          self.screen = Screen::Playing;
          self.container = None;
@@ -33403,7 +35178,7 @@ index ade68e8..c3ac006 100644
          if single_player && reason.is_none() {
              self.title = Some(title);
              self.capture(false);
-@@ -1719,12 +1839,17 @@ impl Game<'_> {
+@@ -1719,12 +1846,17 @@ impl Game<'_> {
          let overdue = r
              .backlog_since
              .is_some_and(|since| since.elapsed() >= BACKLOG_LIMIT);
@@ -33422,7 +35197,7 @@ index ade68e8..c3ac006 100644
                  Duration::from_millis(2)
              } else {
                  Duration::from_micros(1200)
-@@ -1760,6 +1885,10 @@ impl Game<'_> {
+@@ -1760,6 +1892,10 @@ impl Game<'_> {
                          }
                      };
                      if let C::LevelChunkWithLight(p) = *packet {
@@ -33433,7 +35208,7 @@ index ade68e8..c3ac006 100644
                          self.remote_chunk(&p, Some((&format, column)));
                      }
                      chunks += started.map_or(Duration::ZERO, |t| t.elapsed());
-@@ -1768,6 +1897,10 @@ impl Game<'_> {
+@@ -1768,6 +1904,10 @@ impl Game<'_> {
              };
              match event {
                  Event::Status(s) => {
@@ -33444,7 +35219,7 @@ index ade68e8..c3ac006 100644
                      if let Some(r) = self.remote.as_mut() {
                          r.status = s;
                      }
-@@ -1777,6 +1910,10 @@ impl Game<'_> {
+@@ -1777,6 +1917,10 @@ impl Game<'_> {
                      name,
                      uuid,
                  } => {
@@ -33455,7 +35230,7 @@ index ade68e8..c3ac006 100644
                      self.set_registries(registries);
                      self.extras_joined();
                      // handleLogin: the level loading screen replaces any dialog.
-@@ -1911,6 +2048,15 @@ impl Game<'_> {
+@@ -1911,6 +2055,15 @@ impl Game<'_> {
              };
              r.backlog = events;
          }
@@ -33471,7 +35246,7 @@ index ade68e8..c3ac006 100644
          self.send_suggestion_request();
          Ok(())
      }
-@@ -2912,6 +3058,7 @@ impl Game<'_> {
+@@ -2912,6 +3065,7 @@ impl Game<'_> {
              C::PongResponse(p) => {
                  let delay = self.debug_millis() - p.time;
                  self.debug_charts.ping.log(delay);
@@ -33479,7 +35254,7 @@ index ade68e8..c3ac006 100644
              }
              C::Login(p) => {
                  self.test_highlights.clear();
-@@ -3032,10 +3179,25 @@ impl Game<'_> {
+@@ -3032,10 +3186,25 @@ impl Game<'_> {
                      renderer.remove_columns([(x, z)]);
                  }
              }
@@ -33507,7 +35282,7 @@ index ade68e8..c3ac006 100644
                  }));
              }
              C::BlockUpdate(p) => self.server_block(p.pos, p.state),
-@@ -3924,7 +4086,16 @@ impl Game<'_> {
+@@ -3924,7 +4093,16 @@ impl Game<'_> {
                      duration: p.duration,
                  };
                  if self.remote.as_ref().is_some_and(|r| r.entity_id == p.id) {
@@ -33525,7 +35300,24 @@ index ade68e8..c3ac006 100644
                  } else if let Some(m) = self.mobs.iter_mut().find(|m| m.id == p.id as u32) {
                      m.swing_hand_modified(hand == Hand::Off, animation);
                  }
-@@ -4364,6 +4535,22 @@ impl Game<'_> {
+@@ -4286,9 +4464,13 @@ impl Game<'_> {
+                 if p.overlay {
+                     self.say_system_queued(&text);
+                     self.titles.set_overlay(text, false);
+-                } else if self.chat_line(text.clone(), horizon_client::chat::ChatSource::Server) {
+-                    // handleSystemMessage: said once the chat takes it.
+-                    self.say_system_chat_queued(&text);
++                } else {
++                    // ZaRust R37 (Chat Heads, off by default): a head for a named player.
++                    let shown = self.zarust_chat_head(text.clone(), None, true, None);
++                    if self.chat_line(shown, horizon_client::chat::ChatSource::Server) {
++                        // handleSystemMessage: said once the chat takes it.
++                        self.say_system_chat_queued(&text);
++                    }
+                 }
+             }
+             C::PlayerChat(p) => {
+@@ -4364,6 +4546,22 @@ impl Game<'_> {
                      return Ok(());
                  };
                  let signature = signature.filter(|_| validated == secure_chat::Validated::Signed);
@@ -33548,7 +35340,14 @@ index ade68e8..c3ac006 100644
                  // ChatListener.handlePlayerChatMessage: Only Show Secure Chat
                  // shows the signed content, never the server's replacement.
                  // The narrator says the message's own decorated content
-@@ -4393,6 +4580,16 @@ impl Game<'_> {
+@@ -4389,14 +4587,30 @@ impl Game<'_> {
+                     p.unsigned_content.as_ref(),
+                     &line,
+                 );
++                // ZaRust R37 (Chat Heads, off by default): the sender's head.
++                let name_part = self.zarust_name_part(&p.chat_type, &content, &line);
++                let line = self.zarust_chat_head(line, Some(p.sender), false, name_part);
+                 self.handle_player_chat(line, signature, trust, narration);
              }
              C::DisguisedChat(p) => {
                  let content = horizon_client::scoreboard::tag_to_json(&p.message);
@@ -33565,7 +35364,14 @@ index ade68e8..c3ac006 100644
                  let narration = self
                      .decorate_chat(&p.chat_type, &content, Decoration::Narration)
                      .plain();
-@@ -4418,6 +4615,10 @@ impl Game<'_> {
+                 let line = self.decorate_chat(&p.chat_type, &content, Decoration::Chat);
++                // ZaRust R37 (Chat Heads, off by default): no sender is named here.
++                let name_part = self.zarust_name_part(&p.chat_type, &content, &line);
++                let line = self.zarust_chat_head(line, None, false, name_part);
+                 self.handle_player_chat(line, None, ChatTrust::Secure, narration);
+             }
+             C::DeleteChat(p) => self.handle_delete_chat(&p.signature)?,
+@@ -4418,6 +4632,10 @@ impl Game<'_> {
                                  r.tab_players.entry(e.uuid).or_insert_with(|| {
                                      horizon_client::tab_list::TabPlayer::new(e.uuid, name.clone())
                                  });
@@ -33576,7 +35382,7 @@ index ade68e8..c3ac006 100644
                                  if let Some(t) = e.properties.iter().find(|p| p.name == "textures")
                                  {
                                      // Without the services' profile property keys a
-@@ -4474,10 +4675,16 @@ impl Game<'_> {
+@@ -4474,10 +4692,16 @@ impl Game<'_> {
                  if let Some(r) = self.remote.as_mut() {
                      for u in p.uuids {
                          r.players.remove(&u);
@@ -33593,7 +35399,7 @@ index ade68e8..c3ac006 100644
                          r.listed.remove(&u);
                      }
                  }
-@@ -4730,6 +4937,12 @@ impl Game<'_> {
+@@ -4730,6 +4954,12 @@ impl Game<'_> {
      /// The player list's view of the connection: the listed players (with
      /// their downloaded skins once ready), online mode, and which players
      /// are in the level with an upside-down name.
@@ -33606,7 +35412,18 @@ index ade68e8..c3ac006 100644
      pub(super) fn remote_tab_players(
          &mut self,
      ) -> Option<(Vec<horizon_client::tab_list::TabPlayer>, bool, Vec<u128>)> {
-@@ -4805,6 +5018,44 @@ impl Game<'_> {
+@@ -4772,6 +5002,10 @@ impl Game<'_> {
+     pub(super) fn resolve_inline_profiles(&mut self, profiles: &[serde_json::Value]) {
+         use horizon_client::skins;
+         for profile in profiles {
++            // ZaRust R37: a Chat Heads head shows the listed player's skin.
++            if self.zarust_chat_head_skin(profile) {
++                continue;
++            }
+             let skin = skins::head_skin(
+                 profile,
+                 &mut self.skin_profiles.borrow_mut(),
+@@ -4805,6 +5039,44 @@ impl Game<'_> {
              }
          }
      }
@@ -33651,7 +35468,7 @@ index ade68e8..c3ac006 100644
      fn poll_own_profile(&mut self) {
          let Some(r) = self.remote.as_mut() else {
              return;
-@@ -4842,6 +5093,36 @@ impl Game<'_> {
+@@ -4842,6 +5114,36 @@ impl Game<'_> {
              return;
          };
          let local = local.unwrap_or(r.profile);
@@ -33688,7 +35505,7 @@ index ade68e8..c3ac006 100644
          let mut entries = skin_entries(
              &r.level_players,
              &r.skin_textures,
-@@ -4944,6 +5225,41 @@ impl Game<'_> {
+@@ -4944,6 +5246,41 @@ impl Game<'_> {
              }
              capes.insert(local, OFFLINE.into());
          }
@@ -33730,7 +35547,39 @@ index ade68e8..c3ac006 100644
          // PlayerInfo.getSkin: the downloaded skin and its model, else the
          // profile's default skin (DefaultPlayerSkin.get), slim or wide.
          let skin_of = |skins: &HashMap<u128, String>, uuid: u128| match skins.get(&uuid) {
-@@ -5226,6 +5542,16 @@ impl Game<'_> {
+@@ -5134,6 +5471,31 @@ impl Game<'_> {
+     pub(super) fn face_skin(&mut self, uuid: u128, skin: &str) -> String {
+         self.drawn_skin(uuid, (skin.to_owned(), false)).0
+     }
++    /// ZaRust R37 (Chat Heads): with the default `chat.type.text` decoration only its
++    /// first argument, the sender, is searched for a name: the characters of `line`
++    /// before the message's own text.
++    fn zarust_name_part(
++        &self,
++        bound: &play::ChatTypeBound,
++        content: &serde_json::Value,
++        line: &horizon_client::text::Text,
++    ) -> Option<usize> {
++        let r = self.remote.as_ref()?;
++        let key = r
++            .registries
++            .data("minecraft:chat_type", bound.chat_type)
++            .and_then(|t| t.get("chat"))
++            .and_then(|d| d.get("translation_key"));
++        let default = match key {
++            Some(Tag::String(s)) => s.to_string_lossy() == "chat.type.text",
++            _ => true,
++        };
++        default.then(|| {
++            let all = line.plain().chars().count();
++            let text = horizon_client::scoreboard::comp_text(content).plain().chars().count();
++            all.saturating_sub(text)
++        })
++    }
+     /// ChatType.Bound.decorate (`Decoration::Chat`) and `decorateNarration`
+     /// (`Decoration::Narration`): the chat type's decoration from the
+     /// server's registry, applied to `content`.
+@@ -5226,6 +5588,16 @@ impl Game<'_> {
              self.end.remote_eye_motion(id as u32, velocity);
          }
      }
@@ -33747,7 +35596,7 @@ index ade68e8..c3ac006 100644
      fn apply_remote_health(&mut self) {
          let Some((health, food, saturation)) = self.remote.as_ref().map(|r| r.health) else {
              return;
-@@ -5430,6 +5756,8 @@ impl Game<'_> {
+@@ -5430,6 +5802,8 @@ impl Game<'_> {
              return;
          }
          r.level_load.finish();
@@ -33756,7 +35605,7 @@ index ade68e8..c3ac006 100644
          if !r.loaded_sent {
              r.loaded_sent = true;
              self.send(S::PlayerLoaded(Empty));
-@@ -5448,8 +5776,10 @@ impl Game<'_> {
+@@ -5448,8 +5822,10 @@ impl Game<'_> {
          // Client mods tick on any server, single player's own included.
          self.tick_mods();
          self.native_net.to_server = 0;
@@ -33767,7 +35616,7 @@ index ade68e8..c3ac006 100644
          // Minecraft.tick sends this even when the player cannot tick yet,
          // including while waiting for chunks. Keep it outside early returns.
          if self.remote.as_ref().is_some_and(|r| r.joined) {
-@@ -5547,7 +5877,7 @@ impl Game<'_> {
+@@ -5547,7 +5923,7 @@ impl Game<'_> {
          self.tick_client_load();
          let entity_collisions = self.player_entity_collisions();
          let pushed = self.remote_pushes();
@@ -33776,7 +35625,7 @@ index ade68e8..c3ac006 100644
          let Some(player) = self.player.as_mut() else {
              return Ok(());
          };
-@@ -5978,6 +6308,7 @@ impl Game<'_> {
+@@ -5978,6 +6354,7 @@ impl Game<'_> {
          }
      }
      fn tick_remote_entities(&mut self, running: bool) {
@@ -33784,7 +35633,7 @@ index ade68e8..c3ac006 100644
          if running {
              self.tick_text_displays();
              self.tick_remote_ominous_item_spawners();
-@@ -6917,6 +7248,18 @@ impl Game<'_> {
+@@ -6917,6 +7294,18 @@ impl Game<'_> {
          if self.hands_busy() {
              return;
          }
@@ -33803,7 +35652,7 @@ index ade68e8..c3ac006 100644
          // Resolve the crosshair once. A passing entity interaction keeps
          // that target and may only fall back to using the item itself.
          let entity = self.entity_targeted();
-@@ -7006,7 +7349,7 @@ impl Game<'_> {
+@@ -7006,7 +7395,7 @@ impl Game<'_> {
      /// `Minecraft.startUseItem`'s block turn for `hand`: a use that swung drops
      /// the hand (`LocalPlayer.itemUsed`) when it spent the held item or the
      /// player has infinite materials.
@@ -33812,7 +35661,7 @@ index ade68e8..c3ac006 100644
          let before = self.with_hand(hand, |g| g.held().map(|s| s.count));
          let swings = self.swings_started;
          let done = self.remote_use_item_on(hand);
-@@ -7949,6 +8292,9 @@ impl Game<'_> {
+@@ -7949,6 +8338,9 @@ impl Game<'_> {
                  self.toggles
                      .button(3, pressed, false, self.settings.toggle_use);
                  self.right = self.toggles.is_down(3);
@@ -33822,7 +35671,7 @@ index ade68e8..c3ac006 100644
                  Some(Button::Use)
              }
              MouseButton::Middle => Some(Button::Pick),
-@@ -8305,6 +8651,16 @@ impl Game<'_> {
+@@ -8305,6 +8697,16 @@ impl Game<'_> {
      /// runs the client half of `Item.releaseUsing` (a Riptide launch moves the
      /// player itself). Vanilla reaches it both when the use key is let go and,
      /// in the same tick, when a keybind opens a screen.
@@ -33839,7 +35688,7 @@ index ade68e8..c3ac006 100644
      fn release_remote_use(&mut self) {
          self.send(S::PlayerAction(play::PlayerAction {
              action: 6,
-@@ -9550,7 +9906,15 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
+@@ -9550,7 +9952,15 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
          if self.0.pad.touch_shield {
              return false;
          }
@@ -33856,7 +35705,7 @@ index ade68e8..c3ac006 100644
      }
      fn use_block(&mut self) -> bool {
          #[cfg(target_os = "android")]
-@@ -10422,3 +10786,14 @@ mod tests {
+@@ -10422,3 +10832,14 @@ mod tests {
          }
      }
  }
@@ -36524,6 +38373,593 @@ index a401f80..b49e0ff 100644
              let left = *left.get_or_insert_with(std::time::Instant::now);
              if left.elapsed() >= PRELOAD_KEPT && thread.is_finished() {
                  horizon_client::vanillagen::forget_shared_data();
+diff --git a/crates/horizon-client/src/game/zarust_heads.rs b/crates/horizon-client/src/game/zarust_heads.rs
+new file mode 100644
+index 0000000..1e477a2
+--- /dev/null
++++ b/crates/horizon-client/src/game/zarust_heads.rs
+@@ -0,0 +1,581 @@
++//! ZaRust Round 37: the two built-in head mods in the running game, both off unless
++//! switched on in Options > Mods and both client-side only (the same code on a
++//! dedicated server, a LAN world and single player: all three are a connection).
++//!
++//! - Locator Heads (Haage001/locator-heads 2.4.2): a listed player's dot on the
++//!   locator bar becomes that player's head; names, borders, the compass and "Always
++//!   Show XP Bar" as the mod has them.
++//! - Chat Heads (dzwdz/chat_heads 1.3.3): the sender's head before the name (or the
++//!   line) of a chat message.
++//!
++//! The arithmetic and text logic are in android_bundled/{locatorheads,chatheads}/
++//! runtime.rs (std only, tested on their own). Heads are faces of the skins the player
++//! list already has (`face_skin`); nothing here downloads, reads a file per frame or
++//! waits on anything.
++use super::super::android_bundled::{r37_chatheads as ch, r37_locatorheads as lh};
++use super::super::{Game, Screen};
++use horizon_client::hud_layout::{self, Blend, GuiDraw, PoseOp};
++use horizon_client::locator_bar::Dot;
++use horizon_client::text::{ClickEvent, InlineObject, Span, Style, Text};
++use std::borrow::Cow;
++use std::collections::HashMap;
++use std::sync::Mutex;
++
++static LOCATOR: Mutex<Option<lh::Settings>> = Mutex::new(None);
++static CHAT: Mutex<Option<ch::Settings>> = Mutex::new(None);
++/// The names fading in or out above heads (the mod's two static maps).
++static FADES: Mutex<Option<HashMap<String, lh::Fade>>> = Mutex::new(None);
++
++fn now_ms() -> u64 {
++    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
++}
++
++pub(in crate::game) fn locator_settings(game: &Game<'_>) -> lh::Settings {
++    if let Ok(cache) = LOCATOR.lock()
++        && let Some(s) = cache.as_ref()
++    {
++        return s.clone();
++    }
++    let s = lh::Settings::read(|key| game.native_setting(lh::ID, key));
++    if let Ok(mut cache) = LOCATOR.lock() {
++        *cache = Some(s.clone());
++    }
++    s
++}
++pub(in crate::game) fn set_locator_settings(game: &Game<'_>, s: lh::Settings) {
++    for (key, value) in s.stored() {
++        game.native_set_setting(lh::ID, key, &value);
++    }
++    if let Ok(mut cache) = LOCATOR.lock() {
++        *cache = Some(s);
++    }
++}
++pub(in crate::game) fn chat_settings(game: &Game<'_>) -> ch::Settings {
++    if let Ok(cache) = CHAT.lock()
++        && let Some(s) = cache.as_ref()
++    {
++        return s.clone();
++    }
++    let s = ch::Settings::read(|key| game.native_setting(ch::ID, key));
++    if let Ok(mut cache) = CHAT.lock() {
++        *cache = Some(s.clone());
++    }
++    s
++}
++pub(in crate::game) fn set_chat_settings(game: &Game<'_>, s: ch::Settings) {
++    for (key, value) in s.stored() {
++        game.native_set_setting(ch::ID, key, &value);
++    }
++    if let Ok(mut cache) = CHAT.lock() {
++        *cache = Some(s);
++    }
++}
++pub(in crate::game) fn reset() {
++    if let Ok(mut cache) = LOCATOR.lock() {
++        *cache = None;
++    }
++    if let Ok(mut cache) = CHAT.lock() {
++        *cache = None;
++    }
++    if let Ok(mut fades) = FADES.lock() {
++        *fades = None;
++    }
++    horizon_client::zarust_chat_heads::set(Default::default());
++}
++
++/// A listed player's head on the locator bar, worked out before the bar is laid out.
++struct Head {
++    name: String,
++    skin: String,
++    /// `TeamColor` of the player's team.
++    team: Option<u32>,
++    /// The filter or "Only Show Nearby Player Heads" hides the dot.
++    hidden: bool,
++    show_name: bool,
++}
++
++fn head_span(uuid: u128, name: &str, hat: bool, strikethrough: bool) -> Span {
++    Span {
++        text: "\u{fffc}".into(),
++        style: Style {
++            color: Some(horizon_client::text::WHITE),
++            strikethrough: strikethrough.then_some(true),
++            inline_object: Some(InlineObject::Player {
++                profile: serde_json::json!({
++                    "zarust_head": format!("{uuid:032x}"),
++                    "name": name,
++                }),
++                hat,
++                // Chat Heads keeps its heads out of the chat log.
++                fallback: String::new(),
++            }),
++            ..Style::default()
++        },
++    }
++}
++
++impl Game<'_> {
++    fn zarust_mod_on(&self, id: &str) -> bool {
++        cfg!(target_os = "android") && self.native_on(id)
++    }
++    /// The listed players' names, for the Locator Heads filter rows.
++    pub(in crate::game) fn zarust_online_names(&self) -> Vec<String> {
++        let Some(r) = self.remote.as_ref() else {
++            return Vec::new();
++        };
++        let mut names: Vec<String> = r
++            .tab_players
++            .values()
++            .filter(|t| t.uuid != r.profile)
++            .map(|t| t.name.clone())
++            .collect();
++        names.sort_unstable();
++        names
++    }
++
++    // ---- Locator Heads ----
++
++    /// GuiMixin: "Always Show XP Bar" makes the experience bar the one shown (not
++    /// while riding).
++    pub(in crate::game) fn zarust_always_xp(&self) -> bool {
++        self.zarust_mod_on(lh::ID) && self.riding.is_none() && {
++            let s = locator_settings(self);
++            s.enable_mod && s.always_show_xp
++        }
++    }
++    /// The locator bar's dots, heads in place of listed players' dots while the mod
++    /// is on.
++    pub(in crate::game) fn zarust_locator_draws(&mut self, gui_width: i32, gui_height: i32) -> Vec<GuiDraw> {
++        if !self.zarust_mod_on(lh::ID) {
++            return self.locator_bar_draws(gui_width, gui_height);
++        }
++        let s = locator_settings(self);
++        if !s.enable_mod {
++            return self.locator_bar_draws(gui_width, gui_height);
++        }
++        let heads = self.zarust_locator_heads(&s);
++        let now = now_ms();
++        let atlas = &self.gui.atlas;
++        let multiplier = s.multiplier();
++        let mut fades = FADES.lock().ok();
++        let mut dot = |d: &Dot, out: &mut Vec<GuiDraw>| -> bool {
++            let Some(head) = d.player.and_then(|u| heads.get(&u)) else {
++                return false;
++            };
++            if head.hidden {
++                return true;
++            }
++            if s.render_heads {
++                let (x, y, size) =
++                    lh::head_rect(d.x, d.y, 9, d.distance, d.near, d.far, multiplier);
++                out.push(GuiDraw::Push(vec![PoseOp::Scale(0.01, 0.01)]));
++                if let Some((color, t)) = s.border(head.team) {
++                    let color = color | 0xFF00_0000;
++                    out.push(hud_layout::fill(x - t, y - t, x + size + t, y, color));
++                    out.push(hud_layout::fill(
++                        x - t,
++                        y + size,
++                        x + size + t,
++                        y + size + t,
++                        color,
++                    ));
++                    out.push(hud_layout::fill(x - t, y, x, y + size, color));
++                    out.push(hud_layout::fill(x + size, y, x + size + t, y + size, color));
++                }
++                // The face, then the hat layer over it.
++                for u in [8.0, 40.0] {
++                    out.push(GuiDraw::Blit {
++                        texture: Cow::Owned(head.skin.clone()),
++                        blend: Blend::Textured,
++                        x,
++                        y,
++                        w: size,
++                        h: size,
++                        uv: [u, 8.0],
++                        src: [8, 8],
++                        tex: [64, 64],
++                        color: hud_layout::WHITE,
++                    });
++                }
++                out.push(GuiDraw::Pop);
++            }
++            let eased = fades.as_mut().and_then(|fades| {
++                let fades = fades.get_or_insert_with(HashMap::new);
++                let mut fade = fades.get(&head.name).copied();
++                let eased = lh::name_fade(&mut fade, head.show_name, now);
++                match fade {
++                    Some(f) if fades.len() < 256 || fades.contains_key(&head.name) => {
++                        fades.insert(head.name.clone(), f);
++                    }
++                    _ => {
++                        fades.remove(&head.name);
++                    }
++                }
++                eased
++            });
++            if let Some(eased) = eased {
++                let width = horizon_client::hud::HudBatch::text_width(atlas, &head.name) as i32;
++                let (x, y, alpha) =
++                    lh::name_place(d.x, d.y, 9, 9, width, eased, s.render_heads, multiplier);
++                if alpha > 0 {
++                    out.push(GuiDraw::Text {
++                        text: Text::literal(head.name.clone()),
++                        x,
++                        y,
++                        color: alpha << 24 | s.name_color(head.team),
++                        shadow: true,
++                    });
++                }
++            }
++            true
++        };
++        self.locator_bar_draws_with(gui_width, gui_height, &mut dot)
++    }
++    fn zarust_locator_heads(&mut self, s: &lh::Settings) -> HashMap<u128, Head> {
++        let ids: Vec<u128> = self.waypoints.player_ids().collect();
++        // LOOKING_AT: within 20 degrees of the look direction, for a loaded player.
++        let look = self.locator_camera.zip(self.player.as_ref()).map(|((_, yaw, pitch, _), p)| {
++            let (sy, cy) = f64::from(yaw.to_radians()).sin_cos();
++            let (sp, cp) = f64::from(pitch.to_radians()).sin_cos();
++            (
++                [p.position.x, p.position.y, p.position.z],
++                [-sy * cp, -sp, cy * cp],
++            )
++        });
++        let tab_key =
++            self.screen == Screen::Playing && self.keys.contains(&winit::keyboard::KeyCode::Tab);
++        let mut heads = HashMap::new();
++        for uuid in ids {
++            let Some(r) = self.remote.as_ref() else {
++                break;
++            };
++            if uuid == r.profile {
++                continue;
++            }
++            let Some(listed) = r.tab_players.get(&uuid) else {
++                continue;
++            };
++            let name = listed.name.clone();
++            let entity = r.player_entity(uuid);
++            let skin = r
++                .skins
++                .get(&uuid)
++                .cloned()
++                .unwrap_or_else(|| horizon_client::tab_list::default_skin(uuid).to_owned());
++            let hidden = !s.shows(&name) || s.only_nearby && entity.is_none();
++            let team = self
++                .score
++                .board
++                .players_team(&name)
++                .and_then(|t| t.color.as_deref())
++                .and_then(horizon_client::scoreboard::team_color_rgb);
++            let show_name = match s.show_names {
++                1 => true,
++                2 => entity
++                    .and_then(|id| self.mobs.iter().find(|m| m.id == id))
++                    .zip(look)
++                    .is_some_and(|(m, (from, look))| {
++                        let d = [
++                            m.position.x - from[0],
++                            m.position.y - from[1],
++                            m.position.z - from[2],
++                        ];
++                        let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
++                        length > 0.0
++                            && (d[0] * look[0] + d[1] * look[1] + d[2] * look[2]) / length
++                                >= 20.0_f64.to_radians().cos()
++                    }),
++                3 => tab_key,
++                _ => false,
++            };
++            let skin = if hidden || !s.render_heads {
++                skin
++            } else {
++                self.face_skin(uuid, &skin)
++            };
++            heads.insert(
++                uuid,
++                Head {
++                    name,
++                    skin,
++                    team,
++                    hidden,
++                    show_name,
++                },
++            );
++        }
++        heads
++    }
++    /// The compass letters over the bar (LocatorHeadsClient.renderCompass): with the
++    /// HUD shown and no screen open but the chat or an inventory.
++    pub(in crate::game) fn zarust_compass_draws(&self, gui_width: i32, gui_height: i32) -> Vec<GuiDraw> {
++        let mut out = Vec::new();
++        if !self.zarust_mod_on(lh::ID)
++            || !matches!(
++                self.screen,
++                Screen::Playing | Screen::Chat | Screen::Inventory | Screen::Creative
++            )
++        {
++            return out;
++        }
++        let s = locator_settings(self);
++        let Some((_, yaw, _, _)) = self.locator_camera else {
++            return out;
++        };
++        if !(s.enable_mod && s.show_compass) {
++            return out;
++        }
++        let y = gui_height - 31;
++        for (letter, angle) in lh::compass_letters(s.coordinates_notation) {
++            let Some((x, alpha)) = lh::compass(gui_width / 2, yaw, angle) else {
++                continue;
++            };
++            let mut text = |x: i32, y: i32, color: u32| {
++                out.push(GuiDraw::Text {
++                    text: Text::literal(letter),
++                    x,
++                    y,
++                    color,
++                    shadow: false,
++                });
++            };
++            if s.compass_shadow {
++                let black = alpha << 24;
++                text(x - 1, y, black);
++                text(x + 1, y, black);
++                text(x, y - 1, black);
++                text(x, y + 1, black);
++            }
++            text(x, y, alpha << 24 | s.compass_color & 0xFF_FFFF);
++        }
++        out
++    }
++
++    // ---- Chat Heads ----
++
++    /// Once a frame: how heads in GUI text are drawn (padding, shadow, 3Dness, the
++    /// Before Line offset); all off while the mod is off.
++    pub(in crate::game) fn zarust_chat_heads_frame(&self) {
++        use horizon_client::zarust_chat_heads as style;
++        if !self.zarust_mod_on(ch::ID) {
++            if style::get().on {
++                style::set(Default::default());
++            }
++            return;
++        }
++        let s = chat_settings(self);
++        style::set(style::Style {
++            on: true,
++            shadow: s.draw_shadow,
++            offset: s.before_line && s.offset_non_player_text,
++            right_padding: s.right_padding,
++            three_dee: s.three_dee,
++        });
++    }
++    /// The skin of a head Chat Heads put into a line: the listed player's, kept after
++    /// they leave. Returns false for any other inline profile.
++    pub(in crate::game) fn zarust_chat_head_skin(&mut self, profile: &serde_json::Value) -> bool {
++        let Some(key) = horizon_client::zarust_chat_heads::head_key(profile) else {
++            return false;
++        };
++        let Some(uuid) = profile
++            .get("zarust_head")
++            .and_then(serde_json::Value::as_str)
++            .and_then(|hex| u128::from_str_radix(hex, 16).ok())
++        else {
++            return true;
++        };
++        let wanted = self
++            .remote
++            .as_ref()
++            .and_then(|r| r.skins.get(&uuid).cloned())
++            .or_else(|| self.gui.atlas.object_skins.get(&key).cloned())
++            .unwrap_or_else(|| horizon_client::tab_list::default_skin(uuid).to_owned());
++        // Asks for the skin's atlas slot; until it is there the default skin is drawn.
++        let _ = self.face_skin(uuid, &wanted);
++        self.gui.atlas.set_object_skin(key, wanted);
++        true
++    }
++    /// `ChatHeads.handleAddedMessage`: `line` with the sender's head, or as it was.
++    /// `sender` is the UUID a player chat packet named; `system` a system message;
++    /// `name_part` how many characters from the start may hold the name (the sender
++    /// argument of the default `<%s> %s`), none = the whole line.
++    pub(in crate::game) fn zarust_chat_head(
++        &mut self,
++        line: Text,
++        sender: Option<u128>,
++        system: bool,
++        name_part: Option<usize>,
++    ) -> Text {
++        if !self.zarust_mod_on(ch::ID) {
++            return line;
++        }
++        let mut s = chat_settings(self);
++        if system && !s.handle_system_messages {
++            return line;
++        }
++        if s.detect_name_aliases {
++            let plain = line.plain();
++            if let Some((nickname, profile_name)) = ch::detect_alias(&plain)
++                && s.add_alias(nickname, profile_name)
++            {
++                set_chat_settings(self, s.clone());
++            }
++        }
++        let Some(r) = self.remote.as_mut() else {
++            return line;
++        };
++        let known = sender.filter(|u| r.tab_players.contains_key(u));
++        let decision = ch::detect(&s, known.is_some(), r.zarust_chat_uuid);
++        if known.is_some() && s.sender_detection != 2 {
++            r.zarust_chat_uuid = true;
++        }
++        // (uuid, profile name, hat) of who may be named, and the names to look for.
++        let players: Vec<&horizon_client::tab_list::TabPlayer> = match decision {
++            ch::Detect::None => return line,
++            ch::Detect::Sender => known.and_then(|u| r.tab_players.get(&u)).into_iter().collect(),
++            ch::Detect::Anyone => r
++                .tab_players
++                .values()
++                .filter(|t| !t.name.starts_with("|slot_"))
++                .take(512)
++                .collect(),
++        };
++        let mut profile_names: Vec<String> = Vec::new();
++        let mut owners: Vec<(u128, String, bool)> = Vec::new();
++        for t in &players {
++            let name = ch::strip_format(&t.name);
++            if name.is_empty() || profile_names.contains(&name) {
++                continue;
++            }
++            profile_names.push(name);
++            owners.push((t.uuid, t.name.clone(), t.show_hat));
++        }
++        // Display names and aliases never replace a profile name (putIfAbsent).
++        let mut names = profile_names.clone();
++        let mut name_owner: Vec<usize> = (0..names.len()).collect();
++        for t in &players {
++            let Some(display) = &t.display_name else {
++                continue;
++            };
++            let display = ch::strip_format(&horizon_client::scoreboard::comp_text(display).plain());
++            if display.is_empty() || display == " " || names.contains(&display) {
++                continue;
++            }
++            if let Some(owner) = owners.iter().position(|o| o.0 == t.uuid) {
++                names.push(display);
++                name_owner.push(owner);
++            }
++        }
++        for (nickname, profile_name) in &s.aliases {
++            if let Some(owner) = profile_names.iter().position(|n| n == profile_name)
++                && !names.contains(nickname)
++            {
++                names.push(nickname.clone());
++                name_owner.push(owner);
++            }
++        }
++        let given = (decision == ch::Detect::Sender).then(|| owners.first().cloned()).flatten();
++        // `§` codes are formatting, not text: work on the line the chat will show.
++        let original = line;
++        let mut line = if original.spans.iter().any(|sp| sp.text.contains('\u{a7}')) {
++            if self.ui.chat.options.colors {
++                original.resolve_legacy()
++            } else {
++                original.strip_legacy()
++            }
++        } else {
++            original.clone()
++        };
++        let is_head = |sp: &Span| matches!(sp.style.inline_object, Some(InlineObject::Player { .. }));
++        // (A4) a head is there already: probably the sender's.
++        if line.spans.iter().any(is_head) {
++            return original;
++        }
++        let before_line = s.before_line;
++        let finish = |mut line: Text, at: usize, owner: &(u128, String, bool)| -> Text {
++            if before_line {
++                let mut whole = original.clone();
++                let strike = whole
++                    .spans
++                    .first()
++                    .is_some_and(|sp| sp.style.strikethrough == Some(true));
++                whole.spans.insert(0, head_span(owner.0, &owner.1, owner.2, strike));
++                return whole;
++            }
++            let strike = line
++                .spans
++                .get(at)
++                .is_some_and(|sp| sp.style.strikethrough == Some(true));
++            line.spans.insert(at, head_span(owner.0, &owner.1, owner.2, strike));
++            line
++        };
++        // A name with a `/tell <name>` click suggestion.
++        for i in 0..line.spans.len() {
++            if let Some(ClickEvent::SuggestCommand(command)) = &line.spans[i].style.click
++                && let Some(receiver) = ch::tell_receiver(command)
++                && let Some(owner) = profile_names.iter().position(|n| n == receiver)
++            {
++                let owner = owners[owner].clone();
++                return finish(line, i, &owner);
++            }
++        }
++        // A known name in the text: each run of spans without an object on its own.
++        let mut start = 0;
++        let mut before = 0usize;
++        while start < line.spans.len() {
++            if line.spans[start].style.inline_object.is_some() {
++                before += line.spans[start].text.chars().count();
++                start += 1;
++                continue;
++            }
++            let mut end = start;
++            let mut text = String::new();
++            while end < line.spans.len() && line.spans[end].style.inline_object.is_none() {
++                text.push_str(&line.spans[end].text);
++                end += 1;
++            }
++            let length = text.chars().count();
++            if let Some(limit) = name_part {
++                let keep = limit.saturating_sub(before);
++                if keep < length {
++                    text = text.chars().take(keep).collect();
++                }
++            }
++            if let Some((n, mut index)) = ch::scan_for_name(&text, &names) {
++                let owner = owners[name_owner[n]].clone();
++                for i in start..end {
++                    let count = line.spans[i].text.chars().count();
++                    if index >= count {
++                        index -= count;
++                        continue;
++                    }
++                    let mut at = i;
++                    if index > 0 {
++                        let split = line.spans[i]
++                            .text
++                            .char_indices()
++                            .nth(index)
++                            .map_or(line.spans[i].text.len(), |c| c.0);
++                        let right = Span {
++                            text: line.spans[i].text[split..].to_owned(),
++                            style: line.spans[i].style.clone(),
++                        };
++                        line.spans[i].text.truncate(split);
++                        line.spans.insert(i + 1, right);
++                        at = i + 1;
++                    }
++                    return finish(line, at, &owner);
++                }
++            }
++            before += length;
++            start = end;
++        }
++        // The server named the sender but the text does not: the head goes in front.
++        match given {
++            Some(owner) => finish(line, 0, &owner),
++            None => original,
++        }
++    }
++}
 diff --git a/crates/horizon-client/src/health.rs b/crates/horizon-client/src/health.rs
 index 2338bf9..baba2e3 100644
 --- a/crates/horizon-client/src/health.rs
@@ -36806,7 +39242,7 @@ index fa4540f..b126a61 100644
      for (name, d) in raw {
          let float = |key: &str| -> Result<f32> {
 diff --git a/crates/horizon-client/src/lib.rs b/crates/horizon-client/src/lib.rs
-index 0cccc7a..3676f37 100644
+index 0cccc7a..5865c0e 100644
 --- a/crates/horizon-client/src/lib.rs
 +++ b/crates/horizon-client/src/lib.rs
 @@ -13,7 +13,7 @@ pub use horizon_client_render::{
@@ -36818,6 +39254,15 @@ index 0cccc7a..3676f37 100644
      hud_layout, hud_overlays, inventory_effects, java_text, jigsaw_block, level_loading, light,
      lod, logging, menu_blur, mesher, minimap, mipmap, mod_browser, mod_list, model_library, models,
      multiline_edit, native_emissive, options_file, options_fixes, options_ui, overlay, pack_screen,
+@@ -21,7 +21,7 @@ pub use horizon_client_render::{
+     screen_draw, screen_effects, sculk, section_mask, settings, shader_options, shader_pack_list,
+     signs, skins, sound_engine, sound_events, sound_preview, spans, split_layout, split_profiles,
+     sprites, streaming, structure_block, tab_list, telemetry, test_block, test_instance_block,
+-    testgen, title_edition, trims, ui, vault, weather, widgets, world, world_primitives, worldborder, zip,
++    testgen, title_edition, trims, ui, vault, weather, widgets, world, world_primitives, worldborder, zarust_chat_heads, zip,
+ };
+ pub mod attack_strength;
+ pub mod attribute_updates;
 @@ -85,6 +85,9 @@ pub mod jar_transpiler;
  pub mod lan;
  pub mod landing;
@@ -36837,7 +39282,7 @@ index 0cccc7a..3676f37 100644
  pub mod resource_install;
  pub mod save;
 diff --git a/crates/horizon-client/src/locator_bar.rs b/crates/horizon-client/src/locator_bar.rs
-index ecead2c..754b8de 100644
+index ecead2c..cf568e2 100644
 --- a/crates/horizon-client/src/locator_bar.rs
 +++ b/crates/horizon-client/src/locator_bar.rs
 @@ -10,7 +10,7 @@ use horizon_core::geometry::trig;
@@ -36911,7 +39356,48 @@ index ecead2c..754b8de 100644
      )
  }
  
-@@ -477,7 +479,8 @@ impl ClientWaypoints {
+@@ -457,9 +459,40 @@ fn sprite(name: &str, x: i32, y: i32, w: i32, h: i32, color: u32) -> GuiDraw {
+     }
+ }
+ 
++/// A waypoint's dot as the bar is about to draw it (9 x 9 at `x`, `y`).
++pub struct Dot {
++    /// The player the waypoint is for, when it is tracked by UUID.
++    pub player: Option<u128>,
++    pub x: i32,
++    pub y: i32,
++    /// From the camera entity, in blocks.
++    pub distance: f32,
++    /// The waypoint style's near and far distances.
++    pub near: i32,
++    pub far: i32,
++}
++
+ impl ClientWaypoints {
+     /// `LocatorBar.extractRenderState`: the farthest waypoint first.
+     pub fn draw(&self, view: &View) -> Vec<GuiDraw> {
++        self.draw_with(view, &mut |_, _| false)
++    }
++    /// The players the bar tracks by UUID (ZaRust R37, Locator Heads).
++    pub fn player_ids(&self) -> impl Iterator<Item = u128> + '_ {
++        self.waypoints.iter().filter_map(|w| match w.id {
++            WaypointId::Uuid(u) => Some(u),
++            WaypointId::Name(_) => None,
++        })
++    }
++    /// `draw`, with `dot` asked before each waypoint's dot is drawn (ZaRust R37, the
++    /// built-in Locator Heads mod): when it returns true the dot is left out and
++    /// whatever it pushed stands in its place. The arrow is drawn either way, as the
++    /// mod leaves it.
++    pub fn draw_with(
++        &self,
++        view: &View,
++        dot: &mut dyn FnMut(&Dot, &mut Vec<GuiDraw>) -> bool,
++    ) -> Vec<GuiDraw> {
+         let top = view.gui_height - 32 + 3;
+         let mut sorted: Vec<(f64, &TrackedWaypoint)> = self
+             .waypoints
+@@ -477,7 +510,8 @@ impl ClientWaypoints {
              if angle <= -60.0 || angle > 60.0 {
                  continue;
              }
@@ -36921,6 +39407,47 @@ index ecead2c..754b8de 100644
              let style = view.styles.get(&w.style);
              let distance = (distance_sq as f32).sqrt();
              let color = w.color.map_or_else(
+@@ -490,16 +524,30 @@ impl ClientWaypoints {
+                 },
+                 |c| c as u32,
+             );
+-            let dot = (angle * 173.0 / 2.0 / 60.0).floor() as i32;
+-            out.push(view.styles.sprite(
+-                style.sprite(distance),
+-                middle + dot,
+-                top - 2,
+-                9,
+-                9,
+-                color,
+-                view.tick,
+-            ));
++            let at = (angle * 173.0 / 2.0 / 60.0).floor() as i32;
++            let place = Dot {
++                player: match w.id {
++                    WaypointId::Uuid(u) => Some(u),
++                    WaypointId::Name(_) => None,
++                },
++                x: middle + at,
++                y: top - 2,
++                distance,
++                near: style.near_distance,
++                far: style.far_distance,
++            };
++            if !dot(&place, &mut out) {
++                out.push(view.styles.sprite(
++                    style.sprite(distance),
++                    middle + at,
++                    top - 2,
++                    9,
++                    9,
++                    color,
++                    view.tick,
++                ));
++            }
++            let dot = at;
+             let arrow = match view.pitch_direction(w) {
+                 Pitch::None => continue,
+                 Pitch::Down => (6, "hud/locator_bar_arrow_down"),
 diff --git a/crates/horizon-client/src/mcpe_interact.rs b/crates/horizon-client/src/mcpe_interact.rs
 new file mode 100644
 index 0000000..6030e09

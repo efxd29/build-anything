@@ -6597,10 +6597,10 @@ index d8b15fa..2f6f9e3 100644
 +    return sum;
 +}
 diff --git a/crates/horizon-client-render/src/mod_list.rs b/crates/horizon-client-render/src/mod_list.rs
-index 5b1cff4..c75caf9 100644
+index 5b1cff4..fc3630e 100644
 --- a/crates/horizon-client-render/src/mod_list.rs
 +++ b/crates/horizon-client-render/src/mod_list.rs
-@@ -12,6 +12,10 @@ use std::{
+@@ -12,6 +12,31 @@ use std::{
  
  pub const FILE: &str = "horizon-mods.txt";
  
@@ -6608,10 +6608,31 @@ index 5b1cff4..c75caf9 100644
 +/// until `mod.dynamiclights:true`.
 +pub const ZARUST_DYNAMIC_LIGHTS: &str = "dynamiclights";
 +
++/// ZaRust Round 38: Chat Heads and Locator Heads are on until the player turns them off
++/// (Round 37 shipped them off). `horizon-mods.txt` written from this round on carries
++/// [`ZARUST_HEADS_MARK`]; a file without it is from before, so an "off" in it is Round 37's
++/// default and not the player's choice, and is turned on once.
++pub const ZARUST_HEADS_DEFAULT_ON: [&str; 2] = ["locatorheads", "chatheads"];
++pub const ZARUST_HEADS_MARK: &str = "headsDefaultOn:true";
++
++/// Applies the Round 38 default to the sets read from a file that `marked` or not.
++pub fn zarust_heads_default_on(
++    enabled: &mut BTreeSet<String>,
++    disabled: &mut BTreeSet<String>,
++    marked: bool,
++) {
++    for id in ZARUST_HEADS_DEFAULT_ON {
++        if !marked || !disabled.contains(id) {
++            disabled.remove(id);
++            enabled.insert(id.to_owned());
++        }
++    }
++}
++
  static LIVE_MOD_STATE: OnceLock<Mutex<(BTreeSet<String>, BTreeSet<String>)>> = OnceLock::new();
  
  fn live_state() -> &'static Mutex<(BTreeSet<String>, BTreeSet<String>)> {
-@@ -40,7 +44,7 @@ pub fn is_live_disabled(mod_id: &str) -> Option<bool> {
+@@ -40,7 +65,7 @@ pub fn is_live_disabled(mod_id: &str) -> Option<bool> {
  }
  
  /// Fixed native modules compiled into Android APKs, all opt-in.
@@ -6620,7 +6641,7 @@ index 5b1cff4..c75caf9 100644
      (
          "zoom",
          "Zoom",
-@@ -61,6 +65,33 @@ pub const ANDROID_BUNDLED: [(&str, &str, &str); 4] = [
+@@ -61,6 +86,33 @@ pub const ANDROID_BUNDLED: [(&str, &str, &str); 4] = [
          "SmartF3",
          "Configurable modules for the F3 debug screen",
      ),
@@ -6654,7 +6675,7 @@ index 5b1cff4..c75caf9 100644
  ];
  
  /// The folder holding `.hmod` files, beside `options.txt`.
-@@ -119,7 +150,7 @@ pub struct NativePage {
+@@ -119,7 +171,7 @@ pub struct NativePage {
  
  impl ModList {
      pub fn load(dir: &Path) -> Self {
@@ -6663,7 +6684,19 @@ index 5b1cff4..c75caf9 100644
          sync_live_state(&loaded.enabled, &loaded.disabled);
          loaded
      }
-@@ -150,6 +181,10 @@ impl ModList {
+@@ -143,6 +195,11 @@ impl ModList {
+             }
+         }
+         #[cfg(target_os = "android")]
++        {
++            let marked = text.lines().any(|l| l.trim() == ZARUST_HEADS_MARK);
++            zarust_heads_default_on(&mut enabled, &mut disabled, marked);
++        }
++        #[cfg(target_os = "android")]
+         let disabled = {
+             let mut disabled = disabled;
+             for (id, _, _) in ANDROID_BUNDLED {
+@@ -150,6 +207,10 @@ impl ModList {
                      disabled.insert(id.to_owned());
                  }
              }
@@ -6674,6 +6707,50 @@ index 5b1cff4..c75caf9 100644
              disabled
          };
          let mut keys: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+@@ -178,7 +239,11 @@ impl ModList {
+             keys.iter()
+                 .map(move |(name, key)| format!("key.{id}.{name}:{key}\n"))
+         });
+-        on.chain(off).chain(keys).collect()
++        let text: String = on.chain(off).chain(keys).collect();
++        // Round 38: says the two head mods' lines are the player's own choice from here on.
++        #[cfg(target_os = "android")]
++        let text = format!("{text}{ZARUST_HEADS_MARK}\n");
++        text
+     }
+     /// Mod `id`'s chosen keys, for `Mods::set_bindings`.
+     pub fn keys_of(&self, id: &str) -> Vec<(&str, &str)> {
+@@ -252,6 +317,30 @@ mod tests {
+         assert_eq!(ModList::default().serialize(), "");
+     }
+ 
++    #[test]
++    fn head_mods_are_on_once_and_a_later_off_sticks() {
++        let sets = |text: &str| {
++            let list = ModList::parse(text);
++            let (mut on, mut off) = (list.enabled, list.disabled);
++            let marked = text.lines().any(|l| l.trim() == ZARUST_HEADS_MARK);
++            zarust_heads_default_on(&mut on, &mut off, marked);
++            (on, off)
++        };
++        // Round 37's stored default (off) and a fresh install: both on.
++        for text in ["mod.chatheads:false\nmod.locatorheads:false\nmod.zoom:false\n", ""] {
++            let (on, off) = sets(text);
++            assert!(on.contains("chatheads") && on.contains("locatorheads"));
++            assert!(!off.contains("chatheads") && !off.contains("locatorheads"));
++            assert!(!on.contains("zoom"));
++        }
++        // Turned off after this round: stays off; the other one stays on.
++        let (on, off) = sets("mod.chatheads:false\nmod.locatorheads:true\nheadsDefaultOn:true\n");
++        assert!(off.contains("chatheads") && !on.contains("chatheads"));
++        assert!(on.contains("locatorheads"));
++        // The mark is not a mod line.
++        assert!(!ModList::parse("headsDefaultOn:true\n").enabled.contains("headsDefaultOn"));
++    }
++
+     #[test]
+     fn keeps_the_keys_players_chose() {
+         let text = "mod.zoom:true\nkey.zoom.zoom.in:key.mouse.4\nkey.zoom.out:key.keyboard.x\n";
 diff --git a/crates/horizon-client-render/src/model_library.rs b/crates/horizon-client-render/src/model_library.rs
 index 065f6c8..148a36c 100644
 --- a/crates/horizon-client-render/src/model_library.rs
@@ -29827,10 +29904,10 @@ index c949e84..31ac4fe 100644
          let using = self.using.is_some();
 diff --git a/crates/horizon-client/src/game/host_fps.rs b/crates/horizon-client/src/game/host_fps.rs
 new file mode 100644
-index 0000000..349d970
+index 0000000..36488d9
 --- /dev/null
 +++ b/crates/horizon-client/src/game/host_fps.rs
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,204 @@
 +//! ZaRust host mode: the "Overlay FPS" badge, a small "FPS n" plate at the top
 +//! left of the game (Graphics: Advanced > Overlay > Overlay FPS, on by default),
 +//! the "DAY n" badge under it (Overlay Day, on by default) and the block
@@ -30009,7 +30086,8 @@ index 0000000..349d970
 +        COORDINATES.with_borrow_mut(|(at, text)| {
 +            if *at != block || text.is_empty() {
 +                *at = block;
-+                *text = format!("{}, {}, {}", block[0], block[1], block[2]);
++                // Round 38: "X Y Z", spaces and no commas.
++                *text = horizon_client::overlay_scale::coordinates_text(block);
 +            }
 +            let width = HudBatch::text_width(atlas, text);
 +            // The topmost status row starts 10 below the height the rows take.
@@ -30020,7 +30098,17 @@ index 0000000..349d970
 +            let top = snap(bottom - 7.0 * COORDINATES_SCALE, scale);
 +            let centre = (batch.width / 2.0).floor();
 +            let color = (((alpha.min(1.0) * 255.0) as u32) << 24) | 0x00FF_FFFF;
-+            batch.text(atlas, text, snap(centre - width / 2.0, scale), top, color, false);
++            let left = snap(centre - width / 2.0, scale);
++            // Round 38: drawn as the selected item's name over the hotbar is
++            // (`Hud.extractSelectedItemName`, `text_with_backdrop`): the game's font, white,
++            // its one-pixel drop shadow, and the plate behind it only when the player's
++            // "Text Background" option gives that name one.
++            let background = self.settings.text_background(0.0);
++            if background != 0 {
++                let plate = hud_layout::abgr(hud_layout::multiply(background, color));
++                batch.fill(atlas, left - 2.0, top - 2.0, width + 4.0, 13.0, plate);
++            }
++            batch.text(atlas, text, left, top, color, true);
 +        });
 +    }
 +}
@@ -43000,10 +43088,10 @@ index 69ff64c..196d6b0 100644
          assert!(relative("minecraft/lang/en_us.json").is_ok());
 diff --git a/crates/horizon-client/src/overlay_scale.rs b/crates/horizon-client/src/overlay_scale.rs
 new file mode 100644
-index 0000000..88fb2ba
+index 0000000..a5d38b2
 --- /dev/null
 +++ b/crates/horizon-client/src/overlay_scale.rs
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,139 @@
 +//! ZaRust Round 34: sizes of the host overlays' text (FPS / DAY badges, the
 +//! coordinates) in whole screen pixels. The game's font is a pixel font: drawn at
 +//! a size that is not a whole number of screen pixels per font pixel, its strokes
@@ -43035,9 +43123,51 @@ index 0000000..88fb2ba
 +    (v * gui).round() / gui
 +}
 +
++/// Round 38: the coordinates line, "X Y Z" with single spaces and no commas.
++#[must_use]
++pub fn coordinates_text(block: [i32; 3]) -> String {
++    format!("{} {} {}", block[0], block[1], block[2])
++}
++
 +#[cfg(test)]
 +mod tests {
-+    use super::{badge_pixels, badge_size, snap};
++    use super::{badge_pixels, badge_size, coordinates_text, snap};
++
++    #[test]
++    fn coordinates_read_x_y_z_without_commas() {
++        assert_eq!(coordinates_text([-168, 64, 147]), "-168 64 147");
++        assert_eq!(coordinates_text([0, 0, 0]), "0 0 0");
++        assert!(!coordinates_text([i32::MIN, -1, i32::MAX]).contains(','));
++    }
++
++    /// Round 38: the coordinates are drawn at the GUI's own text size with the font's
++    /// shadow (one font pixel down and right); text, shadow and plate all stay on whole
++    /// screen pixels at every resolution-slider value and GUI scale.
++    #[test]
++    fn coordinates_text_shadow_and_plate_are_whole_pixels() {
++        for percent in 25..=100u32 {
++            let window = [2400 * percent / 100, 1080 * percent / 100];
++            for limit in 0..=4 {
++                let gui = gui_scale(window, limit) as f32;
++                let (w, h) = (window[0] as f32 / gui, window[1] as f32 / gui);
++                for width in [17.0f32, 41.0, 58.0, 83.0] {
++                    for bar_height in [39.0f32, 49.0, 59.0] {
++                        let left = snap((w / 2.0).floor() - width / 2.0, gui);
++                        let top = snap(h - bar_height + 10.0 - 7.5 - 7.0, gui);
++                        for (x, y) in [
++                            (left, top),               // a glyph's corner
++                            (left + 1.0, top + 1.0),   // its shadow
++                            (left + 5.0, top + 7.0),   // a font pixel inside
++                            (left - 2.0, top - 2.0),   // the plate
++                            (left - 2.0 + width + 4.0, top - 2.0 + 13.0),
++                        ] {
++                            assert!(whole(x * gui) && whole(y * gui), "{percent}% {limit}");
++                        }
++                    }
++                }
++            }
++        }
++    }
 +
 +    /// `HudBatch::new`: the GUI scale of a surface (limit 0 = Auto).
 +    fn gui_scale(window: [u32; 2], limit: u32) -> u32 {

@@ -56269,10 +56269,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..4cac6cd
+index 0000000..9bdea1f
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,26981 @@
+@@ -0,0 +1,28094 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +index 8d067e6..c52d064 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
@@ -56687,8 +56687,1046 @@ index 0000000..4cac6cd
 + /**
 +  * 自动处理按钮样式 - 优化版本
 +  * @param isPressed 按钮是否处于按下的状态
++diff --git a/PetLib/rust/src/render.rs b/PetLib/rust/src/render.rs
++index 7692a7e..348920e 100644
++--- a/PetLib/rust/src/render.rs
+++++ b/PetLib/rust/src/render.rs
++@@ -188,6 +188,7 @@ pub(crate) struct CollectScratch {
++ }
++ 
++ /// 光栅化三角形：投影后屏幕坐标、纹理像素坐标与光照明暗系数。
+++#[derive(Clone, Copy)]
++ pub(crate) struct Tri {
++     pub(crate) p: [Vec3; 3],
++     /// 每顶点视深 w；全零 = 正交（仿射插值路径），非零 = 透视校正路径
++@@ -551,6 +552,74 @@ pub struct Frame {
++     tris: Vec<Tri>,
++     scratch: CollectScratch,
++     table: Vec<Arc<Texture>>,
+++    /// ZaRust: the triangles of this frame that can draw anything at all
+++    /// (reused from frame to frame).
+++    kept: Vec<Tri>,
+++    /// ZaRust: the pick buffer only gets written when picking is on, so it only
+++    /// needs wiping after such a frame.
+++    instances_dirty: bool,
+++    /// ZaRust: set once draw() has run, from then on `bounds` covers every
+++    /// pixel that is not zero.
+++    bounds_cover_pixels: bool,
+++}
+++
+++/// ZaRust: true when this triangle cannot change a single pixel, because every
+++/// skin pixel it could read is see-through (alpha under 16, which the fill
+++/// skips). Typical case: the empty parts of a skin's outer layer, which cover
+++/// the whole body. Skipping such a triangle leaves colour, depth and the pick
+++/// buffer exactly as drawing it would.
+++///
+++/// It only says yes when it is sure. The fill works out which skin pixel to
+++/// read with ordinary float sums, which can land a hair off. That hair is at
+++/// most about `4e-6 * uv_size * reach * (far + reach) / area` skin pixels (see
+++/// the round 45 notes), so the triangle is only skipped when that is under
+++/// 1/256 of a skin pixel, and the skin is checked 1/128 of a pixel wider on
+++/// every side. Zalith's models keep their corners 1/64 inside each face, so
+++/// the wider check still stays inside the face. Perspective triangles and
+++/// needle-thin ones are never skipped.
+++fn tri_draws_nothing(tri: &Tri, tex: &Texture) -> bool {
+++    if tri.w[0] != 0. || tex.width == 0 || tex.height == 0 {
+++        return false;
+++    }
+++    let p = tri.p;
+++    let uv = tri.uv;
+++    let area = edge(p[0], p[1], p[2]).abs();
+++    let mut lo = [f32::INFINITY; 2];
+++    let mut hi = [f32::NEG_INFINITY; 2];
+++    let mut ulo = [f32::INFINITY; 2];
+++    let mut uhi = [f32::NEG_INFINITY; 2];
+++    let mut far = 0f32;
+++    for k in 0..3 {
+++        lo = [lo[0].min(p[k].x), lo[1].min(p[k].y)];
+++        hi = [hi[0].max(p[k].x), hi[1].max(p[k].y)];
+++        ulo = [ulo[0].min(uv[k].x), ulo[1].min(uv[k].y)];
+++        uhi = [uhi[0].max(uv[k].x), uhi[1].max(uv[k].y)];
+++        far = far.max(p[k].x.abs()).max(p[k].y.abs());
+++    }
+++    let reach = (hi[0] - lo[0]).max(hi[1] - lo[1]) + 1.;
+++    let uv_size = (uhi[0] - ulo[0]).max(uhi[1] - ulo[1]).max(1.);
+++    let finite = lo.iter().chain(&hi).chain(&ulo).chain(&uhi).all(|v| v.is_finite());
+++    // NaN fails every comparison below and so is never skipped.
+++    if !finite || !(area >= 1.) || !(uv_size <= 1024.) || !(ulo[0].abs().max(ulo[1].abs()).max(uhi[0].abs()).max(uhi[1].abs()) <= 4096.) {
+++        return false;
+++    }
+++    let slip = 4e-6 * uv_size * reach * (far + reach) / area;
+++    if !(slip <= 1. / 256.) {
+++        return false;
+++    }
+++    const ROOM: f32 = 1. / 128.;
+++    // Same clamping as the fill: below zero reads pixel 0, past the end reads the last.
+++    let x0 = ((ulo[0] - ROOM).max(0.) as u32).min(tex.width - 1) as usize;
+++    let x1 = ((uhi[0] + ROOM).max(0.) as u32).min(tex.width - 1) as usize;
+++    let y0 = ((ulo[1] - ROOM).max(0.) as u32).min(tex.height - 1) as usize;
+++    let y1 = ((uhi[1] + ROOM).max(0.) as u32).min(tex.height - 1) as usize;
+++    let tex_w = tex.width as usize;
+++    for y in y0..=y1 {
+++        if tex.pixels[y * tex_w + x0..=y * tex_w + x1].iter().any(|px| px[3] >= 16) {
+++            return false;
+++        }
+++    }
+++    true
++ }
++ 
++ impl Frame {
++@@ -566,6 +635,9 @@ impl Frame {
++             tris: Vec::new(),
++             scratch: CollectScratch::default(),
++             table: Vec::new(),
+++            kept: Vec::new(),
+++            instances_dirty: false,
+++            bounds_cover_pixels: false,
++         }
++     }
++ 
++@@ -629,9 +701,25 @@ impl Frame {
++                 let row = y * self.width;
++                 self.pixels[(row + left) * 4..(row + right) * 4].fill(0);
++                 self.depth[row + left..row + right].fill(f32::INFINITY);
++-                self.instances[row + left..row + right].fill(0);
+++                if self.instances_dirty {
+++                    self.instances[row + left..row + right].fill(0);
+++                }
++             }
++         }
+++        self.instances_dirty = pick;
+++        self.bounds_cover_pixels = true;
+++        let mut kept = std::mem::take(&mut self.kept);
+++        kept.clear();
+++        kept.extend(
+++            tris.iter()
+++                .filter(|tri| !tri_draws_nothing(tri, textures[tri.tex as usize].as_ref()))
+++                .copied(),
+++        );
+++        self.draw_kept(&kept, textures, light, pick);
+++        self.kept = kept;
+++    }
+++
+++    fn draw_kept(&mut self, tris: &[Tri], textures: &[Arc<Texture>], light: &Lighting, pick: bool) {
++         let empty = [self.width as i32, self.height as i32, 0, 0];
++         self.bounds = empty;
++ 
++@@ -653,6 +741,8 @@ impl Frame {
++                 height: self.height,
++                 start_row: 0,
++                 end_row: self.height,
+++                first_row: 0,
+++                last_row: self.height,
++                 bounds: empty,
++             };
++             for tri in tris {
++@@ -680,24 +770,36 @@ impl Frame {
++         } else {
++             std::ptr::null_mut()
++         };
++-        let mut raster_jobs: Vec<RasterJob> = Vec::with_capacity(band_count);
+++        // ZaRust: with small cores helping, each band is handed out in pieces so a
+++        // slow core never sits on a whole band.
+++        let workers = pool_workers(threads);
+++        let pieces = if workers > threads - 1 { BAND_PIECES } else { 1 };
+++        let mut raster_jobs: Vec<RasterJob> = Vec::with_capacity(band_count * pieces);
++         let mut start_row = 0;
++         while start_row < height {
++             let end_row = (start_row + rows_per_band).min(height);
++-            raster_jobs.push(RasterJob {
++-                tris: tris.as_ptr(),
++-                tris_len: tris.len(),
++-                textures,
++-                light,
++-                pixels: self.pixels.as_mut_ptr(),
++-                depth: self.depth.as_mut_ptr(),
++-                instances: instances_ptr,
++-                width,
++-                height,
++-                start_row,
++-                end_row,
++-                bounds: empty,
++-            });
+++            let rows_per_piece = (end_row - start_row).div_ceil(pieces).max(1);
+++            let mut first_row = start_row;
+++            while first_row < end_row {
+++                let last_row = (first_row + rows_per_piece).min(end_row);
+++                raster_jobs.push(RasterJob {
+++                    tris: tris.as_ptr(),
+++                    tris_len: tris.len(),
+++                    textures,
+++                    light,
+++                    pixels: self.pixels.as_mut_ptr(),
+++                    depth: self.depth.as_mut_ptr(),
+++                    instances: instances_ptr,
+++                    width,
+++                    height,
+++                    start_row,
+++                    end_row,
+++                    first_row,
+++                    last_row,
+++                    bounds: empty,
+++                });
+++                first_row = last_row;
+++            }
++             start_row = end_row;
++         }
++         let jobs: Vec<pool::Job> = raster_jobs
++@@ -707,7 +809,7 @@ impl Frame {
++                 arg: (job as *mut RasterJob).cast(),
++             })
++             .collect();
++-        pool::run_jobs(&jobs, threads - 1);
+++        pool::run_jobs(&jobs, workers);
++         self.bounds = raster_jobs
++             .iter()
++             .map(|job| job.bounds)
++@@ -731,29 +833,31 @@ struct RasterJob<'a> {
++     height: usize,
++     start_row: usize,
++     end_row: usize,
+++    first_row: usize,
+++    last_row: usize,
++     bounds: [i32; 4],
++ }
++ 
++ unsafe fn run_raster_job(arg: *mut ()) {
++     let job = &mut *(arg as *mut RasterJob);
++-    let rows = job.end_row - job.start_row;
+++    let rows = job.last_row - job.first_row;
++     let instances = if job.instances.is_null() {
++         None
++     } else {
++         // SAFETY: instances 与 pixels/depth 同长同行划分，区间互不重叠。
++         Some(std::slice::from_raw_parts_mut(
++-            job.instances.add(job.start_row * job.width),
+++            job.instances.add(job.first_row * job.width),
++             rows * job.width,
++         ))
++     };
++     let mut band = Band {
++         // SAFETY: 行区间由提交方划分互不重叠，帧缓冲覆盖全部行。
++         pixels: std::slice::from_raw_parts_mut(
++-            job.pixels.add(job.start_row * job.width * 4),
+++            job.pixels.add(job.first_row * job.width * 4),
++             rows * job.width * 4,
++         ),
++         depth: std::slice::from_raw_parts_mut(
++-            job.depth.add(job.start_row * job.width),
+++            job.depth.add(job.first_row * job.width),
++             rows * job.width,
++         ),
++         instances,
++@@ -761,6 +865,8 @@ unsafe fn run_raster_job(arg: *mut ()) {
++         height: job.height,
++         start_row: job.start_row,
++         end_row: job.end_row,
+++        first_row: job.first_row,
+++        last_row: job.last_row,
++         bounds: [job.width as i32, job.height as i32, 0, 0],
++     };
++     // SAFETY: tris/textures/light 来自提交方调用栈，任务期间有效；
++@@ -792,6 +898,11 @@ struct Band<'a> {
++     height: usize,
++     start_row: usize,
++     end_row: usize,
+++    /// ZaRust: the rows this piece really owns (its slices start at `first_row`).
+++    /// `start_row..end_row` stays the band the sums are anchored to, so cutting a
+++    /// band into pieces does not change one bit of the result.
+++    first_row: usize,
+++    last_row: usize,
++     /// 区间内的写入包围盒
++     bounds: [i32; 4],
++ }
++@@ -831,6 +942,38 @@ fn raster_threads(width: usize, height: usize) -> usize {
++     }
++ }
++ 
+++/// ZaRust: true lets the small cores of a big.LITTLE phone help with the drawing.
+++/// Zalith kept them out because a slow core holding a whole band made the whole
+++/// frame late; here a band is handed out in `BAND_PIECES` pieces from a shared
+++/// queue, so a small core only ever holds a small piece. The picture is the same
+++/// either way. false = big cores only, as Zalith had it.
+++const SMALL_CORES_HELP: bool = true;
+++/// Pieces each band is handed out in when small cores help.
+++const BAND_PIECES: usize = 4;
+++/// Small cores left alone for the rest of the launcher (its own drawing, touch).
+++const SMALL_CORES_LEFT_FREE: usize = 2;
+++
+++/// How many helper threads the shared pool gets, for `threads` raster threads.
+++/// Only the first call in the app's life counts (the pool is made once).
+++fn pool_workers(threads: usize) -> usize {
+++    static BIG_CORES: OnceLock<Option<usize>> = OnceLock::new();
+++    let available = std::thread::available_parallelism()
+++        .map_or(1, |n| n.get())
+++        .min(8);
+++    let big = *BIG_CORES.get_or_init(detect_big_cores);
+++    small_core_helpers(threads, big, available, SMALL_CORES_HELP)
+++}
+++
+++fn small_core_helpers(threads: usize, big: Option<usize>, available: usize, enabled: bool) -> usize {
+++    let base = threads.saturating_sub(1);
+++    match big {
+++        Some(big) if enabled && big >= 2 && threads == big && available > big => {
+++            base + (available - big).saturating_sub(SMALL_CORES_LEFT_FREE)
+++        }
+++        _ => base,
+++    }
+++}
+++
++ /// 大核探测：优先读内核归一化算力 cpu_capacity，缺失时按核心最高
++ /// 频率之比估计（≥ 最快核心 75% 视为大核）；都读不到返回 None，
++ /// 按全部核心处理。
++@@ -963,80 +1106,130 @@ fn triangle(
++     // 逐像素 x 步进的覆盖增量（dy·256 为移位常量乘），纯整数增量免乘法
++     let steps = edges.map(|(_, dy, _)| dy * 256);
++     let tex_w = tex.width as usize;
++-    for y in miny..maxy {
++-        let row = (y - band.start_row) * band.width;
++-        let depth_row = &mut band.depth[row + minx..row + maxx];
++-        let pixel_row = &mut band.pixels[(row + minx) * 4..(row + maxx) * 4];
+++    let span_len = (maxx - minx) as i64;
+++    for y in miny.max(band.first_row)..maxy.min(band.last_row) {
+++        let step_y = (y - miny) as i64 * 256;
+++        // ZaRust: the three edge tests are linear in x, so the covered pixels of
+++        // one row are one run. Work out where that run starts and ends with
+++        // whole-number maths (the very same numbers the per-pixel test used) and
+++        // only visit those pixels. Same pixels, same order, same arithmetic.
+++        let mut lo = 0i64;
+++        let mut hi = span_len;
+++        for k in 0..3 {
+++            let c = edges[k].2 + edges[k].0 * step_y;
+++            let s = steps[k];
+++            if s > 0 {
+++                // c - s*i >= 0  <=>  i <= floor(c / s)
+++                hi = hi.min(c.div_euclid(s) + 1);
+++            } else if s < 0 {
+++                // c + |s|*i >= 0  <=>  i >= ceil(-c / |s|)
+++                if c < 0 {
+++                    lo = lo.max((-c + (-s) - 1) / (-s));
+++                }
+++            } else if c < 0 {
+++                hi = 0;
+++            }
+++        }
+++        if lo >= hi {
+++            continue;
+++        }
+++        let (lo, hi) = (lo as usize, hi as usize);
+++        let row = (y - band.first_row) * band.width;
+++        let depth_row = &mut band.depth[row + minx + lo..row + minx + hi];
+++        let pixel_row = &mut band.pixels[(row + minx + lo) * 4..(row + minx + hi) * 4];
++         let mut instances_row = band
++             .instances
++             .as_deref_mut()
++-            .map(|s| &mut s[row + minx..row + maxx]);
++-        let step_y = (y - miny) as i64 * 256;
++-        let mut coverage = edges.map(|(dx, _, start)| start + dx * step_y);
+++            .map(|s| &mut s[row + minx + lo..row + minx + hi]);
++         let row_a = a0 + (y - miny) as f32 * ay;
++         let row_c = c0 + (y - miny) as f32 * cy;
++         // 行级写入区间，行末并回包围盒，免逐像素四次 min/max
++         let mut wrote = false;
++         let mut row_lo = 0usize;
++         let mut row_hi = 0usize;
++-        for (i, (depth, px)) in depth_row
++-            .iter_mut()
++-            .zip(pixel_row.chunks_exact_mut(4))
++-            .enumerate()
++-        {
++-            let covered = coverage[0] >= 0 && coverage[1] >= 0 && coverage[2] >= 0;
++-            coverage = [
++-                coverage[0] - steps[0],
++-                coverage[1] - steps[1],
++-                coverage[2] - steps[2],
++-            ];
++-            if !covered {
++-                continue;
++-            }
++-            let a = row_a + i as f32 * ax;
++-            let c = row_c + i as f32 * cx;
++-            let z = p[1].z + za * a + zc * c;
++-            if z >= *depth {
++-                continue;
++-            }
++-            let inv_iw = 1. / (iw1 + iwa * a + iwc * c);
++-            let tx = (uw1.x + tuw_a.x * a + tuw_c.x * c) * inv_iw;
++-            let ty = (uw1.y + tuw_a.y * a + tuw_c.y * c) * inv_iw;
++-
++-            let xx = (tx as u32).min(tex.width - 1) as usize;
++-            let yy = (ty as u32).min(tex.height - 1) as usize;
++-            let base = tex.pixels[yy * tex_w + xx];
++-            if base[3] < 16 {
++-                continue;
++-            }
++-            let alpha = base[3];
++-            if alpha == 255 {
++-                px.copy_from_slice(&[
++-                    lut[0][base[0] as usize],
++-                    lut[1][base[1] as usize],
++-                    lut[2][base[2] as usize],
++-                    255,
++-                ]);
++-            } else {
++-                let aa = alpha as u32;
++-                let inv = 255 - aa;
++-                for ch in 0..3 {
++-                    px[ch] = ((u32::from(lut[ch][base[ch] as usize]) * aa
++-                        + u32::from(px[ch]) * inv
++-                        + 127)
++-                        / 255) as u8;
+++        let span = hi - lo;
+++        let mut j0 = 0usize;
+++        while j0 < span {
+++            let n = (span - j0).min(8);
+++            if n == 8 {
+++                // ZaRust: look at eight pixels at once. If every one of them is
+++                // behind what is already drawn, move on without touching them.
+++                // The depth numbers are worked out with the same sums as below.
+++                let block: &[f32; 8] = depth_row[j0..j0 + 8].try_into().unwrap();
+++                let mut nearer = false;
+++                for k in 0..8 {
+++                    let i = lo + j0 + k;
+++                    let a = row_a + i as f32 * ax;
+++                    let c = row_c + i as f32 * cx;
+++                    let z = p[1].z + za * a + zc * c;
+++                    nearer |= z < block[k];
+++                }
+++                if !nearer {
+++                    j0 += 8;
+++                    continue;
++                 }
++-                px[3] = (aa + (u32::from(px[3]) * inv + 127) / 255) as u8;
++-            }
++-            *depth = z;
++-            if let Some(inst) = instances_row.as_deref_mut() {
++-                inst[i] = instance;
++             }
++-            if !wrote {
++-                row_lo = i;
++-                wrote = true;
+++            for j in j0..j0 + n {
+++                let depth = &mut depth_row[j];
+++                let px = &mut pixel_row[j * 4..j * 4 + 4];
+++                let i = lo + j;
+++                let a = row_a + i as f32 * ax;
+++                let c = row_c + i as f32 * cx;
+++                let z = p[1].z + za * a + zc * c;
+++                if z >= *depth {
+++                    continue;
+++                }
+++                // ZaRust: without perspective every 1/w is exactly 1, so the divide
+++                // gives exactly 1.0 and the multiply by it changes nothing - skip both.
+++                let (tx, ty) = if persp {
+++                    let inv_iw = 1. / (iw1 + iwa * a + iwc * c);
+++                    (
+++                        (uw1.x + tuw_a.x * a + tuw_c.x * c) * inv_iw,
+++                        (uw1.y + tuw_a.y * a + tuw_c.y * c) * inv_iw,
+++                    )
+++                } else {
+++                    (
+++                        uw1.x + tuw_a.x * a + tuw_c.x * c,
+++                        uw1.y + tuw_a.y * a + tuw_c.y * c,
+++                    )
+++                };
+++
+++                let xx = (tx as u32).min(tex.width - 1) as usize;
+++                let yy = (ty as u32).min(tex.height - 1) as usize;
+++                let base = tex.pixels[yy * tex_w + xx];
+++                if base[3] < 16 {
+++                    continue;
+++                }
+++                let alpha = base[3];
+++                if alpha == 255 {
+++                    px.copy_from_slice(&[
+++                        lut[0][base[0] as usize],
+++                        lut[1][base[1] as usize],
+++                        lut[2][base[2] as usize],
+++                        255,
+++                    ]);
+++                } else {
+++                    let aa = alpha as u32;
+++                    let inv = 255 - aa;
+++                    for ch in 0..3 {
+++                        px[ch] = ((u32::from(lut[ch][base[ch] as usize]) * aa
+++                            + u32::from(px[ch]) * inv
+++                            + 127)
+++                            / 255) as u8;
+++                    }
+++                    px[3] = (aa + (u32::from(px[3]) * inv + 127) / 255) as u8;
+++                }
+++                *depth = z;
+++                if let Some(inst) = instances_row.as_deref_mut() {
+++                    inst[j] = instance;
+++                }
+++                if !wrote {
+++                    row_lo = i;
+++                    wrote = true;
+++                }
+++                row_hi = i;
++             }
++-            row_hi = i;
+++            j0 += n;
++         }
++         if wrote {
++             band.bounds[0] = band.bounds[0].min((minx + row_lo) as i32);
++@@ -1063,8 +1256,15 @@ impl Frame {
++                 // 精确 2×2 降采样：每个源像素权重恰为 256/256，与通用权重路径
++                 // 等价，直接四像素求和免去逐权重乘加。
++                 let src = self.pixels.as_slice();
+++                // Only trust the drawn rectangle once draw() has set it; a picture
+++                // filled in by hand is averaged whole, as before.
+++                let drawn = if self.bounds_cover_pixels {
+++                    self.bounds
+++                } else {
+++                    [0, 0, self.width as i32, self.height as i32]
+++                };
++                 parallel_downsample(out, w, h, threads, |out, y0| {
++-                    downsample_exact2(src, src_width, out, w, y0)
+++                    downsample_exact2(src, src_width, out, w, y0, drawn)
++                 });
++             } else {
++                 if self.resample.as_ref().map(|r| r.source) != Some((self.width, self.height)) {
++@@ -1135,7 +1335,7 @@ fn parallel_downsample(
++             arg: (job as *mut PresentJob).cast(),
++         })
++         .collect();
++-    pool::run_jobs(&jobs, threads - 1);
+++    pool::run_jobs(&jobs, pool_workers(threads));
++ }
++ 
++ /// 并行降采样任务。
++@@ -1158,20 +1358,45 @@ unsafe fn run_present_job(arg: *mut ()) {
++ }
++ 
++ /// 目标第 [y0, y0 + 行数) 行的精确 2×2 盒式平均。
++-fn downsample_exact2(pixels: &[u8], src_width: usize, out: &mut [u8], w: usize, y0: usize) {
+++///
+++/// ZaRust: `drawn` is the rectangle of the big picture that was drawn into this
+++/// frame (left, top, right, bottom). Everything outside it is zero, and the
+++/// average of four zero pixels is zero, so those output pixels are simply
+++/// cleared and only the drawn part is averaged. Same bytes as averaging all.
+++fn downsample_exact2(
+++    pixels: &[u8],
+++    src_width: usize,
+++    out: &mut [u8],
+++    w: usize,
+++    y0: usize,
+++    drawn: [i32; 4],
+++) {
++     let rows = out.len() / (w * 4);
+++    let h_src = pixels.len() / (src_width * 4);
+++    let left = (drawn[0].max(0) as usize / 2).min(w);
+++    let right = (drawn[2].max(0) as usize).div_ceil(2).min(w);
+++    let top = drawn[1].max(0) as usize / 2;
+++    let bottom = (drawn[3].max(0) as usize).div_ceil(2).min(h_src / 2);
++     for row in 0..rows {
++         let y = y0 + row;
+++        let out_row = &mut out[row * w * 4..(row + 1) * w * 4];
+++        if y < top || y >= bottom || left >= right {
+++            out_row.fill(0);
+++            continue;
+++        }
+++        out_row[..left * 4].fill(0);
+++        out_row[right * 4..].fill(0);
++         let src_row = (y * 2 * src_width) * 4;
++-        for x in 0..w {
++-            let l = x * 8;
++-            let out_off = (row * w + x) * 4;
+++        let upper = &pixels[src_row + left * 8..src_row + right * 8];
+++        let lower = &pixels[src_row + src_width * 4 + left * 8..src_row + src_width * 4 + right * 8];
+++        for ((dst, a), b) in out_row[left * 4..right * 4]
+++            .chunks_exact_mut(4)
+++            .zip(upper.chunks_exact(8))
+++            .zip(lower.chunks_exact(8))
+++        {
++             for ch in 0..4 {
++-                let sum = u32::from(pixels[src_row + l + ch])
++-                    + u32::from(pixels[src_row + l + 4 + ch])
++-                    + u32::from(pixels[src_row + src_width * 4 + l + ch])
++-                    + u32::from(pixels[src_row + src_width * 4 + l + 4 + ch]);
++-                out[out_off + ch] = ((sum + 2) >> 2) as u8;
+++                let sum = u16::from(a[ch]) + u16::from(a[ch + 4]) + u16::from(b[ch]) + u16::from(b[ch + 4]);
+++                dst[ch] = ((sum + 2) >> 2) as u8;
++             }
++         }
++     }
++@@ -1387,4 +1612,473 @@ mod tests {
++         TEST_THREADS.store(0, Ordering::Relaxed);
++         assert_eq!(serial, parallel);
++     }
+++
+++    // ---- ZaRust Round 45: the faster drawing must give the very same bytes ----
+++
+++    /// Zalith's original triangle fill, kept word for word as the reference.
+++    fn triangle_stock(
+++        band: &mut Band,
+++        p: [Vec3; 3],
+++        w: [f32; 3],
+++        uv: [Vec2; 3],
+++        instance: u32,
+++        tex: &Texture,
+++        lut: &[[u8; 256]; 3],
+++    ) {
+++        let area = edge(p[0], p[1], p[2]);
+++        if area.abs() < 0.0001 {
+++            return;
+++        }
+++        let minx = p
+++            .iter()
+++            .map(|p| p.x)
+++            .fold(f32::INFINITY, f32::min)
+++            .floor()
+++            .max(0.) as usize;
+++        let maxx = p
+++            .iter()
+++            .map(|p| p.x)
+++            .fold(f32::NEG_INFINITY, f32::max)
+++            .ceil()
+++            .min(band.width as f32) as usize;
+++        let miny = p
+++            .iter()
+++            .map(|p| p.y)
+++            .fold(f32::INFINITY, f32::min)
+++            .floor()
+++            .max(0.)
+++            .max(band.start_row as f32) as usize;
+++        let maxy = p
+++            .iter()
+++            .map(|p| p.y)
+++            .fold(f32::NEG_INFINITY, f32::max)
+++            .ceil()
+++            .min(band.height as f32)
+++            .min(band.end_row as f32) as usize;
+++        if minx >= maxx || miny >= maxy {
+++            return;
+++        }
+++        let inv_area = area.recip();
+++        let ax = -(p[2].y - p[1].y) * inv_area;
+++        let ay = (p[2].x - p[1].x) * inv_area;
+++        let cx = -(p[1].y - p[0].y) * inv_area;
+++        let cy = (p[1].x - p[0].x) * inv_area;
+++        let origin = Vec3::new(minx as f32 + 0.5, miny as f32 + 0.5, 0.);
+++        let a0 = edge(p[1], p[2], origin) * inv_area;
+++        let c0 = edge(p[0], p[1], origin) * inv_area;
+++        let za = p[0].z - p[1].z;
+++        let zc = p[2].z - p[1].z;
+++        // 透视校正：屏幕线性插值 (u/w, v/w, 1/w)，逐像素除回。
+++        // 仿射路径 w 全 1，插值退化为直通（x*1.0 逐位精确）。
+++        let persp = w[0] != 0.;
+++        let (iw0, iw1, iw2) = if persp {
+++            (1. / w[0], 1. / w[1], 1. / w[2])
+++        } else {
+++            (1., 1., 1.)
+++        };
+++        let iwa = iw0 - iw1;
+++        let iwc = iw2 - iw1;
+++        let uw1 = Vec2::new(uv[1].x * iw1, uv[1].y * iw1);
+++        let tuw_a = Vec2::new(uv[0].x * iw0 - uw1.x, uv[0].y * iw0 - uw1.y);
+++        let tuw_c = Vec2::new(uv[2].x * iw2 - uw1.x, uv[2].y * iw2 - uw1.y);
+++        // 定点、半开覆盖：共享边恰有一个归属者，外层斜边不重复混合。
+++        let points = p.map(|v| {
+++            (
+++                (v.x as f64 * 256.).round() as i64,
+++                (v.y as f64 * 256.).round() as i64,
+++            )
+++        });
+++        let edges = [(0, 1), (1, 2), (2, 0)].map(|(i, j)| {
+++            let (s, e) = if area > 0. {
+++                (points[i], points[j])
+++            } else {
+++                (points[j], points[i])
+++            };
+++            let dx = e.0 - s.0;
+++            let dy = e.1 - s.1;
+++            let bias = if dy < 0 || (dy == 0 && dx > 0) { 0 } else { -1 };
+++            (
+++                dx,
+++                dy,
+++                dx * (miny as i64 * 256 + 128 - s.1) - dy * (minx as i64 * 256 + 128 - s.0) + bias,
+++            )
+++        });
+++        // 逐像素 x 步进的覆盖增量（dy·256 为移位常量乘），纯整数增量免乘法
+++        let steps = edges.map(|(_, dy, _)| dy * 256);
+++        let tex_w = tex.width as usize;
+++        for y in miny..maxy {
+++            let row = (y - band.start_row) * band.width;
+++            let depth_row = &mut band.depth[row + minx..row + maxx];
+++            let pixel_row = &mut band.pixels[(row + minx) * 4..(row + maxx) * 4];
+++            let mut instances_row = band
+++                .instances
+++                .as_deref_mut()
+++                .map(|s| &mut s[row + minx..row + maxx]);
+++            let step_y = (y - miny) as i64 * 256;
+++            let mut coverage = edges.map(|(dx, _, start)| start + dx * step_y);
+++            let row_a = a0 + (y - miny) as f32 * ay;
+++            let row_c = c0 + (y - miny) as f32 * cy;
+++            // 行级写入区间，行末并回包围盒，免逐像素四次 min/max
+++            let mut wrote = false;
+++            let mut row_lo = 0usize;
+++            let mut row_hi = 0usize;
+++            for (i, (depth, px)) in depth_row
+++                .iter_mut()
+++                .zip(pixel_row.chunks_exact_mut(4))
+++                .enumerate()
+++            {
+++                let covered = coverage[0] >= 0 && coverage[1] >= 0 && coverage[2] >= 0;
+++                coverage = [
+++                    coverage[0] - steps[0],
+++                    coverage[1] - steps[1],
+++                    coverage[2] - steps[2],
+++                ];
+++                if !covered {
+++                    continue;
+++                }
+++                let a = row_a + i as f32 * ax;
+++                let c = row_c + i as f32 * cx;
+++                let z = p[1].z + za * a + zc * c;
+++                if z >= *depth {
+++                    continue;
+++                }
+++                let inv_iw = 1. / (iw1 + iwa * a + iwc * c);
+++                let tx = (uw1.x + tuw_a.x * a + tuw_c.x * c) * inv_iw;
+++                let ty = (uw1.y + tuw_a.y * a + tuw_c.y * c) * inv_iw;
+++
+++                let xx = (tx as u32).min(tex.width - 1) as usize;
+++                let yy = (ty as u32).min(tex.height - 1) as usize;
+++                let base = tex.pixels[yy * tex_w + xx];
+++                if base[3] < 16 {
+++                    continue;
+++                }
+++                let alpha = base[3];
+++                if alpha == 255 {
+++                    px.copy_from_slice(&[
+++                        lut[0][base[0] as usize],
+++                        lut[1][base[1] as usize],
+++                        lut[2][base[2] as usize],
+++                        255,
+++                    ]);
+++                } else {
+++                    let aa = alpha as u32;
+++                    let inv = 255 - aa;
+++                    for ch in 0..3 {
+++                        px[ch] = ((u32::from(lut[ch][base[ch] as usize]) * aa
+++                            + u32::from(px[ch]) * inv
+++                            + 127)
+++                            / 255) as u8;
+++                    }
+++                    px[3] = (aa + (u32::from(px[3]) * inv + 127) / 255) as u8;
+++                }
+++                *depth = z;
+++                if let Some(inst) = instances_row.as_deref_mut() {
+++                    inst[i] = instance;
+++                }
+++                if !wrote {
+++                    row_lo = i;
+++                    wrote = true;
+++                }
+++                row_hi = i;
+++            }
+++            if wrote {
+++                band.bounds[0] = band.bounds[0].min((minx + row_lo) as i32);
+++                band.bounds[1] = band.bounds[1].min(y as i32);
+++                band.bounds[2] = band.bounds[2].max((minx + row_hi + 1) as i32);
+++                band.bounds[3] = band.bounds[3].max(y as i32 + 1);
+++            }
+++        }
+++    }
+++
+++    /// Zalith's original 2x2 average, kept word for word as the reference.
+++    fn downsample_exact2_stock(pixels: &[u8], src_width: usize, out: &mut [u8], w: usize, y0: usize) {
+++        let rows = out.len() / (w * 4);
+++        for row in 0..rows {
+++            let y = y0 + row;
+++            let src_row = (y * 2 * src_width) * 4;
+++            for x in 0..w {
+++                let l = x * 8;
+++                let out_off = (row * w + x) * 4;
+++                for ch in 0..4 {
+++                    let sum = u32::from(pixels[src_row + l + ch])
+++                        + u32::from(pixels[src_row + l + 4 + ch])
+++                        + u32::from(pixels[src_row + src_width * 4 + l + ch])
+++                        + u32::from(pixels[src_row + src_width * 4 + l + 4 + ch]);
+++                    out[out_off + ch] = ((sum + 2) >> 2) as u8;
+++                }
+++            }
+++        }
+++    }
+++
+++    fn r45_rng(state: &mut u64) -> f32 {
+++        *state ^= *state << 13;
+++        *state ^= *state >> 7;
+++        *state ^= *state << 17;
+++        (*state >> 40) as f32 / (1u64 << 24) as f32
+++    }
+++
+++    fn r45_texture(state: &mut u64) -> Texture {
+++        let (w, h) = (64u32, 64u32);
+++        let mut pixels = Vec::with_capacity((w * h) as usize);
+++        for n in 0..w * h {
+++            // the left half is see-through in whole 8x8 blocks, like an empty outer layer
+++            let (x, y) = (n % w, n / w);
+++            if x < 32 && ((x / 8 + y / 8) % 3 != 0) {
+++                pixels.push([9, 9, 9, if (x + y) % 5 == 0 { 15 } else { 0 }]);
+++                continue;
+++            }
+++            let pick = r45_rng(state);
+++            let alpha = if pick < 0.2 {
+++                0
+++            } else if pick < 0.3 {
+++                15
+++            } else if pick < 0.4 {
+++                16
+++            } else if pick < 0.6 {
+++                (r45_rng(state) * 255.) as u8
+++            } else {
+++                255
+++            };
+++            pixels.push([
+++                (r45_rng(state) * 255.) as u8,
+++                (r45_rng(state) * 255.) as u8,
+++                (r45_rng(state) * 255.) as u8,
+++                alpha,
+++            ]);
+++        }
+++        Texture {
+++            width: w,
+++            height: h,
+++            pixels,
+++        }
+++    }
+++
+++    #[test]
+++    fn r45_span_fill_matches_stock_triangle_byte_for_byte() {
+++        let (w, h) = (97usize, 83usize);
+++        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+++        let tex = r45_texture(&mut state);
+++        let mut lut = [[0u8; 256]; 3];
+++        for ch in 0..3 {
+++            for v in 0..256 {
+++                lut[ch][v] = ((v * (200 + ch * 20)) / 255) as u8;
+++            }
+++        }
+++        // Row bands as the launcher uses them: whole picture, and uneven slices.
+++        let splits: [&[usize]; 4] = [&[0, 83], &[0, 11, 22, 33, 44, 55, 66, 77, 83], &[0, 1, 2, 83], &[0, 40, 41, 83]];
+++        let mut drawn_pixels = 0usize;
+++        let skipped = std::cell::Cell::new(0usize);
+++        for round in 0..400 {
+++            let persp = round % 3 == 0;
+++            let pick = round % 2 == 0;
+++            let mut tris = Vec::new();
+++            for t in 0..24 {
+++                let big = t % 4 == 0;
+++                let span = if big { 140. } else { 30. };
+++                let cx = r45_rng(&mut state) * (w as f32 + 40.) - 20.;
+++                let cy = r45_rng(&mut state) * (h as f32 + 40.) - 20.;
+++                let mut p = [Vec3::ZERO; 3];
+++                for v in &mut p {
+++                    *v = Vec3::new(
+++                        cx + (r45_rng(&mut state) - 0.5) * span,
+++                        cy + (r45_rng(&mut state) - 0.5) * span,
+++                        r45_rng(&mut state) * 10.,
+++                    );
+++                }
+++                // Some exactly-on-the-grid corners, flat and upright edges, slivers.
+++                match t % 6 {
+++                    1 => {
+++                        for v in &mut p {
+++                            v.x = v.x.round();
+++                            v.y = v.y.round();
+++                        }
+++                    }
+++                    2 => p[1].y = p[0].y,
+++                    3 => p[2].x = p[0].x,
+++                    4 => {
+++                        for v in &mut p {
+++                            v.x = v.x.round() + 0.5;
+++                            v.y = v.y.round() + 0.5;
+++                        }
+++                    }
+++                    5 => {
+++                        p[2] = p[0] + (p[1] - p[0]) * 0.5 + Vec3::new(0.03, -0.02, 0.);
+++                    }
+++                    _ => {}
+++                }
+++                let wv = if persp {
+++                    [
+++                        0.5 + r45_rng(&mut state) * 3.,
+++                        0.5 + r45_rng(&mut state) * 3.,
+++                        0.5 + r45_rng(&mut state) * 3.,
+++                    ]
+++                } else {
+++                    [0.; 3]
+++                };
+++                let uv = if t % 3 == 0 {
+++                    // a small patch of the skin, the way a cube face maps
+++                    let u0 = (r45_rng(&mut state) * 8.).floor() * 8.;
+++                    let v0 = (r45_rng(&mut state) * 8.).floor() * 8.;
+++                    let e = 1. / 64.;
+++                    [Vec2::new(u0 + e, v0 + e), Vec2::new(u0 + 8. - e, v0 + e), Vec2::new(u0 + e, v0 + 8. - e)]
+++                } else {
+++                    [(); 3].map(|_| {
+++                        Vec2::new(r45_rng(&mut state) * 70. - 3., r45_rng(&mut state) * 70. - 3.)
+++                    })
+++                };
+++                tris.push((p, wv, uv, t as u32 + 1));
+++            }
+++            for split in splits {
+++                let run = |stock: bool| {
+++                    let mut pixels = vec![0u8; w * h * 4];
+++                    let mut depth = vec![f32::INFINITY; w * h];
+++                    let mut inst = vec![0u32; w * h];
+++                    let mut bounds = Vec::new();
+++                    for rows in split.windows(2) {
+++                        let (start, end) = (rows[0], rows[1]);
+++                        let mut band = Band {
+++                            pixels: &mut pixels[start * w * 4..end * w * 4],
+++                            depth: &mut depth[start * w..end * w],
+++                            instances: if pick {
+++                                Some(&mut inst[start * w..end * w])
+++                            } else {
+++                                None
+++                            },
+++                            width: w,
+++                            height: h,
+++                            start_row: start,
+++                            end_row: end,
+++                            first_row: start,
+++                            last_row: end,
+++                            bounds: [w as i32, h as i32, 0, 0],
+++                        };
+++                        for (p, wv, uv, id) in &tris {
+++                            let tri = Tri { p: *p, w: *wv, uv: *uv, shade: 1., tex: 0, instance: *id };
+++                            if !stock && tri_draws_nothing(&tri, &tex) {
+++                                skipped.set(skipped.get() + 1);
+++                                continue;
+++                            }
+++                            if stock {
+++                                triangle_stock(&mut band, *p, *wv, *uv, *id, &tex, &lut);
+++                            } else {
+++                                triangle(&mut band, *p, *wv, *uv, *id, &tex, &lut);
+++                            }
+++                        }
+++                        bounds.push(band.bounds);
+++                    }
+++                    let depth_bits: Vec<u32> = depth.iter().map(|d| d.to_bits()).collect();
+++                    (pixels, depth_bits, inst, bounds)
+++                };
+++                let stock = run(true);
+++                let fast = run(false);
+++                // the same bands again, each handed out in three pieces
+++                let pieces = {
+++                    let mut pixels = vec![0u8; w * h * 4];
+++                    let mut depth = vec![f32::INFINITY; w * h];
+++                    let mut inst = vec![0u32; w * h];
+++                    for rows in split.windows(2) {
+++                        let (start, end) = (rows[0], rows[1]);
+++                        let step = (end - start).div_ceil(3).max(1);
+++                        let mut first = start;
+++                        while first < end {
+++                            let last = (first + step).min(end);
+++                            let mut band = Band {
+++                                pixels: &mut pixels[first * w * 4..last * w * 4],
+++                                depth: &mut depth[first * w..last * w],
+++                                instances: if pick {
+++                                    Some(&mut inst[first * w..last * w])
+++                                } else {
+++                                    None
+++                                },
+++                                width: w,
+++                                height: h,
+++                                start_row: start,
+++                                end_row: end,
+++                                first_row: first,
+++                                last_row: last,
+++                                bounds: [w as i32, h as i32, 0, 0],
+++                            };
+++                            for (p, wv, uv, id) in &tris {
+++                                triangle(&mut band, *p, *wv, *uv, *id, &tex, &lut);
+++                            }
+++                            first = last;
+++                        }
+++                    }
+++                    let depth_bits: Vec<u32> = depth.iter().map(|d| d.to_bits()).collect();
+++                    (pixels, depth_bits, inst)
+++                };
+++                assert!(stock.0 == pieces.0, "colour differs when bands are cut in pieces, round {round}");
+++                assert!(stock.1 == pieces.1, "depth differs when bands are cut in pieces, round {round}");
+++                assert!(stock.2 == pieces.2, "pick ids differ when bands are cut in pieces, round {round}");
+++                drawn_pixels += stock.0.chunks_exact(4).filter(|px| px[3] != 0).count();
+++                assert!(stock.0 == fast.0, "colour differs in round {round}");
+++                assert!(stock.1 == fast.1, "depth differs in round {round}");
+++                assert!(stock.2 == fast.2, "pick ids differ in round {round}");
+++                assert_eq!(stock.3, fast.3, "written bounds differ in round {round}");
+++            }
+++        }
+++        assert!(drawn_pixels > 1_000_000, "the test drew too little: {drawn_pixels}");
+++        assert!(skipped.get() > 2_000, "the see-through skip was hardly used: {}", skipped.get());
+++    }
+++
+++    #[test]
+++    fn r45_small_cores_only_join_on_big_little_phones() {
+++        // Snapdragon 720G: 2 big + 6 small -> 1 big helper + 4 small helpers
+++        assert_eq!(small_core_helpers(2, Some(2), 8, true), 5);
+++        // switched off, or nothing known about the cores: as Zalith had it
+++        assert_eq!(small_core_helpers(2, Some(2), 8, false), 1);
+++        assert_eq!(small_core_helpers(8, None, 8, true), 7);
+++        // all cores alike
+++        assert_eq!(small_core_helpers(8, Some(8), 8, true), 7);
+++        // 4 big + 4 small
+++        assert_eq!(small_core_helpers(4, Some(4), 8, true), 5);
+++        // a small picture drawn on one thread gets no helpers
+++        assert_eq!(small_core_helpers(1, Some(2), 8, true), 0);
+++    }
+++
+++    #[test]
+++    fn r45_downsample_of_drawn_part_matches_stock_byte_for_byte() {
+++        let mut state = 0xD1B5_4A32_D192_ED03u64;
+++        for round in 0..300 {
+++            let w = 1 + (r45_rng(&mut state) * 40.) as usize;
+++            let h = 1 + (r45_rng(&mut state) * 40.) as usize;
+++            let (sw, sh) = (w * 2, h * 2);
+++            let mut bounds = [
+++                (r45_rng(&mut state) * sw as f32) as i32,
+++                (r45_rng(&mut state) * sh as f32) as i32,
+++                0,
+++                0,
+++            ];
+++            bounds[2] = bounds[0] + (r45_rng(&mut state) * (sw as i32 - bounds[0]) as f32) as i32 + (round % 2) as i32;
+++            bounds[3] = bounds[1] + (r45_rng(&mut state) * (sh as i32 - bounds[1]) as f32) as i32 + (round % 2) as i32;
+++            bounds[2] = bounds[2].min(sw as i32);
+++            bounds[3] = bounds[3].min(sh as i32);
+++            if round % 17 == 0 {
+++                // nothing drawn at all, the way draw() marks it
+++                bounds = [sw as i32, sh as i32, 0, 0];
+++            }
+++            let mut src = vec![0u8; sw * sh * 4];
+++            for y in bounds[1]..bounds[3] {
+++                for x in bounds[0]..bounds[2] {
+++                    for ch in 0..4 {
+++                        src[(y as usize * sw + x as usize) * 4 + ch] = (r45_rng(&mut state) * 256.) as u8;
+++                    }
+++                }
+++            }
+++            let mut want = vec![0xAAu8; w * h * 4];
+++            downsample_exact2_stock(&src, sw, &mut want, w, 0);
+++            // whole picture in one go, with stale bytes in the output first
+++            let mut got = vec![0x55u8; w * h * 4];
+++            downsample_exact2(&src, sw, &mut got, w, 0, bounds);
+++            assert!(want == got, "whole picture differs in round {round}");
+++            // and in row slices, the way the worker threads take it
+++            let mut got = vec![0x77u8; w * h * 4];
+++            let cut = (h / 2).max(1).min(h);
+++            downsample_exact2(&src, sw, &mut got[..cut * w * 4], w, 0, bounds);
+++            if cut < h {
+++                downsample_exact2(&src, sw, &mut got[cut * w * 4..], w, cut, bounds);
+++            }
+++            assert!(want == got, "sliced picture differs in round {round}");
+++        }
+++    }
++ }
 +diff --git a/PetLib/src/main/java/com/movtery/petlib/PetController.kt b/PetLib/src/main/java/com/movtery/petlib/PetController.kt
-+index 6a4e395..1514444 100644
++index 6a4e395..3199939 100644
 +--- a/PetLib/src/main/java/com/movtery/petlib/PetController.kt
 ++++ b/PetLib/src/main/java/com/movtery/petlib/PetController.kt
 +@@ -25,6 +25,7 @@ import android.graphics.PorterDuffXfermode
@@ -56746,7 +57784,15 @@ index 0000000..4cac6cd
 +             startFrameLoop()
 +         }
 +     }
-+@@ -424,18 +430,11 @@ class PetController(
++@@ -349,6 +355,7 @@ class PetController(
++     override fun close() {
++         if (released) return
++         released = true
+++        PetFrontPreview.leave(this)
++ 
++         mainHandler.post {
++             frameCallback?.let { Choreographer.getInstance().removeFrameCallback(it) }
++@@ -424,18 +431,17 @@ class PetController(
 +         if (width <= 0 || height <= 0) return
 + 
 +         // 帧率上限：跳过的帧不推进计时基准，帧间隔随之累积，动画按真实时间推进不受采样率影响
@@ -56760,16 +57806,21 @@ index 0000000..4cac6cd
 +-            1f / 60f
 +-        } else {
 +-            ((startedNanos - lastRenderNanos) / 1_000_000_000f).coerceIn(0.001f, 0.25f)
-+-        }
-+-        lastRenderNanos = startedNanos
 ++        // ZaRust R43: the same rule, kept in PetFrameClock; without a floor it draws on every
 ++        // display frame it can keep up with.
+++        // ZaRust R45: behind the preview of an open dialog this one holds its picture.
+++        // The clock starts over, so it carries on from here afterwards without a jump.
+++        if (!PetFrontPreview.mayDraw(this)) {
+++            frameClock.reset()
+++            return
++         }
++-        lastRenderNanos = startedNanos
 ++        val startedNanos = System.nanoTime()
 ++        val dt = frameClock.begin(startedNanos) ?: return
 + 
 +         // surface 被系统侧失效时，lockCanvas 可能抛异常，也可能只返回 null 并由
 +         // native 层打印错误。先锁画布再渲染，失败帧不产生渲染开销。
-+@@ -451,6 +450,9 @@ class PetController(
++@@ -451,6 +457,9 @@ class PetController(
 +             onSurfaceFailure(surface)
 +             return
 +         }
@@ -56779,7 +57830,7 @@ index 0000000..4cac6cd
 +         try {
 +             var back = backBuffer
 +             if (back == null || back.bitmap.width != width || back.bitmap.height != height) {
-+@@ -458,7 +460,14 @@ class PetController(
++@@ -458,7 +467,14 @@ class PetController(
 +                 backBuffer = back
 +             }
 +             // 渲染直写位图像素，位图为预乘 RGBA，随 SRC 模式整幅覆写画布
@@ -56795,7 +57846,7 @@ index 0000000..4cac6cd
 +             // 交换：刚完成的帧转为待提交，旧的前台缓冲留给下一轮光栅
 +             val previousFront = frontBuffer
 +             frontBuffer = back
-+@@ -486,7 +495,20 @@ class PetController(
++@@ -486,7 +502,20 @@ class PetController(
 +         }
 +         surfaceFailures = 0
 + 
@@ -56819,10 +57870,10 @@ index 0000000..4cac6cd
 +             Log.i(TAG, "Slow frame: ${costMs}ms (surface ${width}x${height})")
 +diff --git a/PetLib/src/main/java/com/movtery/petlib/PetFramePacing.kt b/PetLib/src/main/java/com/movtery/petlib/PetFramePacing.kt
 +new file mode 100644
-+index 0000000..3ed1d61
++index 0000000..7601c4a
 +--- /dev/null
 ++++ b/PetLib/src/main/java/com/movtery/petlib/PetFramePacing.kt
-+@@ -0,0 +1,178 @@
++@@ -0,0 +1,204 @@
 ++/*
 ++ * Zalith Launcher 2
 ++ * Copyright (C) 2025-2026 MovTery <movtery228@qq.com> and contributors
@@ -56867,6 +57918,15 @@ index 0000000..4cac6cd
 ++
 ++/** true: the preview's render thread runs at display priority instead of the default. */
 ++const val PET_RENDER_THREAD_DISPLAY_PRIORITY = true
+++
+++/**
+++ * ZaRust R45: true: while a preview marked "in front" is on screen (the one inside the
+++ * Lemari Pakaian dialog), the previews behind it keep their last picture instead of
+++ * drawing new ones, so the one in front gets the whole renderer. They carry on from
+++ * where they stopped once it is gone. false: every preview keeps animating, as in
+++ * the original.
+++ */
+++const val PET_PAUSE_BEHIND_FRONT_PREVIEW = true
 ++
 ++/** The original ceiling: nine tenths of a 60 Hz frame. */
 ++internal const val PET_ORIGINAL_MIN_FRAME_INTERVAL_NANOS = 1_000_000_000L / 60L * 9L / 10L
@@ -56917,6 +57977,23 @@ index 0000000..4cac6cd
 ++            lock.unlock()
 ++        }
 ++    }
+++}
+++
+++/** ZaRust R45: which previews are in front right now (see [PET_PAUSE_BEHIND_FRONT_PREVIEW]). */
+++object PetFrontPreview {
+++    private val front = java.util.concurrent.CopyOnWriteArraySet<Any>()
+++
+++    fun enter(owner: Any) {
+++        front.add(owner)
+++    }
+++
+++    fun leave(owner: Any) {
+++        front.remove(owner)
+++    }
+++
+++    /** @return false when [owner] is behind a preview that is in front and must hold its picture. */
+++    fun mayDraw(owner: Any, enabled: Boolean = PET_PAUSE_BEHIND_FRONT_PREVIEW): Boolean =
+++        !enabled || front.isEmpty() || front.contains(owner)
 ++}
 ++
 ++/** Where the preview's own log lines go besides logcat; the launcher points this at its log file. */
@@ -66388,11 +67465,14 @@ index 0000000..4cac6cd
 +         null
 +     }
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/components/_PetLib.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/components/_PetLib.kt
-+index b6b2d18..eb64959 100644
++index b6b2d18..29cdf13 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/components/_PetLib.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/components/_PetLib.kt
-+@@ -41,7 +41,9 @@ import com.movtery.petlib.PetAnimation
++@@ -39,9 +39,12 @@ import androidx.compose.ui.unit.dp
++ import com.movtery.petlib.ArmModel
++ import com.movtery.petlib.PetAnimation
 + import com.movtery.petlib.PetController
+++import com.movtery.petlib.PetFrontPreview
 + import com.movtery.petlib.PetGazeRouter
 + import com.movtery.petlib.PetPreview
 ++import com.movtery.petlib.PetPreviewLog
@@ -66401,8 +67481,20 @@ index 0000000..4cac6cd
 + 
 + /**
 +  * 设置皮肤，若皮肤数据传 null，则在 assets 中加载默认皮肤
-+@@ -149,6 +151,10 @@ fun PetModelView(
++@@ -129,6 +132,8 @@ internal fun calculatePetCameraDistance(width: Int, height: Int, safeAreaPx: Flo
++  * @param gazeEnabled 是否跟随 Activity 全局鼠标位置（窗口坐标）；
++  * 独立窗口中的预览与事件泵不同坐标系，应传 false
++  * @param safeArea 人物四周预留的安全距离
+++ * @param inFront ZaRust R45: this preview sits in a dialog on top of other previews;
+++ * while it is shown the ones behind it hold their picture
++  */
++ @Composable
++ fun PetModelView(
++@@ -147,8 +152,13 @@ fun PetModelView(
++     dragYaw: Boolean = true,
++     gazeEnabled: Boolean = true,
 +     safeArea: Dp = 8.dp,
+++    inFront: Boolean = false,
 + ) {
 +     val context = LocalContext.current
 ++    // ZaRust R43: the preview's frame-rate line goes to the launcher log too.
@@ -66412,6 +67504,17 @@ index 0000000..4cac6cd
 +     val petController = remember {
 +         PetController.create(skin ?: context.loadDefaultSkin(arm), arm)
 +     }
++@@ -159,6 +169,10 @@ fun PetModelView(
++     DisposableEffect(petController) {
++         onDispose { petController.close() }
++     }
+++    DisposableEffect(petController, inFront) {
+++        if (inFront) PetFrontPreview.enter(petController)
+++        onDispose { PetFrontPreview.leave(petController) }
+++    }
++ 
++     LaunchedEffect(petController, skin, arm) {
++         petController.setSkinDefaultable(context, skin, arm)
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/gyroscope/HorizonGyroscope.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/gyroscope/HorizonGyroscope.kt
 +new file mode 100644
 +index 0000000..19381dc
@@ -67913,7 +69016,7 @@ index 0000000..4cac6cd
 + private fun SelectGameVersionContent(
 +     isVisible: Boolean,
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt
-+index 2e6a1e2..31aa823 100644
++index 2e6a1e2..aabbf78 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt
 +@@ -118,15 +118,22 @@ import com.movtery.zalithlauncher.game.account.AccountType
@@ -68091,7 +69194,17 @@ index 0000000..4cac6cd
 +                 // 列表就绪前若本地有缓存披风则优先显示，列表加载完或切换时更新 ↑
 +                 runCatching {
 +                     account.getCapeFile()
-+@@ -1572,9 +1649,17 @@ fun ChangeSkinDialog(
++@@ -1540,7 +1617,8 @@ fun ChangeSkinDialog(
++                                 arm = previewArm,
++                                 animation = PetAnimation.Walking,
++                                 animationSpeed = 0.8f,
++-                                gazeEnabled = false
+++                                gazeEnabled = false,
+++                                inFront = true
++                             )
++                         }
++ 
++@@ -1572,9 +1650,17 @@ fun ChangeSkinDialog(
 +                                             }
 +                                         },
 +                                         onClick = {
@@ -68111,7 +69224,7 @@ index 0000000..4cac6cd
 +                                     )
 +                                 }
 + 
-+@@ -1625,8 +1710,8 @@ fun ChangeSkinDialog(
++@@ -1625,8 +1711,8 @@ fun ChangeSkinDialog(
 +                                 }
 +                             }
 + 
@@ -68122,7 +69235,7 @@ index 0000000..4cac6cd
 +                                 InfoLayoutTextItem(
 +                                     modifier = Modifier.fillMaxWidth(),
 +                                     title = if (isFetchingCapes) {
-+@@ -1728,7 +1813,7 @@ fun ChangeSkinDialog(
++@@ -1728,7 +1814,7 @@ fun ChangeSkinDialog(
 +         SelectCapeDialog(
 +             capes = buildList {
 +                 add(EmptyCape)
@@ -68131,7 +69244,7 @@ index 0000000..4cac6cd
 +             },
 +             selectedCape = cape,
 +             onSelected = { cape ->
-+@@ -1862,6 +1947,21 @@ private fun getCapeAvatar(
++@@ -1862,6 +1948,21 @@ private fun getCapeAvatar(
 +     size: Dp,
 +     density: Density
 + ): Bitmap? {

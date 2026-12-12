@@ -1,12 +1,15 @@
 diff --git a/crates/horizon-client-input/src/lib.rs b/crates/horizon-client-input/src/lib.rs
-index f5e8509..5bf2535 100644
+index f5e8509..e754ba3 100644
 --- a/crates/horizon-client-input/src/lib.rs
 +++ b/crates/horizon-client-input/src/lib.rs
-@@ -7,6 +7,7 @@ pub mod clipboard;
+@@ -7,6 +7,10 @@ pub mod clipboard;
  pub mod gamepad;
  pub mod input;
  pub mod interaction_input;
 +pub mod shield_r48;
++pub mod use_r51;
++pub mod use_r52;
++pub mod use_r53;
  pub mod key_names;
  pub mod keybinds;
  pub mod keymapping;
@@ -371,6 +374,1677 @@ index 0000000..042639b
 +            }
 +            let _ = pad.mcpe;
 +        }
++    }
++}
+diff --git a/crates/horizon-client-input/src/use_r51.rs b/crates/horizon-client-input/src/use_r51.rs
+new file mode 100644
+index 0000000..7c6947a
+--- /dev/null
++++ b/crates/horizon-client-input/src/use_r51.rs
+@@ -0,0 +1,453 @@
++//! ZaRust Round 51 (item 13): the use ("right click") order, as Java 26.3's
++//! client jar has it, as a pure model that can be tested without the game,
++//! and the `ZaRust use:` log line that names the hand and the step that took
++//! a click.
++//!
++//! `Minecraft.startUseItem` (read from the jar with javap):
++//!
++//! ```text
++//! if gameMode.isDestroying() return
++//! rightClickDelay = 4
++//! if player.isHandsBusy() return
++//! for hand in [MAIN_HAND, OFF_HAND]:
++//!     stack = player.getItemInHand(hand)
++//!     if !stack.isItemEnabled(..) return
++//!     ENTITY hit (in range): r = gameMode.interact(player, entity, hit, hand)
++//!                            Success (SUCCESS/CONSUME/..) -> return
++//!     BLOCK hit:  r = gameMode.useItemOn(player, hand, hit)
++//!                            Success -> return;  Fail -> return
++//!     if !stack.isEmpty(): r = gameMode.useItem(player, hand)
++//!                            Success -> return
++//! ```
++//!
++//! `MultiPlayerGameMode.performUseItemOn`: unless
++//! `player.isSecondaryUseActive()` with something in either hand, the block's
++//! `useItemOn` (and, for the main hand, `useWithoutItem` when that answered
++//! TRY_WITH_EMPTY_HAND) comes first; then, off cooldown, the stack's `useOn`.
++//!
++//! The one rule in the jar that names the shield:
++//! `BlockTransformer.playerHasBlockingItemUseIntent` makes the main hand's
++//! axe, hoe or shovel (`Item.Properties.axe/hoe/shovel` set
++//! `DataComponents.BLOCK_TRANSFORMER`) PASS while the off hand holds an item
++//! with `DataComponents.BLOCKS_ATTACKS` and the player is not sneaking, so the
++//! off hand's `Item.use` raises the shield. Sneaking, the tool acts.
++use std::sync::atomic::{AtomicU8, Ordering};
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Hand {
++    Main,
++    Off,
++}
++
++/// `InteractionResult`, as far as `Minecraft.startUseItem` tells them apart.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Res {
++    /// `InteractionResult.Success`: SUCCESS, SUCCESS_SERVER, CONSUME.
++    Success,
++    Fail,
++    /// PASS, and TRY_WITH_EMPTY_HAND once the empty hand passed too.
++    Pass,
++}
++
++/// What the crosshair is on.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Target {
++    Entity,
++    Block,
++    Miss,
++}
++
++/// The step of `Minecraft.startUseItem` that ended a click.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Step {
++    /// `MultiPlayerGameMode.interact`.
++    Entity,
++    /// `MultiPlayerGameMode.useItemOn`: the block's own use or the item's `useOn`.
++    Block,
++    /// `useItemOn` answered FAIL: the click ends, nothing else is tried.
++    BlockFail,
++    /// `MultiPlayerGameMode.useItem`: `Item.use`.
++    Item,
++}
++
++/// What one hand's turn would answer: its entity interaction, its
++/// `useItemOn` and its `useItem`. `empty` is `ItemStack.isEmpty`.
++#[derive(Clone, Copy, Debug)]
++pub struct Turn {
++    pub empty: bool,
++    pub entity: Res,
++    pub block: Res,
++    pub item: Res,
++}
++
++impl Turn {
++    pub const NOTHING: Turn = Turn {
++        empty: true,
++        entity: Res::Pass,
++        block: Res::Pass,
++        item: Res::Pass,
++    };
++}
++
++/// `Minecraft.startUseItem`: the hand and step that end the click, if any.
++#[must_use]
++pub fn resolve(target: Target, main: Turn, off: Turn) -> Option<(Hand, Step)> {
++    for (hand, turn) in [(Hand::Main, main), (Hand::Off, off)] {
++        match target {
++            Target::Entity => {
++                if turn.entity == Res::Success {
++                    return Some((hand, Step::Entity));
++                }
++            }
++            Target::Block => match turn.block {
++                Res::Success => return Some((hand, Step::Block)),
++                Res::Fail => return Some((hand, Step::BlockFail)),
++                Res::Pass => {}
++            },
++            Target::Miss => {}
++        }
++        if !turn.empty && turn.item == Res::Success {
++            return Some((hand, Step::Item));
++        }
++    }
++    None
++}
++
++/// `BlockTransformer.playerHasBlockingItemUseIntent`: the transformer of
++/// `hand` passes, so the off hand's blocking item is used instead.
++#[must_use]
++pub fn blocking_item_use_intent(hand: Hand, off_blocks_attacks: bool, sneaking: bool) -> bool {
++    hand == Hand::Main && off_blocks_attacks && !sneaking
++}
++
++/// `MultiPlayerGameMode.performUseItemOn`: whether the block's own use is
++/// skipped (`isSecondaryUseActive` with something in either hand).
++#[must_use]
++pub fn sneak_bypasses_block(sneaking: bool, main_empty: bool, off_empty: bool) -> bool {
++    sneaking && !(main_empty && off_empty)
++}
++
++// The step that took the click being resolved: 0 none, else 1 + hand * 4 + step.
++static WON: AtomicU8 = AtomicU8::new(0);
++// Whether the last line said that nothing took the click (said once, not
++// every fourth tick of a held button).
++static LAST_NONE: AtomicU8 = AtomicU8::new(0);
++
++/// A click starts being resolved.
++pub fn begin() {
++    WON.store(0, Ordering::Relaxed);
++}
++
++/// `hand`'s `step` ended the click (the first one counts).
++pub fn won(hand: Hand, step: Step) {
++    let code = 1 + (hand as u8) * 4 + step as u8;
++    let _ = WON.compare_exchange(0, code, Ordering::Relaxed, Ordering::Relaxed);
++}
++
++/// The click's winner, once resolved.
++#[must_use]
++pub fn take() -> Option<(Hand, Step)> {
++    let code = WON.swap(0, Ordering::Relaxed);
++    let code = code.checked_sub(1)?;
++    let hand = if code / 4 == 0 { Hand::Main } else { Hand::Off };
++    let step = match code % 4 {
++        0 => Step::Entity,
++        1 => Step::Block,
++        2 => Step::BlockFail,
++        _ => Step::Item,
++    };
++    Some((hand, step))
++}
++
++/// Whether this result gets a line: every click something took, and the
++/// first of a run that nothing took.
++#[must_use]
++pub fn should_log(winner: Option<(Hand, Step)>) -> bool {
++    match winner {
++        Some(_) => {
++            LAST_NONE.store(0, Ordering::Relaxed);
++            true
++        }
++        None => LAST_NONE.swap(1, Ordering::Relaxed) == 0,
++    }
++}
++
++/// The line the log gets for a resolved click.
++#[must_use]
++pub fn log_line(
++    winner: Option<(Hand, Step)>,
++    target: Target,
++    main: &str,
++    off: &str,
++    sneaking: bool,
++    shield_intent: bool,
++) -> String {
++    let won = match winner {
++        Some((hand, step)) => format!(
++            "hand={} step={}",
++            match hand {
++                Hand::Main => "main",
++                Hand::Off => "off",
++            },
++            match step {
++                Step::Entity => "entity-interact",
++                Step::Block => "use-item-on",
++                Step::BlockFail => "use-item-on-FAIL",
++                Step::Item => "use-item",
++            }
++        ),
++        None => "nothing took it (all PASS)".to_string(),
++    };
++    let target = match target {
++        Target::Entity => "entity",
++        Target::Block => "block",
++        Target::Miss => "miss",
++    };
++    let intent = if shield_intent {
++        " tool=PASS(java BlockTransformer: off-hand shield first unless sneaking)"
++    } else {
++        ""
++    };
++    format!(
++        "ZaRust use: {won} target={target} main={} off={} sneaking={sneaking}{intent}",
++        if main.is_empty() { "-" } else { main },
++        if off.is_empty() { "-" } else { off },
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    const S: Res = Res::Success;
++    const P: Res = Res::Pass;
++    const F: Res = Res::Fail;
++    fn t(entity: Res, block: Res, item: Res) -> Turn {
++        Turn {
++            empty: false,
++            entity,
++            block,
++            item,
++        }
++    }
++    /// A shield: `Item.use` CONSUME (startUsingItem), nothing on a block or mob.
++    const SHIELD: Turn = Turn {
++        empty: false,
++        entity: P,
++        block: P,
++        item: S,
++    };
++    /// A sword, a pickaxe, a stick: nothing to use.
++    const PLAIN: Turn = Turn {
++        empty: false,
++        entity: P,
++        block: P,
++        item: P,
++    };
++
++    // ---- the shield rule itself --------------------------------------
++    #[test]
++    fn tool_with_off_hand_shield_passes_unless_sneaking() {
++        assert!(blocking_item_use_intent(Hand::Main, true, false));
++        assert!(!blocking_item_use_intent(Hand::Main, true, true));
++        assert!(!blocking_item_use_intent(Hand::Main, false, false));
++        // A tool in the OFF hand never yields (shield in the main hand).
++        assert!(!blocking_item_use_intent(Hand::Off, true, false));
++    }
++    #[test]
++    fn axe_hoe_shovel_on_block_with_shield_not_sneaking_raises_shield() {
++        // transformBlock PASSes, the tool has no Item.use: the off hand's turn.
++        let tool = t(P, P, P);
++        assert_eq!(
++            resolve(Target::Block, tool, SHIELD),
++            Some((Hand::Off, Step::Item))
++        );
++    }
++    #[test]
++    fn axe_hoe_shovel_on_block_with_shield_sneaking_acts() {
++        let tool = t(P, S, P);
++        assert_eq!(
++            resolve(Target::Block, tool, SHIELD),
++            Some((Hand::Main, Step::Block))
++        );
++    }
++    #[test]
++    fn shield_in_main_hand_tool_in_off_hand_raises_shield() {
++        // Main: block PASS, Item.use CONSUME -> the off hand is never tried.
++        assert_eq!(
++            resolve(Target::Block, SHIELD, t(P, S, P)),
++            Some((Hand::Main, Step::Item))
++        );
++    }
++
++    // ---- main-hand actions that win over the off-hand shield ----------
++    #[test]
++    fn main_hand_block_action_success_never_reaches_the_shield() {
++        // shears on pumpkin/hive, flint and steel, fire charge, bone meal,
++        // honeycomb, placing a block / boat / minecart / armor stand / frame /
++        // painting / end crystal / spawn egg, bucket on cauldron, bottle on
++        // hive, dye on sign, brush (CONSUME), compass on lodestone, ender eye
++        // in a frame, potion on dirt: useItemOn Success.
++        for main in [t(P, S, P), t(P, S, S)] {
++            assert_eq!(
++                resolve(Target::Block, main, SHIELD),
++                Some((Hand::Main, Step::Block))
++            );
++        }
++    }
++    #[test]
++    fn block_gui_and_interactive_blocks_win_over_everything() {
++        // door, chest, lever, button, crafting table..: useWithoutItem
++        // Success on the main hand's turn, whatever either hand holds.
++        for main in [Turn { block: S, ..Turn::NOTHING }, t(P, S, P), t(P, S, S)] {
++            assert_eq!(
++                resolve(Target::Block, main, SHIELD),
++                Some((Hand::Main, Step::Block))
++            );
++        }
++    }
++    #[test]
++    fn a_failed_placement_ends_the_click_without_the_shield() {
++        // BlockItem.place FAIL, flint and steel FAIL, minecart off rails..
++        assert_eq!(
++            resolve(Target::Block, t(P, F, S), SHIELD),
++            Some((Hand::Main, Step::BlockFail))
++        );
++    }
++    #[test]
++    fn main_hand_entity_interaction_wins() {
++        // feeding, breeding, taming, trading, mounting, shearing, lead, name
++        // tag, saddle, dye on sheep, bucket on cow/fish, item frame, boat.
++        assert_eq!(
++            resolve(Target::Entity, t(S, P, P), SHIELD),
++            Some((Hand::Main, Step::Entity))
++        );
++    }
++    #[test]
++    fn a_passing_entity_falls_to_the_items_never_to_a_block() {
++        // Sword on a mob that takes nothing: main PASS, off hand's turn asks
++        // the entity again, then raises the shield.
++        assert_eq!(
++            resolve(Target::Entity, PLAIN, SHIELD),
++            Some((Hand::Off, Step::Item))
++        );
++        // The off hand's own entity interaction (a lead in the off hand).
++        assert_eq!(
++            resolve(Target::Entity, PLAIN, t(S, P, P)),
++            Some((Hand::Off, Step::Entity))
++        );
++    }
++    #[test]
++    fn main_hand_usable_wins_in_the_air_and_on_a_passing_block() {
++        // bow, crossbow, trident, food when hungry, potion, ender pearl,
++        // snowball, egg, fishing rod, spyglass, goat horn, wind charge,
++        // firework while gliding, bundle, book, empty map, bucket on water.
++        for target in [Target::Miss, Target::Block, Target::Entity] {
++            assert_eq!(
++                resolve(target, t(P, P, S), SHIELD),
++                Some((Hand::Main, Step::Item))
++            );
++        }
++    }
++
++    // ---- the shield correctly wins ------------------------------------
++    #[test]
++    fn nothing_usable_in_the_main_hand_raises_the_shield() {
++        // sword, pickaxe, mace, stick, an empty hand; food when not hungry
++        // (FAIL from Item.use is not Success), a bow without arrows (FAIL),
++        // an empty bucket with no fluid (PASS), an item on cooldown (PASS).
++        let empty = Turn::NOTHING;
++        for main in [PLAIN, empty, t(P, P, F)] {
++            for target in [Target::Miss, Target::Block, Target::Entity] {
++                assert_eq!(
++                    resolve(target, main, SHIELD),
++                    Some((Hand::Off, Step::Item)),
++                    "{main:?} {target:?}"
++                );
++            }
++        }
++    }
++    #[test]
++    fn an_empty_hand_is_never_used_as_an_item() {
++        let lying = Turn {
++            item: S,
++            ..Turn::NOTHING
++        };
++        assert_eq!(resolve(Target::Miss, lying, Turn::NOTHING), None);
++    }
++    #[test]
++    fn off_hand_block_action_comes_before_main_hand_never() {
++        // Torch in the off hand, pickaxe in the main: the off hand places.
++        assert_eq!(
++            resolve(Target::Block, PLAIN, t(P, S, P)),
++            Some((Hand::Off, Step::Block))
++        );
++        // Both could: the main hand's wins.
++        assert_eq!(
++            resolve(Target::Block, t(P, S, P), t(P, S, P)),
++            Some((Hand::Main, Step::Block))
++        );
++    }
++
++    // ---- sneaking ------------------------------------------------------
++    #[test]
++    fn sneak_skips_the_block_only_with_something_in_a_hand() {
++        assert!(sneak_bypasses_block(true, false, true));
++        assert!(sneak_bypasses_block(true, true, false));
++        assert!(!sneak_bypasses_block(true, true, true));
++        assert!(!sneak_bypasses_block(false, false, false));
++    }
++    #[test]
++    fn sneaking_at_a_chest_with_a_shield_raises_the_shield() {
++        // The chest is skipped (shield in the off hand fills a hand), the
++        // sword has nothing: the shield goes up.
++        assert_eq!(
++            resolve(Target::Block, PLAIN, SHIELD),
++            Some((Hand::Off, Step::Item))
++        );
++    }
++
++    // ---- bookkeeping and the log line -----------------------------------
++    #[test]
++    fn the_first_winner_is_kept_and_taken_once() {
++        begin();
++        assert_eq!(take(), None);
++        begin();
++        won(Hand::Off, Step::Item);
++        won(Hand::Main, Step::Block);
++        assert_eq!(take(), Some((Hand::Off, Step::Item)));
++        assert_eq!(take(), None);
++        for (hand, step) in [
++            (Hand::Main, Step::Entity),
++            (Hand::Main, Step::Block),
++            (Hand::Main, Step::BlockFail),
++            (Hand::Main, Step::Item),
++            (Hand::Off, Step::Entity),
++            (Hand::Off, Step::Block),
++            (Hand::Off, Step::BlockFail),
++            (Hand::Off, Step::Item),
++        ] {
++            begin();
++            won(hand, step);
++            assert_eq!(take(), Some((hand, step)));
++        }
++    }
++    #[test]
++    fn the_line_names_hand_step_and_the_shield_rule() {
++        let line = log_line(
++            Some((Hand::Off, Step::Item)),
++            Target::Block,
++            "minecraft:iron_axe",
++            "minecraft:shield",
++            false,
++            true,
++        );
++        assert!(line.starts_with("ZaRust use: hand=off step=use-item target=block"));
++        assert!(line.contains("main=minecraft:iron_axe off=minecraft:shield sneaking=false"));
++        assert!(line.contains("tool=PASS"));
++        let line = log_line(None, Target::Miss, "", "", true, false);
++        assert_eq!(
++            line,
++            "ZaRust use: nothing took it (all PASS) target=miss main=- off=- sneaking=true"
++        );
++    }
++}
+diff --git a/crates/horizon-client-input/src/use_r52.rs b/crates/horizon-client-input/src/use_r52.rs
+new file mode 100644
+index 0000000..a5a34a3
+--- /dev/null
++++ b/crates/horizon-client-input/src/use_r52.rs
+@@ -0,0 +1,555 @@
++//! ZaRust r52: what Java 26.3's CLIENT answers for a right click, per item
++//! class (`Item.useOn`, `Item.use`), per block class (`Block.useItemOn`,
++//! `Block.useWithoutItem`) and per mob, for the cases the click path did not
++//! predict. Read from the 26.3 jar's bytecode. Pure: facts in, result out.
++//!
++//! `Minecraft.startUseItem` ends a click at a hand's entity step on any
++//! `Success`, at its block step on `Success` or `Fail`, and at its item step
++//! on `Success` only. `SUCCESS` swings on the client; `CONSUME` and
++//! `SUCCESS_SERVER` are `Success` too but the client does not swing.
++
++/// `InteractionResult` as the client sees it.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Res {
++    /// `SUCCESS`: ends the click, this hand swings.
++    Success,
++    /// `CONSUME` or `SUCCESS_SERVER`: ends the click, no client swing.
++    Quiet,
++    /// `FAIL`: ends the click at a block step only.
++    Fail,
++    /// `PASS`: the next step runs.
++    Pass,
++}
++
++impl Res {
++    /// Whether a block step (`MultiPlayerGameMode.useItemOn`) ends the click.
++    pub fn ends_block_step(self) -> bool {
++        !matches!(self, Res::Pass)
++    }
++    /// Whether an entity or item step ends the click (`Success` only).
++    pub fn ends_step(self) -> bool {
++        matches!(self, Res::Success | Res::Quiet)
++    }
++    pub fn swings(self) -> bool {
++        self == Res::Success
++    }
++    fn of(success: bool, otherwise: Res) -> Res {
++        if success { Res::Success } else { otherwise }
++    }
++}
++
++/// The items whose `Item.useOn` the click path did not answer as Java does.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ItemOn {
++    /// `FlintAndSteelItem` / `FireChargeItem`: lights a campfire, candle or
++    /// candle cake, or sets fire beside the face; never PASS.
++    Igniter { can_light: bool, fire_fits: bool },
++    /// `EndCrystalItem`: obsidian or bedrock with an empty block above and
++    /// no entity there; never PASS.
++    EndCrystal { base: bool, above_empty: bool, clear: bool },
++    /// `HangingEntityItem` (painting, item frame, glow item frame): FAIL
++    /// when `mayPlace` refuses; never PASS.
++    Hanging { may_place: bool },
++    /// `MinecartItem`: FAIL off `#rails`; never PASS.
++    Minecart { on_rail: bool },
++    /// `SpawnEggItem`: SUCCESS on a client; never PASS.
++    SpawnEgg,
++    /// `ArmorStandItem`: FAIL when it does not fit; never PASS.
++    ArmorStand { fits: bool },
++    /// `CushionItem`: FAIL when it may not be placed; never PASS.
++    Cushion { fits: bool },
++    /// `CompassItem`: SUCCESS on a lodestone.
++    Compass { lodestone: bool },
++    /// `EnderEyeItem`: SUCCESS on an End portal frame with no eye.
++    EnderEye { empty_frame: bool },
++    /// `FireworkRocketItem`: PASS only while fall flying.
++    Firework { fall_flying: bool },
++    /// `PotionItem`: a water bottle on `#convertible_to_mud`, not from below.
++    Potion { water: bool, mud_source: bool, face_down: bool },
++    /// `ShearsItem`: a growing plant head (vines, kelp) not at its max age.
++    Shears { growing_head: bool },
++    /// `PlaceOnWaterBlockItem` (lily pad, frogspawn): `useOn` is PASS, the
++    /// placing is `use`.
++    PlaceOnWater,
++}
++
++/// `Item.useOn` on a client level. The caller has already let the block
++/// pass, and answers PASS itself for an item on cooldown or an adventure
++/// player without `can_place_on` (`ItemStack.useOn`).
++pub fn item_use_on(item: ItemOn) -> Res {
++    match item {
++        ItemOn::Igniter { can_light, fire_fits } => Res::of(can_light || fire_fits, Res::Fail),
++        ItemOn::EndCrystal { base, above_empty, clear } => {
++            Res::of(base && above_empty && clear, Res::Fail)
++        }
++        ItemOn::Hanging { may_place } => Res::of(may_place, Res::Fail),
++        ItemOn::Minecart { on_rail } => Res::of(on_rail, Res::Fail),
++        ItemOn::SpawnEgg => Res::Success,
++        ItemOn::ArmorStand { fits } => Res::of(fits, Res::Fail),
++        ItemOn::Cushion { fits } => Res::of(fits, Res::Fail),
++        ItemOn::Compass { lodestone } => Res::of(lodestone, Res::Pass),
++        ItemOn::EnderEye { empty_frame } => Res::of(empty_frame, Res::Pass),
++        ItemOn::Firework { fall_flying } => Res::of(!fall_flying, Res::Pass),
++        ItemOn::Potion { water, mud_source, face_down } => {
++            Res::of(water && mud_source && !face_down, Res::Pass)
++        }
++        ItemOn::Shears { growing_head } => Res::of(growing_head, Res::Pass),
++        ItemOn::PlaceOnWater => Res::Pass,
++    }
++}
++
++/// Which `ItemOn` class an item id belongs to, by name alone (the facts are
++/// the caller's). `None`: not one of r52's items.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ItemClass {
++    Igniter,
++    EndCrystal,
++    Painting,
++    ItemFrame,
++    Minecart,
++    SpawnEgg,
++    Compass,
++    EnderEye,
++    Firework,
++    Potion,
++    Shears,
++    PlaceOnWater,
++}
++
++pub fn item_class(id: &str) -> Option<ItemClass> {
++    let id = id.strip_prefix("minecraft:").unwrap_or(id);
++    Some(match id {
++        "flint_and_steel" | "fire_charge" => ItemClass::Igniter,
++        "end_crystal" => ItemClass::EndCrystal,
++        "painting" => ItemClass::Painting,
++        "item_frame" | "glow_item_frame" => ItemClass::ItemFrame,
++        "minecart" | "chest_minecart" | "furnace_minecart" | "tnt_minecart"
++        | "hopper_minecart" | "command_block_minecart" => ItemClass::Minecart,
++        "compass" => ItemClass::Compass,
++        "ender_eye" => ItemClass::EnderEye,
++        "firework_rocket" => ItemClass::Firework,
++        "potion" => ItemClass::Potion,
++        "shears" => ItemClass::Shears,
++        "lily_pad" | "frogspawn" => ItemClass::PlaceOnWater,
++        _ if id.ends_with("_spawn_egg") => ItemClass::SpawnEgg,
++        _ => return None,
++    })
++}
++
++/// The four cauldron blocks.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Cauldron {
++    Empty,
++    /// Water, with its level 1..=3.
++    Water(u8),
++    Lava,
++    /// Powder snow, with its level 1..=3.
++    PowderSnow(u8),
++}
++
++/// What the held stack is to a cauldron.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum CauldronItem {
++    WaterBucket,
++    LavaBucket,
++    PowderSnowBucket,
++    Bucket,
++    GlassBottle,
++    /// A potion whose contents are plain water.
++    WaterBottle,
++    /// An item of `#cauldron_can_remove_dye` carrying a dyed colour.
++    Dyed,
++    /// A banner with at least one pattern.
++    PatternedBanner,
++    /// A dyed shulker box.
++    DyedShulkerBox,
++    Other,
++}
++
++/// `AbstractCauldronBlock.useItemOn` (`CauldronInteractions`): `None` is
++/// TRY_WITH_EMPTY_HAND (a cauldron has no `useWithoutItem`, so the item's
++/// own turn comes).
++pub fn cauldron(c: Cauldron, item: CauldronItem, under_water: bool) -> Option<Res> {
++    use CauldronItem as I;
++    match (c, item) {
++        // addDefaultInteractions: every cauldron takes the three buckets;
++        // lava and powder snow are CONSUME (nothing poured) under water.
++        (_, I::WaterBucket) => Some(Res::Success),
++        (_, I::LavaBucket | I::PowderSnowBucket) => {
++            Some(if under_water { Res::Quiet } else { Res::Success })
++        }
++        (Cauldron::Empty, I::WaterBottle) => Some(Res::Success),
++        (Cauldron::Water(level), I::Bucket) => (level == 3).then_some(Res::Success),
++        (Cauldron::Water(_), I::GlassBottle) => Some(Res::Success),
++        (Cauldron::Water(level), I::WaterBottle) => (level != 3).then_some(Res::Success),
++        (Cauldron::Water(_), I::Dyed | I::PatternedBanner | I::DyedShulkerBox) => {
++            Some(Res::Success)
++        }
++        (Cauldron::Lava, I::Bucket) => Some(Res::Success),
++        (Cauldron::PowderSnow(level), I::Bucket) => (level == 3).then_some(Res::Success),
++        _ => None,
++    }
++}
++
++/// The blocks whose `useItemOn` / `useWithoutItem` the click path did not
++/// answer as Java's client does.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum BlockOn {
++    /// `PumpkinBlock.useItemOn`: shears carve it.
++    Pumpkin { shears: bool },
++    /// `TntBlock.useItemOn`: flint and steel or a fire charge primes it.
++    Tnt { igniter: bool },
++    /// `LecternBlock`: a book is placed, an empty main hand passes, anything
++    /// else is CONSUME; with a book it opens.
++    Lectern { has_book: bool, book: bool, empty: bool },
++    /// `VaultBlock.useItemOn`: any item on an active vault (the server tries
++    /// the key).
++    Vault { active: bool, empty: bool },
++    /// `RedStoneOreBlock.useItemOn`: SUCCESS unless a block item that can be
++    /// placed is held.
++    RedstoneOre { placeable_block: bool },
++    /// `CampfireBlock.useItemOn`: a `campfire_input` item is CONSUME on a
++    /// client.
++    CampfireFood { cookable: bool },
++    /// `SignBlock.useItemOn` on a client: SUCCESS for an applicator (dye,
++    /// ink sac, glow ink sac, honeycomb) a builder holds or a waxed sign,
++    /// else CONSUME; `chains` is another hanging sign aimed to chain (PASS).
++    Sign { chains: bool, applicator: bool, may_build: bool, waxed: bool },
++    /// `CakeBlock.useWithoutItem` on a client that cannot eat: CONSUME with
++    /// an empty main hand, else PASS.
++    FullCake { main_hand_empty: bool },
++}
++
++/// The result of the block's turn for `main` hand or the off hand; `None`
++/// leaves it to the code that was already there. The off hand never runs
++/// `useWithoutItem` (`TryEmptyHandInteraction` counts for the main hand
++/// only), so a TRY_WITH_EMPTY_HAND answer is PASS for it.
++pub fn block_use(block: BlockOn, main: bool) -> Option<Res> {
++    Some(match block {
++        BlockOn::Pumpkin { shears } => {
++            if !shears {
++                return None;
++            }
++            Res::Success
++        }
++        BlockOn::Tnt { igniter } => {
++            if !igniter {
++                return None;
++            }
++            Res::Success
++        }
++        BlockOn::Lectern { has_book, book, empty } => {
++            if has_book {
++                // TRY_WITH_EMPTY_HAND, then useWithoutItem opens it: SUCCESS.
++                if main { Res::Success } else { Res::Pass }
++            } else if book {
++                // tryPlaceBook answers true on a client.
++                Res::Success
++            } else if empty && main {
++                Res::Pass
++            } else if main {
++                // TRY_WITH_EMPTY_HAND, then useWithoutItem: CONSUME.
++                Res::Quiet
++            } else {
++                Res::Pass
++            }
++        }
++        BlockOn::Vault { active, empty } => {
++            if active && !empty {
++                Res::Quiet
++            } else {
++                return None;
++            }
++        }
++        BlockOn::RedstoneOre { placeable_block } => {
++            if placeable_block { Res::Pass } else { Res::Success }
++        }
++        BlockOn::CampfireFood { cookable } => {
++            if !cookable {
++                return None;
++            }
++            Res::Quiet
++        }
++        BlockOn::Sign { chains, applicator, may_build, waxed } => {
++            if chains {
++                Res::Pass
++            } else if (applicator && may_build) || waxed {
++                Res::Success
++            } else {
++                Res::Quiet
++            }
++        }
++        BlockOn::FullCake { main_hand_empty } => {
++            if main && main_hand_empty { Res::Quiet } else { Res::Pass }
++        }
++    })
++}
++
++/// `Item.use` on a client for the items the click path answered wrongly.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ItemUse {
++    /// `BrushItem` has no `use`: `Item.use` is PASS.
++    Brush,
++    /// `FoodOnAStickItem.use`: PASS on a client (the server boosts).
++    FoodOnAStick,
++    /// `TridentItem.use`: FAIL when about to break, or Riptide out of water
++    /// and rain; else CONSUME.
++    Trident { starts: bool },
++    /// `EnderEyeItem.use`: PASS while an End portal frame is aimed at.
++    EnderEye { aims_at_frame: bool },
++    /// `SpawnEggItem.use`: PASS unless the fluid ray meets a block; then a
++    /// client answers SUCCESS.
++    SpawnEgg { ray_hits: bool },
++    /// `PlaceOnWaterBlockItem.use`: `BlockItem.useOn` above what the fluid
++    /// ray met: SUCCESS when it can be placed there, else FAIL.
++    PlaceOnWater { places: bool },
++}
++
++pub fn item_use(item: ItemUse) -> Res {
++    match item {
++        ItemUse::Brush | ItemUse::FoodOnAStick => Res::Pass,
++        ItemUse::Trident { starts } => {
++            if starts { Res::Quiet } else { Res::Fail }
++        }
++        ItemUse::EnderEye { aims_at_frame } => {
++            if aims_at_frame { Res::Pass } else { Res::Quiet }
++        }
++        ItemUse::SpawnEgg { ray_hits } => Res::of(ray_hits, Res::Pass),
++        ItemUse::PlaceOnWater { places } => Res::of(places, Res::Fail),
++    }
++}
++
++/// The mob cases the client's copy answered differently from Java's.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum MobUse {
++    /// `Mob.checkAndHandleImportantInteractions`: ANY spawn egg on a mob is
++    /// SUCCESS_SERVER on a client (the server passes for another kind).
++    SpawnEgg,
++    /// `DyeItem.interactLivingEntity`: a live, unsheared sheep of another
++    /// colour.
++    DyeOnSheep { sheared: bool, same_colour: bool },
++    /// `Sheep.mobInteract`: shears are CONSUME on a client.
++    ShearsOnSheep,
++    /// `Bogged.mobInteract`: shears on one not yet sheared.
++    ShearsOnBogged { sheared: bool },
++    /// `Dolphin.mobInteract`: an item of `#fishes`.
++    FishOnDolphin,
++    /// `Equippable.equipOnTarget` (saddle on a pig or strider, harness on a
++    /// happy ghast): the mob can wear it and the slot is empty.
++    Equip { can_wear: bool, slot_empty: bool },
++    /// `AbstractNautilus.mobInteract`: a tame adult is ridden or opened.
++    Nautilus { baby: bool, tame: bool },
++    /// `CopperGolem.mobInteract`: an empty hand takes the item it holds.
++    CopperGolem { hand_empty: bool, holds_item: bool },
++    /// `Armadillo.mobInteract`: FAIL while scared (not `Success`: the item
++    /// step runs).
++    ScaredArmadillo,
++    /// `Animal.mobInteract` with its food on a client: SUCCESS for a baby
++    /// (it ages), CONSUME for an adult.
++    AnimalFood { baby: bool },
++    /// `Entity.interact` with a lead on a client: CONSUME.
++    Lead,
++    /// `ZombieVillager.mobInteract` with a golden apple: no client swing.
++    GoldenAppleOnZombieVillager,
++}
++
++pub fn mob_use(m: MobUse) -> Res {
++    match m {
++        MobUse::SpawnEgg
++        | MobUse::ShearsOnSheep
++        | MobUse::Lead
++        | MobUse::GoldenAppleOnZombieVillager => Res::Quiet,
++        MobUse::DyeOnSheep { sheared, same_colour } => Res::of(!sheared && !same_colour, Res::Pass),
++        MobUse::ShearsOnBogged { sheared } => Res::of(!sheared, Res::Pass),
++        MobUse::FishOnDolphin => Res::Success,
++        MobUse::Equip { can_wear, slot_empty } => Res::of(can_wear && slot_empty, Res::Pass),
++        MobUse::Nautilus { baby, tame } => Res::of(!baby && tame, Res::Pass),
++        MobUse::CopperGolem { hand_empty, holds_item } => Res::of(hand_empty && holds_item, Res::Pass),
++        MobUse::ScaredArmadillo => Res::Fail,
++        MobUse::AnimalFood { baby } => {
++            if baby { Res::Success } else { Res::Quiet }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn step_rules() {
++        // Minecraft.startUseItem: block step ends on Success and Fail, the
++        // entity and item steps on Success only; only SUCCESS swings.
++        assert!(Res::Fail.ends_block_step() && !Res::Fail.ends_step());
++        assert!(Res::Quiet.ends_block_step() && Res::Quiet.ends_step() && !Res::Quiet.swings());
++        assert!(Res::Success.ends_step() && Res::Success.swings());
++        assert!(!Res::Pass.ends_block_step() && !Res::Pass.ends_step());
++    }
++    #[test]
++    fn igniter_never_passes() {
++        for (l, f) in [(false, false), (true, false), (false, true), (true, true)] {
++            let r = item_use_on(ItemOn::Igniter { can_light: l, fire_fits: f });
++            assert_eq!(r, if l || f { Res::Success } else { Res::Fail });
++            assert!(r.ends_block_step(), "a shield in the other hand stays down");
++        }
++    }
++    #[test]
++    fn end_crystal() {
++        let c = |base, above_empty, clear| item_use_on(ItemOn::EndCrystal { base, above_empty, clear });
++        assert_eq!(c(true, true, true), Res::Success);
++        assert_eq!(c(false, true, true), Res::Fail);
++        assert_eq!(c(true, false, true), Res::Fail);
++        assert_eq!(c(true, true, false), Res::Fail);
++    }
++    #[test]
++    fn hanging_minecart_spawn_egg_stand_cushion_never_pass() {
++        assert_eq!(item_use_on(ItemOn::Hanging { may_place: true }), Res::Success);
++        assert_eq!(item_use_on(ItemOn::Hanging { may_place: false }), Res::Fail);
++        assert_eq!(item_use_on(ItemOn::Minecart { on_rail: true }), Res::Success);
++        assert_eq!(item_use_on(ItemOn::Minecart { on_rail: false }), Res::Fail);
++        assert_eq!(item_use_on(ItemOn::SpawnEgg), Res::Success);
++        assert_eq!(item_use_on(ItemOn::ArmorStand { fits: true }), Res::Success);
++        assert_eq!(item_use_on(ItemOn::ArmorStand { fits: false }), Res::Fail);
++        assert_eq!(item_use_on(ItemOn::Cushion { fits: true }), Res::Success);
++        assert_eq!(item_use_on(ItemOn::Cushion { fits: false }), Res::Fail);
++    }
++    #[test]
++    fn compass_eye_firework_potion_shears_lily() {
++        assert_eq!(item_use_on(ItemOn::Compass { lodestone: true }), Res::Success);
++        assert_eq!(item_use_on(ItemOn::Compass { lodestone: false }), Res::Pass);
++        assert_eq!(item_use_on(ItemOn::EnderEye { empty_frame: true }), Res::Success);
++        assert_eq!(item_use_on(ItemOn::EnderEye { empty_frame: false }), Res::Pass);
++        assert_eq!(item_use_on(ItemOn::Firework { fall_flying: false }), Res::Success);
++        assert_eq!(item_use_on(ItemOn::Firework { fall_flying: true }), Res::Pass);
++        let p = |water, mud_source, face_down| item_use_on(ItemOn::Potion { water, mud_source, face_down });
++        assert_eq!(p(true, true, false), Res::Success);
++        assert_eq!(p(false, true, false), Res::Pass);
++        assert_eq!(p(true, false, false), Res::Pass);
++        assert_eq!(p(true, true, true), Res::Pass);
++        assert_eq!(item_use_on(ItemOn::Shears { growing_head: true }), Res::Success);
++        assert_eq!(item_use_on(ItemOn::Shears { growing_head: false }), Res::Pass);
++        assert_eq!(item_use_on(ItemOn::PlaceOnWater), Res::Pass);
++    }
++    #[test]
++    fn classes_by_id() {
++        assert_eq!(item_class("minecraft:flint_and_steel"), Some(ItemClass::Igniter));
++        assert_eq!(item_class("minecraft:fire_charge"), Some(ItemClass::Igniter));
++        assert_eq!(item_class("minecraft:end_crystal"), Some(ItemClass::EndCrystal));
++        assert_eq!(item_class("minecraft:painting"), Some(ItemClass::Painting));
++        assert_eq!(item_class("minecraft:glow_item_frame"), Some(ItemClass::ItemFrame));
++        assert_eq!(item_class("minecraft:tnt_minecart"), Some(ItemClass::Minecart));
++        assert_eq!(item_class("minecraft:cow_spawn_egg"), Some(ItemClass::SpawnEgg));
++        assert_eq!(item_class("minecraft:frogspawn"), Some(ItemClass::PlaceOnWater));
++        assert_eq!(item_class("minecraft:splash_potion"), None);
++        assert_eq!(item_class("minecraft:shield"), None);
++        assert_eq!(item_class("minecraft:diamond_axe"), None);
++    }
++    #[test]
++    fn cauldron_table() {
++        use Cauldron as C;
++        use CauldronItem as I;
++        let all = [C::Empty, C::Water(1), C::Water(3), C::Lava, C::PowderSnow(1), C::PowderSnow(3)];
++        for c in all {
++            assert_eq!(cauldron(c, I::WaterBucket, true), Some(Res::Success));
++            assert_eq!(cauldron(c, I::LavaBucket, false), Some(Res::Success));
++            assert_eq!(cauldron(c, I::LavaBucket, true), Some(Res::Quiet));
++            assert_eq!(cauldron(c, I::PowderSnowBucket, false), Some(Res::Success));
++            assert_eq!(cauldron(c, I::Other, false), None);
++        }
++        assert_eq!(cauldron(C::Empty, I::WaterBottle, false), Some(Res::Success));
++        assert_eq!(cauldron(C::Empty, I::Bucket, false), None);
++        assert_eq!(cauldron(C::Empty, I::GlassBottle, false), None);
++        assert_eq!(cauldron(C::Water(3), I::Bucket, false), Some(Res::Success));
++        assert_eq!(cauldron(C::Water(2), I::Bucket, false), None);
++        assert_eq!(cauldron(C::Water(1), I::GlassBottle, false), Some(Res::Success));
++        assert_eq!(cauldron(C::Water(2), I::WaterBottle, false), Some(Res::Success));
++        assert_eq!(cauldron(C::Water(3), I::WaterBottle, false), None);
++        for i in [I::Dyed, I::PatternedBanner, I::DyedShulkerBox] {
++            assert_eq!(cauldron(C::Water(1), i, false), Some(Res::Success));
++            assert_eq!(cauldron(C::Lava, i, false), None);
++            assert_eq!(cauldron(C::Empty, i, false), None);
++        }
++        assert_eq!(cauldron(C::Lava, I::Bucket, false), Some(Res::Success));
++        assert_eq!(cauldron(C::PowderSnow(3), I::Bucket, false), Some(Res::Success));
++        assert_eq!(cauldron(C::PowderSnow(2), I::Bucket, false), None);
++    }
++    #[test]
++    fn pumpkin_tnt_vault_ore_campfire() {
++        for main in [true, false] {
++            assert_eq!(block_use(BlockOn::Pumpkin { shears: true }, main), Some(Res::Success));
++            assert_eq!(block_use(BlockOn::Pumpkin { shears: false }, main), None);
++            assert_eq!(block_use(BlockOn::Tnt { igniter: true }, main), Some(Res::Success));
++            assert_eq!(block_use(BlockOn::Tnt { igniter: false }, main), None);
++            assert_eq!(block_use(BlockOn::Vault { active: true, empty: false }, main), Some(Res::Quiet));
++            assert_eq!(block_use(BlockOn::Vault { active: true, empty: true }, main), None);
++            assert_eq!(block_use(BlockOn::Vault { active: false, empty: false }, main), None);
++            assert_eq!(block_use(BlockOn::RedstoneOre { placeable_block: false }, main), Some(Res::Success));
++            assert_eq!(block_use(BlockOn::RedstoneOre { placeable_block: true }, main), Some(Res::Pass));
++            assert_eq!(block_use(BlockOn::CampfireFood { cookable: true }, main), Some(Res::Quiet));
++            assert_eq!(block_use(BlockOn::CampfireFood { cookable: false }, main), None);
++        }
++    }
++    #[test]
++    fn lectern() {
++        let l = |has_book, book, empty, main| block_use(BlockOn::Lectern { has_book, book, empty }, main).unwrap();
++        assert_eq!(l(true, false, false, true), Res::Success, "opens");
++        assert_eq!(l(true, true, false, false), Res::Pass, "off hand: no useWithoutItem");
++        assert_eq!(l(false, true, false, true), Res::Success, "book placed");
++        assert_eq!(l(false, true, false, false), Res::Success, "off-hand book placed");
++        assert_eq!(l(false, false, true, true), Res::Pass, "empty main hand passes");
++        assert_eq!(l(false, false, false, true), Res::Quiet, "CONSUME, no swing");
++        assert_eq!(l(false, false, false, false), Res::Pass);
++    }
++    #[test]
++    fn sign_and_cake() {
++        let s = |chains, applicator, may_build, waxed| {
++            block_use(BlockOn::Sign { chains, applicator, may_build, waxed }, true).unwrap()
++        };
++        assert_eq!(s(true, false, true, false), Res::Pass);
++        assert_eq!(s(false, true, true, false), Res::Success);
++        assert_eq!(s(false, true, false, false), Res::Quiet);
++        assert_eq!(s(false, false, true, true), Res::Success);
++        assert_eq!(s(false, false, true, false), Res::Quiet);
++        assert_eq!(block_use(BlockOn::FullCake { main_hand_empty: true }, true), Some(Res::Quiet));
++        assert_eq!(block_use(BlockOn::FullCake { main_hand_empty: false }, true), Some(Res::Pass));
++        assert_eq!(block_use(BlockOn::FullCake { main_hand_empty: true }, false), Some(Res::Pass));
++    }
++    #[test]
++    fn item_use_results() {
++        assert!(!item_use(ItemUse::Brush).ends_step());
++        assert!(!item_use(ItemUse::FoodOnAStick).ends_step());
++        assert!(item_use(ItemUse::Trident { starts: true }).ends_step());
++        assert!(!item_use(ItemUse::Trident { starts: false }).ends_step(), "FAIL: the off hand's turn");
++        assert!(item_use(ItemUse::EnderEye { aims_at_frame: false }).ends_step());
++        assert!(!item_use(ItemUse::EnderEye { aims_at_frame: true }).ends_step());
++        assert_eq!(item_use(ItemUse::SpawnEgg { ray_hits: true }), Res::Success);
++        assert_eq!(item_use(ItemUse::SpawnEgg { ray_hits: false }), Res::Pass);
++        assert_eq!(item_use(ItemUse::PlaceOnWater { places: true }), Res::Success);
++        assert!(!item_use(ItemUse::PlaceOnWater { places: false }).ends_step());
++    }
++    #[test]
++    fn mobs() {
++        assert_eq!(mob_use(MobUse::SpawnEgg), Res::Quiet);
++        let d = |sheared, same_colour| mob_use(MobUse::DyeOnSheep { sheared, same_colour });
++        assert_eq!(d(false, false), Res::Success);
++        assert_eq!(d(true, false), Res::Pass);
++        assert_eq!(d(false, true), Res::Pass);
++        assert_eq!(mob_use(MobUse::ShearsOnSheep), Res::Quiet);
++        assert_eq!(mob_use(MobUse::ShearsOnBogged { sheared: false }), Res::Success);
++        assert_eq!(mob_use(MobUse::ShearsOnBogged { sheared: true }), Res::Pass);
++        assert_eq!(mob_use(MobUse::FishOnDolphin), Res::Success);
++        assert_eq!(mob_use(MobUse::Equip { can_wear: true, slot_empty: true }), Res::Success);
++        assert_eq!(mob_use(MobUse::Equip { can_wear: true, slot_empty: false }), Res::Pass);
++        assert_eq!(mob_use(MobUse::Equip { can_wear: false, slot_empty: true }), Res::Pass);
++        assert_eq!(mob_use(MobUse::Nautilus { baby: false, tame: true }), Res::Success);
++        assert_eq!(mob_use(MobUse::Nautilus { baby: true, tame: true }), Res::Pass);
++        assert_eq!(mob_use(MobUse::Nautilus { baby: false, tame: false }), Res::Pass);
++        assert_eq!(mob_use(MobUse::CopperGolem { hand_empty: true, holds_item: true }), Res::Success);
++        assert_eq!(mob_use(MobUse::CopperGolem { hand_empty: false, holds_item: true }), Res::Pass);
++        assert!(!mob_use(MobUse::ScaredArmadillo).ends_step());
++        assert_eq!(mob_use(MobUse::AnimalFood { baby: true }), Res::Success);
++        assert_eq!(mob_use(MobUse::AnimalFood { baby: false }), Res::Quiet);
++        assert_eq!(mob_use(MobUse::Lead), Res::Quiet);
++        assert_eq!(mob_use(MobUse::GoldenAppleOnZombieVillager), Res::Quiet);
++    }
++}
+diff --git a/crates/horizon-client-input/src/use_r53.rs b/crates/horizon-client-input/src/use_r53.rs
+new file mode 100644
+index 0000000..259f6ea
+--- /dev/null
++++ b/crates/horizon-client-input/src/use_r53.rs
+@@ -0,0 +1,645 @@
++//! ZaRust r53: the right-click answers r52 left different from Java 26.3's
++//! CLIENT, read from the 26.3 jar's bytecode (`mobInteract` of each mob,
++//! `useItemOn` / `useWithoutItem` of each block). Pure: facts in, result out.
++//! The step rules are r52's (`Res`): only `SUCCESS` swings on a client;
++//! `CONSUME` and `SUCCESS_SERVER` end the click quietly; `FAIL` ends a block
++//! step only; `PASS` goes on.
++use crate::use_r52::Res;
++
++/// `Animal.mobInteract` on a client, with `AgeableMob.mobInteract` behind it:
++/// food is SUCCESS for a baby that can age up and CONSUME otherwise; a golden
++/// dandelion the mob can take is SUCCESS; anything else is PASS.
++pub fn animal(food: bool, can_age_up: bool, dandelion: bool) -> Res {
++    if food {
++        if can_age_up { Res::Success } else { Res::Quiet }
++    } else if dandelion {
++        Res::Success
++    } else {
++        Res::Pass
++    }
++}
++
++/// What a mob's `mobInteract` reads. `owned` is `isOwnedBy(player)`: the
++/// owner the server synced is this player.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Mob {
++    /// `Wolf.mobInteract`.
++    Wolf {
++        tame: bool,
++        owned: bool,
++        food: bool,
++        /// `getHealth() < getMaxHealth()`.
++        hurt: bool,
++        can_age_up: bool,
++        baby: bool,
++        dandelion: bool,
++        /// `#wolf_collar_dyes`; `Some(new)` is whether its colour differs
++        /// from the collar's.
++        collar_dye: Option<bool>,
++        /// The item is equippable in the body slot (wolf armor).
++        armor_item: bool,
++        wearing_armor: bool,
++        sitting: bool,
++        armor_damaged: bool,
++        /// `isValidRepairItem` of the armor it wears.
++        repair_item: bool,
++    },
++    /// `Cat.mobInteract`.
++    Cat {
++        tame: bool,
++        owned: bool,
++        food: bool,
++        hurt: bool,
++        can_age_up: bool,
++        dandelion: bool,
++        collar_dye: Option<bool>,
++    },
++    /// `Parrot.mobInteract` (`Parrot.isFood` is always false).
++    Parrot {
++        tame: bool,
++        owned: bool,
++        /// `#parrot_food`.
++        seed: bool,
++        /// `#parrot_poisonous_food` (a cookie).
++        poison: bool,
++        /// `!onGround()`.
++        flying: bool,
++    },
++    /// `IronGolem.mobInteract`: an iron ingot heals a hurt one.
++    IronGolem { ingot: bool, hurt: bool },
++    /// `Panda.mobInteract`.
++    Panda {
++        scared: bool,
++        on_back: bool,
++        food: bool,
++        baby: bool,
++        can_age_up: bool,
++        dandelion: bool,
++    },
++    /// `SulfurCube.mobInteract`.
++    SulfurCube {
++        baby: bool,
++        food: bool,
++        can_age_up: bool,
++        dandelion: bool,
++        primed: bool,
++        /// `canExplode`: an explosive block inside, alive, not primed.
++        can_explode: bool,
++        /// Flint and steel or a fire charge.
++        igniter: bool,
++        shears: bool,
++        /// `hasBodyItem`.
++        has_body: bool,
++        /// `isSwallowableItem`.
++        swallowable: bool,
++        /// The block inside is this same item.
++        same_body: bool,
++    },
++    /// `CopperGolem.mobInteract`.
++    CopperGolem {
++        hand_empty: bool,
++        holds_item: bool,
++        shears: bool,
++        /// `readyForShearing`: the antenna holds a flower shears take.
++        shearable: bool,
++    },
++    /// `Armadillo.mobInteract`.
++    Armadillo {
++        brush: bool,
++        baby: bool,
++        scared: bool,
++        food: bool,
++        can_age_up: bool,
++        dandelion: bool,
++    },
++}
++
++/// `mobInteract` on a client level.
++pub fn mob_interact(m: Mob) -> Res {
++    match m {
++        Mob::Wolf {
++            tame,
++            owned,
++            food,
++            hurt,
++            can_age_up,
++            baby,
++            dandelion,
++            collar_dye,
++            armor_item,
++            wearing_armor,
++            sitting,
++            armor_damaged,
++            repair_item,
++        } => {
++            let inherited = animal(food, can_age_up, dandelion);
++            if !tame {
++                // The bone is the server's (`!level.isClientSide`).
++                return inherited;
++            }
++            if food && hurt {
++                return Res::Success;
++            }
++            if let Some(new_colour) = collar_dye
++                && owned
++            {
++                // The same colour goes straight to TamableAnimal.mobInteract:
++                // no sit toggle.
++                return if new_colour { Res::Success } else { inherited };
++            }
++            if armor_item && !wearing_armor && owned && !baby {
++                return Res::Success;
++            }
++            if sitting && wearing_armor && owned && armor_damaged && repair_item {
++                return Res::Success;
++            }
++            if !inherited.ends_step() && owned {
++                // setOrderedToSit: SUCCESS.withoutItem.
++                return Res::Success;
++            }
++            inherited
++        }
++        Mob::Cat {
++            tame,
++            owned,
++            food,
++            hurt,
++            can_age_up,
++            dandelion,
++            collar_dye,
++        } => {
++            let inherited = animal(food, can_age_up, dandelion);
++            if !tame {
++                return if food { Res::Success } else { inherited };
++            }
++            if !owned {
++                return inherited;
++            }
++            if collar_dye == Some(true) {
++                return Res::Success;
++            }
++            if collar_dye.is_none() && food && hurt {
++                return Res::Success;
++            }
++            if inherited.ends_step() { inherited } else { Res::Success }
++        }
++        Mob::Parrot {
++            tame,
++            owned,
++            seed,
++            poison,
++            flying,
++        } => Res::of_r53((!tame && seed) || poison || (!flying && tame && owned)),
++        Mob::IronGolem { ingot, hurt } => Res::of_r53(ingot && hurt),
++        Mob::Panda {
++            scared,
++            on_back,
++            food,
++            baby,
++            can_age_up,
++            dandelion,
++        } => {
++            if scared {
++                Res::Pass
++            } else if on_back {
++                Res::Success
++            } else if food {
++                // ageUp is SUCCESS_SERVER; love and eating are the server's.
++                if can_age_up { Res::Quiet } else { Res::Pass }
++            } else if baby {
++                animal(false, can_age_up, dandelion)
++            } else {
++                Res::Pass
++            }
++        }
++        Mob::SulfurCube {
++            baby,
++            food,
++            can_age_up,
++            dandelion,
++            primed,
++            can_explode,
++            igniter,
++            shears,
++            has_body,
++            swallowable,
++            same_body,
++        } => {
++            // AbstractCubeMob is an AgeableMob: the golden dandelion.
++            let inherited = animal(false, can_age_up, dandelion);
++            if baby {
++                return if food && can_age_up { Res::Success } else { inherited };
++            }
++            if primed {
++                Res::Pass
++            } else if can_explode && igniter {
++                Res::Quiet
++            } else if shears && has_body {
++                Res::Success
++            } else if swallowable {
++                // equipItem: false for the block it already holds.
++                if has_body && same_body { Res::Pass } else { Res::Quiet }
++            } else {
++                inherited
++            }
++        }
++        Mob::CopperGolem {
++            hand_empty,
++            holds_item,
++            shears,
++            shearable,
++        } => {
++            // Honeycomb and axes are the server's: PASS on a client.
++            Res::of_r53((hand_empty && holds_item) || (shears && shearable))
++        }
++        Mob::Armadillo {
++            brush,
++            baby,
++            scared,
++            food,
++            can_age_up,
++            dandelion,
++        } => {
++            if brush && !baby {
++                Res::Success
++            } else if scared {
++                Res::Fail
++            } else {
++                animal(food, can_age_up, dandelion)
++            }
++        }
++    }
++}
++
++impl Res {
++    fn of_r53(success: bool) -> Res {
++        if success { Res::Success } else { Res::Pass }
++    }
++}
++
++/// The blocks whose click swung (or did not) unlike Java's client.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Block {
++    /// `AbstractBedBlock.useWithoutItem` on a client: SUCCESS_SERVER.
++    Bed,
++    /// `RespawnAnchorBlock`: `fuel` is glowstone on an anchor that can be
++    /// charged; `other_fuel` the same for the off hand's item.
++    RespawnAnchor { charge: u8, fuel: bool, other_fuel: bool },
++    /// `LightBlock.useWithoutItem` on a client: CONSUME.
++    Light,
++    /// `ChiseledBookShelfBlock`: `slot` is the slot under the hit and
++    /// whether it holds a book; `book` is `#bookshelf_books`.
++    ChiseledBookshelf { slot: Option<bool>, book: bool },
++}
++
++/// The block's turn for the `main` hand or the off hand (which never runs
++/// `useWithoutItem`).
++pub fn block_use(b: Block, main: bool) -> Res {
++    match b {
++        Block::Bed | Block::Light => {
++            if main { Res::Quiet } else { Res::Pass }
++        }
++        Block::RespawnAnchor { charge, fuel, other_fuel } => {
++            if fuel {
++                Res::Success
++            } else if !main || other_fuel || charge == 0 {
++                // PASS for the off hand's glowstone; useWithoutItem passes
++                // on an empty anchor.
++                Res::Pass
++            } else {
++                Res::Quiet
++            }
++        }
++        Block::ChiseledBookshelf { slot, book } => match (slot, book) {
++            (None, true) => Res::Pass,
++            // addBook.
++            (Some(false), true) => Res::Success,
++            // TRY_WITH_EMPTY_HAND, then useWithoutItem.
++            (None, false) | (Some(_), _) if !main => Res::Pass,
++            (None, false) => Res::Pass,
++            (Some(true), _) => Res::Success,
++            (Some(false), false) => Res::Quiet,
++        },
++    }
++}
++
++/// `WallHangingSignBlock.shouldTryToChainAnotherHangingSign`: a hanging sign
++/// item aimed at a side that is not the sign's editable axis, unless the sign
++/// runs a click command.
++pub fn wall_sign_chains(hanging_item: bool, face_on_facing_axis: bool, commands: bool) -> bool {
++    !commands && hanging_item && !face_on_facing_axis
++}
++
++/// `HangingEntityItem.useOn` on a client: FAIL when `mayPlace` refuses,
++/// CONSUME when no painting fits or the entity would not survive, else
++/// SUCCESS.
++pub fn hanging(may_place: bool, survives: bool) -> Res {
++    if !may_place {
++        Res::Fail
++    } else if survives {
++        Res::Success
++    } else {
++        Res::Quiet
++    }
++}
++
++/// `ArmorStand.interact` on a client: a marker or a name tag goes to
++/// `LivingEntity.interact` (`None`: left as it was); a spectator SUCCESS;
++/// else SUCCESS_SERVER.
++pub fn armor_stand(marker: bool, name_tag: bool, spectator: bool) -> Option<Res> {
++    if marker || name_tag {
++        None
++    } else if spectator {
++        Some(Res::Success)
++    } else {
++        Some(Res::Quiet)
++    }
++}
++
++/// `KnowledgeBookItem.use`: FAIL without recipes, SUCCESS on a client.
++pub fn knowledge_book(has_recipes: bool) -> Res {
++    if has_recipes { Res::Success } else { Res::Fail }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn wolf() -> Mob {
++        Mob::Wolf {
++            tame: true,
++            owned: false,
++            food: false,
++            hurt: false,
++            can_age_up: false,
++            baby: false,
++            dandelion: false,
++            collar_dye: None,
++            armor_item: false,
++            wearing_armor: false,
++            sitting: false,
++            armor_damaged: false,
++            repair_item: false,
++        }
++    }
++    #[test]
++    fn another_players_wolf_passes() {
++        assert_eq!(mob_interact(wolf()), Res::Pass);
++        // Its armor, collar and repair need the owner too.
++        let Mob::Wolf { .. } = wolf() else { unreachable!() };
++        let mut w = wolf();
++        if let Mob::Wolf { collar_dye, armor_item, .. } = &mut w {
++            *collar_dye = Some(true);
++            *armor_item = true;
++        }
++        assert_eq!(mob_interact(w), Res::Pass);
++    }
++    #[test]
++    fn anyone_feeds_a_hurt_tame_wolf() {
++        let mut w = wolf();
++        if let Mob::Wolf { food, hurt, .. } = &mut w {
++            *food = true;
++            *hurt = true;
++        }
++        assert_eq!(mob_interact(w), Res::Success);
++        // Not hurt: Animal.mobInteract's CONSUME, no swing.
++        if let Mob::Wolf { hurt, .. } = &mut w {
++            *hurt = false;
++        }
++        assert_eq!(mob_interact(w), Res::Quiet);
++    }
++    #[test]
++    fn owner_wolf() {
++        let mut w = wolf();
++        if let Mob::Wolf { owned, .. } = &mut w {
++            *owned = true;
++        }
++        // Sit toggle.
++        assert_eq!(mob_interact(w), Res::Success);
++        // The collar's own colour: no sit toggle, PASS.
++        if let Mob::Wolf { collar_dye, .. } = &mut w {
++            *collar_dye = Some(false);
++        }
++        assert_eq!(mob_interact(w), Res::Pass);
++        if let Mob::Wolf { collar_dye, .. } = &mut w {
++            *collar_dye = Some(true);
++        }
++        assert_eq!(mob_interact(w), Res::Success);
++    }
++    #[test]
++    fn wild_wolf_is_the_servers() {
++        let mut w = wolf();
++        if let Mob::Wolf { tame, .. } = &mut w {
++            *tame = false;
++        }
++        // A bone: PASS on a client (the item's turn, and a shield's, follow).
++        assert_eq!(mob_interact(w), Res::Pass);
++        if let Mob::Wolf { food, .. } = &mut w {
++            *food = true;
++        }
++        assert_eq!(mob_interact(w), Res::Quiet);
++    }
++    fn cat(tame: bool, owned: bool, food: bool, hurt: bool, dye: Option<bool>) -> Res {
++        mob_interact(Mob::Cat {
++            tame,
++            owned,
++            food,
++            hurt,
++            can_age_up: false,
++            dandelion: false,
++            collar_dye: dye,
++        })
++    }
++    #[test]
++    fn cats() {
++        // Another player's cat: only Animal.mobInteract.
++        assert_eq!(cat(true, false, false, false, None), Res::Pass);
++        assert_eq!(cat(true, false, false, false, Some(true)), Res::Pass);
++        assert_eq!(cat(true, false, true, true, None), Res::Quiet);
++        // The owner's: dye, heal, sit.
++        assert_eq!(cat(true, true, false, false, Some(true)), Res::Success);
++        assert_eq!(cat(true, true, true, true, None), Res::Success);
++        assert_eq!(cat(true, true, true, false, None), Res::Quiet);
++        assert_eq!(cat(true, true, false, false, None), Res::Success);
++        assert_eq!(cat(true, true, false, false, Some(false)), Res::Success);
++        // A wild cat's food swings (SUCCESS, not Animal's CONSUME).
++        assert_eq!(cat(false, false, true, false, None), Res::Success);
++        assert_eq!(cat(false, false, false, false, None), Res::Pass);
++    }
++    #[test]
++    fn parrots() {
++        let p = |tame, owned, seed, poison, flying| {
++            mob_interact(Mob::Parrot { tame, owned, seed, poison, flying })
++        };
++        assert_eq!(p(false, false, true, false, false), Res::Success);
++        // A cookie: anyone, tame or not.
++        assert_eq!(p(true, false, false, true, true), Res::Success);
++        assert_eq!(p(false, false, false, true, false), Res::Success);
++        // Another player's, or the owner's while it flies: PASS.
++        assert_eq!(p(true, false, false, false, false), Res::Pass);
++        assert_eq!(p(true, false, true, false, false), Res::Pass);
++        assert_eq!(p(true, true, false, false, true), Res::Pass);
++        assert_eq!(p(true, true, false, false, false), Res::Success);
++    }
++    #[test]
++    fn iron_golem() {
++        assert_eq!(mob_interact(Mob::IronGolem { ingot: true, hurt: true }), Res::Success);
++        assert_eq!(mob_interact(Mob::IronGolem { ingot: true, hurt: false }), Res::Pass);
++        assert_eq!(mob_interact(Mob::IronGolem { ingot: false, hurt: true }), Res::Pass);
++    }
++    #[test]
++    fn panda() {
++        let p = |scared, on_back, food, baby, can_age_up, dandelion| {
++            mob_interact(Mob::Panda { scared, on_back, food, baby, can_age_up, dandelion })
++        };
++        assert_eq!(p(true, true, true, false, false, false), Res::Pass);
++        assert_eq!(p(false, true, false, false, false, false), Res::Success);
++        // An adult's bamboo is the server's.
++        assert_eq!(p(false, false, true, false, false, false), Res::Pass);
++        assert_eq!(p(false, false, true, true, true, false), Res::Quiet);
++        assert_eq!(p(false, false, true, true, false, false), Res::Pass);
++        assert_eq!(p(false, false, false, true, true, true), Res::Success);
++        assert_eq!(p(false, false, false, false, false, false), Res::Pass);
++    }
++    fn cube() -> Mob {
++        Mob::SulfurCube {
++            baby: false,
++            food: false,
++            can_age_up: false,
++            dandelion: false,
++            primed: false,
++            can_explode: false,
++            igniter: false,
++            shears: false,
++            has_body: false,
++            swallowable: false,
++            same_body: false,
++        }
++    }
++    #[test]
++    fn sulfur_cube() {
++        assert_eq!(mob_interact(cube()), Res::Pass);
++        let mut c = cube();
++        if let Mob::SulfurCube { swallowable, .. } = &mut c {
++            *swallowable = true;
++        }
++        assert_eq!(mob_interact(c), Res::Quiet);
++        if let Mob::SulfurCube { has_body, same_body, .. } = &mut c {
++            *has_body = true;
++            *same_body = true;
++        }
++        assert_eq!(mob_interact(c), Res::Pass);
++        if let Mob::SulfurCube { shears, swallowable, .. } = &mut c {
++            *shears = true;
++            *swallowable = false;
++        }
++        assert_eq!(mob_interact(c), Res::Success);
++        if let Mob::SulfurCube { can_explode, igniter, shears, .. } = &mut c {
++            *can_explode = true;
++            *igniter = true;
++            *shears = false;
++        }
++        assert_eq!(mob_interact(c), Res::Quiet);
++        if let Mob::SulfurCube { primed, .. } = &mut c {
++            *primed = true;
++        }
++        assert_eq!(mob_interact(c), Res::Pass);
++        let mut b = cube();
++        if let Mob::SulfurCube { baby, food, can_age_up, swallowable, .. } = &mut b {
++            *baby = true;
++            *food = true;
++            *can_age_up = true;
++            *swallowable = true;
++        }
++        assert_eq!(mob_interact(b), Res::Success);
++        if let Mob::SulfurCube { can_age_up, .. } = &mut b {
++            *can_age_up = false;
++        }
++        // A baby swallows nothing.
++        assert_eq!(mob_interact(b), Res::Pass);
++    }
++    #[test]
++    fn copper_golem() {
++        let g = |hand_empty, holds_item, shears, shearable| {
++            mob_interact(Mob::CopperGolem { hand_empty, holds_item, shears, shearable })
++        };
++        assert_eq!(g(true, true, false, false), Res::Success);
++        assert_eq!(g(true, false, false, false), Res::Pass);
++        assert_eq!(g(false, false, true, true), Res::Success);
++        assert_eq!(g(false, false, true, false), Res::Pass);
++        // Honeycomb or an axe: the server's.
++        assert_eq!(g(false, true, false, true), Res::Pass);
++    }
++    #[test]
++    fn armadillo() {
++        let a = |brush, baby, scared, food| {
++            mob_interact(Mob::Armadillo {
++                brush,
++                baby,
++                scared,
++                food,
++                can_age_up: baby,
++                dandelion: false,
++            })
++        };
++        assert_eq!(a(true, false, true, false), Res::Success);
++        // FAIL is no Success: the item's turn (and a shield's) follows.
++        assert_eq!(a(false, false, true, true), Res::Fail);
++        assert!(!a(false, false, true, true).ends_step());
++        assert_eq!(a(true, true, true, false), Res::Fail);
++        assert_eq!(a(false, false, false, true), Res::Quiet);
++        assert_eq!(a(false, true, false, true), Res::Success);
++        assert_eq!(a(true, true, false, false), Res::Pass);
++    }
++    #[test]
++    fn bed_light_anchor() {
++        assert_eq!(block_use(Block::Bed, true), Res::Quiet);
++        assert_eq!(block_use(Block::Bed, false), Res::Pass);
++        assert_eq!(block_use(Block::Light, true), Res::Quiet);
++        assert_eq!(block_use(Block::Light, false), Res::Pass);
++        let a = |charge, fuel, other_fuel, main| {
++            block_use(Block::RespawnAnchor { charge, fuel, other_fuel }, main)
++        };
++        assert_eq!(a(0, true, false, true), Res::Success);
++        assert_eq!(a(2, true, false, false), Res::Success);
++        assert_eq!(a(2, false, true, true), Res::Pass);
++        assert_eq!(a(0, false, false, true), Res::Pass);
++        // Setting the spawn (or the explosion) is the server's: no swing.
++        assert_eq!(a(1, false, false, true), Res::Quiet);
++        assert_eq!(a(4, false, false, true), Res::Quiet);
++        assert_eq!(a(4, false, false, false), Res::Pass);
++    }
++    #[test]
++    fn chiseled_bookshelf() {
++        let s = |slot, book, main| block_use(Block::ChiseledBookshelf { slot, book }, main);
++        for main in [true, false] {
++            assert_eq!(s(None, true, main), Res::Pass);
++            // A book into an empty slot swings, from either hand.
++            assert_eq!(s(Some(false), true, main), Res::Success);
++        }
++        assert_eq!(s(Some(true), true, true), Res::Success);
++        assert_eq!(s(Some(true), true, false), Res::Pass);
++        assert_eq!(s(Some(true), false, true), Res::Success);
++        assert_eq!(s(Some(false), false, true), Res::Quiet);
++        assert_eq!(s(None, false, true), Res::Pass);
++        assert_eq!(s(Some(true), false, false), Res::Pass);
++        assert_eq!(s(Some(false), false, false), Res::Pass);
++    }
++    #[test]
++    fn signs_hanging_stand_book() {
++        assert!(wall_sign_chains(true, false, false));
++        assert!(!wall_sign_chains(true, true, false));
++        assert!(!wall_sign_chains(true, false, true));
++        assert!(!wall_sign_chains(false, false, false));
++        assert_eq!(hanging(false, true), Res::Fail);
++        assert_eq!(hanging(true, false), Res::Quiet);
++        assert_eq!(hanging(true, true), Res::Success);
++        assert_eq!(armor_stand(false, false, false), Some(Res::Quiet));
++        assert_eq!(armor_stand(false, false, true), Some(Res::Success));
++        assert_eq!(armor_stand(false, true, false), None);
++        assert_eq!(armor_stand(true, false, false), None);
++        assert_eq!(knowledge_book(true), Res::Success);
++        assert_eq!(knowledge_book(false), Res::Fail);
++        assert!(!knowledge_book(false).ends_step());
 +    }
 +}
 diff --git a/crates/horizon-client-render/Cargo.toml b/crates/horizon-client-render/Cargo.toml
@@ -23881,7 +25555,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..32b6c08 100644
+index d45b62a..ddf2fcd 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -55,6 +55,7 @@ mod agent;
@@ -24192,7 +25866,19 @@ index d45b62a..32b6c08 100644
          let respiration = self.armor[0]
              .as_ref()
              .map_or(0, |s| s.enchantment_level("minecraft:respiration") as i32);
-@@ -6848,6 +7008,7 @@ impl Game<'_> {
+@@ -6121,6 +6281,11 @@ impl Game<'_> {
+         // position above it.
+         let water_hit;
+         let hit = if matches!(&*stack.item, "minecraft:lily_pad" | "minecraft:frogspawn") {
++            // r52: PlaceOnWaterBlockItem.useOn is PASS: a guest's UseItemOn
++            // places nothing, its UseItem (`use`) does.
++            if on_block {
++                return Ok(false);
++            }
+             let Some(h) = self.pick_fluid() else {
+                 return Ok(false);
+             };
+@@ -6848,6 +7013,7 @@ impl Game<'_> {
          self.block_reach = self.interaction_range("minecraft:block_interaction_range", 4.5, 5.0);
          self.tick_debug_keys()?;
          self.tick_debug_charts();
@@ -24200,7 +25886,7 @@ index d45b62a..32b6c08 100644
          self.tick_tutorial();
          if self.screen == Screen::Creative {
              self.refresh_creative_tabs();
-@@ -6952,14 +7113,14 @@ impl Game<'_> {
+@@ -6952,14 +7118,14 @@ impl Game<'_> {
          let riding = self.riding.is_some();
          let entity_collisions = self.player_entity_collisions();
          let spin_targets = self.spin_targets();
@@ -24217,7 +25903,7 @@ index d45b62a..32b6c08 100644
              }
              return Ok(());
          };
-@@ -7289,14 +7450,14 @@ impl Game<'_> {
+@@ -7289,14 +7455,14 @@ impl Game<'_> {
                  self.throw_from_eyes(stack, eye, false);
              }
          }
@@ -24234,7 +25920,7 @@ index d45b62a..32b6c08 100644
          horizon_client::spans::time("tick_effects", || self.tick_effects(running));
          self.tick_sign_editor();
          // Player.tick's ItemCooldowns.tick for the window's player (a
-@@ -7367,6 +7528,7 @@ impl Game<'_> {
+@@ -7367,6 +7533,7 @@ impl Game<'_> {
          self.tick_friends();
          horizon_client::spans::time("tick_hand", || self.tick_hand());
          horizon_client::spans::time("tick_sleep", || self.tick_sleep());
@@ -24242,7 +25928,7 @@ index d45b62a..32b6c08 100644
          self.announce_sleep_status();
          self.free_left_beds();
          horizon_client::spans::time("tick_portal", || self.tick_nether_portal())?;
-@@ -7430,7 +7592,7 @@ impl Game<'_> {
+@@ -7430,7 +7597,7 @@ impl Game<'_> {
      /// screen, which is why the on-screen Sneak and Sprint buttons went dead.
      fn hold_toggle(&mut self, slot: usize, down: bool) -> Result<()> {
          use horizon_client::keymapping::KeyAction;
@@ -24251,7 +25937,7 @@ index d45b62a..32b6c08 100644
          let action = if down {
              KeyAction::Press
          } else {
-@@ -7497,7 +7659,7 @@ impl Game<'_> {
+@@ -7497,7 +7664,7 @@ impl Game<'_> {
          }
          for (slot, mapping, needs_toggle) in [
              (0, "key.sneak", self.settings.toggle_crouch),
@@ -24260,7 +25946,7 @@ index d45b62a..32b6c08 100644
          ] {
              let held = match horizon_client::keybinds::key_code(self.settings.keys.get(mapping)) {
                  Some(KeyCode::ShiftLeft | KeyCode::ShiftRight) => shift,
-@@ -7525,7 +7687,7 @@ impl Game<'_> {
+@@ -7525,7 +7692,7 @@ impl Game<'_> {
          // behind a screen (KeyboardHandler.keyPress).
          let toggle = match key {
              KeyCode::ShiftLeft => Some((0, self.settings.toggle_crouch)),
@@ -24269,7 +25955,7 @@ index d45b62a..32b6c08 100644
              _ => None,
          };
          if let Some((slot, option)) = toggle {
-@@ -7567,7 +7729,7 @@ impl Game<'_> {
+@@ -7567,7 +7734,7 @@ impl Game<'_> {
          self.was_playing = playing;
          let options = [
              self.settings.toggle_crouch,
@@ -24278,7 +25964,7 @@ index d45b62a..32b6c08 100644
              self.settings.toggle_attack,
              self.settings.toggle_use,
          ];
-@@ -7672,7 +7834,10 @@ impl Game<'_> {
+@@ -7672,7 +7839,10 @@ impl Game<'_> {
      /// toggles keeps its toggle state (`shouldSetOnIngameFocus`).
      fn restore_held_keys(&mut self) {
          let held: Vec<KeyCode> = self.physical_keys.iter().copied().collect();
@@ -24290,7 +25976,7 @@ index d45b62a..32b6c08 100644
          for key in held {
              for mapped in self.settings.keys.translate_all(key) {
                  match mapped {
-@@ -7866,8 +8031,12 @@ impl Game<'_> {
+@@ -7866,8 +8036,12 @@ impl Game<'_> {
      fn draw_item(&self, batch: &mut HudBatch, stack: &ItemStack, x: f32, y: f32) {
          // `GuiGraphics.renderItem`: the resolved item model (tints, foil and
          // special renderers included), then the decorations.
@@ -24303,7 +25989,7 @@ index d45b62a..32b6c08 100644
      }
      /// `extractSlot` of slot `slot` holding `stack` at (x, y): during a quick
      /// craft drag a dragged slot shows what it would hold over a white
-@@ -7882,6 +8051,29 @@ impl Game<'_> {
+@@ -7882,6 +8056,29 @@ impl Game<'_> {
          x: f32,
          y: f32,
      ) {
@@ -24333,7 +26019,7 @@ index d45b62a..32b6c08 100644
          let carried;
          let (stack, capped) = match drag.and_then(|d| d.slots.get(&slot)) {
              Some(None) => return,
-@@ -7904,6 +8096,7 @@ impl Game<'_> {
+@@ -7904,6 +8101,7 @@ impl Game<'_> {
      /// `extractCarriedItem`: the carried stack at the cursor, showing what a
      /// quick craft drag over several slots leaves in hand.
      fn draw_carried(&mut self, batch: &mut HudBatch) {
@@ -24341,7 +26027,7 @@ index d45b62a..32b6c08 100644
          let Some(mut stack) = self.carried.clone() else {
              return;
          };
-@@ -8043,10 +8236,24 @@ impl Game<'_> {
+@@ -8043,10 +8241,24 @@ impl Game<'_> {
                  (b.height * b.scale).round() as u32,
              ];
              self.draw_debug_overlay(b, safe_size);
@@ -24368,7 +26054,7 @@ index d45b62a..32b6c08 100644
          self.resolve_inline_profiles(&batch.inline_profiles);
          batch
      }
-@@ -8129,6 +8336,20 @@ impl Game<'_> {
+@@ -8129,6 +8341,20 @@ impl Game<'_> {
                  self.poll_native_builds();
                  self.draw_native_builds(&mut batch);
              }
@@ -24389,7 +26075,7 @@ index d45b62a..32b6c08 100644
              return batch;
          }
          let atlas_ptr: *const HudAtlas = &self.gui.atlas;
-@@ -8184,9 +8405,16 @@ impl Game<'_> {
+@@ -8184,9 +8410,16 @@ impl Game<'_> {
                  let draws = hud_layout::crosshair(wi, hi, attack, full);
                  hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
              }
@@ -24407,7 +26093,7 @@ index d45b62a..32b6c08 100644
                  let partial = self.clock.fraction() as f32;
                  let inputs = hud_layout::HotbarInputs {
                      selected: self.selected as i32,
-@@ -8227,6 +8455,12 @@ impl Game<'_> {
+@@ -8227,6 +8460,12 @@ impl Game<'_> {
                      }
                  }
              }
@@ -24420,7 +26106,7 @@ index d45b62a..32b6c08 100644
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_effect_icons(b));
              // Hud: the action bar and titles draw over the hotbar (nextStratum).
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_boss_bars(b));
-@@ -8242,9 +8476,16 @@ impl Game<'_> {
+@@ -8242,9 +8481,16 @@ impl Game<'_> {
                  !spectator && self.jumpable_mount(),
                  self.mount_jumping(),
                  has_experience,
@@ -24438,7 +26124,7 @@ index d45b62a..32b6c08 100644
              // The mount's hearts (and the jump bar).
              let vehicle_hearts = if spectator {
                  0
-@@ -8350,16 +8591,71 @@ impl Game<'_> {
+@@ -8350,16 +8596,71 @@ impl Game<'_> {
                      self.audio.capture = capture;
                  }
              }
@@ -24514,7 +26200,7 @@ index d45b62a..32b6c08 100644
          hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
          if show_hud {
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| {
-@@ -8377,6 +8673,9 @@ impl Game<'_> {
+@@ -8377,6 +8678,9 @@ impl Game<'_> {
              batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
          }
          self.draw_chat(&mut batch);
@@ -24524,7 +26210,7 @@ index d45b62a..32b6c08 100644
          self.draw_tab_list(&mut batch);
          // Screen.extractBlurredBackground blurs the world and HUD, while the
          // screen's background, widgets, toasts and debug overlay stay sharp.
-@@ -8388,6 +8687,8 @@ impl Game<'_> {
+@@ -8388,6 +8692,8 @@ impl Game<'_> {
          } else {
              self.screen
          };
@@ -24533,7 +26219,7 @@ index d45b62a..32b6c08 100644
          match screen {
              Screen::Paused if self.pause_menu => self.draw_pause_menu(&mut batch),
              // PauseScreen(false): only its title, at the top.
-@@ -8429,6 +8730,8 @@ impl Game<'_> {
+@@ -8429,6 +8735,8 @@ impl Game<'_> {
              Screen::Mod => self.draw_mod_screen(&mut batch),
              Screen::Playing | Screen::Options | Screen::Win => {}
          }
@@ -24542,7 +26228,7 @@ index d45b62a..32b6c08 100644
          self.fire_screen_render_post(&mut batch);
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_saving_indicator(b));
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_toasts(b, !show_hud));
-@@ -8967,6 +9270,15 @@ impl Game<'_> {
+@@ -8967,6 +9275,15 @@ impl Game<'_> {
                      if self.craft_size == 3 {
                          let inventory = self.translate("container.inventory", "Inventory");
                          batch.text(atlas, &inventory, ox + 8.0, oy + 72.0, grey, false);
@@ -24558,7 +26244,7 @@ index d45b62a..32b6c08 100644
                      }
                  }
              }
-@@ -8974,6 +9286,9 @@ impl Game<'_> {
+@@ -8974,6 +9291,9 @@ impl Game<'_> {
          if self.container.is_none() && self.craft_size != 3 && !self.mount_active() {
              self.draw_inventory_player(batch, ox, oy);
          }
@@ -24568,7 +26254,7 @@ index d45b62a..32b6c08 100644
          self.draw_hovered_slot_highlight(batch, false, ox, oy);
          self.draw_inventory_slots(batch, ox, oy);
          self.draw_hovered_slot_highlight(batch, true, ox, oy);
-@@ -9055,6 +9370,18 @@ impl Game<'_> {
+@@ -9055,6 +9375,18 @@ impl Game<'_> {
          slot: Option<usize>,
          button: i32,
          input: horizon_client::menu::Input,
@@ -24587,7 +26273,7 @@ index d45b62a..32b6c08 100644
      ) -> bool {
          if let Some(slot) = slot
              && slot >= Creative::DISPLAY
-@@ -9830,10 +10157,7 @@ impl Game<'_> {
+@@ -9830,10 +10162,7 @@ impl Game<'_> {
              return;
          }
          let (slot, outside) = self.inventory_target();
@@ -24599,7 +26285,7 @@ index d45b62a..32b6c08 100644
          let shift = self.has_shift_down();
          let target = Target::of(slot, outside);
          let input = self.inv_clicks.press(
-@@ -10238,7 +10562,62 @@ impl Game<'_> {
+@@ -10238,7 +10567,62 @@ impl Game<'_> {
              self.container_changed(key);
          }
      }
@@ -24662,7 +26348,7 @@ index d45b62a..32b6c08 100644
          if self.mod_browser_press(right) || self.mount_click(right) {
              return;
          }
-@@ -10862,6 +11241,8 @@ impl Game<'_> {
+@@ -10862,6 +11246,8 @@ impl Game<'_> {
          // Particles (ParticleEngine.extract): camera-facing quads.
          self.mark_stage(out.len(), "PARTICLES");
          let world = &self.world;
@@ -24671,7 +26357,7 @@ index d45b62a..32b6c08 100644
          self.particles.render(
              camera,
              self.yaw,
-@@ -10870,6 +11251,8 @@ impl Game<'_> {
+@@ -10870,6 +11256,8 @@ impl Game<'_> {
              &|b| world.light(b[0], b[1], b[2]),
              &mut out,
          );
@@ -24680,7 +26366,7 @@ index d45b62a..32b6c08 100644
          // Breaking progress overlays (destroy_stage_0..9): ours and the other players'.
          self.mark_stage(out.len(), "DESTROY");
          for &(pos, stage) in &cracks {
-@@ -10966,6 +11349,92 @@ impl Game<'_> {
+@@ -10966,6 +11354,92 @@ impl Game<'_> {
              .collect()
      }
  
@@ -24773,7 +26459,7 @@ index d45b62a..32b6c08 100644
      fn sky_darken(&self) -> i32 {
          if self.dim == Dim::Nether {
              return 11;
-@@ -11495,7 +11964,7 @@ impl Game<'_> {
+@@ -11495,7 +11969,7 @@ impl Game<'_> {
              "first_quarter",
              "waxing_gibbous",
          ];
@@ -24782,7 +26468,7 @@ index d45b62a..32b6c08 100644
          body(
              &format!("environment/celestial/moon/{phase}"),
              sky.moon_angle,
-@@ -11524,7 +11993,12 @@ impl Game<'_> {
+@@ -11524,7 +11998,12 @@ impl Game<'_> {
          match action {
              // A splitscreen player's title never ends the process (P1's does).
              Action::Quit if self.options.split_guest => {}
@@ -24796,7 +26482,7 @@ index d45b62a..32b6c08 100644
              Action::Options => self.open_options(true),
              Action::Accessibility => {
                  self.open_options_at(true, horizon_client::options_ui::Page::Accessibility)
-@@ -11541,15 +12015,25 @@ impl Game<'_> {
+@@ -11541,15 +12020,25 @@ impl Game<'_> {
                  use horizon_client::clipboard::Clipboard;
                  self.clipboard.set(&text);
              }
@@ -24824,7 +26510,7 @@ index d45b62a..32b6c08 100644
                  self.connect_server_with_options(&address, &self.options.player_name(), None, lan)?
              }
              Action::DataPacks { dir, selected } => {
-@@ -11572,6 +12056,18 @@ impl Game<'_> {
+@@ -11572,6 +12061,18 @@ impl Game<'_> {
          creative: bool,
          create: Option<&horizon_client::title::WorldOptions>,
      ) -> Result<()> {
@@ -24843,7 +26529,7 @@ index d45b62a..32b6c08 100644
          // openWorldLoadLevelData: an existing world whose level data does not read opens
          // RecoverWorldDataScreen instead.
          if create.is_none()
-@@ -11591,6 +12087,12 @@ impl Game<'_> {
+@@ -11591,6 +12092,12 @@ impl Game<'_> {
              return Ok(());
          }
          self.join_world_rest()?;
@@ -24856,7 +26542,7 @@ index d45b62a..32b6c08 100644
          // Create World's data packs, in the world before it opens.
          if let Some(dir) = create.and_then(|o| o.pack_dir.as_deref()) {
              let world = std::env::current_dir()?.join("saves").join(folder);
-@@ -12103,6 +12605,9 @@ impl Game<'_> {
+@@ -12103,6 +12610,9 @@ impl Game<'_> {
                  std::thread::sleep(Duration::from_millis(1));
              }
          }
@@ -24866,7 +26552,7 @@ index d45b62a..32b6c08 100644
          if self.title.is_some() || self.saved_for_exit {
              return Ok(());
          }
-@@ -13589,7 +14094,12 @@ impl Game<'_> {
+@@ -13589,7 +14099,12 @@ impl Game<'_> {
                  self.settings.touch.auto_jump = self.settings.auto_jump;
                  let _ = self.settings.touch.save();
              }
@@ -24880,7 +26566,7 @@ index d45b62a..32b6c08 100644
                  let s = self.settings.toggle_sprint || self.settings.touch.sprint_toggle;
                  self.settings.touch.sprint_toggle = s;
                  self.settings.touch.toggle_sprint = s;
-@@ -13701,6 +14211,10 @@ impl Game<'_> {
+@@ -13701,6 +14216,10 @@ impl Game<'_> {
          } else {
              15
          };
@@ -24891,7 +26577,7 @@ index d45b62a..32b6c08 100644
          let radius = self.settings.weather_radius.clamp(0, max_radius);
          let side = (radius * 2 + 1).max(0) as usize;
          let eye = camera.to_array();
-@@ -14007,7 +14521,11 @@ impl Game<'_> {
+@@ -14007,7 +14526,11 @@ impl Game<'_> {
          if self.enough_slept() {
              if self.ui.rules.bool("advance_time") {
                  let t = self.world.day_time;
@@ -24904,7 +26590,7 @@ index d45b62a..32b6c08 100644
              }
              // Level.isRaining: the rain level is above 0.2.
              if self.ui.rules.bool("advance_weather") && self.world.weather.levels(1.0).0 > 0.2 {
-@@ -14174,6 +14692,15 @@ impl Game<'_> {
+@@ -14174,6 +14697,15 @@ impl Game<'_> {
              }
              search.draw(batch, atlas, None);
          }
@@ -24920,7 +26606,7 @@ index d45b62a..32b6c08 100644
          // The hovered stack, and whether it is a grid slot (`CustomCreativeSlot`).
          let mut hovered: Option<(ItemStack, bool)> = None;
          if tab.inventory {
-@@ -14197,6 +14724,8 @@ impl Game<'_> {
+@@ -14197,6 +14729,8 @@ impl Game<'_> {
                  self.draw_slot_highlight(batch, true, ox + tx, oy + ty);
              }
              self.draw_hovered_slot_highlight(batch, true, ox, oy);
@@ -24929,7 +26615,7 @@ index d45b62a..32b6c08 100644
          } else {
              let items = self.creative_screen.items(&self.pack.names);
              let first = self.creative_screen.first_row(&self.pack.names);
-@@ -14372,6 +14901,11 @@ impl Game<'_> {
+@@ -14372,6 +14906,11 @@ impl Game<'_> {
          let batch = HudBatch::new(size);
          let (ox, oy) = Self::creative_origin(&batch);
          let (cx, cy) = self.cursor;
@@ -24941,7 +26627,7 @@ index d45b62a..32b6c08 100644
          // NeoForge's page buttons, when mods add tabs.
          if let Some(step) =
              Self::creative_page_button(ox, oy, (cx, cy), self.creative_screen.pages())
-@@ -14387,6 +14921,19 @@ impl Game<'_> {
+@@ -14387,6 +14926,19 @@ impl Game<'_> {
              }
              return;
          }
@@ -24961,7 +26647,7 @@ index d45b62a..32b6c08 100644
          let tabs = self.creative_screen.tabs.clone();
          for (i, t) in tabs.iter().enumerate() {
              if !self.creative_screen.on_page(t) {
-@@ -14405,7 +14952,11 @@ impl Game<'_> {
+@@ -14405,7 +14957,11 @@ impl Game<'_> {
          }
          if self.creative_inventory_open() {
              if Self::creative_trash_hovered(&batch, self.cursor) {
@@ -24974,7 +26660,7 @@ index d45b62a..32b6c08 100644
                      let before = self.player_equipment();
                      self.inventory.fill(None);
                      self.armor.fill(None);
-@@ -14813,6 +15364,20 @@ impl Game<'_> {
+@@ -14813,6 +15369,20 @@ impl Game<'_> {
                  );
                  return renderer.render(&loading_frame(&hud));
              }
@@ -24995,7 +26681,7 @@ index d45b62a..32b6c08 100644
              return Ok(false);
          }
          // A pack reload covers the frame with its progress
-@@ -14838,20 +15403,24 @@ impl Game<'_> {
+@@ -14838,20 +15408,24 @@ impl Game<'_> {
          else {
              return Ok(false);
          };
@@ -25026,7 +26712,7 @@ index d45b62a..32b6c08 100644
          #[cfg(not(target_os = "android"))]
          let in_world_stationary_overlay = false;
          let menu_blur = if in_world_stationary_overlay {
-@@ -14859,7 +15428,10 @@ impl Game<'_> {
+@@ -14859,7 +15433,10 @@ impl Game<'_> {
          } else {
              raw_menu_blur
          };
@@ -25038,7 +26724,7 @@ index d45b62a..32b6c08 100644
              && !self.shows_panorama()
              && menu_blur.is_some())
              || in_world_stationary_overlay;
-@@ -14958,7 +15530,9 @@ impl Game<'_> {
+@@ -14958,7 +15535,9 @@ impl Game<'_> {
          );
          // visual/water_fog_color: no dimension sets it, its default is #050533.
          let water_fog = blend(|b| Some(b.water_fog), [0.0; 3]);
@@ -25049,7 +26735,7 @@ index d45b62a..32b6c08 100644
          let (rain, thunder) = if self.dim == Dim::Overworld {
              self.world.weather.levels(alpha as f32)
          } else {
-@@ -15091,8 +15665,34 @@ impl Game<'_> {
+@@ -15091,8 +15670,34 @@ impl Game<'_> {
          } else {
              Vec::new()
          };
@@ -25084,7 +26770,7 @@ index d45b62a..32b6c08 100644
          {
              self.pad.touch.auxiliary_only =
                  self.settings.keypad.enabled && self.pad.touch.editor.is_none();
-@@ -15131,10 +15731,53 @@ impl Game<'_> {
+@@ -15131,10 +15736,53 @@ impl Game<'_> {
              self.pad.touch.in_menu = hud_in_menu;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -25138,7 +26824,7 @@ index d45b62a..32b6c08 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -15147,10 +15790,32 @@ impl Game<'_> {
+@@ -15147,10 +15795,32 @@ impl Game<'_> {
                      self.pad.touch.settings.contextual_interact && self.touch_context_use();
                  self.pad.touch.vertical_movement = self.player.as_ref().is_some_and(|p| p.flying);
                  self.pad.touch.swimming = self.player.as_ref().is_some_and(|p| p.swimming);
@@ -25171,7 +26857,7 @@ index d45b62a..32b6c08 100644
                  self.pad.touch.draw(&mut hud, &self.gui.atlas);
              }
              if !self.settings.keypad.enabled && (in_menu || !self.ui.hide_gui) {
-@@ -15245,6 +15910,13 @@ impl Game<'_> {
+@@ -15245,6 +15915,13 @@ impl Game<'_> {
          self.see_through_vertices.clear();
          self.glowing_vertices.get_mut().clear();
          self.shadow_only_vertices.get_mut().clear();
@@ -25185,7 +26871,7 @@ index d45b62a..32b6c08 100644
          let skip_world = title || skip_world_for_blur;
          if !skip_world {
              entities = horizon_client::spans::time("entity_geometry", || {
-@@ -15303,10 +15975,19 @@ impl Game<'_> {
+@@ -15303,10 +15980,19 @@ impl Game<'_> {
          }
          let weather = if !skip_world && self.dim == Dim::Overworld && self.settings.horizon.weather
          {
@@ -25206,7 +26892,7 @@ index d45b62a..32b6c08 100644
          let border = (!skip_world)
              .then(|| self.border_draw(camera.to_array(), alpha as f32))
              .flatten();
-@@ -15330,6 +16011,7 @@ impl Game<'_> {
+@@ -15330,6 +16016,7 @@ impl Game<'_> {
          let shadow_only = std::mem::take(self.shadow_only_vertices.get_mut());
          let frame = Frame {
              weather: &weather,
@@ -25214,7 +26900,7 @@ index d45b62a..32b6c08 100644
              weather_time: horizon_client::weather::Time::new(self.world.game_time, alpha as f32),
              nether_lighting: self.dim == Dim::Nether,
              camera,
-@@ -15483,6 +16165,13 @@ impl Game<'_> {
+@@ -15483,6 +16170,13 @@ impl Game<'_> {
                  self.settings.chunk_fade
              },
          };
@@ -25228,7 +26914,7 @@ index d45b62a..32b6c08 100644
          let result = match self.renderer.as_mut() {
              Some(renderer) => {
                  renderer.set_pass_timing(self.debug);
-@@ -15490,6 +16179,8 @@ impl Game<'_> {
+@@ -15490,6 +16184,8 @@ impl Game<'_> {
              }
              None => Err("renderer".into()),
          };
@@ -25237,7 +26923,7 @@ index d45b62a..32b6c08 100644
          // Restore storage even when rendering fails (for example, a lost surface).
          self.entity_vertices = entities;
          *self.entity_spans.get_mut() = entity_spans;
-@@ -15587,6 +16278,97 @@ impl Game<'_> {
+@@ -15587,6 +16283,97 @@ impl Game<'_> {
              .chain(self.spectated_post_effect.map(str::to_owned))
              .collect()
      }
@@ -25335,7 +27021,7 @@ index d45b62a..32b6c08 100644
      /// `Screen.extractBlurredBackground` over the panorama or the world and
      /// HUD, when `menuBackgroundBlurriness` is at least 1.
      fn menu_blur(&self) -> Option<f32> {
-@@ -16206,6 +16988,10 @@ impl Game<'_> {
+@@ -16206,6 +16993,10 @@ impl Game<'_> {
  impl ApplicationHandler for Game<'_> {
      #[cfg(target_os = "android")]
      fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
@@ -25346,7 +27032,7 @@ index d45b62a..32b6c08 100644
          // Android may recreate the surface while the IME changes window size.
          // Preserve the text session; Android hides its window on real backgrounding.
          self.android_release_touch_keys(true);
-@@ -16313,6 +17099,10 @@ impl ApplicationHandler for Game<'_> {
+@@ -16313,6 +17104,10 @@ impl ApplicationHandler for Game<'_> {
          {
              // MouseHandler.onMove with the pointer grabbed; applied once per frame.
              #[cfg(target_os = "android")]
@@ -25357,7 +27043,7 @@ index d45b62a..32b6c08 100644
              let (x, y) = {
                  if !horizon_client::android_runtime::note_input(
                      horizon_client::android_gamepad::InputMode::KeyboardMouse,
-@@ -16371,6 +17161,13 @@ impl Game<'_> {
+@@ -16371,6 +17166,13 @@ impl Game<'_> {
          if !ours {
              return;
          }
@@ -25371,7 +27057,7 @@ index d45b62a..32b6c08 100644
          #[cfg(target_os = "android")]
          if let WindowEvent::KeyboardInput { event, .. } = &mut event
              && !matches!(event.physical_key, PhysicalKey::Code(_))
-@@ -16494,6 +17291,19 @@ impl Game<'_> {
+@@ -16494,6 +17296,19 @@ impl Game<'_> {
          {
              return;
          }
@@ -25391,7 +27077,7 @@ index d45b62a..32b6c08 100644
          #[cfg(target_os = "android")]
          if matches!(&event,WindowEvent::KeyboardInput {event,..} if event.state==ElementState::Pressed && event.logical_key==winit::keyboard::Key::Named(winit::keyboard::NamedKey::BrowserBack))
          {
-@@ -16608,22 +17418,21 @@ impl Game<'_> {
+@@ -16608,22 +17423,21 @@ impl Game<'_> {
          #[cfg(target_os = "android")]
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
@@ -25419,7 +27105,7 @@ index d45b62a..32b6c08 100644
                      if horizon_client::touch_ui::output_dismisses(&out) {
                          crate::platform::hide();
                      }
-@@ -16634,23 +17443,61 @@ impl Game<'_> {
+@@ -16634,21 +17448,59 @@ impl Game<'_> {
                  && !txt.is_empty()
              {
                  let out = horizon_client::osk::Output::Text(txt.to_owned());
@@ -25441,8 +27127,6 @@ index d45b62a..32b6c08 100644
 -        if let WindowEvent::Touch(touch) = &event {
 -            use winit::event::TouchPhase;
 -            self.last_input = Instant::now();
--            self.pad.menu.keyboard_focus = false;
--            let size = if let Some(r) = self.renderer.as_ref() {
 +        if let WindowEvent::KeyboardInput { event, .. } = &event
 +            && event.state == ElementState::Pressed
 +            && (self
@@ -25487,12 +27171,10 @@ index d45b62a..32b6c08 100644
 +            use winit::event::TouchPhase;
 +            self.last_input = Instant::now();
 +            horizon_client::android_runtime::touch_latency::applied();
-+            self.pad.menu.keyboard_focus = false;
-+            let size = if let Some(r) = self.renderer.as_ref() {
+             self.pad.menu.keyboard_focus = false;
+             let size = if let Some(r) = self.renderer.as_ref() {
                  winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
-             } else if let Some(w) = self.window.as_ref() {
-                 w.inner_size()
-@@ -16658,6 +17505,27 @@ impl Game<'_> {
+@@ -16658,6 +17510,27 @@ impl Game<'_> {
                  return;
              };
              self.pad.touch.viewport(size.width, size.height);
@@ -25520,7 +27202,7 @@ index d45b62a..32b6c08 100644
              if self.pad.touch.editor.is_some() {
                  let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
                  let mut b = HudBatch::new([size.width, size.height]);
-@@ -16691,6 +17559,13 @@ impl Game<'_> {
+@@ -16691,6 +17564,13 @@ impl Game<'_> {
                  }
              }
              if touch.phase == TouchPhase::Cancelled {
@@ -25534,7 +27216,7 @@ index d45b62a..32b6c08 100644
                  self.pad.touch.clear();
                  return;
              }
-@@ -16703,6 +17578,9 @@ impl Game<'_> {
+@@ -16703,6 +17583,9 @@ impl Game<'_> {
              self.pad.touch.in_menu = in_menu && !waiting_for_key;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -25544,7 +27226,7 @@ index d45b62a..32b6c08 100644
              let touch_controls_hidden = !crate::touch_visible()
                  && self.pad.touch.hud_opacity_scale <= 0.01
                  && self.pad.touch.editor.is_none();
-@@ -16779,6 +17657,25 @@ impl Game<'_> {
+@@ -16779,6 +17662,25 @@ impl Game<'_> {
                  {
                      return;
                  }
@@ -25570,7 +27252,7 @@ index d45b62a..32b6c08 100644
                  self.pad.in_use = true;
                  if !self.pad_in_menu() && !self.captured && self.focused {
                      self.capture(true);
-@@ -16791,7 +17688,9 @@ impl Game<'_> {
+@@ -16791,7 +17693,9 @@ impl Game<'_> {
                      ];
                      if let Some(slot) =
                          horizon_client::touch::hotbar_slot(batch.width, batch.height, point)
@@ -25581,7 +27263,7 @@ index d45b62a..32b6c08 100644
                              touch.location.x as f32 / size.width.max(1) as f32,
                              touch.location.y as f32 / size.height.max(1) as f32,
                          ])
-@@ -16849,8 +17748,18 @@ impl Game<'_> {
+@@ -16849,8 +17753,18 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -25601,7 +27283,7 @@ index d45b62a..32b6c08 100644
                      self.pad.touch.clear();
                      if let Err(error) = self.key_pressed(KeyCode::KeyT) {
                          log::warn!("Touch chat: {error}");
-@@ -16861,19 +17770,34 @@ impl Game<'_> {
+@@ -16861,19 +17775,34 @@ impl Game<'_> {
                      self.audio.play_button_click();
                      self.open_options(false);
                  } else if std::mem::take(&mut self.pad.touch.debug_requested) {
@@ -25638,7 +27320,7 @@ index d45b62a..32b6c08 100644
                  if !self.android_inventory_controls() {
                      self.pad.touch.clear_world_gesture();
                  }
-@@ -16886,6 +17810,22 @@ impl Game<'_> {
+@@ -16886,6 +17815,22 @@ impl Game<'_> {
                      self.android_virtual_touch(touch, event_loop, id);
                      return;
                  }
@@ -25661,7 +27343,7 @@ index d45b62a..32b6c08 100644
                  self.handle_window_event(
                      event_loop,
                      id,
-@@ -16894,7 +17834,19 @@ impl Game<'_> {
+@@ -16894,7 +17839,19 @@ impl Game<'_> {
                          position: touch.location,
                      },
                  );
@@ -25682,7 +27364,7 @@ index d45b62a..32b6c08 100644
                      self.handle_window_event(
                          event_loop,
                          id,
-@@ -16954,6 +17906,10 @@ impl Game<'_> {
+@@ -16954,6 +17911,10 @@ impl Game<'_> {
              }
          }
          if let WindowEvent::Focused(false) = &event {
@@ -25693,7 +27375,7 @@ index d45b62a..32b6c08 100644
              #[cfg(target_os = "android")]
              {
                  self.os_mouse_captured = false;
-@@ -16972,7 +17928,10 @@ impl Game<'_> {
+@@ -16972,7 +17933,10 @@ impl Game<'_> {
                  &mut self.physical_keys,
                  &self.settings.keys,
                  &mut self.toggles,
@@ -25705,7 +27387,7 @@ index d45b62a..32b6c08 100644
                  [
                      self.pad
                          .holds_action(&self.settings.controller, "key.sneak"),
-@@ -17124,6 +18083,45 @@ impl Game<'_> {
+@@ -17124,6 +18088,45 @@ impl Game<'_> {
          {
              return;
          }
@@ -25751,7 +27433,7 @@ index d45b62a..32b6c08 100644
          if self.pending_save.is_some() {
              match event {
                  WindowEvent::CloseRequested => {
-@@ -17322,7 +18320,7 @@ impl Game<'_> {
+@@ -17322,7 +18325,7 @@ impl Game<'_> {
                          // player sneaking or sprinting until the key is tapped.
                          for (slot, needs_toggle) in [
                              self.settings.toggle_crouch,
@@ -25760,7 +27442,7 @@ index d45b62a..32b6c08 100644
                              self.settings.toggle_attack,
                              self.settings.toggle_use,
                          ]
-@@ -17481,7 +18479,11 @@ impl Game<'_> {
+@@ -17481,7 +18484,11 @@ impl Game<'_> {
                      let bundle = bundles::takes_bundle_wheel(self.screen)
                          && d != 0.0
                          && self.bundle_scroll(scaled(raw_x), scaled(raw_y));
@@ -25773,7 +27455,7 @@ index d45b62a..32b6c08 100644
                          self.creative_screen.wheel(f64::from(d), &self.pack.names);
                      }
                      if self.screen == Screen::Inventory
-@@ -17572,26 +18574,7 @@ impl Game<'_> {
+@@ -17572,26 +18579,7 @@ impl Game<'_> {
                      button: MouseButton::Left,
                      ..
                  } if self.title.is_some() && state == ElementState::Pressed => {
@@ -25801,7 +27483,7 @@ index d45b62a..32b6c08 100644
                  }
                  WindowEvent::MouseInput { .. } if self.title.is_some() => {}
                  WindowEvent::MouseInput { state, button, .. } if self.book.is_some() => {
-@@ -18166,12 +19149,34 @@ impl Game<'_> {
+@@ -18166,12 +19154,34 @@ impl Game<'_> {
                      self.mods_frame(elapsed);
                      self.poll_moved_extras();
                      self.extras_retry()?;
@@ -25836,7 +27518,7 @@ index d45b62a..32b6c08 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18196,6 +19201,10 @@ impl Game<'_> {
+@@ -18196,6 +19206,10 @@ impl Game<'_> {
                      }
                      #[cfg(target_os = "android")]
                      let mut performance_sample = None;
@@ -25847,7 +27529,7 @@ index d45b62a..32b6c08 100644
                      if let Some(r) = self.renderer.as_mut() {
                          let cpu = now.elapsed().saturating_sub(r.last_wait);
                          if rendered {
-@@ -18218,8 +19227,78 @@ impl Game<'_> {
+@@ -18218,8 +19232,78 @@ impl Game<'_> {
                                  ms(render),
                              ];
                              self.frame_stats.record_phases(phases);
@@ -25926,7 +27608,7 @@ index d45b62a..32b6c08 100644
                                  performance_sample = crate::performance::record(
                                      ms(elapsed),
                                      ms(cpu),
-@@ -18235,6 +19314,11 @@ impl Game<'_> {
+@@ -18235,6 +19319,11 @@ impl Game<'_> {
                      if let Some(sample) = performance_sample {
                          crate::performance::submit(sample, self.android_performance_context());
                      }
@@ -25938,7 +27620,7 @@ index d45b62a..32b6c08 100644
                      self.limit_frame();
                      self.pause = self.pauses_game();
                      if let Some(server) = &self.integrated {
-@@ -18277,12 +19361,63 @@ impl Game<'_> {
+@@ -18277,12 +19366,63 @@ impl Game<'_> {
                      if !consumed && let Some(Err(error)) = finished {
                          log::warn!("Horizon: couldn't save the world icon: {error}");
                      }
@@ -26002,7 +27684,7 @@ index d45b62a..32b6c08 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18360,6 +19495,16 @@ impl Game<'_> {
+@@ -18360,6 +19500,16 @@ impl Game<'_> {
                  return;
              }
          }
@@ -26019,7 +27701,7 @@ index d45b62a..32b6c08 100644
          if self.pending_save.is_some() {
              match self.poll_closing_save() {
                  Ok(true) => crate::game::exit_app(event_loop),
-@@ -18379,7 +19524,12 @@ impl Game<'_> {
+@@ -18379,7 +19529,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -26033,7 +27715,7 @@ index d45b62a..32b6c08 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18392,12 +19542,23 @@ impl Game<'_> {
+@@ -18392,12 +19547,23 @@ impl Game<'_> {
              event_loop.exit();
              return;
          }
@@ -26058,7 +27740,7 @@ index d45b62a..32b6c08 100644
          self.pause_if_inactive();
          if self.options.frames.is_some() && self.started.elapsed() > self.options.timeout {
              self.error = Some("frame-limited run timed out".into());
-@@ -18433,6 +19594,17 @@ impl Game<'_> {
+@@ -18433,6 +19599,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -26076,7 +27758,7 @@ index d45b62a..32b6c08 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +19673,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +19678,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -26084,7 +27766,7 @@ index d45b62a..32b6c08 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +19718,10 @@ impl<'a> Game<'a> {
+@@ -18545,6 +19723,10 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -26095,7 +27777,7 @@ index d45b62a..32b6c08 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -18558,6 +19735,8 @@ impl<'a> Game<'a> {
+@@ -18558,6 +19740,8 @@ impl<'a> Game<'a> {
              destroying: HashMap::new(),
              destroy_delay: 0,
              use_delay: 0,
@@ -26104,7 +27786,7 @@ index d45b62a..32b6c08 100644
              creative,
              mode: if creative {
                  horizon_client::command::args::GameMode::Creative
-@@ -18719,6 +19898,8 @@ impl<'a> Game<'a> {
+@@ -18719,6 +19903,8 @@ impl<'a> Game<'a> {
              avatar: Default::default(),
              flash: 0,
              rain_sound_time: 0,
@@ -26113,7 +27795,7 @@ index d45b62a..32b6c08 100644
              lightning_seen: [0; 2],
              sleeping: None,
              sleep_timer: 0,
-@@ -18795,6 +19976,11 @@ impl<'a> Game<'a> {
+@@ -18795,6 +19981,11 @@ impl<'a> Game<'a> {
                  downloads
              }),
              skin_profiles: RefCell::new(horizon_client::skins::Resolver::new()),
@@ -26125,7 +27807,7 @@ index d45b62a..32b6c08 100644
              skin_slots: horizon_client::skins::SkinSlots::new(horizon_client::hud::SKIN_SLOTS),
              trim_slots: Vec::new(),
              cart_models: prepared.cart_models,
-@@ -18885,6 +20071,8 @@ impl<'a> Game<'a> {
+@@ -18885,6 +20076,8 @@ impl<'a> Game<'a> {
              text_selection: Default::default(),
              saved_for_exit: false,
              pending_save: None,
@@ -26134,7 +27816,7 @@ index d45b62a..32b6c08 100644
              world_icon: None,
              forced_hit: None,
              tick_hit: None,
-@@ -18936,6 +20124,10 @@ impl<'a> Game<'a> {
+@@ -18936,6 +20129,10 @@ impl<'a> Game<'a> {
              border_renderer: Default::default(),
              border_state: Default::default(),
              tab_list: Default::default(),
@@ -26145,7 +27827,7 @@ index d45b62a..32b6c08 100644
              subtitles: Default::default(),
              adv: Default::default(),
              restore_player_state: true,
-@@ -19054,47 +20246,266 @@ impl WorldRestLoader {
+@@ -19054,55 +20251,280 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -26219,7 +27901,7 @@ index d45b62a..32b6c08 100644
 +        }
 +        if self.world_loader.is_some() {
 +            return Some("opening world");
-+        }
+         }
 +        if self.pending_entry.is_some() {
 +            return Some("waiting for world resources");
 +        }
@@ -26238,7 +27920,7 @@ index d45b62a..32b6c08 100644
 +            } else {
 +                "connecting"
 +            });
-         }
++        }
 +        self.loading_reason().map(|_| "level loading")
 +    }
 +
@@ -26302,8 +27984,10 @@ index d45b62a..32b6c08 100644
 +    /// The press the title was given at `at` while a world saved behind it.
 +    fn title_press_at(&mut self, event_loop: &dyn EventLoopCtl, at: (f32, f32)) -> Result<()> {
 +        if self.title.is_none() || self.screen != Screen::Playing {
-+            return Ok(());
-+        }
+             return Ok(());
+         }
+-        let on_world_screens = self.title.as_ref().is_some_and(|title| {
+-            !matches!(
 +        #[cfg(target_os = "android")]
 +        crate::host::join_event("leave: the press made on the title during the save is done now");
 +        self.cursor = at;
@@ -26444,10 +28128,11 @@ index d45b62a..32b6c08 100644
 +            horizon_client::lan::OnlineMode::prewarm();
 +        }
 +        if self.rest_loader.is_some() {
-             return Ok(());
-         }
-         let on_world_screens = self.title.as_ref().is_some_and(|title| {
-@@ -19103,6 +20514,12 @@ impl Game<'_> {
++            return Ok(());
++        }
++        let on_world_screens = self.title.as_ref().is_some_and(|title| {
++            !matches!(
+                 title.mode,
                  horizon_client::title::Mode::Main | horizon_client::title::Mode::Multiplayer(_)
              )
          });
@@ -26460,7 +28145,7 @@ index d45b62a..32b6c08 100644
          world_loading::preload_world_data(
              on_world_screens,
              &self.options.resources,
-@@ -19111,6 +20528,34 @@ impl Game<'_> {
+@@ -19111,6 +20533,34 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -26495,7 +28180,7 @@ index d45b62a..32b6c08 100644
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +20605,31 @@ impl Game<'_> {
+@@ -19160,14 +20610,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -26530,7 +28215,7 @@ index d45b62a..32b6c08 100644
              return;
          }
          if !self
-@@ -19403,6 +20865,24 @@ impl Progress {
+@@ -19403,6 +20870,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -26555,7 +28240,7 @@ index d45b62a..32b6c08 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19467,7 +20947,8 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
+@@ -19467,7 +20952,8 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
  /// `load_resources` binds them into the pack tables and `WorldCore`.
  struct CoreTables {
      assets: Assets,
@@ -26565,7 +28250,7 @@ index d45b62a..32b6c08 100644
      item_renderer: horizon_client::item_render::ItemRenderer,
      visibility: horizon_world::block_render::FaceVisibility,
      gameplay: GameplayTables,
-@@ -19487,6 +20968,302 @@ struct GameplayTables {
+@@ -19487,6 +20973,302 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -26868,7 +28553,7 @@ index d45b62a..32b6c08 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19495,8 +21272,32 @@ fn load_core(
+@@ -19495,8 +21277,32 @@ fn load_core(
      headless: bool,
      parallel: bool,
      progress: &Progress,
@@ -26902,7 +28587,7 @@ index d45b62a..32b6c08 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,17 +21309,45 @@ fn load_core(
+@@ -19508,17 +21314,45 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -26958,7 +28643,7 @@ index d45b62a..32b6c08 100644
                  Ok((render, item_renderer))
              });
              // Nor the face visibility the mesher and the block entity
-@@ -19527,18 +21356,22 @@ fn load_core(
+@@ -19527,18 +21361,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -26986,7 +28671,7 @@ index d45b62a..32b6c08 100644
              (
                  render.join(),
                  gameplay,
-@@ -19566,21 +21399,76 @@ fn load_core(
+@@ -19566,21 +21404,76 @@ fn load_core(
          render,
      }))
  }
@@ -27070,7 +28755,7 @@ index d45b62a..32b6c08 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19589,15 +21477,23 @@ fn gameplay_tables(
+@@ -19589,15 +21482,23 @@ fn gameplay_tables(
      );
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
@@ -27099,7 +28784,7 @@ index d45b62a..32b6c08 100644
          motion: motion?,
          behaviour_json,
          facts,
-@@ -19621,6 +21517,35 @@ fn load_resources(
+@@ -19621,6 +21522,35 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -27135,7 +28820,7 @@ index d45b62a..32b6c08 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19632,6 +21557,12 @@ fn load_resources(
+@@ -19632,6 +21562,12 @@ fn load_resources(
      let load_ui = |root: &std::path::Path| {
          if headless {
              UiResources::server(root)
@@ -27148,7 +28833,7 @@ index d45b62a..32b6c08 100644
          } else {
              UiResources::load(root, vanilla_root)
          }
-@@ -19660,17 +21591,35 @@ fn load_resources(
+@@ -19660,17 +21596,35 @@ fn load_resources(
              Some(ui)
          }
      };
@@ -27189,7 +28874,7 @@ index d45b62a..32b6c08 100644
              (Err(e), _) if packs => e.to_string(),
              (_, Ok(Err(e))) if packs => e,
              (_, Ok(Err(e))) => {
-@@ -19707,7 +21656,6 @@ fn load_resources(
+@@ -19707,7 +21661,6 @@ fn load_resources(
          collision,
      } = core;
      let assets = Arc::new(assets);
@@ -27197,7 +28882,7 @@ index d45b62a..32b6c08 100644
      let biomes = Arc::new(biomes);
      if let Some(folder) = launch_world {
          world_loading::preload_launch_world(folder, &root, assets.registry, biomes.clone());
-@@ -19746,16 +21694,73 @@ fn load_resources(
+@@ -19746,16 +21699,73 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -27275,7 +28960,7 @@ index d45b62a..32b6c08 100644
      if menu {
          log::info!(
              "Horizon: handoff CPU resources prepared on worker in {} ms",
-@@ -19767,7 +21772,14 @@ fn load_resources(
+@@ -19767,7 +21777,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -27291,7 +28976,7 @@ index d45b62a..32b6c08 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19793,10 +21805,11 @@ fn load_resources(
+@@ -19793,10 +21810,11 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -27305,7 +28990,7 @@ index d45b62a..32b6c08 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +21836,11 @@ fn load_resources(
+@@ -19823,10 +21841,11 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -27319,7 +29004,7 @@ index d45b62a..32b6c08 100644
          }
          None
      };
-@@ -19864,49 +21878,62 @@ fn load_world_rest(
+@@ -19864,49 +21883,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -27398,7 +29083,7 @@ index d45b62a..32b6c08 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +21973,21 @@ fn load_world_rest(
+@@ -19946,14 +21978,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -27422,7 +29107,7 @@ index d45b62a..32b6c08 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -19980,13 +22014,19 @@ fn load_world_rest(
+@@ -19980,13 +22019,19 @@ fn load_world_rest(
  
  /// CPU mip chains for the block sprites and world border.
  fn prepare_renderer_textures(pack: &PackResources) -> horizon_client::gfx::PreparedTextures {
@@ -27444,7 +29129,7 @@ index d45b62a..32b6c08 100644
      )
      .with_pbr(
          &assets.pbr_normals,
-@@ -20144,6 +22184,7 @@ fn hwnd(window: &Window) -> Option<isize> {
+@@ -20144,6 +22189,7 @@ fn hwnd(window: &Window) -> Option<isize> {
  pub(crate) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
      Frame {
          weather: &[],
@@ -27452,7 +29137,7 @@ index d45b62a..32b6c08 100644
          weather_time: horizon_client::weather::Time::new(0, 0.0),
          camera: glam::DVec3::new(0.5, 100.0, 0.5),
          yaw: 0.0,
-@@ -20450,6 +22491,9 @@ struct Loading {
+@@ -20450,6 +22496,9 @@ struct Loading {
      loaded: Option<std::result::Result<Loaded, String>>,
      renderer_job: Option<JoinHandle<std::result::Result<Renderer, String>>>,
      prepared_renderer: Option<Renderer>,
@@ -27462,7 +29147,7 @@ index d45b62a..32b6c08 100644
      /// The loader's `Done` arrived: its channel closing afterwards is expected.
      delivered: bool,
      handle: Option<JoinHandle<()>>,
-@@ -20458,6 +22502,75 @@ struct Loading {
+@@ -20458,6 +22507,75 @@ struct Loading {
      error: Option<Box<dyn std::error::Error>>,
  }
  impl Loading {
@@ -27538,7 +29223,7 @@ index d45b62a..32b6c08 100644
      /// Keep window/input/lifecycle events flowing while Vulkan creates the
      /// full game's textures and pipelines. The worker never owns a surface.
      fn prepare_renderer(&mut self) -> Result<()> {
-@@ -20527,10 +22640,10 @@ impl Loading {
+@@ -20527,10 +22645,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -27551,7 +29236,7 @@ index d45b62a..32b6c08 100644
                      result
                  })?,
          );
-@@ -20583,6 +22696,8 @@ impl Loading {
+@@ -20583,6 +22701,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -27560,7 +29245,7 @@ index d45b62a..32b6c08 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20606,6 +22721,12 @@ impl Loading {
+@@ -20606,6 +22726,12 @@ impl Loading {
              stop
          });
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
@@ -27573,7 +29258,7 @@ index d45b62a..32b6c08 100644
          match loading_renderer(
              window.clone(),
              offscreen,
-@@ -20616,7 +22737,34 @@ impl Loading {
+@@ -20616,7 +22742,34 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -27608,7 +29293,7 @@ index d45b62a..32b6c08 100644
              }
              Err(e) => {
                  #[cfg(target_os = "windows")]
-@@ -20663,11 +22811,25 @@ impl Loading {
+@@ -20663,11 +22816,25 @@ impl Loading {
          };
          let bundle = self.gui.as_ref().expect("the menu bundle was just set");
          if let Some(renderer) = &mut self.renderer {
@@ -27634,7 +29319,7 @@ index d45b62a..32b6c08 100644
              return;
          }
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-@@ -20683,6 +22845,7 @@ impl Loading {
+@@ -20683,6 +22850,7 @@ impl Loading {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
                  horizon_client::hud::GUI_SCALE.store(self.settings.gui_scale, Ordering::Relaxed);
                  self.renderer = Some(r);
@@ -27642,7 +29327,7 @@ index d45b62a..32b6c08 100644
              }
              Err(e) => self.error = Some(e),
          }
-@@ -20716,6 +22879,8 @@ impl Loading {
+@@ -20716,6 +22884,8 @@ impl Loading {
              crate::game::exit_app(event_loop);
              return;
          }
@@ -27651,7 +29336,7 @@ index d45b62a..32b6c08 100644
          #[cfg(target_os = "android")]
          if self.shown
              && self
-@@ -20734,6 +22899,25 @@ impl Loading {
+@@ -20734,6 +22904,25 @@ impl Loading {
              ));
              return;
          }
@@ -27677,7 +29362,7 @@ index d45b62a..32b6c08 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,6 +22971,13 @@ impl Loading {
+@@ -20787,6 +22976,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -27691,7 +29376,7 @@ index d45b62a..32b6c08 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20818,6 +23009,14 @@ impl Loading {
+@@ -20818,6 +23014,14 @@ impl Loading {
      }
      fn finish(&mut self, loaded: Loaded) -> Result<Option<split::Split<'static>>> {
          let handoff_at = Instant::now();
@@ -27706,7 +29391,7 @@ index d45b62a..32b6c08 100644
          let mut options = self.options.take().ok_or("loading already finished")?;
          options.resources = loaded.root.clone();
          // StartupMenu owns world selection until it can hand it to Game.
-@@ -20848,16 +23047,35 @@ impl Loading {
+@@ -20848,16 +23052,35 @@ impl Loading {
              .filter(|r| r.matches_sprite_layout(loaded.pack.render.texture_layers))
          {
              let assets = &loaded.pack.render;
@@ -27752,7 +29437,7 @@ index d45b62a..32b6c08 100644
              renderer.hud.sprite_animations = gui
                  .atlas
                  .sprite_animations
-@@ -20937,6 +23155,11 @@ impl Loading {
+@@ -20937,6 +23160,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -27764,7 +29449,7 @@ index d45b62a..32b6c08 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +23259,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +23264,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -27777,7 +29462,7 @@ index d45b62a..32b6c08 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +23295,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +23300,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -27788,7 +29473,7 @@ index d45b62a..32b6c08 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +23326,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +23331,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -27818,7 +29503,7 @@ index d45b62a..32b6c08 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21111,7 +23365,7 @@ fn loading_app(
+@@ -21111,7 +23370,7 @@ fn loading_app(
      let loading = Loading {
          window: None,
          renderer: None,
@@ -27827,7 +29512,7 @@ index d45b62a..32b6c08 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21126,6 +23380,7 @@ fn loading_app(
+@@ -21126,6 +23385,7 @@ fn loading_app(
          loaded: None,
          renderer_job: None,
          prepared_renderer: None,
@@ -27835,7 +29520,7 @@ index d45b62a..32b6c08 100644
          delivered: false,
          handle: Some(loader),
          shown: false,
-@@ -21171,7 +23426,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,7 +23431,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -27847,7 +29532,7 @@ index d45b62a..32b6c08 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +23548,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +23553,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -27856,7 +29541,7 @@ index d45b62a..32b6c08 100644
      if !synchronous_startup(&options) {
          return run_loading(options, early_settings, vanilla_root, None, started);
      }
-@@ -22237,4 +24495,5 @@ fn write_level_for_role(
+@@ -22237,4 +24500,5 @@ fn write_level_for_role(
  #[cfg(target_os = "android")]
  pub(crate) fn android_reset_bundled_mods() {
      android_bundled::reset();
@@ -32333,6 +34018,51 @@ index f78f2a4..6590278 100644
          let Some(bottom) = crate::native_ime::viewport_bottom() else {
              return batch.height;
          };
+diff --git a/crates/horizon-client/src/game/chiseled_bookshelf.rs b/crates/horizon-client/src/game/chiseled_bookshelf.rs
+index 11eff68..927b851 100644
+--- a/crates/horizon-client/src/game/chiseled_bookshelf.rs
++++ b/crates/horizon-client/src/game/chiseled_bookshelf.rs
+@@ -15,6 +15,40 @@ use horizon_world::level::{flags, hit_slot};
+ const BLOCK: &str = "minecraft:chiseled_bookshelf";
+ 
+ impl Game<'_> {
++    /// r53: the slot under `hit` (`getHitSlot`) and whether it holds a book;
++    /// `None` when the hit is on no slot. Nothing changes.
++    pub(super) fn chiseled_bookshelf_slot(&self, hit: &Hit) -> Option<bool> {
++        let pos = hit.pos;
++        let state = self.world.block(pos[0], pos[1], pos[2]);
++        let info = self
++            .pack
++            .assets
++            .registry
++            .state(state)
++            .filter(|s| s.name == BLOCK)?;
++        let facing = info
++            .properties
++            .get("facing")
++            .and_then(|f| dir_from_name(f))?;
++        let face = Direction::ALL
++            .into_iter()
++            .find(|d| d.normal() == hit.face)?;
++        let at = Vec3::new(hit.point[0], hit.point[1], hit.point[2]);
++        let slot = hit_slot(
++            facing,
++            face,
++            BlockPos::new(pos[0], pos[1], pos[2]),
++            at,
++            2,
++            3,
++        )?;
++        Some(
++            info.properties
++                .get(&format!("slot_{slot}_occupied"))
++                .map(String::as_str)
++                == Some("true"),
++        )
++    }
+     /// `useItemOn` with `held` in the acting hand, then `useWithoutItem` on
+     /// the main hand's turn: None when the block passes the click, else
+     /// whether the use succeeded and the arm swings (a click on an empty slot
 diff --git a/crates/horizon-client/src/game/container_perf.rs b/crates/horizon-client/src/game/container_perf.rs
 new file mode 100644
 index 0000000..7691b51
@@ -32771,6 +34501,19 @@ index f29c70a..27c81ae 100644
          }
          self.player = None;
          Ok(())
+diff --git a/crates/horizon-client/src/game/dragon.rs b/crates/horizon-client/src/game/dragon.rs
+index 9425b29..a4c1320 100644
+--- a/crates/horizon-client/src/game/dragon.rs
++++ b/crates/horizon-client/src/game/dragon.rs
+@@ -3169,7 +3169,7 @@ impl Game<'_> {
+         }
+     }
+     /// Any entity touching `room` (`Level.getEntities(null, box)`).
+-    fn entity_in(&self, room: Aabb) -> bool {
++    pub(super) fn entity_in(&self, room: Aabb) -> bool {
+         let touches = |lo: Vec3, hi: Vec3| {
+             let (a, b) = (room.min_position(), room.max_position());
+             lo.x < b.x && hi.x > a.x && lo.y < b.y && hi.y > a.y && lo.z < b.z && hi.z > a.z
 diff --git a/crates/horizon-client/src/game/dynamic_lights.rs b/crates/horizon-client/src/game/dynamic_lights.rs
 index cd4223d..22d1a0f 100644
 --- a/crates/horizon-client/src/game/dynamic_lights.rs
@@ -33471,6 +35214,42 @@ index 0000000..276b8b2
 +        assert_eq!(Mode::Fancy.refresh_millis(), 0);
 +    }
 +}
+diff --git a/crates/horizon-client/src/game/frames.rs b/crates/horizon-client/src/game/frames.rs
+index 0d9ad2e..e33d151 100644
+--- a/crates/horizon-client/src/game/frames.rs
++++ b/crates/horizon-client/src/game/frames.rs
+@@ -125,6 +125,31 @@ impl Game<'_> {
+                 .iter()
+                 .any(|o| o.id != f.id && o.facing == f.facing && overlaps(o.bounds()))
+     }
++    /// r53: whether the frame a click on `hit` would hang survives there
++    /// (`HangingEntityItem.useOn` is CONSUME when it does not); `None` is
++    /// `ItemFrameItem.mayPlace` refusing a spot outside the build height.
++    /// Nothing is placed.
++    pub(super) fn frame_would_survive(&self, hit: &Hit, glow: bool) -> Option<bool> {
++        let pos: [i32; 3] = std::array::from_fn(|i| hit.pos[i] + hit.face[i]);
++        if !(horizon_client::chunk::MIN_Y
++            ..horizon_client::chunk::MIN_Y + horizon_client::chunk::HEIGHT)
++            .contains(&pos[1])
++        {
++            return None;
++        }
++        Some(self.frame_survives(&ItemFrame {
++            id: u32::MAX,
++            pos,
++            facing: facing_of(hit.face),
++            glow,
++            item: None,
++            rotation: 0,
++            drop_chance: 1.0,
++            fixed: false,
++            invisible: false,
++            check_interval: 0,
++        }))
++    }
+     /// `ItemFrameItem.useOn`.
+     pub(super) fn place_item_frame(&mut self, hit: &Hit, stack: &ItemStack) -> bool {
+         let glow = match &*stack.item {
 diff --git a/crates/horizon-client/src/game/hand.rs b/crates/horizon-client/src/game/hand.rs
 index c949e84..31ac4fe 100644
 --- a/crates/horizon-client/src/game/hand.rs
@@ -36680,7 +38459,7 @@ index 3efebf9..4a53e7d 100644
              return;
          };
 diff --git a/crates/horizon-client/src/game/paintings.rs b/crates/horizon-client/src/game/paintings.rs
-index f19ff35..a66ac4c 100644
+index f19ff35..db9dc7b 100644
 --- a/crates/horizon-client/src/game/paintings.rs
 +++ b/crates/horizon-client/src/game/paintings.rs
 @@ -31,13 +31,13 @@ impl PaintingVariants {
@@ -36708,6 +38487,60 @@ index f19ff35..a66ac4c 100644
              .ok()
              .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
              .and_then(|v| v["values"].as_array().cloned())
+@@ -117,6 +117,53 @@ impl Game<'_> {
+             .iter()
+             .any(|o| o.id != p.id && overlaps(o.bounds(), (lo, hi)))
+     }
++    /// r53: whether `HangingEntityItem.useOn` would hang a painting on
++    /// `hit`'s side face: some placeable variant survives there
++    /// (`Painting.create`), and so does the stack's own variant when it names
++    /// one. Nothing is placed and no random number is drawn.
++    pub(super) fn painting_would_place(&self, hit: &Hit, stack: &ItemStack) -> bool {
++        if hit.face[1] != 0 || hit.face == [0; 3] {
++            return false;
++        }
++        let facing = match hit.face {
++            [0, 0, 1] => 0,
++            [-1, 0, 0] => 1,
++            [0, 0, -1] => 2,
++            _ => 3,
++        };
++        let mut candidate = Painting {
++            id: u32::MAX,
++            pos: [
++                hit.pos[0] + hit.face[0],
++                hit.pos[1],
++                hit.pos[2] + hit.face[2],
++            ],
++            facing,
++            variant: Arc::from(""),
++            width: 1,
++            height: 1,
++            check_interval: 0,
++        };
++        let mut fits = false;
++        for id in &self.painting_variants.placeable {
++            let Some(v) = self.painting_variants.get(id) else {
++                continue;
++            };
++            (candidate.width, candidate.height) = (v.width, v.height);
++            if self.painting_survives(&candidate) {
++                fits = true;
++                break;
++            }
++        }
++        if !fits {
++            return false;
++        }
++        if let Some(v) = self.painting_variants.of_stack(stack) {
++            (candidate.width, candidate.height) = (v.width, v.height);
++            return self.painting_survives(&candidate);
++        }
++        true
++    }
+     /// `HangingEntityItem.useOn` for a painting against `hit`'s face.
+     pub(super) fn place_painting(&mut self, hit: &Hit, stack: &ItemStack) -> bool {
+         if &*stack.item != "minecraft:painting" || hit.face[1] != 0 {
 diff --git a/crates/horizon-client/src/game/passengers.rs b/crates/horizon-client/src/game/passengers.rs
 index 720d96e..780213c 100644
 --- a/crates/horizon-client/src/game/passengers.rs
@@ -38835,7 +40668,7 @@ index 470799b..76be1b6 100644
      pub(super) fn recipe_search_value(&mut self) -> String {
          if let Some(edit) = self.recipe_ui.search.as_mut() {
 diff --git a/crates/horizon-client/src/game/remote.rs b/crates/horizon-client/src/game/remote.rs
-index ade68e8..843b95d 100644
+index ade68e8..0deb3e6 100644
 --- a/crates/horizon-client/src/game/remote.rs
 +++ b/crates/horizon-client/src/game/remote.rs
 @@ -6,6 +6,9 @@
@@ -39620,7 +41453,7 @@ index ade68e8..843b95d 100644
          if running {
              self.tick_text_displays();
              self.tick_remote_ominous_item_spawners();
-@@ -6917,6 +7318,18 @@ impl Game<'_> {
+@@ -6917,10 +7318,65 @@ impl Game<'_> {
          if self.hands_busy() {
              return;
          }
@@ -39639,7 +41472,89 @@ index ade68e8..843b95d 100644
          // Resolve the crosshair once. A passing entity interaction keeps
          // that target and may only fall back to using the item itself.
          let entity = self.entity_targeted();
-@@ -7006,7 +7419,7 @@ impl Game<'_> {
++        horizon_client::use_r51::begin();
+         horizon_client::interaction_input::use_on_target(&mut RemoteUseWorld(self), entity);
++        self.log_use_r51(entity);
++    }
++
++    /// ZaRust Round 51: one `ZaRust use:` line for the click just resolved,
++    /// naming the hand and the step of `Minecraft.startUseItem` that took it.
++    /// A held button that nothing takes says so once.
++    fn log_use_r51(&self, entity: bool) {
++        use horizon_client::use_r51 as r51;
++        let winner = r51::take();
++        if !r51::should_log(winner) || !log::log_enabled!(log::Level::Info) {
++            return;
++        }
++        let target = if entity {
++            r51::Target::Entity
++        } else if self.pick().is_some() {
++            r51::Target::Block
++        } else {
++            r51::Target::Miss
++        };
++        let main = self.stack_in(self.selected);
++        let sneaking = self.keys.contains(&KeyCode::ShiftLeft);
++        let off_blocks = self
++            .offhand
++            .as_ref()
++            .is_some_and(|s| self.blocks_attacks(s).is_some());
++        let transformer = main
++            .and_then(|s| self.items().get(&s.item))
++            .is_some_and(|i| i.block_transformer.is_some());
++        let intent = transformer
++            && target == r51::Target::Block
++            && r51::blocking_item_use_intent(r51::Hand::Main, off_blocks, sneaking);
++        log::info!(
++            "{}",
++            r51::log_line(
++                winner,
++                target,
++                main.map_or("", |s| &*s.item),
++                self.offhand.as_ref().map_or("", |s| &*s.item),
++                sneaking,
++                intent,
++            )
++        );
+     }
+ 
+     /// `Minecraft.startUseItem`'s entity turn for `hand`: Interact goes to
+@@ -6973,7 +7429,20 @@ impl Game<'_> {
+             }) {
+                 self.open_cart_command_block(hit.id as u32);
+             }
+-            if response.unwrap_or(true) {
++            // r53: ArmorStand.interact on a client is SUCCESS_SERVER (the
++            // server swaps the item): the click ends, the hand stays still.
++            let name_tag = self
++                .with_hand(hand, |g| g.held().map(|s| s.item.clone()))
++                .is_some_and(|i| &*i == "minecraft:name_tag");
++            let spectator = self.spectator();
++            let stand = self
++                .armor_stands
++                .iter()
++                .find(|a| a.id as i32 == hit.id)
++                .and_then(|a| {
++                    horizon_client::use_r53::armor_stand(a.marker, name_tag, spectator)
++                });
++            if stand.map_or(response.unwrap_or(true), |r| r.swings()) {
+                 self.swing_arm();
+             }
+             return true;
+@@ -6996,7 +7465,11 @@ impl Game<'_> {
+                 .is_some_and(|r| r.level_players.contains_key(&id));
+             if !player && self.remote_mob_takes(i, hand) {
+                 self.remote_feed_particles(i, hand);
+-                self.with_hand(hand, Game::swing_arm);
++                // CONSUME and SUCCESS_SERVER end the click without a client
++                // swing (r52): a lead, a spawn egg, an adult's food...
++                if !self.remote_mob_quiet(i, hand) {
++                    self.with_hand(hand, Game::swing_arm);
++                }
+                 return true;
+             }
+         }
+@@ -7006,7 +7479,7 @@ impl Game<'_> {
      /// `Minecraft.startUseItem`'s block turn for `hand`: a use that swung drops
      /// the hand (`LocalPlayer.itemUsed`) when it spent the held item or the
      /// player has infinite materials.
@@ -39648,7 +41563,224 @@ index ade68e8..843b95d 100644
          let before = self.with_hand(hand, |g| g.held().map(|s| s.count));
          let swings = self.swings_started;
          let done = self.remote_use_item_on(hand);
-@@ -7949,6 +8362,9 @@ impl Game<'_> {
+@@ -7040,22 +7513,13 @@ impl Game<'_> {
+                     && (self.stack_in(self.selected).is_some() || self.offhand.is_some()))
+                 && self.shelf_hit(&hit).is_some();
+             let spectator = self.spectator();
+-            let (result, changes) = if hand == Hand::Main && !spectator {
+-                self.remote_block_reacts(&hit, held.as_ref())
++            // useItemOn runs for the off hand too (useWithoutItem doesn't):
++            // RespawnAnchorBlock.useItemOn charges an anchor with its
++            // glowstone, shears carve a pumpkin, a book goes on a lectern...
++            let (result, changes) = if spectator {
++                (InteractionResult::Pass, DryUse::default())
+             } else {
+-                // useItemOn runs for the off hand too (useWithoutItem doesn't):
+-                // RespawnAnchorBlock.useItemOn charges an anchor with its
+-                // glowstone, SUCCESS.
+-                let sneaking = self.keys.contains(&KeyCode::ShiftLeft);
+-                let hands_full = self.stack_in(self.selected).is_some() || self.offhand.is_some();
+-                let charges =
+-                    !(sneaking && hands_full) && self.anchor_takes(hit.pos, held.as_ref());
+-                let result = if charges {
+-                    InteractionResult::Success
+-                } else {
+-                    InteractionResult::Pass
+-                };
+-                (result, DryUse::default())
++                self.remote_block_reacts(&hit, held.as_ref(), hand)
+             };
+             // DebugStickItem.useOn once the block passed: SUCCESS on the client
+             // too (the hand swings below); only the server changes the block.
+@@ -7097,6 +7561,20 @@ impl Game<'_> {
+                 && held
+                     .as_ref()
+                     .is_some_and(|s| self.armor_stand_spawn(&hit, s).is_some());
++            // r52: Item.useOn's own answer, once the block passed.
++            let r52_item = if reacts || shelf_reacts {
++                None
++            } else {
++                held.as_ref()
++                    .and_then(|s| self.r52_item_use_on(&hit, s, hand))
++            };
++            // PlaceOnWaterBlockItem.useOn is PASS: the lily pad's placing is
++            // its `use` (UseItem), not BlockItem.useOn.
++            let held_block = held_block
++                && !held.as_ref().is_some_and(|s| {
++                    horizon_client::use_r52::item_class(&s.item)
++                        == Some(horizon_client::use_r52::ItemClass::PlaceOnWater)
++                });
+             let seq = self.next_sequence();
+             let cursor = [
+                 (hit.point[0] - f64::from(hit.pos[0])) as f32,
+@@ -7166,6 +7644,17 @@ impl Game<'_> {
+                 // and the click ends.
+                 self.with_hand(hand, Game::swing_arm);
+                 return true;
++            } else if let Some(res) = r52_item.filter(|r| r.ends_block_step()) {
++                // r52: Item.useOn answers Java never lets PASS (flint and
++                // steel, fire charge, End crystal, painting, item frame,
++                // minecart, spawn egg, armor stand, cushion) or that succeed
++                // (lodestone compass, eye of ender in a frame, firework on a
++                // block, water bottle on dirt, shears on a vine tip): the
++                // click ends at this hand; only SUCCESS swings.
++                if res.swings() {
++                    self.with_hand(hand, Game::swing_arm);
++                }
++                return true;
+             } else if let Some(stack) = held.as_ref()
+                 && (self.predict_item_on_block(stack, &hit)
+                     || self.predict_map_on_banner(stack, &hit))
+@@ -7338,19 +7827,39 @@ impl Game<'_> {
+         &mut self,
+         hit: &super::Hit,
+         held: Option<&ItemStack>,
++        hand: Hand,
+     ) -> (InteractionResult, DryUse) {
++        let main = hand == Hand::Main;
+         // Player.isSecondaryUseActive with something in either hand.
+         let hands_full = self.stack_in(self.selected).is_some() || self.offhand.is_some();
+         if self.keys.contains(&KeyCode::ShiftLeft) && hands_full {
+             return (InteractionResult::Pass, DryUse::default());
+         }
++        // r52: the blocks whose useItemOn / useWithoutItem this client did
++        // not answer as Java's does (cauldron, pumpkin, TNT, lectern, vault,
++        // redstone ore, campfire food, sign, a cake nobody can eat).
++        if let Some(res) = self
++            .r53_block_use(hit, held, main)
++            .or_else(|| self.r52_block_use(hit, held, main))
++        {
++            use horizon_client::use_r52::Res;
++            let result = match res {
++                Res::Success => InteractionResult::Success,
++                Res::Quiet | Res::Fail => InteractionResult::Consume,
++                Res::Pass => InteractionResult::Pass,
++            };
++            return (result, DryUse::default());
++        }
+         if self.jukebox_takes(hit.pos, held) {
+             return (InteractionResult::Success, DryUse::default());
+         }
+         // RespawnAnchorBlock.useItemOn: PASS when the off hand's glowstone is to
+         // charge the anchor, so useWithoutItem doesn't run and the off hand's turn
+         // comes (glowstone in this hand charges it in `use_item_on`).
+-        if !self.anchor_takes(hit.pos, held) && self.anchor_takes(hit.pos, self.offhand.as_ref()) {
++        if main
++            && !self.anchor_takes(hit.pos, held)
++            && self.anchor_takes(hit.pos, self.offhand.as_ref())
++        {
+             return (InteractionResult::Pass, DryUse::default());
+         }
+         // BeehiveBlock.useItemOn: shears or a glass bottle on a full hive
+@@ -7381,15 +7890,16 @@ impl Game<'_> {
+         let player = self.use_context();
+         self.with_level(|b, level, _| {
+             let mut level = DryLevel::new(level);
+-            let result = b.use_item_on(
+-                &mut level,
+-                &mut horizon_world::level::Ticks::default(),
+-                horizon_core::position::BlockPos::new(hit.pos[0], hit.pos[1], hit.pos[2]),
+-                face,
+-                horizon_core::geometry::Vec3::new(hit.point[0], hit.point[1], hit.point[2]),
+-                player,
+-                held.map(|s| &*s.item),
+-            );
++            let at = horizon_core::position::BlockPos::new(hit.pos[0], hit.pos[1], hit.pos[2]);
++            let point = horizon_core::geometry::Vec3::new(hit.point[0], hit.point[1], hit.point[2]);
++            let mut ticks = horizon_world::level::Ticks::default();
++            let item = held.map(|s| &*s.item);
++            // The off hand's turn never reaches useWithoutItem.
++            let result = if main {
++                b.use_item_on(&mut level, &mut ticks, at, face, point, player, item)
++            } else {
++                b.use_item_on_only(&mut level, &mut ticks, at, face, point, player, item)
++            };
+             (result, (level.changed.into_iter().collect(), level.sounds))
+         })
+     }
+@@ -7543,6 +8053,13 @@ impl Game<'_> {
+         if self.with_hand(hand, |g| g.start_mod_use(&held)) {
+             return true;
+         }
++        // r52: Item.use answers this client gave differently from Java.
++        if let Some(res) = self.with_hand(hand, |g| g.r52_item_use(&held)) {
++            if res.swings() {
++                self.with_hand(hand, Game::swing_arm);
++            }
++            return res.ends_step();
++        }
+         // Item.use: Equippable.swapWithEquipmentSlot runs on this client too, so
+         // the armor slot and the hand change at once (the server confirms).
+         if info.equip_slot.is_some() && self.with_hand(hand, |g| g.equip_from_hand(&held)) {
+@@ -7692,9 +8209,15 @@ impl Game<'_> {
+                 self.creative || self.projectile_slot("minecraft:crossbow").is_some()
+             }
+             // TridentItem.use: not about to break, Riptide only in water or rain.
++            // FAIL (r52): the other hand's turn comes.
+             "minecraft:trident" => {
+                 self.use_trident(held);
+-                return true;
++                return horizon_client::use_r52::item_use(
++                    horizon_client::use_r52::ItemUse::Trident {
++                        starts: self.using.is_some(),
++                    },
++                )
++                .ends_step();
+             }
+             // SpyglassItem.use (its sound is the server's).
+             "minecraft:spyglass" => true,
+@@ -7718,7 +8241,12 @@ impl Game<'_> {
+         if start {
+             self.start_using_item();
+         }
+-        start || !matches!(&*held.item, "minecraft:bow" | "minecraft:crossbow")
++        // An eye of ender aimed at an End portal frame is PASS (r52).
++        start
++            || !matches!(
++                &*held.item,
++                "minecraft:bow" | "minecraft:crossbow" | "minecraft:ender_eye"
++            )
+     }
+     /// `InstrumentItem.use` on this client: unless the horn is on cooldown,
+     /// it is held up, plays its sound at the player and starts its cooldown.
+@@ -7777,25 +8305,35 @@ impl Game<'_> {
+             };
+             if self.remote_use_item(hand) {
+                 self.heights.item_used(hand);
++                horizon_client::use_r51::won(r51_hand(hand), R51Step::Item);
+             }
+             return;
+         }
+         // A successful Item.use always drops the hand (LocalPlayer.itemUsed).
+         if self.remote_use_item(Hand::Main) {
+             self.heights.item_used(Hand::Main);
++            horizon_client::use_r51::won(R51Hand::Main, R51Step::Item);
+             return;
+         }
+         // The off hand's turn: the entity again, or the block.
+-        let off_target = if self.entity_targeted() {
++        let off_entity = self.entity_targeted();
++        let off_target = if off_entity {
+             self.remote_use_entity(Hand::Off)
+         } else {
+             self.remote_use_block(Hand::Off)
+         };
+         if off_target {
++            let step = if off_entity {
++                R51Step::Entity
++            } else {
++                R51Step::Block
++            };
++            horizon_client::use_r51::won(R51Hand::Off, step);
+             return;
+         }
+         if self.remote_use_item(Hand::Off) {
+             self.heights.item_used(Hand::Off);
++            horizon_client::use_r51::won(R51Hand::Off, R51Step::Item);
+         }
+     }
+     /// `LivingEntity.updatingUsingItem` on a server client: an item held in
+@@ -7949,6 +8487,9 @@ impl Game<'_> {
                  self.toggles
                      .button(3, pressed, false, self.settings.toggle_use);
                  self.right = self.toggles.is_down(3);
@@ -39658,7 +41790,7 @@ index ade68e8..843b95d 100644
                  Some(Button::Use)
              }
              MouseButton::Middle => Some(Button::Pick),
-@@ -8305,6 +8721,16 @@ impl Game<'_> {
+@@ -8305,6 +8846,16 @@ impl Game<'_> {
      /// runs the client half of `Item.releaseUsing` (a Riptide launch moves the
      /// player itself). Vanilla reaches it both when the use key is let go and,
      /// in the same tick, when a keybind opens a screen.
@@ -39675,7 +41807,436 @@ index ade68e8..843b95d 100644
      fn release_remote_use(&mut self) {
          self.send(S::PlayerAction(play::PlayerAction {
              action: 6,
-@@ -9550,7 +9976,15 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
+@@ -9542,6 +10093,428 @@ fn synced_local_use(
+ 
+ struct RemoteInputWorld<'g, 'a>(&'g mut Game<'a>);
+ 
++/// r52: the facts Java 26.3's client reads for the right-click cases
++/// `horizon_client::use_r52` answers. Every call runs once per click, never
++/// per frame.
++impl Game<'_> {
++    fn r52_prop(&self, pos: [i32; 3], key: &str) -> Option<String> {
++        let state = self.world.block(pos[0], pos[1], pos[2]);
++        self.pack
++            .assets
++            .registry
++            .state(state)?
++            .properties
++            .get(key)
++            .cloned()
++    }
++    fn r52_item_tag(&self, tag: &str, item: &str) -> bool {
++        self.res
++            .items()
++            .item_tags
++            .get(tag)
++            .is_some_and(|t| t.contains(item))
++    }
++    /// r53: the blocks whose click swung (or did not) unlike Java's client:
++    /// a bed, a charged respawn anchor, a light block, a chiseled bookshelf.
++    fn r53_block_use(
++        &mut self,
++        hit: &super::Hit,
++        held: Option<&ItemStack>,
++        main: bool,
++    ) -> Option<horizon_client::use_r52::Res> {
++        use horizon_client::use_r53::{Block, block_use};
++        let name = self.block_name(hit.pos);
++        let block = match name.strip_prefix("minecraft:").unwrap_or(&name) {
++            "light" => Block::Light,
++            "respawn_anchor" => {
++                let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
++                let other = if main {
++                    self.offhand.clone()
++                } else {
++                    None
++                };
++                let fuel = self.anchor_takes(hit.pos, held);
++                let other_fuel = self.anchor_takes(hit.pos, other.as_ref());
++                // Charging (and passing to the other hand's glowstone) is
++                // already Java's below, with the charge shown at once.
++                if fuel || other_fuel {
++                    return None;
++                }
++                Block::RespawnAnchor {
++                    charge: self.anchor_charges(state) as u8,
++                    fuel,
++                    other_fuel,
++                }
++            }
++            "chiseled_bookshelf" => {
++                let slot = self.chiseled_bookshelf_slot(hit);
++                // Taking a book out is already Java's SUCCESS below.
++                if main && slot == Some(true) {
++                    return None;
++                }
++                Block::ChiseledBookshelf {
++                    slot,
++                    book: held
++                        .is_some_and(|s| self.r52_item_tag("minecraft:bookshelf_books", &s.item)),
++                }
++            }
++            // AbstractBedBlock.useWithoutItem (BedBlock: the 16 beds).
++            short if short.ends_with("_bed") && self.block_in_tag("minecraft:beds", &name) => {
++                Block::Bed
++            }
++            _ => return None,
++        };
++        Some(block_use(block, main))
++    }
++    /// `Block.useItemOn` (then `useWithoutItem` for the main hand) for the
++    /// blocks r52 covers; `None` leaves the block to the older code.
++    fn r52_block_use(
++        &mut self,
++        hit: &super::Hit,
++        held: Option<&ItemStack>,
++        main: bool,
++    ) -> Option<horizon_client::use_r52::Res> {
++        use horizon_client::use_r52::{BlockOn, Cauldron, CauldronItem, block_use, cauldron};
++        let name = self.block_name(hit.pos);
++        let item = held.map_or("", |s| &*s.item);
++        let block = match name.strip_prefix("minecraft:").unwrap_or(&name) {
++            "pumpkin" => BlockOn::Pumpkin {
++                shears: item == "minecraft:shears",
++            },
++            "tnt" => BlockOn::Tnt {
++                igniter: matches!(item, "minecraft:flint_and_steel" | "minecraft:fire_charge"),
++            },
++            "lectern" => BlockOn::Lectern {
++                has_book: self.r52_prop(hit.pos, "has_book").as_deref() == Some("true"),
++                book: self.r52_item_tag("minecraft:lectern_books", item),
++                empty: held.is_none(),
++            },
++            "vault" => BlockOn::Vault {
++                active: self.r52_prop(hit.pos, "vault_state").as_deref() == Some("active"),
++                empty: held.is_none(),
++            },
++            "redstone_ore" | "deepslate_redstone_ore" => {
++                // BlockPlaceContext.canPlace for a held block item.
++                let is_block = held
++                    .and_then(|h| self.items().get(&h.item))
++                    .is_some_and(|i| i.block.is_some());
++                let placeable_block =
++                    is_block && held.is_some_and(|h| self.remote_can_place(hit, h).is_some());
++                BlockOn::RedstoneOre { placeable_block }
++            }
++            "campfire" | "soul_campfire" => BlockOn::CampfireFood {
++                cookable: held.is_some_and(|h| {
++                    self.recipes()
++                        .cook("minecraft:campfire_cooking", h)
++                        .is_some()
++                }),
++            },
++            "cake" => {
++                // CakeBlock.useWithoutItem on a client: a player who cannot
++                // eat gets CONSUME with an empty main hand.
++                if held.is_some() || self.use_context().can_eat {
++                    return None;
++                }
++                BlockOn::FullCake {
++                    main_hand_empty: self.stack_in(self.selected).is_none(),
++                }
++            }
++            "cauldron" | "water_cauldron" | "lava_cauldron" | "powder_snow_cauldron" => {
++                let level = self
++                    .r52_prop(hit.pos, "level")
++                    .and_then(|l| l.parse::<u8>().ok())
++                    .unwrap_or(0);
++                let kind = match &*name {
++                    "minecraft:water_cauldron" => Cauldron::Water(level),
++                    "minecraft:lava_cauldron" => Cauldron::Lava,
++                    "minecraft:powder_snow_cauldron" => Cauldron::PowderSnow(level),
++                    _ => Cauldron::Empty,
++                };
++                let data = held.and_then(|h| h.data());
++                let short = item.strip_prefix("minecraft:").unwrap_or(item);
++                let what = match short {
++                    "water_bucket" => CauldronItem::WaterBucket,
++                    "lava_bucket" => CauldronItem::LavaBucket,
++                    "powder_snow_bucket" => CauldronItem::PowderSnowBucket,
++                    "bucket" => CauldronItem::Bucket,
++                    "glass_bottle" => CauldronItem::GlassBottle,
++                    "potion"
++                        if data.is_some_and(|d| d.potion.as_deref() == Some("minecraft:water")) =>
++                    {
++                        CauldronItem::WaterBottle
++                    }
++                    _ if short.ends_with("_banner")
++                        && data.is_some_and(|d| !d.banner_patterns.is_empty()) =>
++                    {
++                        CauldronItem::PatternedBanner
++                    }
++                    _ if short.ends_with("_shulker_box") => CauldronItem::DyedShulkerBox,
++                    _ if data.is_some_and(|d| d.dyed_color.is_some())
++                        && self.r52_item_tag("minecraft:cauldron_can_remove_dye", item) =>
++                    {
++                        CauldronItem::Dyed
++                    }
++                    _ => CauldronItem::Other,
++                };
++                // CauldronInteractions.isUnderWater: water right above.
++                let above = self
++                    .res
++                    .facts()
++                    .get(self.world.block(hit.pos[0], hit.pos[1] + 1, hit.pos[2]));
++                let under_water = above.fluid == Fluid::Water;
++                return cauldron(kind, what, under_water);
++            }
++            _ if self.block_in_tag("minecraft:all_signs", &name) => {
++                let hanging_item = self.r52_item_tag("minecraft:hanging_signs", item);
++                let wall = self.block_in_tag("minecraft:wall_hanging_signs", &name);
++                let key = (hit.pos[0], hit.pos[1], hit.pos[2]);
++                let waxed = matches!(
++                    self.world.block_entities.get(&key),
++                    Some(BlockEntity::Sign(sign)) if sign.waxed
++                );
++                // CeilingHangingSignBlock.shouldTryToChainAnotherHangingSign:
++                // another hanging sign on the bottom face, unless the sign
++                // runs a click command.
++                let chains = if wall {
++                    // r53: WallHangingSignBlock chains on a face off the
++                    // sign's editable axis (`isHittingEditableSide`).
++                    let on_axis = match self.r52_prop(hit.pos, "facing").as_deref() {
++                        Some("north" | "south") => hit.face[2] != 0,
++                        Some("east" | "west") => hit.face[0] != 0,
++                        _ => return None,
++                    };
++                    horizon_client::use_r53::wall_sign_chains(
++                        hanging_item,
++                        on_axis,
++                        self.sign_can_execute_click_commands(key),
++                    )
++                } else {
++                    hanging_item
++                        && hit.face == [0, -1, 0]
++                        && self.block_in_tag("minecraft:ceiling_hanging_signs", &name)
++                        && !self.sign_can_execute_click_commands(key)
++                };
++                let applicator = item.ends_with("_dye")
++                    || matches!(
++                        item,
++                        "minecraft:ink_sac" | "minecraft:glow_ink_sac" | "minecraft:honeycomb"
++                    );
++                BlockOn::Sign {
++                    chains,
++                    applicator,
++                    may_build: self.may_build(),
++                    waxed,
++                }
++            }
++            _ => return None,
++        };
++        block_use(block, main)
++    }
++
++    /// `ItemStack.useOn` for the items r52 covers, once the block passed;
++    /// `None` leaves the item to the older code (or is `ItemStack.useOn`'s
++    /// own PASS: on cooldown, or adventure mode without `can_place_on`).
++    fn r52_item_use_on(
++        &mut self,
++        hit: &super::Hit,
++        stack: &ItemStack,
++        hand: Hand,
++    ) -> Option<horizon_client::use_r52::Res> {
++        use horizon_client::use_r52::{ItemClass, ItemOn, item_class, item_use_on};
++        let info = self.items().get(&stack.item).cloned()?;
++        let cushion = info.cushion_color.is_some();
++        let stand = &*stack.item == "minecraft:armor_stand";
++        let class = item_class(&stack.item);
++        if class.is_none() && !cushion && !stand {
++            return None;
++        }
++        let group = horizon_client::cooldowns::group(stack, info.use_cooldown.as_ref());
++        if self.cooldowns.is_on_cooldown(&group) {
++            return None;
++        }
++        if !self.may_build() && !self.with_hand(hand, |g| g.can_place_on_in_adventure(hit.pos)) {
++            return None;
++        }
++        let name = self.block_name(hit.pos);
++        let item = if cushion {
++            ItemOn::Cushion {
++                fits: self.cushion_spawn(hit).is_some(),
++            }
++        } else if stand {
++            ItemOn::ArmorStand {
++                fits: self.armor_stand_spawn(hit, stack).is_some(),
++            }
++        } else {
++            match class? {
++                ItemClass::Igniter => {
++                    let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
++                    let can_light = self.can_light(state, &name);
++                    let fire_fits = !can_light && {
++                        use horizon_core::geometry::Direction;
++                        // Direction.fromYRot.
++                        let quarter = (f64::from(self.yaw) / 90.0 + 0.5).floor() as i32 & 3;
++                        let forward = [
++                            Direction::South,
++                            Direction::West,
++                            Direction::North,
++                            Direction::East,
++                        ][quarter as usize];
++                        let at = horizon_core::position::BlockPos::new(
++                            hit.pos[0] + hit.face[0],
++                            hit.pos[1] + hit.face[1],
++                            hit.pos[2] + hit.face[2],
++                        );
++                        self.with_level(|b, level, _| {
++                            b.fire_can_be_placed_at(
++                                &mut DryLevel::new(level),
++                                &mut horizon_world::level::Ticks::default(),
++                                at,
++                                forward,
++                            )
++                        })
++                    };
++                    ItemOn::Igniter {
++                        can_light,
++                        fire_fits,
++                    }
++                }
++                ItemClass::EndCrystal => {
++                    let above = self.world.block(hit.pos[0], hit.pos[1] + 1, hit.pos[2]);
++                    ItemOn::EndCrystal {
++                        base: matches!(&*name, "minecraft:obsidian" | "minecraft:bedrock"),
++                        above_empty: self.world.is_air(above),
++                        // r53: no entity in the two blocks above
++                        // (`level.getEntities(null, aabb).isEmpty()`).
++                        clear: {
++                            let (x, y, z) = (
++                                f64::from(hit.pos[0]),
++                                f64::from(hit.pos[1] + 1),
++                                f64::from(hit.pos[2]),
++                            );
++                            !self.entity_in(horizon_core::geometry::Aabb::new(
++                                Vec3::new(x, y, z),
++                                Vec3::new(x + 1.0, y + 2.0, z + 1.0),
++                            ))
++                        },
++                    }
++                }
++                // HangingEntityItem.mayPlace: a side face; ItemFrameItem's
++                // takes any face (mayUseItemAt is the gate above).
++                // r53: CONSUME (no swing) when no painting fits or the frame
++                // would not survive there.
++                ItemClass::Painting => {
++                    return Some(horizon_client::use_r53::hanging(
++                        hit.face[1] == 0 && hit.face != [0; 3],
++                        self.painting_would_place(hit, stack),
++                    ));
++                }
++                ItemClass::ItemFrame => {
++                    let survives =
++                        self.frame_would_survive(hit, &*stack.item == "minecraft:glow_item_frame");
++                    return Some(horizon_client::use_r53::hanging(
++                        survives.is_some(),
++                        survives.unwrap_or(false),
++                    ));
++                }
++                ItemClass::Minecart => ItemOn::Minecart {
++                    on_rail: self.block_in_tag("minecraft:rails", &name),
++                },
++                ItemClass::SpawnEgg => ItemOn::SpawnEgg,
++                ItemClass::Compass => ItemOn::Compass {
++                    lodestone: &*name == "minecraft:lodestone",
++                },
++                ItemClass::EnderEye => ItemOn::EnderEye {
++                    empty_frame: &*name == "minecraft:end_portal_frame"
++                        && self.r52_prop(hit.pos, "eye").as_deref() == Some("false"),
++                },
++                ItemClass::Firework => ItemOn::Firework {
++                    fall_flying: self.player.as_ref().is_some_and(|p| p.fall_flying),
++                },
++                ItemClass::Potion => ItemOn::Potion {
++                    water: stack
++                        .data()
++                        .is_some_and(|d| d.potion.as_deref() == Some("minecraft:water")),
++                    mud_source: self.block_in_tag("minecraft:convertible_to_mud", &name),
++                    face_down: hit.face == [0, -1, 0],
++                },
++                ItemClass::Shears => ItemOn::Shears {
++                    // GrowingPlantHeadBlock below its max age (25).
++                    growing_head: matches!(
++                        &*name,
++                        "minecraft:kelp"
++                            | "minecraft:weeping_vines"
++                            | "minecraft:twisting_vines"
++                            | "minecraft:cave_vines"
++                    ) && self
++                        .r52_prop(hit.pos, "age")
++                        .and_then(|a| a.parse::<i32>().ok())
++                        .is_some_and(|age| age < 25),
++                },
++                ItemClass::PlaceOnWater => ItemOn::PlaceOnWater,
++            }
++        };
++        Some(item_use_on(item))
++    }
++
++    /// `Item.use` for the held item (the current hand's) where this client
++    /// answered differently from Java; `None` leaves it to the older code.
++    fn r52_item_use(&mut self, held: &ItemStack) -> Option<horizon_client::use_r52::Res> {
++        use horizon_client::use_r52::{ItemClass, ItemUse, item_class, item_use};
++        let id = held.item.strip_prefix("minecraft:").unwrap_or(&held.item);
++        // r53: KnowledgeBookItem.use is FAIL without recipes (the other
++        // hand's turn follows) and SUCCESS on a client with them.
++        if id == "knowledge_book" {
++            return Some(horizon_client::use_r53::knowledge_book(
++                !horizon_client::recipe_book::knowledge_recipes(held).is_empty(),
++            ));
++        }
++        let what = match id {
++            "brush" => ItemUse::Brush,
++            "carrot_on_a_stick" | "warped_fungus_on_a_stick" => ItemUse::FoodOnAStick,
++            _ => match item_class(&held.item)? {
++                // getPlayerPOVHitResult(SOURCE_ONLY) met a block or a source.
++                ItemClass::SpawnEgg => ItemUse::SpawnEgg {
++                    ray_hits: self.pick().is_some() || self.pick_fluid().is_some(),
++                },
++                ItemClass::PlaceOnWater => {
++                    let places = self.may_build()
++                        && self.pick_fluid().is_some_and(|h| {
++                            let above = self.world.block(h.pos[0], h.pos[1] + 1, h.pos[2]);
++                            let f = self.res.facts().get(self.world.block(
++                                h.pos[0], h.pos[1], h.pos[2],
++                            ));
++                            let source =
++                                f.fluid == Fluid::Water && f.fluid_level == 8 && !f.fluid_falling;
++                            let support = if id == "lily_pad" {
++                                source || self.block_in_tag("minecraft:supports_lily_pad", &f.name)
++                            } else {
++                                source
++                            };
++                            self.world.is_air(above) && support
++                        });
++                    if places {
++                        // BlockItem.place on this client: the stack shrinks
++                        // (the block itself comes from the server).
++                        self.consume_held();
++                    }
++                    ItemUse::PlaceOnWater { places }
++                }
++                _ => return None,
++            },
++        };
++        Some(item_use(what))
++    }
++}
++
++use horizon_client::use_r51::{Hand as R51Hand, Step as R51Step};
++#[cfg(target_os = "android")]
++fn r51_hand(hand: Hand) -> R51Hand {
++    match hand {
++        Hand::Main => R51Hand::Main,
++        Hand::Off => R51Hand::Off,
++    }
++}
++
+ struct RemoteUseWorld<'g, 'a>(&'g mut Game<'a>);
+ 
+ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_> {
+@@ -9550,7 +10523,18 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
          if self.0.pad.touch_shield {
              return false;
          }
@@ -39688,11 +42249,27 @@ index ade68e8..843b95d 100644
 +                self.0.host_entity_swing = Some(Instant::now());
 +            }
 +        }
++        if used {
++            horizon_client::use_r51::won(R51Hand::Main, R51Step::Entity);
++        }
 +        used
      }
      fn use_block(&mut self) -> bool {
          #[cfg(target_os = "android")]
-@@ -10422,3 +10856,14 @@ mod tests {
+@@ -9570,7 +10554,11 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
+                 return false;
+             }
+         }
+-        self.0.remote_use_block(Hand::Main)
++        let used = self.0.remote_use_block(Hand::Main);
++        if used {
++            horizon_client::use_r51::won(R51Hand::Main, R51Step::Block);
++        }
++        used
+     }
+     fn use_item(&mut self) {
+         self.0.remote_use_hands();
+@@ -10422,3 +11410,14 @@ mod tests {
          }
      }
  }
@@ -39708,10 +42285,22 @@ index ade68e8..843b95d 100644
 +    *since = std::time::Instant::now();
 +}
 diff --git a/crates/horizon-client/src/game/remote_mob_data.rs b/crates/horizon-client/src/game/remote_mob_data.rs
-index ac362a0..b1953a0 100644
+index ac362a0..a9e3f50 100644
 --- a/crates/horizon-client/src/game/remote_mob_data.rs
 +++ b/crates/horizon-client/src/game/remote_mob_data.rs
-@@ -468,6 +468,35 @@ fn villager_data(m: &mut Mob, data: &[i32], builtin: &Builtin) {
+@@ -144,6 +144,11 @@ fn apply(m: &mut Mob, values: &[(u8, i32, Value)], builtin: &Builtin, local_enti
+                 m.extra.sitting = flags & 1 != 0;
+                 m.extra.tame = flags & 4 != 0;
+             }
++            // TamableAnimal.DATA_OWNERUUID_ID (r53): `isOwnedBy` on this
++            // client, which decides whose click a pet takes.
++            (Species::Wolf | Species::Cat | Species::Parrot, 19, Value::OptUuid(owner)) => {
++                m.extra.synced_owner = owner.map(horizon_client::lan::playerdata::uuid_ints);
++            }
+             // Cat.IS_LYING and RELAX_STATE_ONE.
+             (Species::Cat, 21, Value::Bool(lying)) => m.extra.flag = *lying,
+             (Species::Cat, 22, Value::Bool(relaxing)) => m.extra.relax_one = *relaxing,
+@@ -468,6 +473,35 @@ fn villager_data(m: &mut Mob, data: &[i32], builtin: &Builtin) {
  }
  
  impl Game<'_> {
@@ -39747,7 +42336,7 @@ index ac362a0..b1953a0 100644
      /// SetEntityData for a mob of the server's.
      pub(super) fn remote_mob_data(&mut self, id: i32, values: &[(u8, i32, Value)]) {
          let Some(r) = &self.remote else {
-@@ -479,6 +508,12 @@ impl Game<'_> {
+@@ -479,6 +513,12 @@ impl Game<'_> {
              (14, _, Value::OptPos(bed)) => Some(bed.map_or(0, |b| self.bed_facing(b))),
              _ => None,
          });
@@ -39760,7 +42349,7 @@ index ac362a0..b1953a0 100644
          if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id as u32) {
              apply(m, values, &r.builtin, r.entity_id);
              apply_registry_data(m, values, &r.registries, self.world.game_time);
-@@ -486,6 +521,20 @@ impl Game<'_> {
+@@ -486,6 +526,20 @@ impl Game<'_> {
                  && m.species() == Species::Villager
              {
                  m.extra.ints[1] = code;
@@ -39781,6 +42370,292 @@ index ac362a0..b1953a0 100644
              }
          }
      }
+diff --git a/crates/horizon-client/src/game/remote_mob_use.rs b/crates/horizon-client/src/game/remote_mob_use.rs
+index 8ac6977..0734094 100644
+--- a/crates/horizon-client/src/game/remote_mob_use.rs
++++ b/crates/horizon-client/src/game/remote_mob_use.rs
+@@ -4,6 +4,8 @@
+ //! (`Minecraft.startUseItem` then sends UseItem). The server does the real
+ //! interaction; this is what the client's copy of the mob answers.
+ use super::Game;
++use horizon_client::use_r52::{MobUse, Res, mob_use};
++use horizon_client::use_r53;
+ use horizon_client::{
+     first_person::Hand,
+     mobs::{Species, equine, llama},
+@@ -26,10 +28,17 @@ impl Game<'_> {
+         // a spawn egg of the mob's own kind.
+         if item == "minecraft:lead"
+             || item == "minecraft:name_tag" && stack.is_some_and(|s| s.custom_name().is_some())
+-            || item.strip_suffix("_spawn_egg") == Some(m.kind.id.as_str())
++            // r52: any spawn egg is SUCCESS_SERVER on a client (the server
++            // passes for another kind's).
++            || item.ends_with("_spawn_egg") && mob_use(MobUse::SpawnEgg).ends_step()
+         {
+             return true;
+         }
++        // r53: the mobs whose own mobInteract decides before Animal's food
++        // and AgeableMob's golden dandelion (pets, pandas, golems...).
++        if let Some(res) = self.r53_mob_interact(i, hand) {
++            return res.ends_step();
++        }
+         // AgeableMob.mobInteract: a golden dandelion on a baby that can be age
+         // locked is SUCCESS on a client too (the server sets the lock).
+         if self.age_lock_takes(m, item) {
+@@ -40,6 +49,15 @@ impl Game<'_> {
+             return true;
+         }
+         let sneaking = self.keys.contains(&winit::keyboard::KeyCode::ShiftLeft);
++        // Equippable.equipOnTarget (r52): a saddle on a pig or strider, a
++        // harness on a happy ghast, when it can wear one and wears none.
++        let equips = |can_wear: bool, slot_empty: bool| {
++            mob_use(MobUse::Equip {
++                can_wear,
++                slot_empty,
++            })
++            .ends_step()
++        };
+         match m.species() {
+             // Villager / WanderingTrader.mobInteract: trading, or a baby's head shake.
+             Species::Villager | Species::WanderingTrader => item != "minecraft:villager_spawn_egg",
+@@ -51,9 +69,15 @@ impl Game<'_> {
+                 !baby
+             }
+             // Pig / Strider.mobInteract: a saddled one is ridden.
+-            Species::Pig | Species::Strider => m.extra.saddled && !sneaking,
++            Species::Pig | Species::Strider => {
++                m.extra.saddled && !sneaking
++                    || item == "minecraft:saddle" && equips(!baby, !m.extra.saddled)
++            }
+             // HappyGhast.mobInteract: a harnessed adult is ridden.
+-            Species::HappyGhast => !baby && m.extra.head.is_some(),
++            Species::HappyGhast => {
++                !baby && m.extra.head.is_some()
++                    || item.ends_with("_harness") && equips(!baby, m.extra.head.is_none())
++            }
+             // TamableAnimal (wolf, cat, parrot) on a client: CONSUME once tame.
+             Species::Wolf | Species::Cat | Species::Parrot => m.extra.tame,
+             // Allay.mobInteract: gives an item or takes it back.
+@@ -67,7 +91,51 @@ impl Game<'_> {
+                     ) || m.extra.variant == 1
+                         && horizon_client::flowers::stew_effect(item).is_some())
+             }
+-            Species::Sheep => item == "minecraft:shears" || item.ends_with("_dye"),
++            // Sheep.mobInteract: shears; DyeItem.interactLivingEntity (r52):
++            // only an unsheared sheep of another colour takes the dye.
++            Species::Sheep => {
++                item == "minecraft:shears"
++                    || item
++                        .strip_prefix("minecraft:")
++                        .and_then(|i| i.strip_suffix("_dye"))
++                        .is_some_and(|dye| {
++                            mob_use(MobUse::DyeOnSheep {
++                                sheared: m.extra.sheared,
++                                same_colour: horizon_client::mobs::render::DYE_NAMES
++                                    .get(usize::from(m.extra.color))
++                                    .is_some_and(|n| *n == dye),
++                            })
++                            .ends_step()
++                        })
++            }
++            // Bogged.mobInteract (r52): shears on one not yet sheared.
++            Species::Bogged => {
++                item == "minecraft:shears"
++                    && mob_use(MobUse::ShearsOnBogged {
++                        sheared: m.extra.sheared,
++                    })
++                    .ends_step()
++            }
++            // Dolphin.mobInteract (r52): a fish.
++            Species::Dolphin => self
++                .res
++                .items()
++                .item_tags
++                .get("minecraft:fishes")
++                .is_some_and(|tag| tag.contains(item)),
++            // AbstractNautilus.mobInteract (r52): a tame adult is ridden, or
++            // its inventory opened.
++            Species::Nautilus | Species::ZombieNautilus => mob_use(MobUse::Nautilus {
++                baby,
++                tame: m.extra.tame,
++            })
++            .ends_step(),
++            // CopperGolem.mobInteract (r52): an empty hand takes its item.
++            Species::CopperGolem => mob_use(MobUse::CopperGolem {
++                hand_empty: item.is_empty(),
++                holds_item: m.extra.main_hand.is_some(),
++            })
++            .ends_step(),
+             // SnowGolem.mobInteract: shears take the pumpkin off.
+             Species::SnowGolem => item == "minecraft:shears" && !m.extra.sheared,
+             // Bucketable.bucketMobPickup.
+@@ -101,6 +169,166 @@ impl Game<'_> {
+             _ => false,
+         }
+     }
++    /// Whether the click mob `i` took is CONSUME or SUCCESS_SERVER on a
++    /// client, which ends the click without swinging the hand (r52): a lead,
++    /// a spawn egg, an adult animal's food, shears on a sheep, a golden
++    /// apple on a zombie villager.
++    pub(super) fn remote_mob_quiet(&self, i: usize, hand: Hand) -> bool {
++        let Some(m) = self.mobs.get(i) else {
++            return false;
++        };
++        let stack = match hand {
++            Hand::Main => self.stack_in(self.selected),
++            Hand::Off => self.offhand.as_ref(),
++        };
++        let item = stack.map_or("", |s| &*s.item);
++        let what = if item == "minecraft:lead" {
++            MobUse::Lead
++        } else if item.ends_with("_spawn_egg") {
++            MobUse::SpawnEgg
++        } else if item == "minecraft:name_tag" && stack.is_some_and(|s| s.custom_name().is_some())
++        {
++            return false;
++        } else if let Some(res) = self.r53_mob_interact(i, hand) {
++            return !res.swings();
++        } else if m.kind.flags.animal && m.kind.food.iter().any(|f| f.as_str() == item) {
++            MobUse::AnimalFood { baby: m.is_baby() }
++        } else if m.species() == Species::Sheep && item == "minecraft:shears" {
++            MobUse::ShearsOnSheep
++        } else if m.species() == Species::ZombieVillager && item == "minecraft:golden_apple" {
++            MobUse::GoldenAppleOnZombieVillager
++        } else {
++            return false;
++        };
++        !mob_use(what).swings()
++    }
++    /// r53: `mobInteract` on this client's copy for the mobs r52 left
++    /// different from Java 26.3 (another player's pet, an iron golem and its
++    /// ingot, a parrot's cookie, a panda, a sulfur cube, a copper golem's
++    /// shears, a scared armadillo); `None` leaves the mob to the code below.
++    pub(super) fn r53_mob_interact(&self, i: usize, hand: Hand) -> Option<Res> {
++        use horizon_client::mobs::{armadillo, finalize, panda, sulfur_cube, tame};
++        let m = self.mobs.get(i).filter(|m| m.alive())?;
++        let stack = match hand {
++            Hand::Main => self.stack_in(self.selected),
++            Hand::Off => self.offhand.as_ref(),
++        };
++        let item = stack.map_or("", |s| &*s.item);
++        let tagged = |tag: &str| {
++            self.res
++                .items()
++                .item_tags
++                .get(tag)
++                .is_some_and(|t| t.contains(item))
++        };
++        let baby = m.is_baby();
++        // AgeableMob.canAgeUp.
++        let can_age_up = baby && !m.extra.age_locked;
++        let dandelion = self.age_lock_takes(m, item);
++        let food = m.kind.food.iter().any(|f| f.as_str() == item);
++        let hurt = m.health < finalize::max_health(m);
++        // isOwnedBy: the owner the server synced is this player. A server
++        // that sent no owner for a tame pet keeps the answer it had before
++        // r53 (the pet is taken as this player's).
++        let owned = m.extra.synced_owner.is_none()
++            || self.remote.as_ref().is_some_and(|r| {
++                tame::owned_by(
++                    m.extra.synced_owner,
++                    horizon_client::lan::playerdata::uuid_ints(r.profile()),
++                )
++            });
++        // The dye's colour against the collar's.
++        let collar_dye = |tag: &str| {
++            tagged(tag).then(|| {
++                item.strip_prefix("minecraft:")
++                    .and_then(|i| i.strip_suffix("_dye"))
++                    .is_some_and(|dye| {
++                        horizon_client::mobs::render::DYE_NAMES
++                            .get(usize::from(m.extra.color))
++                            .is_none_or(|n| *n != dye)
++                    })
++            })
++        };
++        let what = match m.species() {
++            Species::Wolf => use_r53::Mob::Wolf {
++                tame: m.extra.tame,
++                owned,
++                food,
++                hurt,
++                can_age_up,
++                baby,
++                dandelion,
++                collar_dye: collar_dye("minecraft:wolf_collar_dyes"),
++                armor_item: item == "minecraft:wolf_armor",
++                wearing_armor: m.extra.head.is_some(),
++                sitting: m.extra.sitting,
++                armor_damaged: m.extra.body_damage > 0,
++                repair_item: tagged("minecraft:repairs_wolf_armor"),
++            },
++            Species::Cat => use_r53::Mob::Cat {
++                tame: m.extra.tame,
++                owned,
++                food,
++                hurt,
++                can_age_up,
++                dandelion,
++                collar_dye: collar_dye("minecraft:cat_collar_dyes"),
++            },
++            Species::Parrot => use_r53::Mob::Parrot {
++                tame: m.extra.tame,
++                owned,
++                seed: tagged("minecraft:parrot_food"),
++                poison: tagged("minecraft:parrot_poisonous_food"),
++                flying: !m.on_ground,
++            },
++            Species::IronGolem => use_r53::Mob::IronGolem {
++                ingot: item == "minecraft:iron_ingot",
++                hurt,
++            },
++            Species::Panda => use_r53::Mob::Panda {
++                scared: panda::scared(m),
++                on_back: panda::is_on_back(m),
++                food,
++                baby,
++                can_age_up,
++                dandelion,
++            },
++            Species::SulfurCube => {
++                let primed = sulfur_cube::primed(m);
++                use_r53::Mob::SulfurCube {
++                    baby,
++                    food: tagged("minecraft:sulfur_cube_food"),
++                    can_age_up,
++                    dandelion,
++                    primed,
++                    can_explode: !primed
++                        && sulfur_cube::archetype(m).is_some_and(|a| a.explosion.is_some()),
++                    igniter: matches!(item, "minecraft:flint_and_steel" | "minecraft:fire_charge"),
++                    shears: item == "minecraft:shears",
++                    has_body: sulfur_cube::has_body(m),
++                    swallowable: !item.is_empty() && sulfur_cube::swallowable(m, item),
++                    same_body: m.extra.head.as_deref() == Some(item),
++                }
++            }
++            Species::CopperGolem => use_r53::Mob::CopperGolem {
++                hand_empty: item.is_empty(),
++                holds_item: m.extra.main_hand.is_some(),
++                shears: item == "minecraft:shears",
++                shearable: self.golem_shearable(i),
++            },
++            Species::Armadillo => use_r53::Mob::Armadillo {
++                brush: item == "minecraft:brush",
++                baby,
++                scared: armadillo::scared(m),
++                food,
++                can_age_up,
++                dandelion,
++            },
++            _ => return None,
++        };
++        let res = use_r53::mob_interact(what);
++        Some(res)
++    }
+     /// `AbstractHorse.handleEating` (`Llama`'s and `Camel`'s too) on this
+     /// client's copy: a baby fed something that ages it draws one happy
+     /// villager particle. The server draws it on its own level only, so no
 diff --git a/crates/horizon-client/src/game/remote_objects.rs b/crates/horizon-client/src/game/remote_objects.rs
 index b017434..d0f8d69 100644
 --- a/crates/horizon-client/src/game/remote_objects.rs
@@ -40075,6 +42950,19 @@ index 5ff21b8..5e05f37 100644
          self.tick_pickups();
          let camera = self.particles.camera;
          for (name, at, volume, pitch, delayed) in std::mem::take(&mut self.particles.sounds) {
+diff --git a/crates/horizon-client/src/game/respawn_anchor.rs b/crates/horizon-client/src/game/respawn_anchor.rs
+index 57540a1..71fc837 100644
+--- a/crates/horizon-client/src/game/respawn_anchor.rs
++++ b/crates/horizon-client/src/game/respawn_anchor.rs
+@@ -92,7 +92,7 @@ impl Game<'_> {
+     pub(super) fn is_anchor(&self, state: BlockStateId) -> bool {
+         &*self.res.facts().get(state).name == "minecraft:respawn_anchor"
+     }
+-    fn anchor_charges(&self, state: BlockStateId) -> i32 {
++    pub(super) fn anchor_charges(&self, state: BlockStateId) -> i32 {
+         self.pack
+             .assets
+             .registry
 diff --git a/crates/horizon-client/src/game/saving.rs b/crates/horizon-client/src/game/saving.rs
 index 4513d08..e41923b 100644
 --- a/crates/horizon-client/src/game/saving.rs
@@ -43499,7 +46387,7 @@ index fa4540f..b126a61 100644
      for (name, d) in raw {
          let float = |key: &str| -> Result<f32> {
 diff --git a/crates/horizon-client/src/lib.rs b/crates/horizon-client/src/lib.rs
-index 0cccc7a..a79e971 100644
+index 0cccc7a..954a921 100644
 --- a/crates/horizon-client/src/lib.rs
 +++ b/crates/horizon-client/src/lib.rs
 @@ -13,7 +13,7 @@ pub use horizon_client_render::{
@@ -43541,11 +46429,14 @@ index 0cccc7a..a79e971 100644
  pub mod reconnect;
  pub mod resource_install;
  pub mod save;
-@@ -158,6 +165,7 @@ pub use horizon_client_input::clipboard;
+@@ -158,6 +165,10 @@ pub use horizon_client_input::clipboard;
  pub use horizon_client_input::gamepad;
  pub use horizon_client_input::input;
  pub use horizon_client_input::interaction_input;
 +pub use horizon_client_input::shield_r48;
++pub use horizon_client_input::use_r51;
++pub use horizon_client_input::use_r52;
++pub use horizon_client_input::use_r53;
  pub use horizon_client_input::key_names;
  pub use horizon_client_input::keybinds;
  pub use horizon_client_input::keymapping;
@@ -44136,7 +47027,7 @@ index 0a1cc5e..70881b1 100644
          {
              out.insert(
 diff --git a/crates/horizon-client/src/mobs.rs b/crates/horizon-client/src/mobs.rs
-index 9950663..dccb64a 100644
+index 9950663..9c6d790 100644
 --- a/crates/horizon-client/src/mobs.rs
 +++ b/crates/horizon-client/src/mobs.rs
 @@ -412,10 +412,10 @@ pub struct MobTypes {
@@ -44152,7 +47043,17 @@ index 9950663..dccb64a 100644
          let item_tags =
              crate::items::load_tags(root, "item", &horizon_world::loot::PackOverlay::NONE)
                  .unwrap_or_default();
-@@ -2038,7 +2038,11 @@ impl Mob {
+@@ -870,6 +870,9 @@ pub struct Extra {
+     pub party_jukebox: Option<[i32; 3]>,
+     /// The owner's UUID (tamed animals).
+     pub owner: Option<[i32; 4]>,
++    /// ZaRust r53: `TamableAnimal.DATA_OWNERUUID_ID` as a server synced it
++    /// to this client; only the click prediction reads it.
++    pub synced_owner: Option<[i32; 4]>,
+     /// Slime/magma cube size (0 = not sized).
+     pub size: i32,
+     /// Sheep eat-grass / iron golem attack / ravager animation ticks.
+@@ -2038,7 +2041,11 @@ impl Mob {
                  (true, Some(uuid)) => villager::ext(m).map_or(0, |e| e.gossips.reputation(uuid)),
                  _ => 0,
              },
@@ -44165,7 +47066,7 @@ index 9950663..dccb64a 100644
              cold_strider: strider::suffocating(m),
              category: m.category(),
              potential_job: villager_brain::potential_job_site(m),
-@@ -3124,7 +3128,7 @@ pub struct EntityModelDocument(Value);
+@@ -3124,7 +3131,7 @@ pub struct EntityModelDocument(Value);
  
  impl EntityModelDocument {
      pub fn load(root: &Path) -> crate::Result<Self> {
@@ -44174,7 +47075,7 @@ index 9950663..dccb64a 100644
              root.join("entity-models.json"),
          )?)?))
      }
-@@ -3438,8 +3442,15 @@ impl Mob {
+@@ -3438,8 +3445,15 @@ impl Mob {
          };
          // LivingEntity.isVisuallySwimming: the swimming pose, or the gliding
          // pose after the glide ended.
@@ -50525,7 +53426,7 @@ index 0000000..1624d1f
 +    }
 +}
 diff --git a/crates/horizon-client/src/recipe_book.rs b/crates/horizon-client/src/recipe_book.rs
-index 33e22d3..b6a4ca9 100644
+index 33e22d3..4a637bf 100644
 --- a/crates/horizon-client/src/recipe_book.rs
 +++ b/crates/horizon-client/src/recipe_book.rs
 @@ -721,7 +721,7 @@ impl RecipeIndex {
@@ -50537,6 +53438,15 @@ index 33e22d3..b6a4ca9 100644
                      .ok()
                      .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())?;
                  Some((format!("minecraft:{name}"), v))
+@@ -796,7 +796,7 @@ impl RecipeIndex {
+ 
+ /// The recipe ids a knowledge book names: its `minecraft:recipes` component
+ /// (`Recipe.KEY_CODEC.listOf()`, the namespace defaulting to minecraft).
+-fn knowledge_recipes(stack: &ItemStack) -> Vec<String> {
++pub fn knowledge_recipes(stack: &ItemStack) -> Vec<String> {
+     let Some(Tag::List(ids)) = stack.data().and_then(|d| d.other("minecraft:recipes")) else {
+         return Vec::new();
+     };
 diff --git a/crates/horizon-client/src/resource_install.rs b/crates/horizon-client/src/resource_install.rs
 index ea5124f..b29bf66 100644
 --- a/crates/horizon-client/src/resource_install.rs
@@ -59739,6 +62649,34 @@ index aa94e96..3a01673 100644
  }
  
  fn load_from(dir: &Path, registry: &BlockRegistry, root: &Path) -> Option<Behaviours> {
+diff --git a/crates/horizon-world/src/level/interact.rs b/crates/horizon-world/src/level/interact.rs
+index d007641..5cd462c 100644
+--- a/crates/horizon-world/src/level/interact.rs
++++ b/crates/horizon-world/src/level/interact.rs
+@@ -779,6 +779,23 @@ impl Behaviours {
+         self.use_item_on_branch(level, ticks, pos, face, hit, player, item)
+             .0
+     }
++    /// `BlockState.useItemOn` alone, as the off hand's turn runs it
++    /// (`TryEmptyHandInteraction` leads to `useWithoutItem` for the main
++    /// hand only): TRY_WITH_EMPTY_HAND is PASS here.
++    #[allow(clippy::too_many_arguments)]
++    pub fn use_item_on_only<L: LevelAccess + ?Sized>(
++        &self,
++        level: &mut L,
++        ticks: &mut Ticks,
++        pos: BlockPos,
++        face: Direction,
++        hit: Vec3,
++        player: PlayerContext,
++        item: Option<&str>,
++    ) -> InteractionResult {
++        self.block_use_item_on(level, ticks, pos, face, hit, player, item)
++            .unwrap_or(InteractionResult::Pass)
++    }
+     /// `use_item_on`, and which of the two answered: `ServerPlayerGameMode.useItemOn`
+     /// triggers ITEM_USED_ON_BLOCK when `useItemOn` consumes the click and
+     /// DEFAULT_BLOCK_USE when `useWithoutItem` does.
 diff --git a/crates/horizon-world/src/level/mod.rs b/crates/horizon-world/src/level/mod.rs
 index fd6a6f0..f295097 100644
 --- a/crates/horizon-world/src/level/mod.rs

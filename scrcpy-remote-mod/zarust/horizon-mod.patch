@@ -56269,10 +56269,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..9bdea1f
+index 0000000..499fca2
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,28094 @@
+@@ -0,0 +1,28263 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +index 8d067e6..c52d064 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
@@ -57726,7 +57726,7 @@ index 0000000..9bdea1f
 ++    }
 + }
 +diff --git a/PetLib/src/main/java/com/movtery/petlib/PetController.kt b/PetLib/src/main/java/com/movtery/petlib/PetController.kt
-+index 6a4e395..3199939 100644
++index 6a4e395..152b9e4 100644
 +--- a/PetLib/src/main/java/com/movtery/petlib/PetController.kt
 ++++ b/PetLib/src/main/java/com/movtery/petlib/PetController.kt
 +@@ -25,6 +25,7 @@ import android.graphics.PorterDuffXfermode
@@ -57763,7 +57763,7 @@ index 0000000..9bdea1f
 +     private val handler = Handler(thread.looper)
 +     private val mainHandler = Handler(Looper.getMainLooper())
 + 
-+@@ -98,7 +101,9 @@ class PetController(
++@@ -98,7 +101,13 @@ class PetController(
 +         xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
 +     }
 +     private var surfaceFailures = 0
@@ -57771,10 +57771,40 @@ index 0000000..9bdea1f
 ++    // ZaRust R43: render thread only
 ++    private val frameClock = PetFrameClock(petMinFrameIntervalNanos())
 ++    private val frameStats = PetFrameStats()
+++    // ZaRust R46: render thread only; the angle setModelYaw last asked for is "home"
+++    private val yawReturn = PetYawReturn()
+++    @Volatile
+++    private var homeYaw = 0f
 +     private var lastSlowLogNanos = 0L
 +     private var attachedSurface: Surface? = null
 +     private val surfaceRef = AtomicReference<Surface?>(null)
-+@@ -327,7 +332,8 @@ class PetController(
++@@ -234,7 +243,24 @@ class PetController(
++     /** 整体偏航目标角（弧度） */
++     fun setModelYaw(yaw: Float) {
++         yawTarget = yaw
++-        post { PetLibNative.nativeSetYaw(ptr, yaw) }
+++        homeYaw = yaw
+++        post {
+++            yawReturn.dragStarted()
+++            PetLibNative.nativeSetYaw(ptr, yaw)
+++        }
+++    }
+++
+++    /** ZaRust R46: a drag began; a pending or running turn back is dropped. */
+++    fun dragStarted() {
+++        post { yawReturn.dragStarted() }
+++    }
+++
+++    /**
+++     * ZaRust R46: the drag ended; after [PET_RETURN_HOLD_MS] the model turns back to the
+++     * angle last given to [setModelYaw] over [PET_RETURN_MS].
+++     */
+++    fun dragReleased() {
+++        post { yawReturn.released(System.nanoTime()) }
++     }
++ 
++     /**
++@@ -327,7 +353,8 @@ class PetController(
 +             surfaceRef.set(surface)
 +             attachedSurface = surface
 +             surfaceFailures = 0
@@ -57784,7 +57814,7 @@ index 0000000..9bdea1f
 +             startFrameLoop()
 +         }
 +     }
-+@@ -349,6 +355,7 @@ class PetController(
++@@ -349,6 +376,7 @@ class PetController(
 +     override fun close() {
 +         if (released) return
 +         released = true
@@ -57792,7 +57822,7 @@ index 0000000..9bdea1f
 + 
 +         mainHandler.post {
 +             frameCallback?.let { Choreographer.getInstance().removeFrameCallback(it) }
-+@@ -424,18 +431,17 @@ class PetController(
++@@ -424,18 +452,17 @@ class PetController(
 +         if (width <= 0 || height <= 0) return
 + 
 +         // 帧率上限：跳过的帧不推进计时基准，帧间隔随之累积，动画按真实时间推进不受采样率影响
@@ -57820,7 +57850,7 @@ index 0000000..9bdea1f
 + 
 +         // surface 被系统侧失效时，lockCanvas 可能抛异常，也可能只返回 null 并由
 +         // native 层打印错误。先锁画布再渲染，失败帧不产生渲染开销。
-+@@ -451,6 +457,9 @@ class PetController(
++@@ -451,6 +478,9 @@ class PetController(
 +             onSurfaceFailure(surface)
 +             return
 +         }
@@ -57830,7 +57860,7 @@ index 0000000..9bdea1f
 +         try {
 +             var back = backBuffer
 +             if (back == null || back.bitmap.width != width || back.bitmap.height != height) {
-+@@ -458,7 +467,14 @@ class PetController(
++@@ -458,7 +488,19 @@ class PetController(
 +                 backBuffer = back
 +             }
 +             // 渲染直写位图像素，位图为预乘 RGBA，随 SRC 模式整幅覆写画布
@@ -57838,6 +57868,11 @@ index 0000000..9bdea1f
 ++            // ZaRust R43: one preview in the raster pool at a time (see PetRasterGate).
 ++            val target = back.bitmap
 ++            lockedNanos = System.nanoTime()
+++            // ZaRust R46: the turn back after a drag, one step per drawn frame
+++            yawReturn.frame(startedNanos, { PetLibNative.nativeGetYaw(ptr) }, homeYaw)?.let { aim ->
+++                yawTarget = aim
+++                PetLibNative.nativeSetYaw(ptr, aim)
+++            }
 ++            PetRasterGate.exclusive {
 ++                rasterStartNanos = System.nanoTime()
 ++                PetLibNative.nativeRender(ptr, width, height, startedNanos / 1_000_000_000f, dt, target)
@@ -57846,7 +57881,7 @@ index 0000000..9bdea1f
 +             // 交换：刚完成的帧转为待提交，旧的前台缓冲留给下一轮光栅
 +             val previousFront = frontBuffer
 +             frontBuffer = back
-+@@ -486,7 +502,20 @@ class PetController(
++@@ -486,7 +528,20 @@ class PetController(
 +         }
 +         surfaceFailures = 0
 + 
@@ -57870,10 +57905,10 @@ index 0000000..9bdea1f
 +             Log.i(TAG, "Slow frame: ${costMs}ms (surface ${width}x${height})")
 +diff --git a/PetLib/src/main/java/com/movtery/petlib/PetFramePacing.kt b/PetLib/src/main/java/com/movtery/petlib/PetFramePacing.kt
 +new file mode 100644
-+index 0000000..7601c4a
++index 0000000..893d96f
 +--- /dev/null
 ++++ b/PetLib/src/main/java/com/movtery/petlib/PetFramePacing.kt
-+@@ -0,0 +1,204 @@
++@@ -0,0 +1,278 @@
 ++/*
 ++ * Zalith Launcher 2
 ++ * Copyright (C) 2025-2026 MovTery <movtery228@qq.com> and contributors
@@ -57927,6 +57962,15 @@ index 0000000..9bdea1f
 ++ * the original.
 ++ */
 ++const val PET_PAUSE_BEHIND_FRONT_PREVIEW = true
+++
+++/**
+++ * ZaRust R46: a preview that asks for it (the home screen one) turns back to its starting
+++ * angle by itself after a drag. How long it stays where it was left after the finger lifts.
+++ */
+++const val PET_RETURN_HOLD_MS = 3_500L
+++
+++/** ZaRust R46: how long the turn back takes (eased at both ends, not a snap). */
+++const val PET_RETURN_MS = 600L
 ++
 ++/** The original ceiling: nine tenths of a 60 Hz frame. */
 ++internal const val PET_ORIGINAL_MIN_FRAME_INTERVAL_NANOS = 1_000_000_000L / 60L * 9L / 10L
@@ -57994,6 +58038,71 @@ index 0000000..9bdea1f
 ++    /** @return false when [owner] is behind a preview that is in front and must hold its picture. */
 ++    fun mayDraw(owner: Any, enabled: Boolean = PET_PAUSE_BEHIND_FRONT_PREVIEW): Boolean =
 ++        !enabled || front.isEmpty() || front.contains(owner)
+++}
+++
+++/**
+++ * ZaRust R46: the "stay, then turn back" rule after a drag. Pure numbers, no Android.
+++ * Not thread safe: one instance belongs to one render thread.
+++ */
+++internal class PetYawReturn(
+++    private val holdNanos: Long = PET_RETURN_HOLD_MS * 1_000_000L,
+++    private val durationNanos: Long = PET_RETURN_MS * 1_000_000L
+++) {
+++    private var waiting = false
+++    private var turning = false
+++    private var releasedNanos = 0L
+++    private var turnStartNanos = 0L
+++    private var from = 0f
+++    private var delta = 0f
+++
+++    /** A finger is on the model: no waiting, no turning back. */
+++    fun dragStarted() {
+++        waiting = false
+++        turning = false
+++    }
+++
+++    /** The finger lifted: the hold time starts now (and starts over on every release). */
+++    fun released(nowNanos: Long) {
+++        waiting = true
+++        turning = false
+++        releasedNanos = nowNanos
+++    }
+++
+++    /**
+++     * Called once per drawn frame.
+++     * @param currentYaw the angle the model shows now, only read when the turn starts
+++     * @param homeYaw the starting angle to go back to
+++     * @return the angle to aim at for this frame, or null when nothing is to be done
+++     */
+++    fun frame(nowNanos: Long, currentYaw: () -> Float, homeYaw: Float): Float? {
+++        if (waiting) {
+++            if (nowNanos - releasedNanos < holdNanos) return null
+++            waiting = false
+++            from = currentYaw()
+++            delta = shortestTurn(homeYaw - from)
+++            if (delta == 0f) return null
+++            turning = true
+++            turnStartNanos = nowNanos
+++        }
+++        if (!turning) return null
+++        val t = if (durationNanos <= 0L) 1f else
+++            ((nowNanos - turnStartNanos).toFloat() / durationNanos).coerceIn(0f, 1f)
+++        if (t >= 1f) turning = false
+++        // smoothstep: starts and ends gently
+++        val eased = t * t * (3f - 2f * t)
+++        return from + delta * eased
+++    }
+++
+++    companion object {
+++        /** The same angle brought into -pi..pi, so the model turns the short way round. */
+++        fun shortestTurn(angle: Float): Float {
+++            val twoPi = (2.0 * Math.PI).toFloat()
+++            var a = angle % twoPi
+++            if (a > Math.PI) a -= twoPi
+++            if (a < -Math.PI) a += twoPi
+++            return a
+++        }
+++    }
 ++}
 ++
 ++/** Where the preview's own log lines go besides logcat; the launcher points this at its log file. */
@@ -58078,6 +58187,43 @@ index 0000000..9bdea1f
 ++        worstNanos = 0L
 ++    }
 ++}
++diff --git a/PetLib/src/main/java/com/movtery/petlib/PetPreview.kt b/PetLib/src/main/java/com/movtery/petlib/PetPreview.kt
++index 17be312..c467104 100644
++--- a/PetLib/src/main/java/com/movtery/petlib/PetPreview.kt
+++++ b/PetLib/src/main/java/com/movtery/petlib/PetPreview.kt
++@@ -53,6 +53,8 @@ enum class PetTapReaction {
++  *
++  * @param tapReaction 点按模型命中时的反馈形式
++  * @param dragYaw 是否响应拖拽旋转偏航
+++ * @param returnAfterDrag ZaRust R46: after a drag the model stays put for a moment and then
+++ * turns back to its starting angle by itself
++  */
++ @Composable
++ fun PetPreview(
++@@ -60,6 +62,7 @@ fun PetPreview(
++     modifier: Modifier = Modifier,
++     tapReaction: PetTapReaction = PetTapReaction.Squash,
++     dragYaw: Boolean = true,
+++    returnAfterDrag: Boolean = false,
++ ) {
++     val gestureModifier = Modifier.let {
++         if (tapReaction != PetTapReaction.None) it.then(Modifier.pointerInput(controller, tapReaction) {
++@@ -83,9 +86,13 @@ fun PetPreview(
++             )
++         }) else it
++     }.let {
++-        if (dragYaw) it.then(Modifier.pointerInput(controller) {
+++        if (dragYaw) it.then(Modifier.pointerInput(controller, returnAfterDrag) {
++             // 整宽水平拖拽对应一整圈偏航
++-            detectDragGestures { change, dragAmount ->
+++            detectDragGestures(
+++                onDragStart = { if (returnAfterDrag) controller.dragStarted() },
+++                onDragEnd = { if (returnAfterDrag) controller.dragReleased() },
+++                onDragCancel = { if (returnAfterDrag) controller.dragReleased() }
+++            ) { change, dragAmount ->
++                 change.consume()
++                 if (size.width > 0) {
++                     controller.rotateYaw(dragAmount.x / size.width * 2f * PI.toFloat())
 +diff --git a/ZalithLauncher/build.gradle.kts b/ZalithLauncher/build.gradle.kts
 +index b4dbdb4..c146a4d 100644
 +--- a/ZalithLauncher/build.gradle.kts
@@ -67465,7 +67611,7 @@ index 0000000..9bdea1f
 +         null
 +     }
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/components/_PetLib.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/components/_PetLib.kt
-+index b6b2d18..29cdf13 100644
++index b6b2d18..099c4d6 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/components/_PetLib.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/components/_PetLib.kt
 +@@ -39,9 +39,12 @@ import androidx.compose.ui.unit.dp
@@ -67481,20 +67627,23 @@ index 0000000..9bdea1f
 + 
 + /**
 +  * 设置皮肤，若皮肤数据传 null，则在 assets 中加载默认皮肤
-+@@ -129,6 +132,8 @@ internal fun calculatePetCameraDistance(width: Int, height: Int, safeAreaPx: Flo
++@@ -129,6 +132,10 @@ internal fun calculatePetCameraDistance(width: Int, height: Int, safeAreaPx: Flo
 +  * @param gazeEnabled 是否跟随 Activity 全局鼠标位置（窗口坐标）；
 +  * 独立窗口中的预览与事件泵不同坐标系，应传 false
 +  * @param safeArea 人物四周预留的安全距离
+++ * @param returnAfterDrag ZaRust R46: after a drag the model stays put for a moment and
+++ * then turns back to [yaw] by itself (home screen)
 ++ * @param inFront ZaRust R45: this preview sits in a dialog on top of other previews;
 ++ * while it is shown the ones behind it hold their picture
 +  */
 + @Composable
 + fun PetModelView(
-+@@ -147,8 +152,13 @@ fun PetModelView(
++@@ -147,8 +154,14 @@ fun PetModelView(
 +     dragYaw: Boolean = true,
 +     gazeEnabled: Boolean = true,
 +     safeArea: Dp = 8.dp,
 ++    inFront: Boolean = false,
+++    returnAfterDrag: Boolean = false,
 + ) {
 +     val context = LocalContext.current
 ++    // ZaRust R43: the preview's frame-rate line goes to the launcher log too.
@@ -67504,7 +67653,7 @@ index 0000000..9bdea1f
 +     val petController = remember {
 +         PetController.create(skin ?: context.loadDefaultSkin(arm), arm)
 +     }
-+@@ -159,6 +169,10 @@ fun PetModelView(
++@@ -159,6 +172,10 @@ fun PetModelView(
 +     DisposableEffect(petController) {
 +         onDispose { petController.close() }
 +     }
@@ -67515,6 +67664,15 @@ index 0000000..9bdea1f
 + 
 +     LaunchedEffect(petController, skin, arm) {
 +         petController.setSkinDefaultable(context, skin, arm)
++@@ -212,6 +229,7 @@ fun PetModelView(
++             previewSize = it.size
++         },
++         tapReaction = tapReaction,
++-        dragYaw = dragYaw
+++        dragYaw = dragYaw,
+++        returnAfterDrag = returnAfterDrag
++     )
++ }
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/gyroscope/HorizonGyroscope.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/gyroscope/HorizonGyroscope.kt
 +new file mode 100644
 +index 0000000..19381dc
@@ -68214,7 +68372,7 @@ index 0000000..9bdea1f
 +                     SearchIdScreen(
 +                         mainScreenKey = backScreenViewModel.mainScreen.currentKey,
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/LauncherScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/LauncherScreen.kt
-+index f1d3e03..917920f 100644
++index f1d3e03..f8a8a18 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/LauncherScreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/LauncherScreen.kt
 +@@ -18,6 +18,7 @@
@@ -68322,6 +68480,17 @@ index 0000000..9bdea1f
 +                 ?.inputStream()?.use { it.readBytes() }
 +         }
 +     }
++@@ -547,7 +587,9 @@ private fun PetModelContent(
++         lightAzimuth = lightAzimuth,
++         animation = PetAnimation.Idle,
++         tapReaction = PetTapReaction.Interact,
++-        dragYaw = false
+++        // ZaRust R46: drag to turn, like Daftar Akun; here it turns back by itself afterwards
+++        dragYaw = true,
+++        returnAfterDrag = true
++     )
++ }
++ 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/SettingsScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/SettingsScreen.kt
 +index 5e52bff..9eeca1c 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/SettingsScreen.kt

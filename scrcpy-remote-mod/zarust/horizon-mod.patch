@@ -56269,10 +56269,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..af0630e
+index 0000000..4cac6cd
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,26710 @@
+@@ -0,0 +1,26981 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +index 8d067e6..c52d064 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
@@ -60037,7 +60037,7 @@ index 0000000..af0630e
 +r7fR-MU(hK2|0gF>z|8&!QIabg)rbj8jkP!kC{D!D)`eMq#Q)-7ql6Nm
 +
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ZLApplication.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ZLApplication.kt
-+index 18629f2..0fdafa9 100644
++index 18629f2..126aaab 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ZLApplication.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ZLApplication.kt
 +@@ -20,6 +20,7 @@ package com.movtery.zalithlauncher
@@ -60111,13 +60111,18 @@ index 0000000..af0630e
 +             //Force x86 lib directory for Asus x86 based zenfones
 +             if (Architecture.isx86Device() && Architecture.is32BitsDevice) {
 +                 val originalJNIDirectory = applicationInfo.nativeLibraryDir
-+@@ -113,7 +131,57 @@ class ZLApplication : Application(), SingletonImageLoader.Factory {
++@@ -113,7 +131,62 @@ class ZLApplication : Application(), SingletonImageLoader.Factory {
 +                 Log.w("ZLApplication", "An exception occurred while saving the crash report", it)
 +             }
 +             showFatalError(this, launchTh)
 ++        }.isSuccess
 ++        TLSSecurity.install()
 ++        if (ready) startLauncherDataEarly()
+++        // ZaRust: ask which ZaRust build is published right away, on a thread of its own
+++        // (launcher process only), so the answer is there when the home screen is
+++        if (ready && isLauncherProcess()) {
+++            com.movtery.zalithlauncher.upgrade.ZaRustUpdater.startCheckEarly()
+++        }
 ++    }
 ++
 ++    /**
@@ -60169,7 +60174,7 @@ index 0000000..af0630e
 +     }
 + 
 +     override fun onConfigurationChanged(newConfig: Configuration) {
-+@@ -143,7 +211,7 @@ class ZLApplication : Application(), SingletonImageLoader.Factory {
++@@ -143,7 +216,7 @@ class ZLApplication : Application(), SingletonImageLoader.Factory {
 +                 add(SvgDecoder.Factory())
 +             }
 +             .addLastModifiedToFileCacheKey(true)
@@ -73064,12 +73069,137 @@ index 0000000..af0630e
 ++    }
 ++
 ++}
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustStartCheck.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustStartCheck.kt
++new file mode 100644
++index 0000000..584d7c0
++--- /dev/null
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustStartCheck.kt
++@@ -0,0 +1,119 @@
+++package com.movtery.zalithlauncher.upgrade
+++
+++import kotlinx.coroutines.CompletableDeferred
+++import kotlinx.coroutines.runBlocking
+++import java.util.concurrent.atomic.AtomicBoolean
+++
+++/**
+++ * ZaRust in-app update: the check made when the launcher opens. Kept free of Android
+++ * classes so it can be run on a plain JVM.
+++ *
+++ * [start] returns at once: the published build is asked on a thread of its own, so the
+++ * caller (the application's start, or the home activity) never waits for the network.
+++ * [published] hands out the answer when it is there.
+++ *
+++ * @param ask asks which build is published; `null` when it could not be asked
+++ * @param clock milliseconds since the app process started
+++ */
+++class ZaRustStartCheck(
+++    private val ask: suspend () -> String?,
+++    private val clock: () -> Long
+++) {
+++    private val answer = CompletableDeferred<String?>()
+++    private val begun = AtomicBoolean(false)
+++
+++    /** When each step of this check happened, for the one log line it writes. */
+++    val marks = Marks()
+++
+++    fun now(): Long = clock()
+++
+++    /** Starts asking. Only the first call does anything. */
+++    fun start() {
+++        if (!begun.compareAndSet(false, true)) return
+++        marks.started = clock()
+++        try {
+++            val thread = Thread({
+++                val build = try {
+++                    runBlocking { ask() }
+++                } catch (_: Throwable) {
+++                    null
+++                }
+++                marks.asked = clock()
+++                answer.complete(build)
+++            }, "ZaRustUpdateCheck")
+++            thread.isDaemon = true
+++            thread.start()
+++        } catch (_: Throwable) {
+++            marks.asked = clock()
+++            answer.complete(null)
+++        }
+++    }
+++
+++    /** The published build, or `null` when it could not be asked. Starts the check if needed. */
+++    suspend fun published(): String? {
+++        start()
+++        return answer.await()
+++    }
+++
+++    /** Times are milliseconds since the app process started; -1: did not happen. */
+++    class Marks {
+++        @Volatile var started = -1L
+++        @Volatile var asked = -1L
+++        /** How long the dialog was held back for the home screen's first frame */
+++        @Volatile var firstFrameWait = -1L
+++        @Volatile var shown = -1L
+++        @Volatile var sizeAt = -1L
+++        @Volatile var sizeGot = false
+++        @Volatile var notesAt = -1L
+++        @Volatile var notesGot = false
+++
+++        fun sizeArrived(at: Long, got: Boolean) {
+++            sizeAt = at
+++            sizeGot = got
+++        }
+++
+++        fun notesArrived(at: Long, got: Boolean) {
+++            notesAt = at
+++            notesGot = got
+++        }
+++
+++        /** The one line for the launcher log. */
+++        fun line(decision: ZaRustUpdateLogic.OpenDecision, published: String?, mine: String): String {
+++            val text = StringBuilder("update check at open: started ")
+++                .append(started).append(" ms after process start, ")
+++            if (published == null) {
+++                text.append("the published build could not be asked (gave up at ").append(asked)
+++                    .append(" ms, after ").append(asked - started).append(" ms); no dialog")
+++                return text.toString()
+++            }
+++            text.append("published build ").append(ZaRustUpdateLogic.shortBuild(published))
+++                .append(" known at ").append(asked).append(" ms (the request took ")
+++                .append(asked - started).append(" ms), installed build ")
+++                .append(ZaRustUpdateLogic.shortBuild(mine).ifEmpty { "unknown" }).append("; ")
+++            when (decision) {
+++                ZaRustUpdateLogic.OpenDecision.SAME_BUILD -> text.append("no dialog: this is the published build")
+++                ZaRustUpdateLogic.OpenDecision.PUT_OFF -> text.append("no dialog: this build was put off with Ignore")
+++                ZaRustUpdateLogic.OpenDecision.OWN_UNKNOWN -> text.append("no dialog: the installed build did not record its commit")
+++                ZaRustUpdateLogic.OpenDecision.NOT_ASKED -> text.append("no dialog")
+++                ZaRustUpdateLogic.OpenDecision.OFFER -> {
+++                    if (shown < 0L) {
+++                        text.append("dialog not shown: another dialog was open")
+++                    } else {
+++                        text.append("dialog shown at ").append(shown).append(" ms (")
+++                            .append(shown - asked).append(" ms after the answer")
+++                        if (firstFrameWait >= 0L) {
+++                            text.append(", ").append(firstFrameWait)
+++                                .append(" ms of that waiting for the home screen's first frame")
+++                        }
+++                        text.append(")")
+++                    }
+++                    text.append(", size and time ").append(if (sizeGot) "filled in" else "not available")
+++                        .append(" at ").append(sizeAt).append(" ms, notes ")
+++                        .append(if (notesGot) "filled in" else "not available")
+++                        .append(" at ").append(notesAt).append(" ms")
+++                }
+++            }
+++            return text.toString()
+++        }
+++    }
+++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustUpdateLogic.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustUpdateLogic.kt
 +new file mode 100644
-+index 0000000..314c8ae
++index 0000000..238e777
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustUpdateLogic.kt
-+@@ -0,0 +1,143 @@
++@@ -0,0 +1,153 @@
 ++package com.movtery.zalithlauncher.upgrade
 ++
 ++/**
@@ -73106,9 +73236,19 @@ index 0000000..af0630e
 ++
 ++    /** Whether the check at launcher open should show the dialog. */
 ++    fun offerOnOpen(mine: String, published: String, ignored: String?): Boolean =
-++        COMMIT.matches(mine.trim().lowercase()) &&
-++                isOtherBuild(mine, published) &&
-++                !published.equals(ignored, ignoreCase = true)
+++        openDecision(mine, published, ignored) == OpenDecision.OFFER
+++
+++    /** What the check at launcher open does, and why when it stays silent. */
+++    enum class OpenDecision { OFFER, SAME_BUILD, PUT_OFF, OWN_UNKNOWN, NOT_ASKED }
+++
+++    /** @param published `null` when the published build could not be asked */
+++    fun openDecision(mine: String, published: String?, ignored: String?): OpenDecision = when {
+++        published == null -> OpenDecision.NOT_ASKED
+++        !COMMIT.matches(mine.trim().lowercase()) -> OpenDecision.OWN_UNKNOWN
+++        !isOtherBuild(mine, published) -> OpenDecision.SAME_BUILD
+++        published.equals(ignored, ignoreCase = true) -> OpenDecision.PUT_OFF
+++        else -> OpenDecision.OFFER
+++    }
 ++
 ++    data class Range(val first: Long, val last: Long, val total: Long)
 ++
@@ -73215,10 +73355,10 @@ index 0000000..af0630e
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustUpdater.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustUpdater.kt
 +new file mode 100644
-+index 0000000..b81aaef
++index 0000000..75e68e6
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/upgrade/ZaRustUpdater.kt
-+@@ -0,0 +1,83 @@
++@@ -0,0 +1,125 @@
 ++package com.movtery.zalithlauncher.upgrade
 ++
 ++import android.content.Context
@@ -73229,6 +73369,7 @@ index 0000000..af0630e
 ++import androidx.core.content.FileProvider
 ++import com.movtery.zalithlauncher.BuildConfig
 ++import com.movtery.zalithlauncher.path.PathManager
+++import com.movtery.zalithlauncher.utils.StartTiming
 ++import com.movtery.zalithlauncher.utils.logging.Logger
 ++import java.io.File
 ++import java.security.MessageDigest
@@ -73246,6 +73387,47 @@ index 0000000..af0630e
 ++    /** The network half, keeping its files in the app's cache. */
 ++    val download: ZaRustDownload by lazy {
 ++        ZaRustDownload(PathManager.DIR_CACHE, log = { message -> Logger.info(TAG, message) })
+++    }
+++
+++    /**
+++     * `true`: the check at launcher open starts with the app process (see
+++     * [startCheckEarly]). `false`: it starts when the home activity is created.
+++     */
+++    private const val EARLY_CHECK = true
+++
+++    /** An answer asked longer ago than this (a process that lived on without a screen) is asked again. */
+++    private const val EARLY_CHECK_FRESH_MILLIS = 30_000L
+++
+++    @Volatile
+++    private var earlyCheck: ZaRustStartCheck? = null
+++
+++    private fun newStartCheck() = ZaRustStartCheck(
+++        ask = { download.publishedBuild() },
+++        clock = { StartTiming.sinceProcessStart() }
+++    )
+++
+++    /**
+++     * Called once by the application in the launcher's own process: starts asking which
+++     * build is published, on a thread of its own, and returns at once. The home activity
+++     * picks the answer up with [takeStartCheck].
+++     */
+++    fun startCheckEarly() {
+++        if (!EARLY_CHECK || earlyCheck != null) return
+++        runCatching {
+++            val check = newStartCheck()
+++            earlyCheck = check
+++            check.start()
+++        }
+++    }
+++
+++    /**
+++     * The check for one launcher open: the one started with the process when it was not
+++     * handed out yet, else a new one (the home screen was made again in a living process).
+++     */
+++    fun takeStartCheck(): ZaRustStartCheck {
+++        val early = earlyCheck?.takeIf { it.now() - it.marks.started <= EARLY_CHECK_FRESH_MILLIS }
+++        earlyCheck = null
+++        return (early ?: newStartCheck()).also { it.start() }
 ++    }
 ++
 ++    /** The commit this app was built from, or blank when the build did not record it. */
@@ -73440,10 +73622,10 @@ index 0000000..af0630e
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/utils/StartTiming.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/utils/StartTiming.kt
 +new file mode 100644
-+index 0000000..684a5bd
++index 0000000..e02d724
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/utils/StartTiming.kt
-+@@ -0,0 +1,113 @@
++@@ -0,0 +1,121 @@
 ++package com.movtery.zalithlauncher.utils
 ++
 ++import android.os.Build
@@ -73481,6 +73663,14 @@ index 0000000..af0630e
 ++    @Volatile
 ++    private var earlyDataLoadAt = 0L
 ++    private val firstHomeComposition = AtomicBoolean(true)
+++
+++    /** ZaRust: milliseconds since the app process started */
+++    @JvmStatic
+++    fun sinceProcessStart(): Long = SystemClock.uptimeMillis() - origin
+++
+++    /** ZaRust: the home screen has drawn its first frame in this process */
+++    @JvmStatic
+++    fun isHomeFirstFrameDrawn(): Boolean = firstFrameAt >= 0L
 ++
 ++    @JvmStatic
 ++    fun mark(phase: String) {
@@ -73583,14 +73773,18 @@ index 0000000..af0630e
 +      * 安装进程级默认 TLS 校验
 +      */
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/viewmodel/LauncherUpgradeViewModel.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/viewmodel/LauncherUpgradeViewModel.kt
-+index e265951..66cfa91 100644
++index e265951..9a78ff8 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/viewmodel/LauncherUpgradeViewModel.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/viewmodel/LauncherUpgradeViewModel.kt
-+@@ -49,6 +49,22 @@ import com.movtery.zalithlauncher.ui.upgrade.UpgradeFilesDialog
++@@ -49,6 +49,24 @@ import com.movtery.zalithlauncher.ui.upgrade.UpgradeFilesDialog
 + import com.movtery.zalithlauncher.upgrade.RemoteData
 + import com.movtery.zalithlauncher.upgrade.TooFrequentOperationException
 + import com.movtery.zalithlauncher.upgrade.UpgradePrefs
 ++import com.movtery.zalithlauncher.upgrade.ZaRustDownload
+++import com.movtery.zalithlauncher.upgrade.ZaRustStartCheck
+++import com.movtery.zalithlauncher.utils.StartTiming
+++import kotlinx.coroutines.CompletableDeferred
+++import kotlinx.coroutines.withTimeoutOrNull
 ++import com.movtery.zalithlauncher.upgrade.ZaRustUpdateLogic
 ++import com.movtery.zalithlauncher.upgrade.ZaRustUpdater
 ++import com.movtery.zalithlauncher.ui.upgrade.ZaRustUpdateProgressDialog
@@ -73599,8 +73793,6 @@ index 0000000..af0630e
 ++import android.widget.Toast
 ++import kotlinx.coroutines.Job
 ++import kotlinx.coroutines.NonCancellable
-++import kotlinx.coroutines.async
-++import kotlinx.coroutines.coroutineScope
 ++import kotlinx.coroutines.delay
 ++import java.text.SimpleDateFormat
 ++import java.util.Date
@@ -73609,17 +73801,20 @@ index 0000000..af0630e
 + import com.movtery.zalithlauncher.utils.logging.Logger
 + import com.movtery.zalithlauncher.utils.network.fetchJsonFromSources
 + import kotlinx.coroutines.CancellationException
-+@@ -61,6 +77,9 @@ import java.util.concurrent.TimeUnit
++@@ -61,6 +79,12 @@ import java.util.concurrent.TimeUnit
 + 
 + private const val TAG = "LauncherUpgradeVM"
 + 
-++/** ZaRust: the check at launcher open waits this long so it never competes with the first screen */
-++private const val START_CHECK_DELAY_MILLIS = 2_500L
+++/**
+++ * ZaRust: the update dialog of the check at launcher open is held back until the home
+++ * screen has drawn its first frame, so it never becomes part of that frame; at most this long
+++ */
+++private const val FIRST_FRAME_WAIT_MILLIS = 3_000L
 ++
 + sealed interface LauncherUpgradeOperation {
 +     data object None : LauncherUpgradeOperation
 +     /** 已检查到启动器存在新版本，展示更新信息 */
-+@@ -69,8 +88,26 @@ sealed interface LauncherUpgradeOperation {
++@@ -69,8 +93,30 @@ sealed interface LauncherUpgradeOperation {
 +     data class SelectApk(val data: RemoteData) : LauncherUpgradeOperation
 +     /** 打开网盘分享 */
 +     data class OpenCloudDrive(val cloudDrive: RemoteData.CloudDrive) : LauncherUpgradeOperation
@@ -73635,18 +73830,22 @@ index 0000000..af0630e
 ++ * @param size size of the APK in bytes, 0 when it could not be asked
 ++ * @param publishedAt upload time of the APK (epoch milliseconds), 0 when not known
 ++ * @param notes Markdown notes of the builds the installed one does not have, `null` when not available
+++ * @param sizePending size and time are still being asked
+++ * @param notesPending the notes are still being asked
 ++ */
 ++data class ZaRustOffer(
 ++    val build: String,
 ++    val size: Long,
 ++    val publishedAt: Long,
-++    val notes: String?
+++    val notes: String?,
+++    val sizePending: Boolean = false,
+++    val notesPending: Boolean = false
 ++)
 ++
 + /**
 +  * 用于记录启动器更新 ViewModel
 +  */
-+@@ -84,6 +121,7 @@ class LauncherUpgradeViewModel: ViewModel() {
++@@ -84,6 +130,7 @@ class LauncherUpgradeViewModel: ViewModel() {
 +      * @param time 限频时间（毫秒）
 +      * @param lastCheckTime 上次检查的时间戳
 +      */
@@ -73654,7 +73853,7 @@ index 0000000..af0630e
 +     private fun isWithinRateLimit(
 +         time: Long,
 +         lastCheckTime: Long
-+@@ -100,6 +138,7 @@ class LauncherUpgradeViewModel: ViewModel() {
++@@ -100,6 +147,7 @@ class LauncherUpgradeViewModel: ViewModel() {
 +     /**
 +      * 更新最后一次检查的时间
 +      */
@@ -73662,7 +73861,7 @@ index 0000000..af0630e
 +     private fun updateLastCheckTime() {
 +         UpgradePrefs.lastUpgradeCheck = System.currentTimeMillis()
 +     }
-+@@ -107,36 +146,101 @@ class LauncherUpgradeViewModel: ViewModel() {
++@@ -107,36 +155,165 @@ class LauncherUpgradeViewModel: ViewModel() {
 +     /**
 +      * 在启动时，快速完成所有的检查
 +      */
@@ -73680,23 +73879,22 @@ index 0000000..af0630e
 +-                Logger.info(TAG, "App start check: Within rate limit, skipping")
 +-                return@launch
 ++        // ZaRust: asks ZaRust's own release (never the upstream project) which build is
-++        // published. Runs in the background a moment after the launcher is on screen and
-++        // stays silent when offline, on any error, or when nothing new is published.
+++        // published. The question was already sent when the app process started (see
+++        // ZaRustUpdater.startCheckEarly); here only the answer is awaited, off the main
+++        // thread. Stays silent when offline, on any error, or when nothing new is published.
 ++        if (startCheckDone) return
 ++        startCheckDone = true
+++        val check = ZaRustUpdater.takeStartCheck()
 ++        viewModelScope.launch(Dispatchers.IO) {
 ++            try {
-++                delay(START_CHECK_DELAY_MILLIS)
-++                val published = ZaRustUpdater.download.publishedBuild() ?: return@launch
-++                if (!ZaRustUpdateLogic.offerOnOpen(ZaRustUpdater.ownBuild, published, UpgradePrefs.zarustIgnoredBuild)) {
+++                val published = check.published()
+++                val mine = ZaRustUpdater.ownBuild
+++                val decision = ZaRustUpdateLogic.openDecision(mine, published, UpgradePrefs.zarustIgnoredBuild)
+++                if (published == null || decision != ZaRustUpdateLogic.OpenDecision.OFFER) {
+++                    Logger.info(TAG, check.marks.line(decision, published, mine))
 ++                    return@launch
 ++                }
-++                val offer = fetchOffer(published)
-++                withContext(Dispatchers.Main) {
-++                    if (operation is LauncherUpgradeOperation.None) {
-++                        operation = LauncherUpgradeOperation.ZaRustUpgrade(offer)
-++                    }
-++                }
+++                presentOffer(published, check)
 ++            } catch (e: CancellationException) {
 ++                throw e
 ++            } catch (e: Exception) {
@@ -73718,17 +73916,82 @@ index 0000000..af0630e
 +-                )
 ++    private var startCheckDone = false
 ++
-++    /** ZaRust: size, time and notes of the published [build]; each may be missing. */
-++    private suspend fun fetchOffer(build: String): ZaRustOffer = coroutineScope {
-++        val asset = async { ZaRustUpdater.download.publishedAsset() }
-++        val notes = async { ZaRustUpdater.download.publishedNotes(build) }
-++        val file = asset.await()
-++        ZaRustOffer(
-++            build = build,
-++            size = file?.size ?: 0L,
-++            publishedAt = file?.publishedAt ?: 0L,
-++            notes = ZaRustUpdateLogic.notesSince(notes.await(), ZaRustUpdater.ownBuild)
-++        )
+++    /**
+++     * ZaRust: shows the update dialog for the published [build] at once, with only the
+++     * build named, and fills size, time and notes into the open dialog as each arrives.
+++     * Both are asked at the same time, already while the dialog is being put up.
+++     *
+++     * @param check the check at launcher open this offer belongs to (the dialog then waits
+++     * for the home screen's first frame and gives way to a dialog that is already open),
+++     * `null` for the manual check
+++     */
+++    private suspend fun presentOffer(build: String, check: ZaRustStartCheck?) {
+++        val mine = ZaRustUpdater.ownBuild
+++        val shown = CompletableDeferred<Boolean>()
+++        val sizeJob = viewModelScope.launch(Dispatchers.IO) {
+++            val file = ZaRustUpdater.download.publishedAsset()
+++            check?.let { it.marks.sizeArrived(it.now(), file != null) }
+++            if (shown.await()) {
+++                fillOffer(build) {
+++                    it.copy(size = file?.size ?: 0L, publishedAt = file?.publishedAt ?: 0L, sizePending = false)
+++                }
+++            }
+++        }
+++        val notesJob = viewModelScope.launch(Dispatchers.IO) {
+++            val notes = ZaRustUpdateLogic.notesSince(ZaRustUpdater.download.publishedNotes(build), mine)
+++            check?.let { it.marks.notesArrived(it.now(), notes != null) }
+++            if (shown.await()) {
+++                fillOffer(build) { it.copy(notes = notes, notesPending = false) }
+++            }
+++        }
+++        try {
+++            if (check != null) {
+++                val from = check.now()
+++                withTimeoutOrNull(FIRST_FRAME_WAIT_MILLIS) {
+++                    while (!StartTiming.isHomeFirstFrameDrawn()) delay(16L)
+++                }
+++                check.marks.firstFrameWait = check.now() - from
+++            }
+++            val visible = withContext(Dispatchers.Main) {
+++                if (check != null && operation !is LauncherUpgradeOperation.None) {
+++                    false
+++                } else {
+++                    operation = LauncherUpgradeOperation.ZaRustUpgrade(
+++                        ZaRustOffer(
+++                            build = build,
+++                            size = 0L,
+++                            publishedAt = 0L,
+++                            notes = null,
+++                            sizePending = true,
+++                            notesPending = true
+++                        )
+++                    )
+++                    true
+++                }
+++            }
+++            if (check != null && visible) check.marks.shown = check.now()
+++            shown.complete(visible)
+++        } finally {
+++            //never leaves the two waiting when the dialog could not be put up
+++            shown.complete(false)
+++        }
+++        if (check != null) {
+++            viewModelScope.launch(Dispatchers.IO) {
+++                sizeJob.join()
+++                notesJob.join()
+++                Logger.info(TAG, check.marks.line(ZaRustUpdateLogic.OpenDecision.OFFER, build, mine))
+++            }
+++        }
+++    }
+++
+++    /** ZaRust: changes the offer of the open update dialog for [build]; nothing when it is closed. */
+++    private suspend fun fillOffer(build: String, change: (ZaRustOffer) -> ZaRustOffer) {
+++        withContext(Dispatchers.Main) {
+++            val current = operation
+++            if (current is LauncherUpgradeOperation.ZaRustUpgrade && current.offer.build == build) {
+++                operation = LauncherUpgradeOperation.ZaRustUpgrade(change(current.offer))
+++            }
+++        }
 ++    }
 ++
 ++    /** ZaRust: progress of the running download, `null` while none runs */
@@ -73785,7 +74048,7 @@ index 0000000..af0630e
 +     /**
 +      * 用户在设置内手动点击检查更新
 +      * @param onInProgress 准备检查更新
-+@@ -146,36 +250,27 @@ class LauncherUpgradeViewModel: ViewModel() {
++@@ -146,36 +323,24 @@ class LauncherUpgradeViewModel: ViewModel() {
 +         onInProgress: suspend () -> Unit = {},
 +         onIsLatest: suspend () -> Unit = {}
 +     ): Boolean {
@@ -73816,13 +74079,10 @@ index 0000000..af0630e
 ++            if (!ZaRustUpdateLogic.isOtherBuild(ZaRustUpdater.ownBuild, published)) {
 ++                onIsLatest()
 ++                return@withLock true
-++            }
-++            val offer = fetchOffer(published)
-++            withContext(Dispatchers.Main) {
-++                operation = LauncherUpgradeOperation.ZaRustUpgrade(offer)
 +             }
 +-            updateLastCheckTime()
 +-            data != null
+++            presentOffer(published, null)
 ++            true
 +         }
 +     }
@@ -73834,7 +74094,7 @@ index 0000000..af0630e
 +     private suspend fun fetchRemoteData(): RemoteData? {
 +         return withContext(Dispatchers.IO) {
 +             runCatching {
-+@@ -198,6 +293,7 @@ class LauncherUpgradeViewModel: ViewModel() {
++@@ -198,6 +363,7 @@ class LauncherUpgradeViewModel: ViewModel() {
 +      * @param onUpgrade 发现需要更新时调用
 +      * @param onIsLatest 当前已是最新版本时
 +      */
@@ -73842,7 +74102,7 @@ index 0000000..af0630e
 +     private suspend fun checkForUpgrade(
 +         data: RemoteData,
 +         lastIgnored: Int?,
-+@@ -231,10 +327,76 @@ fun LauncherUpgradeOperation(
++@@ -231,10 +397,84 @@ fun LauncherUpgradeOperation(
 +     operation: LauncherUpgradeOperation,
 +     onChanged: (LauncherUpgradeOperation) -> Unit,
 +     onIgnoredClick: (code: Int) -> Unit,
@@ -73861,10 +74121,15 @@ index 0000000..af0630e
 ++            val lines = mutableListOf(
 ++                stringResource(R.string.upgrade_version_change, ZaRustUpdateLogic.shortBuild(offer.build))
 ++            )
-++            if (offer.size > 0L) {
+++            //while size and time are still being asked their lines are there already, so
+++            //the text does not jump when they arrive
+++            if (offer.sizePending) {
+++                lines += stringResource(R.string.upgrade_version_size, "…")
+++                lines += stringResource(R.string.upgrade_version_create_at, "…")
+++            } else if (offer.size > 0L) {
 ++                lines += stringResource(R.string.upgrade_version_size, formatFileSize(offer.size))
 ++            }
-++            if (offer.publishedAt > 0L) {
+++            if (!offer.sizePending && offer.publishedAt > 0L) {
 ++                val time = remember(offer.publishedAt) {
 ++                    SimpleDateFormat("d MMM yyyy HH:mm", Locale.getDefault()).apply {
 ++                        timeZone = TimeZone.getTimeZone("Asia/Makassar")
@@ -73872,7 +74137,10 @@ index 0000000..af0630e
 ++                }
 ++                lines += stringResource(R.string.upgrade_version_create_at, time)
 ++            }
-++            val notes = offer.notes ?: stringResource(R.string.zarust_update_no_notes)
+++            val notes = when {
+++                offer.notesPending -> stringResource(R.string.zarust_update_notes_loading)
+++                else -> offer.notes ?: stringResource(R.string.zarust_update_no_notes)
+++            }
 ++            val data = remember(offer, notes) {
 ++                RemoteData(
 ++                    code = 0,
@@ -82659,7 +82927,7 @@ index 0000000..af0630e
 +     <string name="settings_game_auto_pick_java_runtime_summary">Cuando se requiera Java, el launcher seleccionará automáticamente el entorno apropiado. Si no puede determinarlo, utilizará el entorno Java predeterminado</string>
 +     <string name="settings_game_java_runtime_title">Java Runtime</string>
 +diff --git a/ZalithLauncher/src/main/res/values-in/strings.xml b/ZalithLauncher/src/main/res/values-in/strings.xml
-+index 62258a0..2a80d9b 100644
++index 62258a0..2b60b9e 100644
 +--- a/ZalithLauncher/src/main/res/values-in/strings.xml
 ++++ b/ZalithLauncher/src/main/res/values-in/strings.xml
 +@@ -317,6 +317,7 @@
@@ -82701,7 +82969,7 @@ index 0000000..af0630e
 +     <string name="control_editor_style_cabinet_conflict_overwrite">Timpa yang Ada</string>
 +     <string name="control_editor_style_cabinet_conflict_independent">Simpan sebagai Salinan Terpisah</string>
 +     <string name="control_editor_style_cabinet_delete">Yakin ingin menghapus gaya yang dikoleksi %s?</string>
-+@@ -1632,4 +1633,36 @@
++@@ -1632,4 +1633,37 @@
 +     <string name="sponsors_empty">Tidak ada data yang tersedia</string>
 +     <string name="sponsors_last_month_title">Sponsor Bulan Lalu</string>
 +     <string name="sponsors_last_month_summary">Berikut adalah para sponsor yang mendukung %s bulan lalu. Terima kasih atas semua dukungannya!</string>
@@ -82733,6 +83001,7 @@ index 0000000..af0630e
 ++    <string name="zarust_horizon_restart_note">Berlaku pas game dibuka lagi.</string>
 ++    <string name="zarust_update_now">Update</string>
 ++    <string name="zarust_update_no_notes">Catatan tidak tersedia.</string>
+++    <string name="zarust_update_notes_loading">Lagi ngambil catatan update…</string>
 ++    <string name="zarust_update_downloading">Lagi download update ZaRust</string>
 ++    <string name="zarust_update_waiting">Koneksi putus. Lanjut sendiri pas nyambung lagi, gak diulang dari awal.</string>
 ++    <string name="zarust_update_failed">Download update gagal. Yang udah kedownload disimpan, coba lagi nanti.</string>
@@ -82874,7 +83143,7 @@ index 0000000..af0630e
 +     <string name="settings_game_auto_pick_java_runtime_summary">在需要使用 Java 時，啟動器將自動選擇合適的環境。若無法判斷，將使用預設 Java 環境</string>
 +     <string name="settings_game_java_runtime_title">遊戲 Java 環境</string>
 +diff --git a/ZalithLauncher/src/main/res/values/strings.xml b/ZalithLauncher/src/main/res/values/strings.xml
-+index c8e9537..f21c8a4 100644
++index c8e9537..85c1bc8 100644
 +--- a/ZalithLauncher/src/main/res/values/strings.xml
 ++++ b/ZalithLauncher/src/main/res/values/strings.xml
 +@@ -1000,6 +1000,9 @@
@@ -82898,7 +83167,7 @@ index 0000000..af0630e
 +     <!-- Switch title in the Game settings tab to let the launcher pick a matching Java runtime -->
 +     <string name="settings_game_auto_pick_java_runtime_title">Auto-Select Java</string>
 +     <!-- Summary of the auto-select Java switch in the Game settings tab -->
-+@@ -3242,4 +3245,42 @@
++@@ -3242,4 +3245,44 @@
 +     <string name="note_weaver_room_size">Room size</string>
 +     <!-- Parameter slider in the NoteWeaver reverb effect -->
 +     <string name="note_weaver_damping">Damping</string>
@@ -82932,6 +83201,8 @@ index 0000000..af0630e
 ++    <string name="zarust_update_now">Update</string>
 ++    <!-- ZaRust in-app update: shown in the update dialog when the notes could not be loaded -->
 ++    <string name="zarust_update_no_notes">Notes not available.</string>
+++    <!-- ZaRust in-app update: shown in the update dialog while the notes are still being loaded -->
+++    <string name="zarust_update_notes_loading">Loading the notes…</string>
 ++    <!-- ZaRust in-app update: title of the download progress dialog -->
 ++    <string name="zarust_update_downloading">Downloading ZaRust update</string>
 ++    <!-- ZaRust in-app update: the connection dropped, the download continues by itself -->

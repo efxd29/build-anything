@@ -1403,10 +1403,10 @@ index 41e9645..36fab3e 100644
      }
 diff --git a/crates/horizon-client-render/src/far_rd.rs b/crates/horizon-client-render/src/far_rd.rs
 new file mode 100644
-index 0000000..e10e469
+index 0000000..dfb314a
 --- /dev/null
 +++ b/crates/horizon-client-render/src/far_rd.rs
-@@ -0,0 +1,645 @@
+@@ -0,0 +1,730 @@
 +//! ZaRust far render distance (R29): what a long view costs, and the switches
 +//! that trade the terrain's draw calls for batched ones.
 +//!
@@ -1480,6 +1480,29 @@ index 0000000..e10e469
 +/// own (the timers sit between the passes), so its frames are not the frames
 +/// of an ordinary run.
 +const GPU_STAGES: u8 = 32;
++/// ZaRust R43 (`gfx::prerot`). Word `prerot` in `far-rd.txt`, OFF by default
++/// (`PREROT_DEFAULT_ON` below): on a
++/// surface the display system turns (currentTransform ROTATE_90/180/270) the
++/// swapchain is created already turned and the finished frame is copied onto
++/// it turned, texel for texel, in the pass that also sets the surface's alpha.
++/// Never run on a phone: the direction of the turn and the driver's handling
++/// are unproven, so it stays off until a log and a look say it is right.
++const PREROT: u8 = 64;
++/// ZaRust R43, the ONE line that decides the default. `false`: pre-rotation
++/// runs only when `far-rd.txt` holds the word `prerot`. `true`: it runs on
++/// every turned surface, and the word `noprerot` in `far-rd.txt` turns it off.
++pub const PREROT_DEFAULT_ON: bool = false;
++/// Whether `far-rd.txt` held the word `noprerot` (it has no bit in `SWITCHES`:
++/// all eight are taken).
++static PREROT_REFUSED: AtomicBool = AtomicBool::new(false);
++/// Whether a text names the word `noprerot`, split as `parse` splits.
++fn refuses_prerot(text: &str) -> bool {
++    text.split(|c: char| !c.is_ascii_alphabetic())
++        .any(|word| word.eq_ignore_ascii_case("noprerot"))
++}
++/// Word `prerotflip` (with `prerot`): the copy turns the other way round, for
++/// a picture that comes out upside down.
++const PREROT_FLIP: u8 = 128;
 +static SWITCHES: AtomicU8 = AtomicU8::new(
 +    (if MULTI_DRAW_ON_ANDROID { MULTI_DRAW } else { 0 })
 +        | (if FLAT_DRAWS_ON_ANDROID { FLAT } else { 0 })
@@ -1497,12 +1520,17 @@ index 0000000..e10e469
 +            "handpass" => bits | HAND_PASS,
 +            "splitsides" => bits | SPLIT_SIDES,
 +            "gpustages" => bits | GPU_STAGES,
++            "prerot" => bits | PREROT,
++            "prerotflip" => bits | PREROT_FLIP,
 +            _ => bits,
 +        })
 +}
 +/// A host's switches, before the renderer is created: added to the consts.
 +pub fn configure(text: &str) {
 +    SWITCHES.fetch_or(parse(text), Ordering::Relaxed);
++    if refuses_prerot(text) {
++        PREROT_REFUSED.store(true, Ordering::Relaxed);
++    }
 +}
 +pub fn multi_draw() -> bool {
 +    SWITCHES.load(Ordering::Relaxed) & MULTI_DRAW != 0
@@ -1513,6 +1541,43 @@ index 0000000..e10e469
 +/// R39: whether the hand goes at the end of the world's pass.
 +pub fn hand_fold() -> bool {
 +    FOLD_HAND && SWITCHES.load(Ordering::Relaxed) & HAND_PASS == 0
++}
++/// R43: whether a turned surface gets a pre-rotated swapchain.
++pub fn prerot() -> bool {
++    prerot_wanted(
++        PREROT_DEFAULT_ON,
++        SWITCHES.load(Ordering::Relaxed) & PREROT != 0,
++        PREROT_REFUSED.load(Ordering::Relaxed),
++    )
++}
++/// The default or the word `prerot` asks for it; the word `noprerot` wins.
++fn prerot_wanted(default_on: bool, named: bool, refused: bool) -> bool {
++    (default_on || named) && !refused
++}
++pub fn prerot_flip() -> bool {
++    SWITCHES.load(Ordering::Relaxed) & PREROT_FLIP != 0
++}
++/// R43, for `world cost`: the swapchain's turn now (0 none, 1 ROTATE_90,
++/// 2 ROTATE_180, 3 ROTATE_270), plus 16 once pre-rotation gave up for the
++/// session (the surface kept reporting a swapchain that does not fit).
++static PREROT_STATE: AtomicU8 = AtomicU8::new(0);
++pub fn prerot_state(turn_code: u8, gave_up: bool) {
++    PREROT_STATE.store(turn_code & 3 | if gave_up { 16 } else { 0 }, Ordering::Relaxed);
++}
++fn prerot_note() -> String {
++    let state = PREROT_STATE.load(Ordering::Relaxed);
++    let turn = match state & 3 {
++        1 => "ROTATE_90, frame copied turned in the pass that sets alpha",
++        2 => "ROTATE_180, frame copied turned in the pass that sets alpha",
++        3 => "ROTATE_270, frame copied turned in the pass that sets alpha",
++        _ => "IDENTITY",
++    };
++    format!(
++        "r43: pre-rotation switch {}{}, swapchain {turn}{}",
++        if prerot() { "on" } else { "off" },
++        if prerot_flip() { " (flip)" } else { "" },
++        if state & 16 != 0 { ", gave up this session" } else { "" },
++    )
 +}
 +pub fn gpu_stages() -> bool {
 +    SWITCHES.load(Ordering::Relaxed) & GPU_STAGES != 0
@@ -1854,7 +1919,7 @@ index 0000000..e10e469
 +        text.push_str(&format!(
 +            "; r39: hand in the world pass {}% own pass {}% of frames (switch {}), side gap {} \
 +             quads; culled per frame: {} hidden by cave culling, {} outside the view or the \
-+             distance; {}; {}",
++             distance; {}; {}; {}",
 +            share(self.hand_folded),
 +            share(self.hand_own_pass),
 +            if hand_fold() { "on" } else { "off" },
@@ -1863,6 +1928,7 @@ index 0000000..e10e469
 +            per(outside),
 +            gpu_stage_note(),
 +            gpu_clock(),
++            prerot_note(),
 +        ));
 +        text
 +    }
@@ -1930,6 +1996,25 @@ index 0000000..e10e469
 +        assert_eq!(parse("handpass"), HAND_PASS);
 +        assert_eq!(parse("fold splitsides"), FOLD | SPLIT_SIDES);
 +        assert_eq!(parse("hand pass split sides"), 0);
++        assert_eq!(parse("prerot"), PREROT);
++        assert_eq!(parse("prerot prerotflip"), PREROT | PREROT_FLIP);
++        assert_eq!(parse("pre rot"), 0);
++        assert_eq!(prerot(), PREROT_DEFAULT_ON, "the default unless far-rd.txt says otherwise");
++        assert!(!prerot_flip(), "off unless far-rd.txt names it");
++        assert!(prerot_note().starts_with(if PREROT_DEFAULT_ON {
++            "r43: pre-rotation switch on, swapchain IDENTITY"
++        } else {
++            "r43: pre-rotation switch off, swapchain IDENTITY"
++        }));
++        // The default const and the two words: `noprerot` always wins.
++        assert!(!prerot_wanted(false, false, false));
++        assert!(prerot_wanted(false, true, false));
++        assert!(prerot_wanted(true, false, false));
++        assert!(!prerot_wanted(true, false, true));
++        assert!(!prerot_wanted(false, true, true));
++        assert!(refuses_prerot("noprerot") && refuses_prerot("handpass, NoPrerot\n"));
++        assert!(!refuses_prerot("prerot") && !refuses_prerot("no prerot") && !refuses_prerot(""));
++        assert_eq!(parse("noprerot"), 0, "noprerot is not one of the bit switches");
 +    }
 +
 +    #[test]
@@ -2110,10 +2195,14 @@ index bc0fa4c..ae5d177 100644
          .flatten()
          .flatten()
 diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
-index fa98329..56fd5a9 100644
+index fa98329..165199b 100644
 --- a/crates/horizon-client-render/src/gfx.rs
 +++ b/crates/horizon-client-render/src/gfx.rs
-@@ -215,6 +215,7 @@ mod frame_scale;
+@@ -212,9 +212,11 @@ mod end_sky;
+ mod flat;
+ #[cfg(target_os = "android")]
+ mod frame_scale;
++mod prerot;
  mod frame_timing;
  
  mod frame_gen;
@@ -2121,7 +2210,7 @@ index fa98329..56fd5a9 100644
  mod hdr;
  mod hdr_stats;
  pub use hdr::Calibration as HdrCalibration;
-@@ -246,6 +247,7 @@ pub mod pack_uniforms;
+@@ -246,6 +248,7 @@ pub mod pack_uniforms;
  mod pack_weather;
  mod page_runs;
  pub mod panorama;
@@ -2129,7 +2218,7 @@ index fa98329..56fd5a9 100644
  mod readback;
  mod resident;
  mod stars;
-@@ -536,6 +538,9 @@ pub struct Frame<'a> {
+@@ -536,6 +539,9 @@ pub struct Frame<'a> {
      pub entity_spans: &'a [pack_draw::EntitySpan],
      pub weather: &'a [crate::weather::Vertex],
      pub weather_time: crate::weather::Time,
@@ -2139,16 +2228,24 @@ index fa98329..56fd5a9 100644
      /// Horizon Extras' dynamic lights, nearest first (`dynamic_light::select`); empty when off.
      pub dynamic_lights: &'a [[f32; 4]],
      pub colored_lights: &'a [crate::dynamic_light::Colored],
-@@ -896,6 +901,8 @@ pub struct Renderer {
+@@ -896,6 +902,16 @@ pub struct Renderer {
      frame_scale: Option<frame_scale::FrameScale>,
      #[cfg(target_os = "android")]
      opaque_output: Option<opaque_output::OpaqueOutput>,
++    /// ZaRust R43 (`gfx::prerot`): how the swapchain configured last is turned
++    /// against the window (`prerot::Turn::code`); 0 unless `far-rd.txt` says
++    /// `prerot` and the surface is turned.
++    #[cfg(target_os = "android")]
++    prerot_turn: std::sync::atomic::AtomicU8,
++    /// Frames in a row a pre-rotated swapchain was reported not to fit.
++    #[cfg(target_os = "android")]
++    prerot_misfits: u8,
 +    /// ZaRust R39: the depth reset of a hand drawn in the world's pass.
 +    depth_reset: Option<hand_fold::DepthReset>,
      #[cfg(target_os = "android")]
      startup: Option<crate::android_runtime::graphics_startup::Startup>,
      /// HDR output (Horizon setting): `Some` while the swapchain is HDR.
-@@ -927,6 +934,12 @@ pub struct Renderer {
+@@ -927,6 +943,12 @@ pub struct Renderer {
      pub hud: HudRenderer,
      /// Vanilla's menu background blur, made on first use.
      menu_blur: Option<crate::menu_blur::MenuBlur>,
@@ -2161,7 +2258,7 @@ index fa98329..56fd5a9 100644
      /// `post_effect` chains, made on first use.
      post_effects: Option<crate::post_chain::PostEffects>,
      /// Where a screenshot's frame is drawn when the swapchain cannot be read back.
-@@ -963,6 +976,8 @@ pub struct Renderer {
+@@ -963,6 +985,8 @@ pub struct Renderer {
      pub gamma: f32,
      /// Optional full-light lightmap (Horizon Extras).
      pub fullbright: bool,
@@ -2170,7 +2267,7 @@ index fa98329..56fd5a9 100644
      /// The Improved transparency option (`GameRenderer.useImprovedTransparency`).
      pub improved_transparency: bool,
      /// Its passes and targets, made when first drawn with.
-@@ -1620,7 +1635,10 @@ async fn open_backend(
+@@ -1620,7 +1644,10 @@ async fn open_backend(
          }
          | oit::features(&adapter)
          | (adapter.features()
@@ -2182,7 +2279,7 @@ index fa98329..56fd5a9 100644
                  wgpu::Features::empty()
              } else {
                  wgpu::Features::INDIRECT_FIRST_INSTANCE
-@@ -1635,7 +1653,9 @@ async fn open_backend(
+@@ -1635,7 +1662,9 @@ async fn open_backend(
                  | wgpu::Features::SUBGROUP
                  | wgpu::Features::VERTEX_WRITABLE_STORAGE
                  | wgpu::Features::CLEAR_TEXTURE
@@ -2193,7 +2290,7 @@ index fa98329..56fd5a9 100644
      let driver = format!("{} {}", info.driver, info.driver_info);
      startup_step(format_args!(
          "requesting the device (driver {}) with features [{features}] and the adapter's \
-@@ -1687,6 +1707,8 @@ async fn open_backend(
+@@ -1687,6 +1716,8 @@ async fn open_backend(
                  );
                  lost.store(true, std::sync::atomic::Ordering::Relaxed);
              });
@@ -2202,7 +2299,7 @@ index fa98329..56fd5a9 100644
              Ok(Opened {
                  instance,
                  surface,
-@@ -1699,6 +1721,14 @@ async fn open_backend(
+@@ -1699,6 +1730,14 @@ async fn open_backend(
          Err(e) => Err(NoDevice::Failed(format!("{name} device: {e}"))),
      }
  }
@@ -2217,7 +2314,7 @@ index fa98329..56fd5a9 100644
  /// What to tell a player whose system offers no usable graphics adapter.
  /// Vulkan is loaded at run time (the game links no graphics library), so a
  /// missing driver shows here rather than as a missing-DLL dialog.
-@@ -1718,6 +1748,66 @@ const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon
+@@ -1718,6 +1757,66 @@ const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon
  fn startup_step(step: std::fmt::Arguments) {
      log::info!("Horizon renderer: {step}");
      log::logger().flush();
@@ -2284,7 +2381,35 @@ index fa98329..56fd5a9 100644
  }
  /// How far the first frame on a new device got, for `startup_step`.
  #[derive(Clone, Copy, PartialEq, Eq)]
-@@ -2143,7 +2233,7 @@ impl Renderer {
+@@ -1876,6 +1975,8 @@ impl Renderer {
+         crate::graphics::suggest_reduced_far_detail(crate::graphics::lod_capped(&info));
+         let size = window.inner_size();
+         let max_side = device.limits().max_texture_dimension_2d;
++        #[cfg(target_os = "android")]
++        let mut first_turn = prerot::Turn::None;
+         let (config, present_modes, hdr_output) = if let Some(surface) = &surface {
+             let mut config = surface
+                 .get_default_config(
+@@ -1929,7 +2030,18 @@ impl Renderer {
+                 presentation.height = physical.height.max(1);
+                 presentation
+             };
++            #[cfg(not(target_os = "android"))]
+             surface.configure(&device, &presentation);
++            // ZaRust R43: pre-rotated when `far-rd.txt` says so and the surface is turned.
++            #[cfg(target_os = "android")]
++            {
++                first_turn = configure_turned(surface, &adapter, &presentation, true, |config| {
++                    surface.configure(&device, config);
++                    Ok(())
++                })
++                .unwrap_or(prerot::Turn::None);
++                crate::far_rd::prerot_state(first_turn.code(), prerot_gave_up());
++            }
+             let hdr_output = hdr::output(&caps);
+             crate::graphics::offer_hdr(hdr_output.is_some());
+             if previous.is_none() {
+@@ -2143,7 +2255,7 @@ impl Renderer {
                      })],
                  }),
                  multiview_mask: None,
@@ -2293,7 +2418,7 @@ index fa98329..56fd5a9 100644
              })
          };
          let pipeline_in = |layout: &wgpu::PipelineLayout,
-@@ -2724,6 +2814,7 @@ impl Renderer {
+@@ -2724,6 +2836,7 @@ impl Renderer {
          } else {
              entity_source
          };
@@ -2301,7 +2426,7 @@ index fa98329..56fd5a9 100644
          let entity_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
              label: Some("Horizon entities"),
              source: wgpu::ShaderSource::Wgsl(entity_source.into()),
-@@ -2973,7 +3064,7 @@ impl Renderer {
+@@ -2973,7 +3086,7 @@ impl Renderer {
                      })],
                  }),
                  multiview_mask: None,
@@ -2310,7 +2435,7 @@ index fa98329..56fd5a9 100644
              })
          };
          let entity_pipeline = |label, cull_mode, depth_write, compare, bias, blend, clouds| {
-@@ -3186,7 +3277,7 @@ impl Renderer {
+@@ -3186,7 +3299,7 @@ impl Renderer {
                  })],
              }),
              multiview_mask: None,
@@ -2319,7 +2444,7 @@ index fa98329..56fd5a9 100644
          };
          let additive_pipeline = device.create_render_pipeline(&additive_descriptor);
          // HDR output's mark on lightning bolts: fs_hdr_mark over the bolts' own vertex layout,
-@@ -3268,7 +3359,7 @@ impl Renderer {
+@@ -3268,7 +3381,7 @@ impl Renderer {
                  })],
              }),
              multiview_mask: None,
@@ -2328,7 +2453,7 @@ index fa98329..56fd5a9 100644
          };
          let celestial_pipeline = device.create_render_pipeline(&celestial_descriptor);
          let mut late_sky = opaque_terrain.as_ref().and_then(|_| {
-@@ -3429,6 +3520,7 @@ impl Renderer {
+@@ -3429,6 +3542,7 @@ impl Renderer {
              bind_group_layouts: &[Some(&border_bindings)],
              ..Default::default()
          });
@@ -2336,7 +2461,7 @@ index fa98329..56fd5a9 100644
          let border_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
              label: Some("Horizon world border"),
              source: wgpu::ShaderSource::Wgsl(include_str!("border.wgsl").into()),
-@@ -3487,8 +3579,9 @@ impl Renderer {
+@@ -3487,8 +3601,9 @@ impl Renderer {
                  })],
              }),
              multiview_mask: None,
@@ -2347,7 +2472,7 @@ index fa98329..56fd5a9 100644
          let screen_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
              label: Some("Horizon screen effects"),
              source: wgpu::ShaderSource::Wgsl(include_str!("screen.wgsl").into()),
-@@ -3554,7 +3647,7 @@ impl Renderer {
+@@ -3554,7 +3669,7 @@ impl Renderer {
                      })],
                  }),
                  multiview_mask: None,
@@ -2356,7 +2481,7 @@ index fa98329..56fd5a9 100644
              })
          });
          let screen_capacity = 64;
-@@ -3630,7 +3723,7 @@ impl Renderer {
+@@ -3630,7 +3745,7 @@ impl Renderer {
              .get_downlevel_capabilities()
              .flags
              .contains(wgpu::DownlevelFlags::BASE_VERTEX);
@@ -2365,15 +2490,19 @@ index fa98329..56fd5a9 100644
              && device
                  .features()
                  .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
-@@ -3885,6 +3978,7 @@ impl Renderer {
-             frame_scale: None,
+@@ -3886,6 +4001,11 @@ impl Renderer {
              #[cfg(target_os = "android")]
              opaque_output: None,
-+            depth_reset: None,
              #[cfg(target_os = "android")]
++            prerot_turn: std::sync::atomic::AtomicU8::new(first_turn.code()),
++            #[cfg(target_os = "android")]
++            prerot_misfits: 0,
++            depth_reset: None,
++            #[cfg(target_os = "android")]
              startup,
              hdr: None,
-@@ -3901,6 +3995,9 @@ impl Renderer {
+             emission_stats,
+@@ -3901,6 +4021,9 @@ impl Renderer {
              pack_terrain_flat: false,
              hud,
              menu_blur: None,
@@ -2383,7 +2512,7 @@ index fa98329..56fd5a9 100644
              post_effects: None,
              readback: readback::Readback::default(),
              info,
-@@ -3921,6 +4018,7 @@ impl Renderer {
+@@ -3921,6 +4044,7 @@ impl Renderer {
              improved_transparency: false,
              oit: None,
              fullbright: false,
@@ -2391,7 +2520,129 @@ index fa98329..56fd5a9 100644
              animated_textures: true,
              present_modes,
          })
-@@ -4917,6 +5015,7 @@ impl Renderer {
+@@ -4060,13 +4184,7 @@ impl Renderer {
+             Some(surface) => surface,
+             None => self.instance.create_surface(self.window.clone())?,
+         };
+-        let configured = Self::configure(
+-            &self.device,
+-            &surface,
+-            &self.surface_config(),
+-            self.hdr.as_ref(),
+-            &self.device_lost,
+-        );
++        let configured = self.configure_window(&surface);
+         if let Err(e) = &configured {
+             log::warn!(
+                 "Horizon renderer: the new window surface did not configure ({e}); retrying"
+@@ -4101,6 +4219,13 @@ impl Renderer {
+             .into());
+         }
+         atlas.font.reset_cache();
++        // ZaRust R43 (consistency): the parts of this step, for the log. Measuring only.
++        startup_mark(&format!(
++            "atlas {}x{} ({} MiB) to the GPU begins",
++            atlas.width,
++            atlas.height,
++            atlas.pixels.len() >> 20
++        ));
+         let atlas_tex = self.device.create_texture_with_data(
+             &self.queue,
+             &wgpu::TextureDescriptor {
+@@ -4123,6 +4248,7 @@ impl Renderer {
+             &atlas.pixels,
+         );
+         let atlas_view = atlas_tex.create_view(&Default::default());
++        startup_mark("atlas given; glint textures begin");
+         let (glint_pixels, glint_width, glint_height) =
+             (&atlas.glint.0, atlas.glint.1, atlas.glint.2);
+         let glint_texture = self.device.create_texture_with_data(
+@@ -4178,6 +4304,7 @@ impl Renderer {
+             glint_armor_pixels,
+         );
+         let glint_armor_view = glint_armor_texture.create_view(&Default::default());
++        startup_mark("HUD renderer (pipelines) begins");
+         let mut hud = HudRenderer::new(
+             &self.device,
+             self.config.format.remove_srgb_suffix(),
+@@ -4192,6 +4319,8 @@ impl Renderer {
+             .map(|(rect, animation)| (*rect, animation.clone(), (usize::MAX, 0, 0)))
+             .collect();
+         hud.set_text_shader(&self.device, atlas.text_shader.as_deref());
++        // The loading screen's own HUD renderer, with its atlas, is freed here.
++        startup_mark("old HUD renderer freed, groups begin");
+         self.hud = hud;
+         let atlas_sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+             label: Some("Atlas"),
+@@ -4273,12 +4402,18 @@ impl Renderer {
+                 },
+             ],
+         });
++        startup_mark(&format!(
++            "panorama {0}x{0} x6 ({1} MiB) begins",
++            panorama_faces.size,
++            panorama_faces.pixels.len() >> 20
++        ));
+         self.panorama = panorama::Panorama::new(
+             &self.device,
+             &self.queue,
+             self.config.format.remove_srgb_suffix(),
+             panorama_faces,
+         );
++        startup_mark("title artwork done");
+         Ok(())
+     }
+     /// Returns true if `layers` uses the same `(SPRITE_ARRAYS, SPRITE_SPLIT)` specialization
+@@ -4306,6 +4441,11 @@ impl Renderer {
+         prepared: Option<PreparedTextures>,
+     ) -> Result<()> {
+         let split = check_layers(&self.adapter, layers)?;
++        // ZaRust R43 (consistency): the parts of this step, for the log. Measuring only.
++        startup_mark(&format!(
++            "world textures: {layers} layers of {sprite_size}, prepared = {}",
++            prepared.is_some()
++        ));
+         let prepared = match prepared {
+             Some(prepared) => prepared.resplit(layers, split),
+             None => PreparedTextures::with_split(
+@@ -4325,6 +4465,7 @@ impl Renderer {
+             wgpu::TextureUsages::empty()
+         };
+         let gl = self.info.backend == wgpu::Backend::Gl;
++        startup_mark("world textures: to the GPU begins");
+         let pbr_maps = prepared
+             .pbr
+             .map(|(normals, specular, levels, pbr_layers, size)| {
+@@ -4390,6 +4531,7 @@ impl Renderer {
+                 )
+             })
+             .collect();
++        startup_mark("world textures: given; sprite animator begins");
+         let animations = animate::SpriteAnimator::new(
+             &self.device,
+             animations,
+@@ -4399,6 +4541,7 @@ impl Renderer {
+             split,
+             sprite_compute,
+         );
++        startup_mark("world textures: groups and border begin");
+         let active_layer_words = animations.active_layer_words();
+         let sprite_views = sprite_views(&sprite_textures, &self.sprite_unused, None);
+         let emission_stats =
+@@ -4499,9 +4642,12 @@ impl Renderer {
+         self.animated_layers_state = (u64::MAX, 0, 0, 0, (0, 0, 0), 0);
+         self.sprite_minimum_size = sprite_minimum_size;
+         self.emission_stats = emission_stats;
++        startup_mark("world textures: buffer arena warm-up begins");
+         self.arena.prewarm(&self.device);
++        startup_mark("world textures: submit and poll begin");
+         self.queue.submit([]);
+         let _ = self.device.poll(wgpu::PollType::Poll);
++        startup_mark("world textures: done");
+         Ok(())
+     }
+     /// The world's depth, which occlusion culling's test and post effects may read.
+@@ -4917,6 +5063,7 @@ impl Renderer {
      ) {
          let (draws, pages) = (&self.draws[..], &self.draw_pages[..]);
          let (mut i, end) = (first as usize, (first + count) as usize);
@@ -2399,7 +2650,7 @@ index fa98329..56fd5a9 100644
          while i < end {
              let (page, index_page) = pages[i];
              let run = pages[i..end]
-@@ -4944,6 +5043,7 @@ impl Renderer {
+@@ -4944,6 +5091,7 @@ impl Renderer {
              }
              i += run;
          }
@@ -2407,7 +2658,60 @@ index fa98329..56fd5a9 100644
          if pages[first as usize..end]
              .iter()
              .any(|(_, sorted)| sorted.is_some())
-@@ -5405,6 +5505,18 @@ impl Renderer {
+@@ -5236,18 +5384,45 @@ impl Renderer {
+         }
+         Ok(())
+     }
++    /// Configures `surface` for the window as `surface_config` describes it.
++    /// ZaRust R43 (`gfx::prerot`): on Android, with `prerot` in `far-rd.txt`,
++    /// no HDR output and a surface the display system turns, the swapchain is
++    /// created already turned (a quarter turn swaps its sides) and the turn is
++    /// remembered for the frames' last pass. Otherwise exactly `configure`.
++    fn configure_window(&self, surface: &wgpu::Surface<'_>) -> std::result::Result<(), String> {
++        let sc = self.surface_config();
++        #[cfg(target_os = "android")]
++        {
++            use std::sync::atomic::Ordering::Relaxed;
++            let allowed = self.hdr.is_none() && self.offscreen.is_none();
++            let turn = configure_turned(surface, &self.adapter, &sc, allowed, |config| {
++                Self::configure(
++                    &self.device,
++                    surface,
++                    config,
++                    self.hdr.as_ref(),
++                    &self.device_lost,
++                )
++            })?;
++            self.prerot_turn.store(turn.code(), Relaxed);
++            crate::far_rd::prerot_state(turn.code(), prerot_gave_up());
++            Ok(())
++        }
++        #[cfg(not(target_os = "android"))]
++        Self::configure(
++            &self.device,
++            surface,
++            &sc,
++            self.hdr.as_ref(),
++            &self.device_lost,
++        )
++    }
+     /// Configures the window surface again. One that fails is still the one
+     /// wgpu configured before, which acquisition reports as a validation error.
+     fn configure_surface(&self) {
+         if let Some(surface) = &self.surface {
+             let sc = self.surface_config();
+-            match Self::configure(
+-                &self.device,
+-                surface,
+-                &sc,
+-                self.hdr.as_ref(),
+-                &self.device_lost,
+-            ) {
++            match self.configure_window(surface) {
+                 Ok(()) => {
+                     self.surface_extent.store(
+                         (u64::from(sc.width) << 32) | u64::from(sc.height),
+@@ -5405,6 +5580,18 @@ impl Renderer {
          self.world_post.taa = taa;
          self.world_post.upscale = if taa { upscale.clamp(1.0, 4.0) } else { 1.0 };
      }
@@ -2426,7 +2730,7 @@ index fa98329..56fd5a9 100644
      pub fn world_render_size(&self) -> [u32; 2] {
          [self.config.width, self.config.height]
              .map(|v| ((v as f32 * self.world_post.scale).round() as u32).clamp(1, 8192))
-@@ -5634,6 +5746,8 @@ impl Renderer {
+@@ -5634,6 +5821,8 @@ impl Renderer {
      /// with `HORIZON_SHADER_PACK_TIMING`.
      /// Additional GPU scopes for opt-in Android reports; ordinary frames add no queries.
      pub fn set_detailed_gpu_timing(&mut self, on: bool) {
@@ -2435,7 +2739,7 @@ index fa98329..56fd5a9 100644
          if self.gpu_stages_enabled == on {
              return;
          }
-@@ -5799,38 +5913,20 @@ impl Renderer {
+@@ -5799,38 +5988,20 @@ impl Renderer {
          flicker: f32,
          boss_darken: f32,
      ) {
@@ -2488,7 +2792,7 @@ index fa98329..56fd5a9 100644
          if self.fullbright {
              pixels.fill(255);
          }
-@@ -5866,6 +5962,11 @@ impl Renderer {
+@@ -5866,6 +6037,11 @@ impl Renderer {
              );
          }
      }
@@ -2500,7 +2804,7 @@ index fa98329..56fd5a9 100644
      pub fn render(&mut self, frame: &Frame) -> Result<bool> {
          let scaled = self.screenshot_size();
          let rendered = match scaled {
-@@ -5973,6 +6074,10 @@ impl Renderer {
+@@ -5973,6 +6149,10 @@ impl Renderer {
          }
          #[cfg(target_os = "android")]
          {
@@ -2511,7 +2815,7 @@ index fa98329..56fd5a9 100644
              let _ = self.device.poll(wgpu::PollType::Poll);
              let max_in_flight = if self.pack_post.as_ref().is_some_and(|p| p.1.is_some())
                  || self.native.is_some()
-@@ -5988,8 +6093,10 @@ impl Renderer {
+@@ -5988,8 +6168,10 @@ impl Renderer {
                      timeout: Some(std::time::Duration::from_millis(8)),
                  });
              }
@@ -2522,7 +2826,106 @@ index fa98329..56fd5a9 100644
          if self.first_frame == FirstFrame::Acquire {
              // Once: a minimized window acquires nothing for a while.
              startup_step(format_args!("acquiring the first frame"));
-@@ -6424,11 +6531,13 @@ impl Renderer {
+@@ -6003,15 +6185,7 @@ impl Renderer {
+             if self.device_lost.load(std::sync::atomic::Ordering::Relaxed) {
+                 return Err("the graphics device was lost".into());
+             }
+-            if Self::configure(
+-                &self.device,
+-                surface,
+-                &self.surface_config(),
+-                self.hdr.as_ref(),
+-                &self.device_lost,
+-            )
+-            .is_err()
+-            {
++            if self.configure_window(surface).is_err() {
+                 return Ok(false);
+             }
+             self.surface_unconfigured = false;
+@@ -6026,7 +6200,25 @@ impl Renderer {
+                 #[cfg(target_os = "android")]
+                 let reconfigure = {
+                     let p = self.window.outer_size();
+-                    [f.texture.width(), f.texture.height()] != [p.width.max(1), p.height.max(1)]
++                    // ZaRust R43: a pre-rotated image has the window's sides swapped.
++                    let turn = prerot::Turn::from_code(
++                        self.prerot_turn.load(std::sync::atomic::Ordering::Relaxed),
++                    );
++                    let resized = turn.window([f.texture.width(), f.texture.height()])
++                        != [p.width.max(1), p.height.max(1)];
++                    // A pre-rotated swapchain fits its surface until the surface's
++                    // transform changes (the phone turned upside down): then it is
++                    // made again for the new transform. One that still does not fit
++                    // three frames in a row is given up for the session, and the
++                    // swapchain is upright again as without the switch.
++                    let misfit = turn != prerot::Turn::None && !resized;
++                    if misfit {
++                        self.prerot_misfits = self.prerot_misfits.saturating_add(1);
++                        if self.prerot_misfits >= 3 {
++                            prerot_give_up();
++                        }
++                    }
++                    resized || misfit
+                 };
+                 #[cfg(not(target_os = "android"))]
+                 let reconfigure = true;
+@@ -6063,11 +6255,26 @@ impl Renderer {
+         if surface_frame.is_some() {
+             self.acquire_validation_failures = 0;
+         }
++        #[cfg(target_os = "android")]
++        if !reconfigure {
++            self.prerot_misfits = 0;
++        }
+         let size = [self.config.width, self.config.height];
++        // ZaRust R43 (`gfx::prerot`): how this frame's swapchain image is turned
++        // against the window. With a turn the frame is drawn, as it always is,
++        // in the window's orientation into the scaled presentation's texture,
++        // and that texture's copy onto the image is made turned.
++        #[cfg(target_os = "android")]
++        let turn = if self.hdr.is_none() && surface_frame.is_some() {
++            prerot::Turn::from_code(self.prerot_turn.load(std::sync::atomic::Ordering::Relaxed))
++        } else {
++            prerot::Turn::None
++        };
+         #[cfg(target_os = "android")]
+         let scaled_presentation = surface_frame.as_ref().is_some_and(|f| {
+-            let physical = [f.texture.width(), f.texture.height()];
+-            physical != size
++            let physical = turn.window([f.texture.width(), f.texture.height()]);
++            turn != prerot::Turn::None
++                || physical != size
+                 || winit::platform::android::native_content_rect(physical)
+                     != [0, 0, physical[0], physical[1]]
+         });
+@@ -6159,11 +6366,22 @@ impl Renderer {
+                 hdr.present(&self.queue, &mut encoder, &f.texture, !frame.title);
+             }
+             #[cfg(target_os = "android")]
+-            if let (Some(scale), Some(frame)) = (&self.frame_scale, &surface_frame) {
+-                scale.present(&mut encoder, &frame.texture);
+-            }
++            let alpha_set = if let (Some(scale), Some(frame)) =
++                (&mut self.frame_scale, &surface_frame)
++            {
++                scale.present(
++                    &self.device,
++                    &mut encoder,
++                    &frame.texture,
++                    turn,
++                    self.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque,
++                )
++            } else {
++                false
++            };
+             #[cfg(target_os = "android")]
+             if self.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque
++                && !alpha_set
+                 && let Some(surface) = &surface_frame
+             {
+                 let format = self.surface_config().format.remove_srgb_suffix();
+@@ -6424,11 +6642,13 @@ impl Renderer {
          // The occlusion search keeps the full radius: its graph answers `false` beyond the
          // radius it searched, so a radius that follows the fog would hide sections for the
          // frames a new search takes whenever the fog widens.
@@ -2536,7 +2939,7 @@ index fa98329..56fd5a9 100644
          let reachable = &self.occlusion;
          let cutout = &self.lod_cutout;
          // Sections fading out (`leave_section`) are past the render distance:
-@@ -6440,12 +6549,21 @@ impl Renderer {
+@@ -6440,12 +6660,21 @@ impl Renderer {
              .collect();
          let mut visible = std::mem::take(&mut self.visible);
          visible.clear();
@@ -2559,7 +2962,7 @@ index fa98329..56fd5a9 100644
                  |x, z| {
                      (!cutout.is_empty() && cutout.contains(&(x, z)))
                          || (!leaving.is_empty() && leaving.contains(&(x, z)))
-@@ -6453,6 +6571,7 @@ impl Renderer {
+@@ -6453,6 +6682,7 @@ impl Renderer {
                  &mut visible,
              )
          });
@@ -2567,7 +2970,7 @@ index fa98329..56fd5a9 100644
          let now = std::time::Instant::now();
          let mut visible_lods = std::mem::take(&mut self.visible_lods);
          visible_lods.clear();
-@@ -6568,6 +6687,7 @@ impl Renderer {
+@@ -6568,6 +6798,7 @@ impl Renderer {
                  self.animate(&mut encoder, frame.ticks, !frame.title);
              }
          }
@@ -2575,7 +2978,7 @@ index fa98329..56fd5a9 100644
          self.drawn_sections = visible.len() + visible_lods.len();
          let instances = self.drawn_sections + shadow_visible.len();
          if instances as u64 > self.instance_capacity {
-@@ -7002,6 +7122,27 @@ impl Renderer {
+@@ -7002,6 +7233,27 @@ impl Renderer {
          } else {
              self.section_draws
          };
@@ -2603,7 +3006,7 @@ index fa98329..56fd5a9 100644
          let debug_depth = frame.debug_lines.len() as u32;
          let debug_top = frame.debug_lines_on_top.len() as u32;
          let crosshair = frame.debug_crosshair.len() as u32;
-@@ -7036,6 +7177,8 @@ impl Renderer {
+@@ -7036,6 +7288,8 @@ impl Renderer {
              &mut self.uploads,
              frame.weather,
              frame.weather_time,
@@ -2612,7 +3015,7 @@ index fa98329..56fd5a9 100644
          );
          let outline_edges = frame.outline.len().min(MAX_OUTLINE_EDGES as usize);
          if outline_edges > 0 {
-@@ -7797,6 +7940,37 @@ impl Renderer {
+@@ -7797,6 +8051,37 @@ impl Renderer {
                  pass.set_bind_group(horizon_shader_api::stages::GROUP, group, &[]);
              }
          };
@@ -2650,7 +3053,7 @@ index fa98329..56fd5a9 100644
          {
              let attachments = [Some(wgpu::RenderPassColorAttachment {
                  view: world_view,
-@@ -8461,6 +8635,28 @@ impl Renderer {
+@@ -8461,6 +8746,28 @@ impl Renderer {
                      0..1,
                  );
              }
@@ -2679,7 +3082,7 @@ index fa98329..56fd5a9 100644
          }
          if let Some(stages) = &mut self.gpu_stages {
              stages.screen(
-@@ -8630,7 +8826,21 @@ impl Renderer {
+@@ -8630,7 +8937,21 @@ impl Renderer {
          if let Some(hdr) = &self.hdr {
              hdr.keep_world(&mut encoder);
          }
@@ -2702,7 +3105,7 @@ index fa98329..56fd5a9 100644
              let attachments = [Some(wgpu::RenderPassColorAttachment {
                  view: &view_target,
                  resolve_target: None,
-@@ -8662,6 +8872,13 @@ impl Renderer {
+@@ -8662,6 +8983,13 @@ impl Renderer {
                  ((world_quads + additive_quads) * 4) as i32,
                  0..1,
              );
@@ -2716,7 +3119,7 @@ index fa98329..56fd5a9 100644
              drop(pass);
              if let Some(hdr) = &self.hdr {
                  hdr.mark_hand(&mut encoder);
-@@ -8732,7 +8949,7 @@ impl Renderer {
+@@ -8732,7 +9060,7 @@ impl Renderer {
          }
          // GameRenderer.render3dHud: the debug crosshair after the hand and
          // the screen effects.
@@ -2725,7 +3128,7 @@ index fa98329..56fd5a9 100644
              let attachments = [Some(wgpu::RenderPassColorAttachment {
                  view: &view_target,
                  resolve_target: None,
-@@ -8762,6 +8979,11 @@ impl Renderer {
+@@ -8762,6 +9090,11 @@ impl Renderer {
              pass.draw(0..4, first..first + crosshair);
          }
          let blur_at = menu_blur.map_or(0, |_| frame.hud.blur_at);
@@ -2737,7 +3140,7 @@ index fa98329..56fd5a9 100644
          self.hud.draw_range(
              &mut encoder,
              &view_target,
-@@ -8783,15 +9005,61 @@ impl Renderer {
+@@ -8783,15 +9116,61 @@ impl Renderer {
                      &view_target,
                      [self.config.width, self.config.height],
                      radius,
@@ -2800,28 +3203,47 @@ index fa98329..56fd5a9 100644
          );
          if culling && let Some(cull) = &mut self.cull {
              cull.end(&self.device, &mut encoder);
-@@ -8832,7 +9100,20 @@ impl Renderer {
-             scale.present(&mut encoder, &frame.texture);
+@@ -8827,12 +9206,37 @@ impl Renderer {
+         if let (Some(hdr), Some(f)) = (&self.hdr, &surface_frame) {
+             hdr.present(&self.queue, &mut encoder, &f.texture, !frame.title);
          }
++        // ZaRust R43: a turned copy also leaves the image's alpha opaque.
++        #[cfg(target_os = "android")]
++        let alpha_set = if let (Some(scale), Some(frame)) = (&mut self.frame_scale, &surface_frame)
++        {
++            scale.present(
++                &self.device,
++                &mut encoder,
++                &frame.texture,
++                turn,
++                self.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque,
++            )
++        } else {
++            false
++        };
++        #[cfg(target_os = "android")]
++        let alpha_fix_folded = alpha_fix_folded || alpha_set;
          #[cfg(target_os = "android")]
+-        if let (Some(scale), Some(frame)) = (&self.frame_scale, &surface_frame) {
+-            scale.present(&mut encoder, &frame.texture);
 +        if !frame.title {
 +            // R30, for `world cost`: how the alpha fix and the frame got out.
 +            crate::far_rd::frame_passes(
 +                (self.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque
 +                    && surface_frame.is_some())
 +                .then_some(alpha_fix_folded),
-+                scaled_presentation,
++                scaled_presentation && turn == prerot::Turn::None,
 +            );
-+        }
+         }
 +        #[cfg(not(target_os = "android"))]
 +        let _ = alpha_fix_folded;
-+        #[cfg(target_os = "android")]
+         #[cfg(target_os = "android")]
          if self.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque
 +            && !alpha_fix_folded
              && let Some(surface) = &surface_frame
          {
              // Sanitize only the final swapchain, after HDR/shader packs/scaling.
-@@ -8856,13 +9137,29 @@ impl Renderer {
+@@ -8856,13 +9260,29 @@ impl Renderer {
                  let size = [self.config.width, self.config.height];
                  Some(copy_frame(&self.device, &mut encoder, &texture, size))
              });
@@ -2851,7 +3273,7 @@ index fa98329..56fd5a9 100644
          #[cfg(target_os = "android")]
          // Reused devices start with FirstFrame::Drawn too; their new renderer
          // still has a startup marker that must complete after its first submit.
-@@ -8879,6 +9176,9 @@ impl Renderer {
+@@ -8879,6 +9299,9 @@ impl Renderer {
          }
          if let Some(stages) = &mut self.gpu_stages {
              stages.submitted(&self.queue);
@@ -2861,7 +3283,76 @@ index fa98329..56fd5a9 100644
          }
          if let Some(Some(timer)) = Self::pass_timer(&mut self.pack_post, &mut self.native) {
              timer.submitted(&self.queue);
-@@ -9857,7 +10157,7 @@ mod tests {
+@@ -8950,6 +9373,68 @@ impl Renderer {
+         Ok(true)
+     }
+ }
++/// ZaRust R43 (`gfx::prerot`): pre-rotation stopped for this session, because a
++/// pre-rotated swapchain kept being reported as not fitting its surface.
++#[cfg(target_os = "android")]
++static PREROT_GAVE_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++#[cfg(target_os = "android")]
++fn prerot_gave_up() -> bool {
++    PREROT_GAVE_UP.load(std::sync::atomic::Ordering::Relaxed)
++}
++#[cfg(target_os = "android")]
++fn prerot_give_up() {
++    if !PREROT_GAVE_UP.swap(true, std::sync::atomic::Ordering::Relaxed) {
++        log::info!(
++            "ZaRust swapchain: pre-rotation given up for this session (the surface kept \
++             reporting that the pre-rotated swapchain does not fit); upright from here on"
++        );
++    }
++}
++/// ZaRust R43 (`gfx::prerot`): configures `surface` through `configure`, given
++/// the configuration `upright` in the window's own extent. With `prerot` in
++/// `far-rd.txt`, `allowed`, and a surface whose current transform is a turn,
++/// the swapchain is asked for in the turned extent and the Vulkan backend
++/// creates it with that transform as its `preTransform`
++/// (`wgpu::hal::vulkan::zarust_prerot`). Returns the turn the swapchain really
++/// has: `Turn::None` is today's swapchain, made by the same one call.
++#[cfg(target_os = "android")]
++fn configure_turned(
++    surface: &wgpu::Surface<'_>,
++    adapter: &wgpu::Adapter,
++    upright: &wgpu::SurfaceConfiguration,
++    allowed: bool,
++    mut configure: impl FnMut(&wgpu::SurfaceConfiguration) -> std::result::Result<(), String>,
++) -> std::result::Result<prerot::Turn, String> {
++    use std::sync::atomic::Ordering::Relaxed;
++    use wgpu::hal::vulkan::zarust_prerot as backend;
++    let wanted = allowed && crate::far_rd::prerot() && !prerot_gave_up();
++    backend::WANTED.store(wanted, Relaxed);
++    if !wanted {
++        configure(upright)?;
++        return Ok(prerot::Turn::None);
++    }
++    // The surface's transform as it is now (the query stores it).
++    let _ = surface.get_capabilities(adapter);
++    let guess = prerot::Turn::from_vk(backend::CURRENT.load(Relaxed));
++    let mut turned = upright.clone();
++    [turned.width, turned.height] = guess.image([upright.width, upright.height]);
++    backend::USED.store(0, Relaxed);
++    configure(&turned)?;
++    let used = prerot::Turn::from_vk(backend::USED.load(Relaxed));
++    if used.swaps() == guess.swaps() {
++        return Ok(used);
++    }
++    // The transform changed in between, or the backend is not the one that
++    // pre-rotates: the turned extent does not belong to this swapchain.
++    backend::WANTED.store(false, Relaxed);
++    configure(upright)?;
++    log::info!(
++        "ZaRust swapchain: pre-rotation not taken (surface {}, swapchain {}); upright",
++        guess.name(),
++        used.name()
++    );
++    Ok(prerot::Turn::None)
++}
+ /// Out-of-memory and validation error scopes, popped together: the first error either caught.
+ struct GpuChecks {
+     memory: wgpu::ErrorScopeGuard,
+@@ -9857,7 +10342,7 @@ mod tests {
          // Improved transparency's files are appended to terrain.wgsl and entity.wgsl.
          let mut sources: Vec<(std::path::PathBuf, String)> = Vec::new();
          for path in files {
@@ -2995,6 +3486,94 @@ index 959fb1d..010e2e9 100644
              })
          };
          let pipelines = Pipelines {
+diff --git a/crates/horizon-client-render/src/gfx/frame_scale.rs b/crates/horizon-client-render/src/gfx/frame_scale.rs
+index 85fa933..209ded4 100644
+--- a/crates/horizon-client-render/src/gfx/frame_scale.rs
++++ b/crates/horizon-client-render/src/gfx/frame_scale.rs
+@@ -5,6 +5,8 @@ pub(super) struct FrameScale {
+     post: world_post::Post,
+     format: wgpu::TextureFormat,
+     target: Option<(wgpu::Texture, wgpu::BindGroup)>,
++    /// ZaRust R43 (`gfx::prerot`): the copy onto a pre-rotated swapchain image.
++    turned: Option<super::prerot::TurnedCopy>,
+ }
+ 
+ impl FrameScale {
+@@ -13,6 +15,7 @@ impl FrameScale {
+             post: world_post::Post::new(device, format),
+             format,
+             target: None,
++            turned: None,
+         }
+     }
+ 
+@@ -46,21 +49,52 @@ impl FrameScale {
+         self.target.as_ref().expect("frame target").0.clone()
+     }
+ 
+-    pub(super) fn present(&self, encoder: &mut wgpu::CommandEncoder, output: &wgpu::Texture) {
+-        if let Some((_, group)) = &self.target {
+-            let view = output.create_view(&wgpu::TextureViewDescriptor {
+-                format: Some(self.format),
+-                ..Default::default()
+-            });
+-            self.post.finish_in_rect(
+-                encoder,
+-                &view,
+-                group,
+-                Some(winit::platform::android::native_content_rect([
+-                    output.width(),
+-                    output.height(),
+-                ])),
++    /// The frame onto the swapchain image `output`. With a `turn` (ZaRust R43,
++    /// a pre-rotated swapchain) the copy is made turned, texel for texel when
++    /// the frame has its rect's size, and with `opaque` it leaves the image's
++    /// alpha at 1; returns whether it did (the alpha fix then has nothing to do).
++    pub(super) fn present(
++        &mut self,
++        device: &wgpu::Device,
++        encoder: &mut wgpu::CommandEncoder,
++        output: &wgpu::Texture,
++        turn: super::prerot::Turn,
++        opaque: bool,
++    ) -> bool {
++        let Some((frame, group)) = &self.target else {
++            return false;
++        };
++        if turn != super::prerot::Turn::None {
++            // The content rect is asked for in the window's own orientation,
++            // exactly as without the turn (touch reads the same rect).
++            let rect = winit::platform::android::native_content_rect(
++                turn.window([output.width(), output.height()]),
+             );
++            let format = self.format;
++            let copy = self
++                .turned
++                .get_or_insert_with(|| super::prerot::TurnedCopy::new(device, format));
++            let copy_turn = if crate::far_rd::prerot_flip() {
++                turn.opposite_quarter()
++            } else {
++                turn
++            };
++            copy.present(device, encoder, frame, output, copy_turn, rect, opaque);
++            return opaque;
+         }
++        let view = output.create_view(&wgpu::TextureViewDescriptor {
++            format: Some(self.format),
++            ..Default::default()
++        });
++        self.post.finish_in_rect(
++            encoder,
++            &view,
++            group,
++            Some(winit::platform::android::native_content_rect([
++                output.width(),
++                output.height(),
++            ])),
++        );
++        false
+     }
+ }
 diff --git a/crates/horizon-client-render/src/gfx/hand_fold.rs b/crates/horizon-client-render/src/gfx/hand_fold.rs
 new file mode 100644
 index 0000000..22dda7b
@@ -4130,6 +4709,714 @@ index 0000000..2f5fd54
 +        assert_eq!(mapped_file(maps, 0x7fff000010), None);
 +        assert_eq!(mapped_file(maps, 0x10), None);
 +        assert_eq!(mapped_file("garbage\n\n-- --\n", 0x10), None);
++    }
++}
+diff --git a/crates/horizon-client-render/src/gfx/prerot.rs b/crates/horizon-client-render/src/gfx/prerot.rs
+new file mode 100644
+index 0000000..710bd65
+--- /dev/null
++++ b/crates/horizon-client-render/src/gfx/prerot.rs
+@@ -0,0 +1,702 @@
++//! ZaRust Round 43: swapchain pre-rotation (word `prerot` in `far-rd.txt`, OFF).
++//!
++//! On a phone whose panel is portrait, a landscape surface reports
++//! `currentTransform` ROTATE_90 (or 270), and a swapchain created upright makes
++//! the display system turn every frame. With the switch on the swapchain is
++//! created already turned (`wgpu::hal::vulkan::zarust_prerot`), every pass of
++//! the frame draws exactly what it drew, in the window's own orientation, into
++//! a texture of the window's size (the one scaled presentation already has),
++//! and one pass copies that texture turned onto the swapchain image, texel for
++//! texel. That pass also writes the opaque alpha the surface needs, so it
++//! takes the place of the alpha fix's pass: the frame has as many passes as
++//! before. Nothing that draws, reads the screen size, or handles touch knows.
++//!
++//! Directions (Vulkan: "the image content is rotated N degrees clockwise"):
++//! a window of `W x H` pixels, a swapchain image of `H x W`. For ROTATE_90 the
++//! window's pixel `(x, y)` is the image's pixel `(H - 1 - y, x)`; for
++//! ROTATE_270 it is `(y, W - 1 - x)`; for ROTATE_180 `(W - 1 - x, H - 1 - y)`.
++
++/// How the swapchain image is turned against the window.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Turn {
++    None,
++    Right,
++    Half,
++    Left,
++}
++
++#[cfg_attr(not(test), allow(dead_code))]
++impl Turn {
++    /// From a `VkSurfaceTransformFlagBitsKHR` value. Anything else (mirrors,
++    /// unknown) is no turn.
++    pub(crate) fn from_vk(bits: u32) -> Self {
++        match bits {
++            2 => Self::Right,
++            4 => Self::Half,
++            8 => Self::Left,
++            _ => Self::None,
++        }
++    }
++    pub(crate) fn code(self) -> u8 {
++        match self {
++            Self::None => 0,
++            Self::Right => 1,
++            Self::Half => 2,
++            Self::Left => 3,
++        }
++    }
++    pub(crate) fn from_code(code: u8) -> Self {
++        match code {
++            1 => Self::Right,
++            2 => Self::Half,
++            3 => Self::Left,
++            _ => Self::None,
++        }
++    }
++    pub(crate) fn name(self) -> &'static str {
++        match self {
++            Self::None => "IDENTITY",
++            Self::Right => "ROTATE_90",
++            Self::Half => "ROTATE_180",
++            Self::Left => "ROTATE_270",
++        }
++    }
++    /// Whether the image's sides are the window's, swapped.
++    pub(crate) fn swaps(self) -> bool {
++        matches!(self, Self::Right | Self::Left)
++    }
++    /// The other quarter turn (word `prerotflip`: the copy's direction only).
++    pub(crate) fn opposite_quarter(self) -> Self {
++        match self {
++            Self::Right => Self::Left,
++            Self::Left => Self::Right,
++            other => other,
++        }
++    }
++    /// The image's size for a window of `window` pixels, and back.
++    pub(crate) fn image(self, window: [u32; 2]) -> [u32; 2] {
++        if self.swaps() { [window[1], window[0]] } else { window }
++    }
++    pub(crate) fn window(self, image: [u32; 2]) -> [u32; 2] {
++        self.image(image)
++    }
++    /// The image pixel that shows the window's pixel `at`.
++    pub(crate) fn to_image(self, [w, h]: [u32; 2], [x, y]: [u32; 2]) -> [u32; 2] {
++        match self {
++            Self::None => [x, y],
++            Self::Right => [h - 1 - y, x],
++            Self::Half => [w - 1 - x, h - 1 - y],
++            Self::Left => [y, w - 1 - x],
++        }
++    }
++    /// The window pixel an image pixel shows: `to_image`, inverted.
++    pub(crate) fn to_window(self, [w, h]: [u32; 2], [x, y]: [u32; 2]) -> [u32; 2] {
++        match self {
++            Self::None => [x, y],
++            Self::Right => [y, h - 1 - x],
++            Self::Half => [w - 1 - x, h - 1 - y],
++            Self::Left => [w - 1 - y, x],
++        }
++    }
++    /// The image's rect `[x, y, w, h]` that shows the window's rect `rect`.
++    pub(crate) fn rect(self, [w, h]: [u32; 2], [x, y, rw, rh]: [u32; 4]) -> [u32; 4] {
++        match self {
++            Self::None => [x, y, rw, rh],
++            Self::Right => [h - y - rh, x, rh, rw],
++            Self::Half => [w - x - rw, h - y - rh, rw, rh],
++            Self::Left => [y, w - x - rw, rh, rw],
++        }
++    }
++    /// `to_window` as whole numbers for the shader: the window pixel of image
++    /// pixel `p` is `(a*p.x + b*p.y + tx, c*p.x + d*p.y + ty)`.
++    pub(crate) fn affine(self, [w, h]: [u32; 2]) -> [i32; 6] {
++        let (w, h) = (w as i32, h as i32);
++        match self {
++            Self::None => [1, 0, 0, 1, 0, 0],
++            Self::Right => [0, 1, -1, 0, 0, h - 1],
++            Self::Half => [-1, 0, 0, -1, w - 1, h - 1],
++            Self::Left => [0, -1, 1, 0, w - 1, 0],
++        }
++    }
++}
++
++/// What the copy's uniform holds for a frame of `frame` pixels shown in the
++/// window's rect `rect` (`[x, y, w, h]`) of a window of `window` pixels.
++#[cfg_attr(not(target_os = "android"), allow(dead_code))]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct Plan {
++    /// Where the copy draws on the swapchain image.
++    pub(crate) image_rect: [u32; 4],
++    /// Image pixel to frame texel: `affine` with the rect's corner taken off.
++    pub(crate) texel: [i32; 6],
++    /// The frame has the rect's size: texels are copied one to one.
++    pub(crate) exact: bool,
++    pub(crate) rect_size: [u32; 2],
++}
++#[cfg_attr(not(target_os = "android"), allow(dead_code))]
++pub(crate) fn plan(turn: Turn, window: [u32; 2], rect: [u32; 4], frame: [u32; 2]) -> Plan {
++    let mut texel = turn.affine(window);
++    texel[4] -= rect[0] as i32;
++    texel[5] -= rect[1] as i32;
++    Plan {
++        image_rect: turn.rect(window, rect),
++        texel,
++        exact: frame == [rect[2], rect[3]],
++        rect_size: [rect[2], rect[3]],
++    }
++}
++
++/// The reference the shader is held to: the swapchain image a frame gives,
++/// worked out on the CPU (tests only use it; the WGSL below is the same sums).
++#[cfg(test)]
++fn copy_turned(turn: Turn, window: [u32; 2], frame: &[u32]) -> Vec<u32> {
++    let [iw, ih] = turn.image(window);
++    let p = plan(turn, window, [0, 0, window[0], window[1]], window);
++    let mut image = vec![0; (iw * ih) as usize];
++    for y in 0..ih as i32 {
++        for x in 0..iw as i32 {
++            let [a, b, c, d, tx, ty] = p.texel;
++            let (sx, sy) = (a * x + b * y + tx, c * x + d * y + ty);
++            image[(y * iw as i32 + x) as usize] = frame[(sy * window[0] as i32 + sx) as usize];
++        }
++    }
++    image
++}
++
++#[cfg(target_os = "android")]
++pub(crate) use gpu::TurnedCopy;
++
++#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
++mod gpu {
++    use super::{Plan, Turn, plan};
++
++    const SHADER: &str = r#"
++struct Turned {
++    // Image pixel -> frame texel: (a, b, c, d) and (tx, ty).
++    m: vec4<i32>,
++    t: vec2<i32>,
++    // 1: the surface needs opaque alpha.
++    opaque: u32,
++    pad: u32,
++    // The rect's size in window pixels (the scaled copy only).
++    rect: vec2<f32>,
++    pad2: vec2<f32>,
++};
++@group(0) @binding(0) var frame: texture_2d<f32>;
++@group(0) @binding(1) var frame_sampler: sampler;
++@group(0) @binding(2) var<uniform> turned: Turned;
++
++@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
++    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
++    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
++}
++fn finish(c: vec4<f32>) -> vec4<f32> {
++    if turned.opaque != 0u {
++        return vec4<f32>(c.rgb, 1.0);
++    }
++    return c;
++}
++// One frame texel per image pixel, no filtering.
++@fragment fn fs_exact(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
++    let p = vec2<i32>(at.xy);
++    let s = vec2<i32>(
++        turned.m.x * p.x + turned.m.y * p.y + turned.t.x,
++        turned.m.z * p.x + turned.m.w * p.y + turned.t.y,
++    );
++    return finish(textureLoad(frame, s, 0));
++}
++// A frame of another size than its rect: the bilinear copy scaled
++// presentation makes, at the turned place.
++@fragment fn fs_scaled(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
++    let p = vec2<i32>(at.xy);
++    let s = vec2<f32>(
++        f32(turned.m.x * p.x + turned.m.y * p.y + turned.t.x),
++        f32(turned.m.z * p.x + turned.m.w * p.y + turned.t.y),
++    );
++    return finish(textureSampleLevel(frame, frame_sampler, (s + 0.5) / turned.rect, 0.0));
++}
++"#;
++
++    /// The uniform's bytes for `plan`.
++    pub(super) fn uniform(plan: &Plan, opaque: bool) -> [u8; 48] {
++        let mut bytes = [0u8; 48];
++        let [a, b, c, d, tx, ty] = plan.texel;
++        for (i, v) in [a, b, c, d, tx, ty].into_iter().enumerate() {
++            bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
++        }
++        bytes[24..28].copy_from_slice(&u32::from(opaque).to_ne_bytes());
++        bytes[32..36].copy_from_slice(&(plan.rect_size[0] as f32).to_ne_bytes());
++        bytes[36..40].copy_from_slice(&(plan.rect_size[1] as f32).to_ne_bytes());
++        bytes
++    }
++
++    type Key = (Turn, [u32; 2], [u32; 4], [u32; 2], bool);
++
++    /// The turned copy of the frame onto the swapchain image.
++    pub(crate) struct TurnedCopy {
++        pub(crate) format: wgpu::TextureFormat,
++        layout: wgpu::BindGroupLayout,
++        exact: wgpu::RenderPipeline,
++        scaled: wgpu::RenderPipeline,
++        sampler: wgpu::Sampler,
++        bound: Option<(Key, wgpu::Texture, wgpu::BindGroup, Plan)>,
++    }
++    impl TurnedCopy {
++        pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
++            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
++                label: Some("ZaRust turned frame"),
++                source: wgpu::ShaderSource::Wgsl(SHADER.into()),
++            });
++            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
++                label: Some("ZaRust turned frame"),
++                entries: &[
++                    wgpu::BindGroupLayoutEntry {
++                        binding: 0,
++                        visibility: wgpu::ShaderStages::FRAGMENT,
++                        ty: wgpu::BindingType::Texture {
++                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
++                            view_dimension: wgpu::TextureViewDimension::D2,
++                            multisampled: false,
++                        },
++                        count: None,
++                    },
++                    wgpu::BindGroupLayoutEntry {
++                        binding: 1,
++                        visibility: wgpu::ShaderStages::FRAGMENT,
++                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
++                        count: None,
++                    },
++                    wgpu::BindGroupLayoutEntry {
++                        binding: 2,
++                        visibility: wgpu::ShaderStages::FRAGMENT,
++                        ty: wgpu::BindingType::Buffer {
++                            ty: wgpu::BufferBindingType::Uniform,
++                            has_dynamic_offset: false,
++                            min_binding_size: None,
++                        },
++                        count: None,
++                    },
++                ],
++            });
++            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
++                label: Some("ZaRust turned frame"),
++                bind_group_layouts: &[Some(&layout)],
++                ..Default::default()
++            });
++            let pipeline = |entry: &'static str| {
++                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
++                    label: Some("ZaRust turned frame"),
++                    layout: Some(&pipeline_layout),
++                    vertex: wgpu::VertexState {
++                        module: &module,
++                        entry_point: Some("vs"),
++                        compilation_options: Default::default(),
++                        buffers: &[],
++                    },
++                    fragment: Some(wgpu::FragmentState {
++                        module: &module,
++                        entry_point: Some(entry),
++                        compilation_options: Default::default(),
++                        targets: &[Some(wgpu::ColorTargetState {
++                            format,
++                            blend: None,
++                            write_mask: wgpu::ColorWrites::ALL,
++                        })],
++                    }),
++                    primitive: Default::default(),
++                    depth_stencil: None,
++                    multisample: Default::default(),
++                    multiview_mask: None,
++                    cache: crate::gfx::pipeline_cache::get(),
++                })
++            };
++            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
++                label: Some("ZaRust turned frame"),
++                mag_filter: wgpu::FilterMode::Linear,
++                min_filter: wgpu::FilterMode::Linear,
++                ..Default::default()
++            });
++            Self {
++                format,
++                exact: pipeline("fs_exact"),
++                scaled: pipeline("fs_scaled"),
++                layout,
++                sampler,
++                bound: None,
++            }
++        }
++        /// Copies `frame` onto `output` (the swapchain image), turned by `turn`,
++        /// into the image's rect that shows the window's rect `rect`; the rest
++        /// of the image is black, as scaled presentation leaves it. With
++        /// `opaque` the image's alpha is 1 everywhere.
++        pub(crate) fn present(
++            &mut self,
++            device: &wgpu::Device,
++            encoder: &mut wgpu::CommandEncoder,
++            frame: &wgpu::Texture,
++            output: &wgpu::Texture,
++            turn: Turn,
++            rect: [u32; 4],
++            opaque: bool,
++        ) {
++            let window = turn.window([output.width(), output.height()]);
++            let size = [frame.width(), frame.height()];
++            let key: Key = (turn, window, rect, size, opaque);
++            if self
++                .bound
++                .as_ref()
++                .is_none_or(|(k, texture, ..)| *k != key || texture != frame)
++            {
++                let plan = plan(turn, window, rect, size);
++                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
++                    label: Some("ZaRust turned frame"),
++                    size: 48,
++                    usage: wgpu::BufferUsages::UNIFORM,
++                    mapped_at_creation: true,
++                });
++                if let Ok(mut bytes) = buffer.slice(..).get_mapped_range_mut() {
++                    bytes.copy_from_slice(&uniform(&plan, opaque));
++                }
++                buffer.unmap();
++                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
++                    label: Some("ZaRust turned frame"),
++                    layout: &self.layout,
++                    entries: &[
++                        wgpu::BindGroupEntry {
++                            binding: 0,
++                            resource: wgpu::BindingResource::TextureView(
++                                &frame.create_view(&Default::default()),
++                            ),
++                        },
++                        wgpu::BindGroupEntry {
++                            binding: 1,
++                            resource: wgpu::BindingResource::Sampler(&self.sampler),
++                        },
++                        wgpu::BindGroupEntry {
++                            binding: 2,
++                            resource: buffer.as_entire_binding(),
++                        },
++                    ],
++                });
++                self.bound = Some((key, frame.clone(), group, plan));
++            }
++            let Some((_, _, group, plan)) = &self.bound else {
++                return;
++            };
++            let view = output.create_view(&wgpu::TextureViewDescriptor {
++                format: Some(self.format),
++                ..Default::default()
++            });
++            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++                label: Some("ZaRust turned frame"),
++                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
++                    view: &view,
++                    depth_slice: None,
++                    resolve_target: None,
++                    ops: wgpu::Operations {
++                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
++                        store: wgpu::StoreOp::Store,
++                    },
++                })],
++                ..Default::default()
++            });
++            let [x, y, w, h] = plan.image_rect;
++            pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
++            pass.set_scissor_rect(x, y, w, h);
++            pass.set_pipeline(if plan.exact { &self.exact } else { &self.scaled });
++            pass.set_bind_group(0, group, &[]);
++            pass.draw(0..3, 0..1);
++        }
++    }
++
++    #[cfg(test)]
++    pub(super) const TEST_SHADER: &str = SHADER;
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    const TURNS: [Turn; 4] = [Turn::None, Turn::Right, Turn::Half, Turn::Left];
++    const SIZES: [[u32; 2]; 5] = [[2400, 1080], [1080, 2400], [7, 3], [1, 5], [1, 1]];
++
++    #[test]
++    fn vulkan_bits_map_to_turns_and_mirrors_do_not() {
++        assert_eq!(Turn::from_vk(1), Turn::None);
++        assert_eq!(Turn::from_vk(2), Turn::Right);
++        assert_eq!(Turn::from_vk(4), Turn::Half);
++        assert_eq!(Turn::from_vk(8), Turn::Left);
++        for bits in [0, 16, 32, 64, 128, 256, 3] {
++            assert_eq!(Turn::from_vk(bits), Turn::None);
++        }
++        for turn in TURNS {
++            assert_eq!(Turn::from_code(turn.code()), turn);
++        }
++    }
++    #[test]
++    fn a_quarter_turn_swaps_the_sides_and_back() {
++        assert_eq!(Turn::Right.image([2400, 1080]), [1080, 2400]);
++        assert_eq!(Turn::Left.image([2400, 1080]), [1080, 2400]);
++        assert_eq!(Turn::Half.image([2400, 1080]), [2400, 1080]);
++        assert_eq!(Turn::None.image([2400, 1080]), [2400, 1080]);
++        for turn in TURNS {
++            assert_eq!(turn.window(turn.image([2400, 1080])), [2400, 1080]);
++        }
++    }
++    /// Vulkan's meaning of the transforms: ROTATE_90 is a clockwise quarter
++    /// turn of the content, so the window's top-left pixel sits at the image's
++    /// top-right corner and the window's top-right at the image's bottom-right.
++    #[test]
++    fn corners_go_where_a_clockwise_turn_puts_them() {
++        let (w, h) = (2400, 1080);
++        assert_eq!(Turn::Right.to_image([w, h], [0, 0]), [h - 1, 0]);
++        assert_eq!(Turn::Right.to_image([w, h], [w - 1, 0]), [h - 1, w - 1]);
++        assert_eq!(Turn::Right.to_image([w, h], [0, h - 1]), [0, 0]);
++        assert_eq!(Turn::Left.to_image([w, h], [0, 0]), [0, w - 1]);
++        assert_eq!(Turn::Left.to_image([w, h], [w - 1, 0]), [0, 0]);
++        assert_eq!(Turn::Half.to_image([w, h], [0, 0]), [w - 1, h - 1]);
++        // Clip space, as the Android pre-rotation guide turns it: (x, y) -> (-y, x)
++        // for ROTATE_90 with y down. The window's centre-right (1, 0) goes to
++        // the image's centre-bottom (0, 1).
++        let centre_right = Turn::Right.to_image([w, h], [w - 1, h / 2]);
++        assert_eq!(centre_right, [h - 1 - h / 2, w - 1]);
++    }
++    #[test]
++    fn every_pixel_is_shown_exactly_once_and_comes_back() {
++        for turn in TURNS {
++            for window in [[7, 3], [1, 5], [1, 1], [64, 36]] {
++                let image = turn.image(window);
++                let mut seen = vec![false; (image[0] * image[1]) as usize];
++                for y in 0..window[1] {
++                    for x in 0..window[0] {
++                        let [ix, iy] = turn.to_image(window, [x, y]);
++                        assert!(ix < image[0] && iy < image[1], "{turn:?} {window:?}");
++                        let slot = &mut seen[(iy * image[0] + ix) as usize];
++                        assert!(!*slot);
++                        *slot = true;
++                        assert_eq!(turn.to_window(window, [ix, iy]), [x, y]);
++                    }
++                }
++                assert!(seen.into_iter().all(|s| s));
++            }
++        }
++    }
++    #[test]
++    fn the_shader_numbers_are_to_window() {
++        for turn in TURNS {
++            for window in SIZES {
++                let image = turn.image(window);
++                let [a, b, c, d, tx, ty] = turn.affine(window);
++                for [x, y] in [
++                    [0, 0],
++                    [image[0] - 1, 0],
++                    [0, image[1] - 1],
++                    [image[0] - 1, image[1] - 1],
++                    [image[0] / 2, image[1] / 3],
++                ] {
++                    let (px, py) = (x as i32, y as i32);
++                    let got = [a * px + b * py + tx, c * px + d * py + ty];
++                    let want = turn.to_window(window, [x, y]);
++                    assert_eq!(got, [want[0] as i32, want[1] as i32], "{turn:?} {window:?}");
++                }
++            }
++        }
++    }
++    #[test]
++    fn rects_turn_with_their_pixels() {
++        for turn in TURNS {
++            for window in [[2400, 1080], [40, 30]] {
++                for rect in [
++                    [0, 0, window[0], window[1]],
++                    [3, 0, window[0] - 3, window[1]],
++                    [5, 2, 20, 11],
++                    [0, 7, window[0], 9],
++                ] {
++                    let [x, y, w, h] = turn.rect(window, rect);
++                    let image = turn.image(window);
++                    assert!(x + w <= image[0] && y + h <= image[1]);
++                    // The rect's corners land on the turned rect's corners.
++                    let corners = [
++                        [rect[0], rect[1]],
++                        [rect[0] + rect[2] - 1, rect[1] + rect[3] - 1],
++                    ]
++                    .map(|c| turn.to_image(window, c));
++                    let (lo, hi) = (
++                        [corners[0][0].min(corners[1][0]), corners[0][1].min(corners[1][1])],
++                        [corners[0][0].max(corners[1][0]), corners[0][1].max(corners[1][1])],
++                    );
++                    assert_eq!([lo[0], lo[1], hi[0] - lo[0] + 1, hi[1] - lo[1] + 1], [x, y, w, h]);
++                }
++            }
++        }
++    }
++    #[test]
++    fn the_plan_reads_the_frame_from_its_rect() {
++        // A letterboxed window: the frame is the rect's size and starts at its corner.
++        let window = [40, 30];
++        let rect = [4, 0, 32, 30];
++        for turn in TURNS {
++            let p = plan(turn, window, rect, [32, 30]);
++            assert!(p.exact);
++            let [ix, iy, iw, ih] = p.image_rect;
++            let mut seen = vec![false; 32 * 30];
++            for y in iy..iy + ih {
++                for x in ix..ix + iw {
++                    let [a, b, c, d, tx, ty] = p.texel;
++                    let (sx, sy) = (
++                        a * x as i32 + b * y as i32 + tx,
++                        c * x as i32 + d * y as i32 + ty,
++                    );
++                    assert!((0..32).contains(&sx) && (0..30).contains(&sy), "{turn:?}");
++                    let slot = &mut seen[(sy * 32 + sx) as usize];
++                    assert!(!*slot);
++                    *slot = true;
++                }
++            }
++            assert!(seen.into_iter().all(|s| s));
++            assert!(!plan(turn, window, rect, [16, 15]).exact);
++        }
++    }
++    /// The whole frame, every texel a different value: turned and turned back
++    /// by the opposite turn it is the same picture, and no turn is the frame.
++    #[test]
++    fn a_turned_copy_loses_and_moves_nothing() {
++        for window in [[12, 5], [5, 12], [3, 3]] {
++            let frame: Vec<u32> = (0..window[0] * window[1]).collect();
++            assert_eq!(copy_turned(Turn::None, window, &frame), frame);
++            for (turn, back) in [
++                (Turn::Right, Turn::Left),
++                (Turn::Left, Turn::Right),
++                (Turn::Half, Turn::Half),
++            ] {
++                let image = copy_turned(turn, window, &frame);
++                let mut sorted = image.clone();
++                sorted.sort_unstable();
++                assert_eq!(sorted, frame, "every texel exactly once");
++                // What a display that undoes the turn shows: the window's
++                // pixel (x, y) is read from the image at `to_image`.
++                let size = turn.image(window);
++                for y in 0..window[1] {
++                    for x in 0..window[0] {
++                        let [ix, iy] = turn.to_image(window, [x, y]);
++                        assert_eq!(
++                            image[(iy * size[0] + ix) as usize],
++                            frame[(y * window[0] + x) as usize]
++                        );
++                    }
++                }
++                assert_eq!(copy_turned(back, size, &image), frame);
++            }
++        }
++    }
++    #[test]
++    fn the_flip_word_only_swaps_the_quarter_turns() {
++        assert_eq!(Turn::Right.opposite_quarter(), Turn::Left);
++        assert_eq!(Turn::Left.opposite_quarter(), Turn::Right);
++        assert_eq!(Turn::Half.opposite_quarter(), Turn::Half);
++        assert_eq!(Turn::None.opposite_quarter(), Turn::None);
++    }
++    #[test]
++    fn the_uniform_is_laid_out_as_the_shader_reads_it() {
++        let p = plan(Turn::Right, [2400, 1080], [0, 0, 2400, 1080], [2400, 1080]);
++        let bytes = gpu::uniform(&p, true);
++        let int = |i: usize| i32::from_ne_bytes(bytes[i..i + 4].try_into().unwrap());
++        assert_eq!([int(0), int(4), int(8), int(12)], [0, 1, -1, 0]);
++        assert_eq!([int(16), int(20)], [0, 1079]);
++        assert_eq!(int(24), 1);
++        let float = |i: usize| f32::from_ne_bytes(bytes[i..i + 4].try_into().unwrap());
++        assert_eq!([float(32), float(36)], [2400.0, 1080.0]);
++    }
++    /// The Vulkan backend's side of the bargain, and the two sides together:
++    /// whatever the surface reports, the renderer's extent and the backend's
++    /// transform agree, and without the switch nothing differs from today.
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    #[test]
++    fn the_backend_turns_only_a_swapchain_asked_for_turned() {
++        use wgpu::hal::vulkan::zarust_prerot as backend;
++        let all = backend::IDENTITY | backend::ROTATE_90 | backend::ROTATE_180 | backend::ROTATE_270;
++        let window = [2400, 1080];
++        for current in [backend::IDENTITY, backend::ROTATE_90, backend::ROTATE_180, backend::ROTATE_270] {
++            // Switch off: the window's extent, IDENTITY.
++            assert_eq!(backend::decide(false, current, all, window, window), backend::IDENTITY);
++            // Switch on: the renderer asks for `Turn::image` of the transform it read.
++            let guess = Turn::from_vk(current);
++            let used = backend::decide(true, current, all, window, guess.image(window));
++            assert_eq!(used, current);
++            assert_eq!(Turn::from_vk(used), guess);
++            // The transform changed after the renderer read it (a phone turned
++            // upside down keeps the extent; an upright one does not fit).
++            for later in [backend::IDENTITY, backend::ROTATE_90, backend::ROTATE_180, backend::ROTATE_270] {
++                let used = Turn::from_vk(backend::decide(true, later, all, window, guess.image(window)));
++                // Either the swapchain's turn fits the asked extent, or it is
++                // upright and `configure_turned` sees the misfit and asks again.
++                assert!(used == Turn::None || used.swaps() == guess.swaps());
++                if used != Turn::None {
++                    assert_eq!(used, Turn::from_vk(later));
++                }
++            }
++        }
++        assert_eq!(backend::decide(true, backend::ROTATE_90, backend::IDENTITY, window, [1080, 2400]), backend::IDENTITY);
++        assert_eq!(backend::decide(true, backend::ROTATE_90, all, window, window), backend::IDENTITY);
++        assert_eq!(backend::name(backend::ROTATE_90), Turn::Right.name());
++        assert_eq!(backend::name(backend::ROTATE_180), Turn::Half.name());
++        assert_eq!(backend::name(backend::ROTATE_270), Turn::Left.name());
++    }
++    /// wgpu's own validation, on its no-GPU backend: the turned copy is a
++    /// valid pass onto an image with its sides swapped, for a frame of the
++    /// window's size (one to one) and for a smaller one (scaled), in a
++    /// letterboxed rect, with and without the opaque alpha; and a second frame
++    /// reuses what the first one made.
++    #[test]
++    fn the_turned_copy_is_a_valid_pass() {
++        let (device, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
++        let format = wgpu::TextureFormat::Rgba8Unorm;
++        let texture = |[width, height]: [u32; 2], usage| {
++            device.create_texture(&wgpu::TextureDescriptor {
++                label: None,
++                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
++                mip_level_count: 1,
++                sample_count: 1,
++                dimension: wgpu::TextureDimension::D2,
++                format,
++                usage,
++                view_formats: &[],
++            })
++        };
++        let frame_usage = wgpu::TextureUsages::RENDER_ATTACHMENT
++            | wgpu::TextureUsages::TEXTURE_BINDING
++            | wgpu::TextureUsages::COPY_SRC;
++        let window = [64, 36];
++        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
++        let mut copy = gpu::TurnedCopy::new(&device, format);
++        let mut encoder = device.create_command_encoder(&Default::default());
++        for turn in [Turn::Right, Turn::Left, Turn::Half] {
++            let image = turn.image(window);
++            let output = texture(image, wgpu::TextureUsages::RENDER_ATTACHMENT);
++            for (frame, rect) in [
++                (window, [0, 0, 64, 36]),
++                ([56, 36], [8, 0, 56, 36]),
++                ([32, 18], [0, 0, 64, 36]),
++            ] {
++                let frame = texture(frame, frame_usage);
++                for opaque in [true, false] {
++                    copy.present(&device, &mut encoder, &frame, &output, turn, rect, opaque);
++                    copy.present(&device, &mut encoder, &frame, &output, turn, rect, opaque);
++                }
++            }
++        }
++        let _ = encoder.finish();
++        let error = pollster::block_on(scope.pop());
++        assert!(error.is_none(), "{error:?}");
++    }
++    /// The shader passes wgpu's own WGSL front end and validator.
++    #[test]
++    fn the_shader_is_valid_wgsl() {
++        let module = naga::front::wgsl::parse_str(gpu::TEST_SHADER).expect("parses");
++        naga::valid::Validator::new(
++            naga::valid::ValidationFlags::all(),
++            naga::valid::Capabilities::empty(),
++        )
++        .validate(&module)
++        .expect("validates");
 +    }
 +}
 diff --git a/crates/horizon-client-render/src/gfx/stars.rs b/crates/horizon-client-render/src/gfx/stars.rs
@@ -21840,7 +23127,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..c5a9b01 100644
+index d45b62a..9e9ff97 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -55,6 +55,7 @@ mod agent;
@@ -21933,7 +23220,53 @@ index d45b62a..c5a9b01 100644
  /// A frame's finished meshes up to this many upload at once, unqueued.
  const AUTO_UPLOADS_AT_ONCE: usize = 8;
  
-@@ -2132,6 +2155,9 @@ struct Game<'a> {
+@@ -1918,6 +1941,45 @@ impl UiResources {
+             sounds: Some(horizon_client::sound_events::SoundRegistry::load(root)),
+         })
+     }
++    /// ZaRust start-up R43: the same three parts as `load`, from the same files,
++    /// with the panorama and the sound list read on threads of their own beside
++    /// the atlas instead of after it. None of the three reads another's work, so
++    /// the bundle is the same; only the wait for the last of them is shorter.
++    /// Each part says what it took (`sub_timed`).
++    fn load_together(root: &std::path::Path, defaults: &std::path::Path) -> Result<Self> {
++        std::thread::scope(|scope| {
++            let panorama = std::thread::Builder::new()
++                .name("ui-panorama".into())
++                .spawn_scoped(scope, || {
++                    sub_timed("menu bundle: panorama", || {
++                        horizon_client::gfx::panorama::Faces::load(root)
++                    })
++                });
++            let sounds = std::thread::Builder::new()
++                .name("ui-sounds".into())
++                .spawn_scoped(scope, || {
++                    sub_timed("menu bundle: sound list", || {
++                        horizon_client::sound_events::SoundRegistry::load(root)
++                    })
++                });
++            let atlas = sub_timed("menu bundle: atlas", || HudAtlas::build_over(root, defaults));
++            // A thread that could not start, or stopped: read that part here, as
++            // `load` does.
++            let panorama = panorama
++                .ok()
++                .and_then(|thread| thread.join().ok())
++                .unwrap_or_else(|| horizon_client::gfx::panorama::Faces::load(root));
++            let sounds = sounds
++                .ok()
++                .and_then(|thread| thread.join().ok())
++                .unwrap_or_else(|| horizon_client::sound_events::SoundRegistry::load(root));
++            Ok(Self {
++                atlas: atlas?,
++                panorama: Arc::new(panorama),
++                sounds: Some(sounds),
++            })
++        })
++    }
+     /// What a server's game holds, since it draws nothing: the font, which books
+     /// and chat measure with, and a one-pixel panorama.
+     pub fn server(root: &std::path::Path) -> Result<Self> {
+@@ -2132,6 +2194,9 @@ struct Game<'a> {
      res: Arc<Resources>,
      rest_loader: Option<WorldRestLoader>,
      pending_entry: Option<PendingWorldEntry>,
@@ -21943,7 +23276,7 @@ index d45b62a..c5a9b01 100644
      world_loader: Option<world_loading::WorldLoader>,
      /// `DebugEntryChunkGeneration`'s `lastPos` and `result`: F3's `Density` line is sampled
      /// again only when the feet block (or the dimension) changes.
-@@ -2202,6 +2228,15 @@ struct Game<'a> {
+@@ -2202,6 +2267,15 @@ struct Game<'a> {
      craft_table: Option<[i32; 3]>,
      /// A quick craft drag over inventory slots: (button, game slots so far).
      inv_drag: Option<(i32, Vec<usize>)>,
@@ -21959,7 +23292,7 @@ index d45b62a..c5a9b01 100644
      /// `AbstractContainerScreen`'s quick craft and skip-release state.
      inv_clicks: horizon_client::container_screen::Clicks,
      /// The Mouse Tweaks extra's drag and wheel (`tweaks`).
-@@ -2226,6 +2261,13 @@ struct Game<'a> {
+@@ -2226,6 +2300,13 @@ struct Game<'a> {
      destroying: HashMap<i32, ([i32; 3], u8, i64)>,
      destroy_delay: u32,
      use_delay: u32,
@@ -21973,7 +23306,7 @@ index d45b62a..c5a9b01 100644
      creative: bool,
      /// The game mode; `creative` mirrors `mode == Creative`.
      mode: horizon_client::command::args::GameMode,
-@@ -2492,6 +2534,10 @@ struct Game<'a> {
+@@ -2492,6 +2573,10 @@ struct Game<'a> {
      flash: u32,
      /// `ClientLevel.rainSoundTime`: ticks of rain since the last rain sound.
      rain_sound_time: i32,
@@ -21984,7 +23317,7 @@ index d45b62a..c5a9b01 100644
      /// Bolts that struck here and sky flashes they made, in total (`status`).
      lightning_seen: [u32; 2],
      /// The head of the bed while sleeping; the visual timer also survives waking.
-@@ -2610,6 +2656,8 @@ struct Game<'a> {
+@@ -2610,6 +2695,8 @@ struct Game<'a> {
      /// `ProfileResolver.Cached`: `Dynamic` profiles (name- or id-only heads
      /// and mannequins) resolve through the services in the background.
      skin_profiles: RefCell<horizon_client::skins::Resolver>,
@@ -21993,7 +23326,7 @@ index d45b62a..c5a9b01 100644
      skin_slots: horizon_client::skins::SkinSlots,
      /// Atlas trim slots in use: (sprite name, slot), least recently drawn first.
      trim_slots: Vec<(String, usize)>,
-@@ -2768,6 +2816,11 @@ struct Game<'a> {
+@@ -2768,6 +2855,11 @@ struct Game<'a> {
      /// The world was saved for the application ending (`save_for_exit`).
      saved_for_exit: bool,
      pending_save: Option<saving::ClosingSave>,
@@ -22005,7 +23338,7 @@ index d45b62a..c5a9b01 100644
      /// The world list's icon in progress (`GameRenderer.tryTakeScreenshotIfNeeded`):
      /// `None` without a local world, or once the save has its icon.png.
      world_icon: Option<WorldIcon>,
-@@ -3139,7 +3192,12 @@ impl Game<'_> {
+@@ -3139,7 +3231,12 @@ impl Game<'_> {
                          .iter()
                          .any(|class| block.has_class(class))
                  })
@@ -22019,7 +23352,7 @@ index d45b62a..c5a9b01 100644
          })
      }
      pub(super) fn touch_editing(&self) -> bool {
-@@ -3168,7 +3226,13 @@ impl Game<'_> {
+@@ -3168,7 +3265,13 @@ impl Game<'_> {
      fn interaction_direction(&self) -> [f64; 3] {
          let forward = view_vector(self.yaw, self.pitch);
          #[cfg(target_os = "android")]
@@ -22034,7 +23367,7 @@ index d45b62a..c5a9b01 100644
              let fov = self.locator_camera.map_or(70.0, |c| c.3);
              let size = self.window.as_ref().map(|w| w.inner_size());
              let aspect = size.map_or(16.0 / 9.0, |s| s.width as f64 / s.height.max(1) as f64);
-@@ -3375,7 +3439,22 @@ impl Game<'_> {
+@@ -3375,7 +3478,22 @@ impl Game<'_> {
                  }
              })
              .and_then(|s| self.items().get(&s.item));
@@ -22058,7 +23391,7 @@ index d45b62a..c5a9b01 100644
          let item_use_slows_sprint = item_in_use.is_some_and(|i| !i.can_sprint);
          let respiration = self.armor[0]
              .as_ref()
-@@ -6848,6 +6927,7 @@ impl Game<'_> {
+@@ -6848,6 +6966,7 @@ impl Game<'_> {
          self.block_reach = self.interaction_range("minecraft:block_interaction_range", 4.5, 5.0);
          self.tick_debug_keys()?;
          self.tick_debug_charts();
@@ -22066,7 +23399,7 @@ index d45b62a..c5a9b01 100644
          self.tick_tutorial();
          if self.screen == Screen::Creative {
              self.refresh_creative_tabs();
-@@ -6952,14 +7032,14 @@ impl Game<'_> {
+@@ -6952,14 +7071,14 @@ impl Game<'_> {
          let riding = self.riding.is_some();
          let entity_collisions = self.player_entity_collisions();
          let spin_targets = self.spin_targets();
@@ -22083,7 +23416,7 @@ index d45b62a..c5a9b01 100644
              }
              return Ok(());
          };
-@@ -7289,14 +7369,14 @@ impl Game<'_> {
+@@ -7289,14 +7408,14 @@ impl Game<'_> {
                  self.throw_from_eyes(stack, eye, false);
              }
          }
@@ -22100,7 +23433,7 @@ index d45b62a..c5a9b01 100644
          horizon_client::spans::time("tick_effects", || self.tick_effects(running));
          self.tick_sign_editor();
          // Player.tick's ItemCooldowns.tick for the window's player (a
-@@ -7430,7 +7510,7 @@ impl Game<'_> {
+@@ -7430,7 +7549,7 @@ impl Game<'_> {
      /// screen, which is why the on-screen Sneak and Sprint buttons went dead.
      fn hold_toggle(&mut self, slot: usize, down: bool) -> Result<()> {
          use horizon_client::keymapping::KeyAction;
@@ -22109,7 +23442,7 @@ index d45b62a..c5a9b01 100644
          let action = if down {
              KeyAction::Press
          } else {
-@@ -7497,7 +7577,7 @@ impl Game<'_> {
+@@ -7497,7 +7616,7 @@ impl Game<'_> {
          }
          for (slot, mapping, needs_toggle) in [
              (0, "key.sneak", self.settings.toggle_crouch),
@@ -22118,7 +23451,7 @@ index d45b62a..c5a9b01 100644
          ] {
              let held = match horizon_client::keybinds::key_code(self.settings.keys.get(mapping)) {
                  Some(KeyCode::ShiftLeft | KeyCode::ShiftRight) => shift,
-@@ -7525,7 +7605,7 @@ impl Game<'_> {
+@@ -7525,7 +7644,7 @@ impl Game<'_> {
          // behind a screen (KeyboardHandler.keyPress).
          let toggle = match key {
              KeyCode::ShiftLeft => Some((0, self.settings.toggle_crouch)),
@@ -22127,7 +23460,7 @@ index d45b62a..c5a9b01 100644
              _ => None,
          };
          if let Some((slot, option)) = toggle {
-@@ -7567,7 +7647,7 @@ impl Game<'_> {
+@@ -7567,7 +7686,7 @@ impl Game<'_> {
          self.was_playing = playing;
          let options = [
              self.settings.toggle_crouch,
@@ -22136,7 +23469,7 @@ index d45b62a..c5a9b01 100644
              self.settings.toggle_attack,
              self.settings.toggle_use,
          ];
-@@ -7672,7 +7752,10 @@ impl Game<'_> {
+@@ -7672,7 +7791,10 @@ impl Game<'_> {
      /// toggles keeps its toggle state (`shouldSetOnIngameFocus`).
      fn restore_held_keys(&mut self) {
          let held: Vec<KeyCode> = self.physical_keys.iter().copied().collect();
@@ -22148,7 +23481,7 @@ index d45b62a..c5a9b01 100644
          for key in held {
              for mapped in self.settings.keys.translate_all(key) {
                  match mapped {
-@@ -7866,8 +7949,12 @@ impl Game<'_> {
+@@ -7866,8 +7988,12 @@ impl Game<'_> {
      fn draw_item(&self, batch: &mut HudBatch, stack: &ItemStack, x: f32, y: f32) {
          // `GuiGraphics.renderItem`: the resolved item model (tints, foil and
          // special renderers included), then the decorations.
@@ -22161,7 +23494,7 @@ index d45b62a..c5a9b01 100644
      }
      /// `extractSlot` of slot `slot` holding `stack` at (x, y): during a quick
      /// craft drag a dragged slot shows what it would hold over a white
-@@ -7882,6 +7969,29 @@ impl Game<'_> {
+@@ -7882,6 +8008,29 @@ impl Game<'_> {
          x: f32,
          y: f32,
      ) {
@@ -22191,7 +23524,7 @@ index d45b62a..c5a9b01 100644
          let carried;
          let (stack, capped) = match drag.and_then(|d| d.slots.get(&slot)) {
              Some(None) => return,
-@@ -7904,6 +8014,7 @@ impl Game<'_> {
+@@ -7904,6 +8053,7 @@ impl Game<'_> {
      /// `extractCarriedItem`: the carried stack at the cursor, showing what a
      /// quick craft drag over several slots leaves in hand.
      fn draw_carried(&mut self, batch: &mut HudBatch) {
@@ -22199,7 +23532,7 @@ index d45b62a..c5a9b01 100644
          let Some(mut stack) = self.carried.clone() else {
              return;
          };
-@@ -8043,10 +8154,24 @@ impl Game<'_> {
+@@ -8043,10 +8193,24 @@ impl Game<'_> {
                  (b.height * b.scale).round() as u32,
              ];
              self.draw_debug_overlay(b, safe_size);
@@ -22226,7 +23559,7 @@ index d45b62a..c5a9b01 100644
          self.resolve_inline_profiles(&batch.inline_profiles);
          batch
      }
-@@ -8129,6 +8254,20 @@ impl Game<'_> {
+@@ -8129,6 +8293,20 @@ impl Game<'_> {
                  self.poll_native_builds();
                  self.draw_native_builds(&mut batch);
              }
@@ -22247,7 +23580,7 @@ index d45b62a..c5a9b01 100644
              return batch;
          }
          let atlas_ptr: *const HudAtlas = &self.gui.atlas;
-@@ -8184,9 +8323,16 @@ impl Game<'_> {
+@@ -8184,9 +8362,16 @@ impl Game<'_> {
                  let draws = hud_layout::crosshair(wi, hi, attack, full);
                  hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
              }
@@ -22265,7 +23598,7 @@ index d45b62a..c5a9b01 100644
                  let partial = self.clock.fraction() as f32;
                  let inputs = hud_layout::HotbarInputs {
                      selected: self.selected as i32,
-@@ -8227,6 +8373,12 @@ impl Game<'_> {
+@@ -8227,6 +8412,12 @@ impl Game<'_> {
                      }
                  }
              }
@@ -22278,7 +23611,7 @@ index d45b62a..c5a9b01 100644
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_effect_icons(b));
              // Hud: the action bar and titles draw over the hotbar (nextStratum).
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_boss_bars(b));
-@@ -8242,9 +8394,16 @@ impl Game<'_> {
+@@ -8242,9 +8433,16 @@ impl Game<'_> {
                  !spectator && self.jumpable_mount(),
                  self.mount_jumping(),
                  has_experience,
@@ -22296,7 +23629,7 @@ index d45b62a..c5a9b01 100644
              // The mount's hearts (and the jump bar).
              let vehicle_hearts = if spectator {
                  0
-@@ -8350,12 +8509,59 @@ impl Game<'_> {
+@@ -8350,12 +8548,59 @@ impl Game<'_> {
                      self.audio.capture = capture;
                  }
              }
@@ -22359,7 +23692,7 @@ index d45b62a..c5a9b01 100644
              }
          }
          // Hud.extractSleepOverlay: over all health/food bars, under titles and chat.
-@@ -8377,6 +8583,9 @@ impl Game<'_> {
+@@ -8377,6 +8622,9 @@ impl Game<'_> {
              batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
          }
          self.draw_chat(&mut batch);
@@ -22369,7 +23702,7 @@ index d45b62a..c5a9b01 100644
          self.draw_tab_list(&mut batch);
          // Screen.extractBlurredBackground blurs the world and HUD, while the
          // screen's background, widgets, toasts and debug overlay stay sharp.
-@@ -8388,6 +8597,8 @@ impl Game<'_> {
+@@ -8388,6 +8636,8 @@ impl Game<'_> {
          } else {
              self.screen
          };
@@ -22378,7 +23711,7 @@ index d45b62a..c5a9b01 100644
          match screen {
              Screen::Paused if self.pause_menu => self.draw_pause_menu(&mut batch),
              // PauseScreen(false): only its title, at the top.
-@@ -8429,6 +8640,8 @@ impl Game<'_> {
+@@ -8429,6 +8679,8 @@ impl Game<'_> {
              Screen::Mod => self.draw_mod_screen(&mut batch),
              Screen::Playing | Screen::Options | Screen::Win => {}
          }
@@ -22387,7 +23720,7 @@ index d45b62a..c5a9b01 100644
          self.fire_screen_render_post(&mut batch);
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_saving_indicator(b));
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_toasts(b, !show_hud));
-@@ -8967,6 +9180,15 @@ impl Game<'_> {
+@@ -8967,6 +9219,15 @@ impl Game<'_> {
                      if self.craft_size == 3 {
                          let inventory = self.translate("container.inventory", "Inventory");
                          batch.text(atlas, &inventory, ox + 8.0, oy + 72.0, grey, false);
@@ -22403,7 +23736,7 @@ index d45b62a..c5a9b01 100644
                      }
                  }
              }
-@@ -8974,6 +9196,9 @@ impl Game<'_> {
+@@ -8974,6 +9235,9 @@ impl Game<'_> {
          if self.container.is_none() && self.craft_size != 3 && !self.mount_active() {
              self.draw_inventory_player(batch, ox, oy);
          }
@@ -22413,7 +23746,7 @@ index d45b62a..c5a9b01 100644
          self.draw_hovered_slot_highlight(batch, false, ox, oy);
          self.draw_inventory_slots(batch, ox, oy);
          self.draw_hovered_slot_highlight(batch, true, ox, oy);
-@@ -9055,6 +9280,18 @@ impl Game<'_> {
+@@ -9055,6 +9319,18 @@ impl Game<'_> {
          slot: Option<usize>,
          button: i32,
          input: horizon_client::menu::Input,
@@ -22432,7 +23765,7 @@ index d45b62a..c5a9b01 100644
      ) -> bool {
          if let Some(slot) = slot
              && slot >= Creative::DISPLAY
-@@ -9830,10 +10067,7 @@ impl Game<'_> {
+@@ -9830,10 +10106,7 @@ impl Game<'_> {
              return;
          }
          let (slot, outside) = self.inventory_target();
@@ -22444,7 +23777,7 @@ index d45b62a..c5a9b01 100644
          let shift = self.has_shift_down();
          let target = Target::of(slot, outside);
          let input = self.inv_clicks.press(
-@@ -10238,7 +10472,62 @@ impl Game<'_> {
+@@ -10238,7 +10511,62 @@ impl Game<'_> {
              self.container_changed(key);
          }
      }
@@ -22507,7 +23840,7 @@ index d45b62a..c5a9b01 100644
          if self.mod_browser_press(right) || self.mount_click(right) {
              return;
          }
-@@ -10862,6 +11151,8 @@ impl Game<'_> {
+@@ -10862,6 +11190,8 @@ impl Game<'_> {
          // Particles (ParticleEngine.extract): camera-facing quads.
          self.mark_stage(out.len(), "PARTICLES");
          let world = &self.world;
@@ -22516,7 +23849,7 @@ index d45b62a..c5a9b01 100644
          self.particles.render(
              camera,
              self.yaw,
-@@ -10870,6 +11161,8 @@ impl Game<'_> {
+@@ -10870,6 +11200,8 @@ impl Game<'_> {
              &|b| world.light(b[0], b[1], b[2]),
              &mut out,
          );
@@ -22525,7 +23858,7 @@ index d45b62a..c5a9b01 100644
          // Breaking progress overlays (destroy_stage_0..9): ours and the other players'.
          self.mark_stage(out.len(), "DESTROY");
          for &(pos, stage) in &cracks {
-@@ -11524,7 +11817,12 @@ impl Game<'_> {
+@@ -11524,7 +11856,12 @@ impl Game<'_> {
          match action {
              // A splitscreen player's title never ends the process (P1's does).
              Action::Quit if self.options.split_guest => {}
@@ -22539,7 +23872,7 @@ index d45b62a..c5a9b01 100644
              Action::Options => self.open_options(true),
              Action::Accessibility => {
                  self.open_options_at(true, horizon_client::options_ui::Page::Accessibility)
-@@ -11541,15 +11839,25 @@ impl Game<'_> {
+@@ -11541,15 +11878,25 @@ impl Game<'_> {
                  use horizon_client::clipboard::Clipboard;
                  self.clipboard.set(&text);
              }
@@ -22567,7 +23900,7 @@ index d45b62a..c5a9b01 100644
                  self.connect_server_with_options(&address, &self.options.player_name(), None, lan)?
              }
              Action::DataPacks { dir, selected } => {
-@@ -11572,6 +11880,18 @@ impl Game<'_> {
+@@ -11572,6 +11919,18 @@ impl Game<'_> {
          creative: bool,
          create: Option<&horizon_client::title::WorldOptions>,
      ) -> Result<()> {
@@ -22586,7 +23919,7 @@ index d45b62a..c5a9b01 100644
          // openWorldLoadLevelData: an existing world whose level data does not read opens
          // RecoverWorldDataScreen instead.
          if create.is_none()
-@@ -11591,6 +11911,12 @@ impl Game<'_> {
+@@ -11591,6 +11950,12 @@ impl Game<'_> {
              return Ok(());
          }
          self.join_world_rest()?;
@@ -22599,7 +23932,7 @@ index d45b62a..c5a9b01 100644
          // Create World's data packs, in the world before it opens.
          if let Some(dir) = create.and_then(|o| o.pack_dir.as_deref()) {
              let world = std::env::current_dir()?.join("saves").join(folder);
-@@ -12103,6 +12429,9 @@ impl Game<'_> {
+@@ -12103,6 +12468,9 @@ impl Game<'_> {
                  std::thread::sleep(Duration::from_millis(1));
              }
          }
@@ -22609,7 +23942,7 @@ index d45b62a..c5a9b01 100644
          if self.title.is_some() || self.saved_for_exit {
              return Ok(());
          }
-@@ -13589,7 +13918,12 @@ impl Game<'_> {
+@@ -13589,7 +13957,12 @@ impl Game<'_> {
                  self.settings.touch.auto_jump = self.settings.auto_jump;
                  let _ = self.settings.touch.save();
              }
@@ -22623,7 +23956,7 @@ index d45b62a..c5a9b01 100644
                  let s = self.settings.toggle_sprint || self.settings.touch.sprint_toggle;
                  self.settings.touch.sprint_toggle = s;
                  self.settings.touch.toggle_sprint = s;
-@@ -13701,6 +14035,10 @@ impl Game<'_> {
+@@ -13701,6 +14074,10 @@ impl Game<'_> {
          } else {
              15
          };
@@ -22634,7 +23967,7 @@ index d45b62a..c5a9b01 100644
          let radius = self.settings.weather_radius.clamp(0, max_radius);
          let side = (radius * 2 + 1).max(0) as usize;
          let eye = camera.to_array();
-@@ -14174,6 +14512,15 @@ impl Game<'_> {
+@@ -14174,6 +14551,15 @@ impl Game<'_> {
              }
              search.draw(batch, atlas, None);
          }
@@ -22650,7 +23983,7 @@ index d45b62a..c5a9b01 100644
          // The hovered stack, and whether it is a grid slot (`CustomCreativeSlot`).
          let mut hovered: Option<(ItemStack, bool)> = None;
          if tab.inventory {
-@@ -14197,6 +14544,8 @@ impl Game<'_> {
+@@ -14197,6 +14583,8 @@ impl Game<'_> {
                  self.draw_slot_highlight(batch, true, ox + tx, oy + ty);
              }
              self.draw_hovered_slot_highlight(batch, true, ox, oy);
@@ -22659,7 +23992,7 @@ index d45b62a..c5a9b01 100644
          } else {
              let items = self.creative_screen.items(&self.pack.names);
              let first = self.creative_screen.first_row(&self.pack.names);
-@@ -14372,6 +14721,11 @@ impl Game<'_> {
+@@ -14372,6 +14760,11 @@ impl Game<'_> {
          let batch = HudBatch::new(size);
          let (ox, oy) = Self::creative_origin(&batch);
          let (cx, cy) = self.cursor;
@@ -22671,7 +24004,7 @@ index d45b62a..c5a9b01 100644
          // NeoForge's page buttons, when mods add tabs.
          if let Some(step) =
              Self::creative_page_button(ox, oy, (cx, cy), self.creative_screen.pages())
-@@ -14387,6 +14741,19 @@ impl Game<'_> {
+@@ -14387,6 +14780,19 @@ impl Game<'_> {
              }
              return;
          }
@@ -22691,7 +24024,7 @@ index d45b62a..c5a9b01 100644
          let tabs = self.creative_screen.tabs.clone();
          for (i, t) in tabs.iter().enumerate() {
              if !self.creative_screen.on_page(t) {
-@@ -14405,7 +14772,11 @@ impl Game<'_> {
+@@ -14405,7 +14811,11 @@ impl Game<'_> {
          }
          if self.creative_inventory_open() {
              if Self::creative_trash_hovered(&batch, self.cursor) {
@@ -22704,7 +24037,7 @@ index d45b62a..c5a9b01 100644
                      let before = self.player_equipment();
                      self.inventory.fill(None);
                      self.armor.fill(None);
-@@ -14813,6 +15184,20 @@ impl Game<'_> {
+@@ -14813,6 +15223,20 @@ impl Game<'_> {
                  );
                  return renderer.render(&loading_frame(&hud));
              }
@@ -22725,7 +24058,7 @@ index d45b62a..c5a9b01 100644
              return Ok(false);
          }
          // A pack reload covers the frame with its progress
-@@ -14838,20 +15223,24 @@ impl Game<'_> {
+@@ -14838,20 +15262,24 @@ impl Game<'_> {
          else {
              return Ok(false);
          };
@@ -22756,7 +24089,7 @@ index d45b62a..c5a9b01 100644
          #[cfg(not(target_os = "android"))]
          let in_world_stationary_overlay = false;
          let menu_blur = if in_world_stationary_overlay {
-@@ -14859,7 +15248,10 @@ impl Game<'_> {
+@@ -14859,7 +15287,10 @@ impl Game<'_> {
          } else {
              raw_menu_blur
          };
@@ -22768,7 +24101,7 @@ index d45b62a..c5a9b01 100644
              && !self.shows_panorama()
              && menu_blur.is_some())
              || in_world_stationary_overlay;
-@@ -15091,8 +15483,34 @@ impl Game<'_> {
+@@ -15091,8 +15522,34 @@ impl Game<'_> {
          } else {
              Vec::new()
          };
@@ -22803,7 +24136,7 @@ index d45b62a..c5a9b01 100644
          {
              self.pad.touch.auxiliary_only =
                  self.settings.keypad.enabled && self.pad.touch.editor.is_none();
-@@ -15131,10 +15549,53 @@ impl Game<'_> {
+@@ -15131,10 +15588,53 @@ impl Game<'_> {
              self.pad.touch.in_menu = hud_in_menu;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -22857,7 +24190,7 @@ index d45b62a..c5a9b01 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -15147,10 +15608,32 @@ impl Game<'_> {
+@@ -15147,10 +15647,32 @@ impl Game<'_> {
                      self.pad.touch.settings.contextual_interact && self.touch_context_use();
                  self.pad.touch.vertical_movement = self.player.as_ref().is_some_and(|p| p.flying);
                  self.pad.touch.swimming = self.player.as_ref().is_some_and(|p| p.swimming);
@@ -22890,7 +24223,7 @@ index d45b62a..c5a9b01 100644
                  self.pad.touch.draw(&mut hud, &self.gui.atlas);
              }
              if !self.settings.keypad.enabled && (in_menu || !self.ui.hide_gui) {
-@@ -15245,6 +15728,13 @@ impl Game<'_> {
+@@ -15245,6 +15767,13 @@ impl Game<'_> {
          self.see_through_vertices.clear();
          self.glowing_vertices.get_mut().clear();
          self.shadow_only_vertices.get_mut().clear();
@@ -22904,7 +24237,7 @@ index d45b62a..c5a9b01 100644
          let skip_world = title || skip_world_for_blur;
          if !skip_world {
              entities = horizon_client::spans::time("entity_geometry", || {
-@@ -15303,10 +15793,19 @@ impl Game<'_> {
+@@ -15303,10 +15832,19 @@ impl Game<'_> {
          }
          let weather = if !skip_world && self.dim == Dim::Overworld && self.settings.horizon.weather
          {
@@ -22925,7 +24258,7 @@ index d45b62a..c5a9b01 100644
          let border = (!skip_world)
              .then(|| self.border_draw(camera.to_array(), alpha as f32))
              .flatten();
-@@ -15330,6 +15829,7 @@ impl Game<'_> {
+@@ -15330,6 +15868,7 @@ impl Game<'_> {
          let shadow_only = std::mem::take(self.shadow_only_vertices.get_mut());
          let frame = Frame {
              weather: &weather,
@@ -22933,7 +24266,7 @@ index d45b62a..c5a9b01 100644
              weather_time: horizon_client::weather::Time::new(self.world.game_time, alpha as f32),
              nether_lighting: self.dim == Dim::Nether,
              camera,
-@@ -15483,6 +15983,13 @@ impl Game<'_> {
+@@ -15483,6 +16022,13 @@ impl Game<'_> {
                  self.settings.chunk_fade
              },
          };
@@ -22947,7 +24280,7 @@ index d45b62a..c5a9b01 100644
          let result = match self.renderer.as_mut() {
              Some(renderer) => {
                  renderer.set_pass_timing(self.debug);
-@@ -15490,6 +15997,8 @@ impl Game<'_> {
+@@ -15490,6 +16036,8 @@ impl Game<'_> {
              }
              None => Err("renderer".into()),
          };
@@ -22956,7 +24289,7 @@ index d45b62a..c5a9b01 100644
          // Restore storage even when rendering fails (for example, a lost surface).
          self.entity_vertices = entities;
          *self.entity_spans.get_mut() = entity_spans;
-@@ -15587,6 +16096,97 @@ impl Game<'_> {
+@@ -15587,6 +16135,97 @@ impl Game<'_> {
              .chain(self.spectated_post_effect.map(str::to_owned))
              .collect()
      }
@@ -23054,7 +24387,7 @@ index d45b62a..c5a9b01 100644
      /// `Screen.extractBlurredBackground` over the panorama or the world and
      /// HUD, when `menuBackgroundBlurriness` is at least 1.
      fn menu_blur(&self) -> Option<f32> {
-@@ -16206,6 +16806,10 @@ impl Game<'_> {
+@@ -16206,6 +16845,10 @@ impl Game<'_> {
  impl ApplicationHandler for Game<'_> {
      #[cfg(target_os = "android")]
      fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
@@ -23065,7 +24398,7 @@ index d45b62a..c5a9b01 100644
          // Android may recreate the surface while the IME changes window size.
          // Preserve the text session; Android hides its window on real backgrounding.
          self.android_release_touch_keys(true);
-@@ -16313,6 +16917,10 @@ impl ApplicationHandler for Game<'_> {
+@@ -16313,6 +16956,10 @@ impl ApplicationHandler for Game<'_> {
          {
              // MouseHandler.onMove with the pointer grabbed; applied once per frame.
              #[cfg(target_os = "android")]
@@ -23076,7 +24409,7 @@ index d45b62a..c5a9b01 100644
              let (x, y) = {
                  if !horizon_client::android_runtime::note_input(
                      horizon_client::android_gamepad::InputMode::KeyboardMouse,
-@@ -16371,6 +16979,13 @@ impl Game<'_> {
+@@ -16371,6 +17018,13 @@ impl Game<'_> {
          if !ours {
              return;
          }
@@ -23090,7 +24423,7 @@ index d45b62a..c5a9b01 100644
          #[cfg(target_os = "android")]
          if let WindowEvent::KeyboardInput { event, .. } = &mut event
              && !matches!(event.physical_key, PhysicalKey::Code(_))
-@@ -16494,6 +17109,19 @@ impl Game<'_> {
+@@ -16494,6 +17148,19 @@ impl Game<'_> {
          {
              return;
          }
@@ -23110,7 +24443,7 @@ index d45b62a..c5a9b01 100644
          #[cfg(target_os = "android")]
          if matches!(&event,WindowEvent::KeyboardInput {event,..} if event.state==ElementState::Pressed && event.logical_key==winit::keyboard::Key::Named(winit::keyboard::NamedKey::BrowserBack))
          {
-@@ -16606,6 +17234,42 @@ impl Game<'_> {
+@@ -16606,6 +17273,42 @@ impl Game<'_> {
              }
          }
          #[cfg(target_os = "android")]
@@ -23153,7 +24486,7 @@ index d45b62a..c5a9b01 100644
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
              && (self
-@@ -16649,6 +17313,7 @@ impl Game<'_> {
+@@ -16649,6 +17352,7 @@ impl Game<'_> {
          if let WindowEvent::Touch(touch) = &event {
              use winit::event::TouchPhase;
              self.last_input = Instant::now();
@@ -23161,7 +24494,7 @@ index d45b62a..c5a9b01 100644
              self.pad.menu.keyboard_focus = false;
              let size = if let Some(r) = self.renderer.as_ref() {
                  winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
-@@ -16658,6 +17323,27 @@ impl Game<'_> {
+@@ -16658,6 +17362,27 @@ impl Game<'_> {
                  return;
              };
              self.pad.touch.viewport(size.width, size.height);
@@ -23189,7 +24522,7 @@ index d45b62a..c5a9b01 100644
              if self.pad.touch.editor.is_some() {
                  let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
                  let mut b = HudBatch::new([size.width, size.height]);
-@@ -16691,6 +17377,13 @@ impl Game<'_> {
+@@ -16691,6 +17416,13 @@ impl Game<'_> {
                  }
              }
              if touch.phase == TouchPhase::Cancelled {
@@ -23203,7 +24536,7 @@ index d45b62a..c5a9b01 100644
                  self.pad.touch.clear();
                  return;
              }
-@@ -16703,6 +17396,9 @@ impl Game<'_> {
+@@ -16703,6 +17435,9 @@ impl Game<'_> {
              self.pad.touch.in_menu = in_menu && !waiting_for_key;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -23213,7 +24546,7 @@ index d45b62a..c5a9b01 100644
              let touch_controls_hidden = !crate::touch_visible()
                  && self.pad.touch.hud_opacity_scale <= 0.01
                  && self.pad.touch.editor.is_none();
-@@ -16779,6 +17475,25 @@ impl Game<'_> {
+@@ -16779,6 +17514,25 @@ impl Game<'_> {
                  {
                      return;
                  }
@@ -23239,7 +24572,7 @@ index d45b62a..c5a9b01 100644
                  self.pad.in_use = true;
                  if !self.pad_in_menu() && !self.captured && self.focused {
                      self.capture(true);
-@@ -16791,7 +17506,9 @@ impl Game<'_> {
+@@ -16791,7 +17545,9 @@ impl Game<'_> {
                      ];
                      if let Some(slot) =
                          horizon_client::touch::hotbar_slot(batch.width, batch.height, point)
@@ -23250,7 +24583,7 @@ index d45b62a..c5a9b01 100644
                              touch.location.x as f32 / size.width.max(1) as f32,
                              touch.location.y as f32 / size.height.max(1) as f32,
                          ])
-@@ -16849,8 +17566,18 @@ impl Game<'_> {
+@@ -16849,8 +17605,18 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -23270,7 +24603,7 @@ index d45b62a..c5a9b01 100644
                      self.pad.touch.clear();
                      if let Err(error) = self.key_pressed(KeyCode::KeyT) {
                          log::warn!("Touch chat: {error}");
-@@ -16861,19 +17588,34 @@ impl Game<'_> {
+@@ -16861,19 +17627,34 @@ impl Game<'_> {
                      self.audio.play_button_click();
                      self.open_options(false);
                  } else if std::mem::take(&mut self.pad.touch.debug_requested) {
@@ -23307,14 +24640,10 @@ index d45b62a..c5a9b01 100644
                  if !self.android_inventory_controls() {
                      self.pad.touch.clear_world_gesture();
                  }
-@@ -16886,15 +17628,43 @@ impl Game<'_> {
+@@ -16886,6 +17667,22 @@ impl Game<'_> {
                      self.android_virtual_touch(touch, event_loop, id);
                      return;
                  }
--                self.handle_window_event(
--                    event_loop,
--                    id,
--                    WindowEvent::CursorMoved {
 +                // ZaRust MCPE controls: a finger on a scrollable list scrolls it, and
 +                // clicks only when it is let go without having moved.
 +                let list_touch = match self.gui_scale() {
@@ -23331,11 +24660,10 @@ index d45b62a..c5a9b01 100644
 +                if list_touch == touch_scroll::TouchScrollEvent::Taken {
 +                    return;
 +                }
-+                self.handle_window_event(
-+                    event_loop,
-+                    id,
-+                    WindowEvent::CursorMoved {
-                         device_id: touch.device_id,
+                 self.handle_window_event(
+                     event_loop,
+                     id,
+@@ -16894,7 +17691,19 @@ impl Game<'_> {
                          position: touch.location,
                      },
                  );
@@ -23356,7 +24684,7 @@ index d45b62a..c5a9b01 100644
                      self.handle_window_event(
                          event_loop,
                          id,
-@@ -16954,6 +17724,10 @@ impl Game<'_> {
+@@ -16954,6 +17763,10 @@ impl Game<'_> {
              }
          }
          if let WindowEvent::Focused(false) = &event {
@@ -23367,7 +24695,7 @@ index d45b62a..c5a9b01 100644
              #[cfg(target_os = "android")]
              {
                  self.os_mouse_captured = false;
-@@ -16972,7 +17746,10 @@ impl Game<'_> {
+@@ -16972,7 +17785,10 @@ impl Game<'_> {
                  &mut self.physical_keys,
                  &self.settings.keys,
                  &mut self.toggles,
@@ -23379,7 +24707,7 @@ index d45b62a..c5a9b01 100644
                  [
                      self.pad
                          .holds_action(&self.settings.controller, "key.sneak"),
-@@ -17124,6 +17901,45 @@ impl Game<'_> {
+@@ -17124,6 +17940,45 @@ impl Game<'_> {
          {
              return;
          }
@@ -23425,7 +24753,7 @@ index d45b62a..c5a9b01 100644
          if self.pending_save.is_some() {
              match event {
                  WindowEvent::CloseRequested => {
-@@ -17322,7 +18138,7 @@ impl Game<'_> {
+@@ -17322,7 +18177,7 @@ impl Game<'_> {
                          // player sneaking or sprinting until the key is tapped.
                          for (slot, needs_toggle) in [
                              self.settings.toggle_crouch,
@@ -23434,7 +24762,7 @@ index d45b62a..c5a9b01 100644
                              self.settings.toggle_attack,
                              self.settings.toggle_use,
                          ]
-@@ -17481,7 +18297,11 @@ impl Game<'_> {
+@@ -17481,7 +18336,11 @@ impl Game<'_> {
                      let bundle = bundles::takes_bundle_wheel(self.screen)
                          && d != 0.0
                          && self.bundle_scroll(scaled(raw_x), scaled(raw_y));
@@ -23447,7 +24775,7 @@ index d45b62a..c5a9b01 100644
                          self.creative_screen.wheel(f64::from(d), &self.pack.names);
                      }
                      if self.screen == Screen::Inventory
-@@ -17572,26 +18392,7 @@ impl Game<'_> {
+@@ -17572,26 +18431,7 @@ impl Game<'_> {
                      button: MouseButton::Left,
                      ..
                  } if self.title.is_some() && state == ElementState::Pressed => {
@@ -23475,7 +24803,7 @@ index d45b62a..c5a9b01 100644
                  }
                  WindowEvent::MouseInput { .. } if self.title.is_some() => {}
                  WindowEvent::MouseInput { state, button, .. } if self.book.is_some() => {
-@@ -18166,12 +18967,34 @@ impl Game<'_> {
+@@ -18166,12 +19006,34 @@ impl Game<'_> {
                      self.mods_frame(elapsed);
                      self.poll_moved_extras();
                      self.extras_retry()?;
@@ -23510,7 +24838,7 @@ index d45b62a..c5a9b01 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18196,6 +19019,10 @@ impl Game<'_> {
+@@ -18196,6 +19058,10 @@ impl Game<'_> {
                      }
                      #[cfg(target_os = "android")]
                      let mut performance_sample = None;
@@ -23521,7 +24849,7 @@ index d45b62a..c5a9b01 100644
                      if let Some(r) = self.renderer.as_mut() {
                          let cpu = now.elapsed().saturating_sub(r.last_wait);
                          if rendered {
-@@ -18218,8 +19045,78 @@ impl Game<'_> {
+@@ -18218,8 +19084,78 @@ impl Game<'_> {
                                  ms(render),
                              ];
                              self.frame_stats.record_phases(phases);
@@ -23600,7 +24928,7 @@ index d45b62a..c5a9b01 100644
                                  performance_sample = crate::performance::record(
                                      ms(elapsed),
                                      ms(cpu),
-@@ -18235,6 +19132,11 @@ impl Game<'_> {
+@@ -18235,6 +19171,11 @@ impl Game<'_> {
                      if let Some(sample) = performance_sample {
                          crate::performance::submit(sample, self.android_performance_context());
                      }
@@ -23612,7 +24940,7 @@ index d45b62a..c5a9b01 100644
                      self.limit_frame();
                      self.pause = self.pauses_game();
                      if let Some(server) = &self.integrated {
-@@ -18277,12 +19179,63 @@ impl Game<'_> {
+@@ -18277,12 +19218,63 @@ impl Game<'_> {
                      if !consumed && let Some(Err(error)) = finished {
                          log::warn!("Horizon: couldn't save the world icon: {error}");
                      }
@@ -23676,7 +25004,7 @@ index d45b62a..c5a9b01 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18360,6 +19313,16 @@ impl Game<'_> {
+@@ -18360,6 +19352,16 @@ impl Game<'_> {
                  return;
              }
          }
@@ -23693,7 +25021,7 @@ index d45b62a..c5a9b01 100644
          if self.pending_save.is_some() {
              match self.poll_closing_save() {
                  Ok(true) => crate::game::exit_app(event_loop),
-@@ -18379,7 +19342,12 @@ impl Game<'_> {
+@@ -18379,7 +19381,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -23707,7 +25035,7 @@ index d45b62a..c5a9b01 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18392,12 +19360,23 @@ impl Game<'_> {
+@@ -18392,12 +19399,23 @@ impl Game<'_> {
              event_loop.exit();
              return;
          }
@@ -23732,7 +25060,7 @@ index d45b62a..c5a9b01 100644
          self.pause_if_inactive();
          if self.options.frames.is_some() && self.started.elapsed() > self.options.timeout {
              self.error = Some("frame-limited run timed out".into());
-@@ -18433,6 +19412,17 @@ impl Game<'_> {
+@@ -18433,6 +19451,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -23750,7 +25078,7 @@ index d45b62a..c5a9b01 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +19491,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +19530,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -23758,7 +25086,7 @@ index d45b62a..c5a9b01 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +19536,10 @@ impl<'a> Game<'a> {
+@@ -18545,6 +19575,10 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -23769,7 +25097,7 @@ index d45b62a..c5a9b01 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -18558,6 +19553,8 @@ impl<'a> Game<'a> {
+@@ -18558,6 +19592,8 @@ impl<'a> Game<'a> {
              destroying: HashMap::new(),
              destroy_delay: 0,
              use_delay: 0,
@@ -23778,7 +25106,7 @@ index d45b62a..c5a9b01 100644
              creative,
              mode: if creative {
                  horizon_client::command::args::GameMode::Creative
-@@ -18719,6 +19716,8 @@ impl<'a> Game<'a> {
+@@ -18719,6 +19755,8 @@ impl<'a> Game<'a> {
              avatar: Default::default(),
              flash: 0,
              rain_sound_time: 0,
@@ -23787,7 +25115,7 @@ index d45b62a..c5a9b01 100644
              lightning_seen: [0; 2],
              sleeping: None,
              sleep_timer: 0,
-@@ -18795,6 +19794,11 @@ impl<'a> Game<'a> {
+@@ -18795,6 +19833,11 @@ impl<'a> Game<'a> {
                  downloads
              }),
              skin_profiles: RefCell::new(horizon_client::skins::Resolver::new()),
@@ -23799,7 +25127,7 @@ index d45b62a..c5a9b01 100644
              skin_slots: horizon_client::skins::SkinSlots::new(horizon_client::hud::SKIN_SLOTS),
              trim_slots: Vec::new(),
              cart_models: prepared.cart_models,
-@@ -18885,6 +19889,8 @@ impl<'a> Game<'a> {
+@@ -18885,6 +19928,8 @@ impl<'a> Game<'a> {
              text_selection: Default::default(),
              saved_for_exit: false,
              pending_save: None,
@@ -23808,7 +25136,7 @@ index d45b62a..c5a9b01 100644
              world_icon: None,
              forced_hit: None,
              tick_hit: None,
-@@ -19054,10 +20060,204 @@ impl WorldRestLoader {
+@@ -19054,10 +20099,204 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -24014,7 +25342,7 @@ index d45b62a..c5a9b01 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19071,6 +20271,17 @@ impl Game<'_> {
+@@ -19071,6 +20310,17 @@ impl Game<'_> {
          }
          self.pending_entry = Some(entry);
          log::info!("Horizon: world entry waiting for world resources");
@@ -24032,7 +25360,7 @@ index d45b62a..c5a9b01 100644
          Ok(true)
      }
  
-@@ -19094,6 +20305,20 @@ impl Game<'_> {
+@@ -19094,6 +20344,20 @@ impl Game<'_> {
                  self.finish_open_world(prepared?)?;
              }
          }
@@ -24053,7 +25381,7 @@ index d45b62a..c5a9b01 100644
          if self.rest_loader.is_some() {
              return Ok(());
          }
-@@ -19103,6 +20328,12 @@ impl Game<'_> {
+@@ -19103,6 +20367,12 @@ impl Game<'_> {
                  horizon_client::title::Mode::Main | horizon_client::title::Mode::Multiplayer(_)
              )
          });
@@ -24066,7 +25394,7 @@ index d45b62a..c5a9b01 100644
          world_loading::preload_world_data(
              on_world_screens,
              &self.options.resources,
-@@ -19111,6 +20342,34 @@ impl Game<'_> {
+@@ -19111,6 +20381,34 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -24101,7 +25429,7 @@ index d45b62a..c5a9b01 100644
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +20419,31 @@ impl Game<'_> {
+@@ -19160,14 +20458,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -24136,7 +25464,7 @@ index d45b62a..c5a9b01 100644
              return;
          }
          if !self
-@@ -19403,6 +20679,24 @@ impl Progress {
+@@ -19403,6 +20718,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -24161,7 +25489,7 @@ index d45b62a..c5a9b01 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19467,7 +20761,8 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
+@@ -19467,7 +20800,8 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
  /// `load_resources` binds them into the pack tables and `WorldCore`.
  struct CoreTables {
      assets: Assets,
@@ -24171,7 +25499,7 @@ index d45b62a..c5a9b01 100644
      item_renderer: horizon_client::item_render::ItemRenderer,
      visibility: horizon_world::block_render::FaceVisibility,
      gameplay: GameplayTables,
-@@ -19487,6 +20782,188 @@ struct GameplayTables {
+@@ -19487,6 +20821,302 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -24183,15 +25511,18 @@ index d45b62a..c5a9b01 100644
 +    // the stage starts are not in it (they have lines of their own).
 +    #[cfg(target_os = "android")]
 +    let before = thread_schedstat();
++    #[cfg(target_os = "android")]
++    let stat_before = thread_stat();
 +    let result = work();
 +    #[cfg(target_os = "android")]
 +    {
 +        let ran = match (before, thread_schedstat()) {
 +            (Some((run0, wait0)), Some((run1, wait1))) => format!(
-+                " (this thread ran {} ms, waited {} ms for a core{})",
++                " (this thread ran {} ms, waited {} ms for a core{}{})",
 +                run1.saturating_sub(run0) / 1_000_000,
 +                wait1.saturating_sub(wait0) / 1_000_000,
-+                thread_core_note()
++                thread_core_note(),
++                thread_stat_note(stat_before)
 +            ),
 +            _ => String::new(),
 +        };
@@ -24236,6 +25567,8 @@ index d45b62a..c5a9b01 100644
 +            }
 +        ));
 +        crate::host::mark_start_clean();
++        // ZaRust R43 (consistency): what the phone has to give now the title is up.
++        system_state_line("at the title");
 +        table_cache::title_reached();
 +        // ZaRust R29 (consistency): the event thread's own share of this start.
 +        if let Some((run, wait)) = thread_schedstat() {
@@ -24261,6 +25594,115 @@ index d45b62a..c5a9b01 100644
 +    let text = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
 +    let mut fields = text.split_whitespace();
 +    Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
++}
++
++/// ZaRust R43 (consistency): the calling thread's own counters (time in its code
++/// and in the kernel, pages it was given), from `/proc/thread-self/stat`.
++#[cfg(target_os = "android")]
++pub(crate) fn thread_stat() -> Option<horizon_core::start_notes::ThreadStat> {
++    horizon_core::start_notes::parse_thread_stat(
++        &std::fs::read_to_string("/proc/thread-self/stat").ok()?,
++    )
++}
++
++/// ZaRust R43 (consistency): what the calling thread did since `before`: how much
++/// of its time was the kernel's (memory handed out, files read in) and how many
++/// pages it was given. One clock tick is 10 ms on Android. Measuring only.
++#[cfg(target_os = "android")]
++pub(crate) fn thread_stat_note(before: Option<horizon_core::start_notes::ThreadStat>) -> String {
++    match (before, thread_stat()) {
++        (Some(before), Some(after)) => horizon_core::start_notes::stage_note(before, after, 10),
++        _ => String::new(),
++    }
++}
++
++/// ZaRust R43 (consistency): the groups of cores that share a clock, from the
++/// system's own list (`cpufreq/policy*`): which cores, their top speed, what the
++/// system allows now and what they run at. Nothing is assumed about which cores
++/// are the fast ones.
++#[cfg(target_os = "android")]
++fn core_groups() -> Vec<horizon_core::start_notes::CoreGroup> {
++    let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu/cpufreq") else {
++        return Vec::new();
++    };
++    let mut groups = Vec::new();
++    for entry in entries.flatten() {
++        let dir = entry.path();
++        if !entry.file_name().to_string_lossy().starts_with("policy") {
++            continue;
++        }
++        let text = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
++        let khz = |name: &str| text(name).and_then(|t| t.trim().parse::<u32>().ok());
++        let (Some(cores), Some(top_khz)) = (text("related_cpus"), khz("cpuinfo_max_freq")) else {
++            continue;
++        };
++        groups.push(horizon_core::start_notes::CoreGroup {
++            cores,
++            top_khz,
++            allowed_khz: khz("scaling_max_freq").unwrap_or(top_khz),
++            now_khz: khz("scaling_cur_freq").unwrap_or(0),
++        });
++    }
++    groups
++}
++
++/// ZaRust R43 (consistency): one line with what the phone has to give at this
++/// moment of the start: memory (available, free, swap) and the cores' speeds with
++/// what the system allows them. Parts the system does not tell are left out.
++#[cfg(target_os = "android")]
++pub(crate) fn system_state_line(moment: &str) {
++    let memory = std::fs::read_to_string("/proc/meminfo")
++        .ok()
++        .and_then(|text| horizon_core::start_notes::memory_note(&text));
++    // Readable only on some systems: how long tasks stalled for memory lately.
++    let pressure = std::fs::read_to_string("/proc/pressure/memory")
++        .ok()
++        .and_then(|text| text.lines().next().map(str::to_owned));
++    let cores = horizon_core::start_notes::cores_note(&core_groups());
++    let mut parts = Vec::new();
++    if let Some(memory) = memory {
++        parts.push(memory);
++    }
++    if let Some(pressure) = pressure {
++        parts.push(format!("memory pressure: {pressure}"));
++    }
++    if !cores.is_empty() {
++        parts.push(cores);
++    }
++    if !parts.is_empty() {
++        crate::host::log(&format!(
++            "Horizon engine: phone state {moment}: {}.",
++            parts.join("; ")
++        ));
++    }
++}
++
++/// ZaRust R43 (consistency): the renderer's own marks inside one step, as one
++/// line: "[N ms] part {cpu, MHz, cpu time}; ..." counted from `from`, with what
++/// the calling thread did in the whole step. Measuring only.
++#[cfg(target_os = "android")]
++pub(crate) fn renderer_step_line(
++    step: &str,
++    from: Instant,
++    stat_before: Option<horizon_core::start_notes::ThreadStat>,
++) {
++    let marks = horizon_client::gfx::take_startup_marks();
++    if !horizon_client::android_runtime::host_mode() {
++        return;
++    }
++    let mut line = format!("Horizon engine: startup timing: {step} steps:");
++    for (mark, at) in marks {
++        line.push_str(&format!(
++            " [{} ms] {mark};",
++            at.saturating_duration_since(from).as_millis()
++        ));
++    }
++    line.push_str(&format!(
++        " whole step {} ms{}",
++        from.elapsed().as_millis(),
++        thread_stat_note(stat_before)
++    ));
++    crate::host::log(&line);
 +}
 +
 +/// ZaRust R29 (consistency): ", on cpu N at F MHz" for the calling thread, from two
@@ -24360,7 +25802,7 @@ index d45b62a..c5a9b01 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19495,8 +20972,32 @@ fn load_core(
+@@ -19495,8 +21125,32 @@ fn load_core(
      headless: bool,
      parallel: bool,
      progress: &Progress,
@@ -24394,7 +25836,7 @@ index d45b62a..c5a9b01 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,17 +21009,45 @@ fn load_core(
+@@ -19508,17 +21162,45 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -24450,7 +25892,7 @@ index d45b62a..c5a9b01 100644
                  Ok((render, item_renderer))
              });
              // Nor the face visibility the mesher and the block entity
-@@ -19527,18 +21056,22 @@ fn load_core(
+@@ -19527,18 +21209,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -24478,7 +25920,7 @@ index d45b62a..c5a9b01 100644
              (
                  render.join(),
                  gameplay,
-@@ -19566,21 +21099,69 @@ fn load_core(
+@@ -19566,21 +21252,76 @@ fn load_core(
          render,
      }))
  }
@@ -24491,6 +25933,13 @@ index d45b62a..c5a9b01 100644
 +/// ZaRust start-up R41: `false` prepares the world's textures at the hand-over
 +/// step and gives them to the renderer in the hand-over itself, as before.
 +const EARLY_WORLD_TEXTURES: bool = true;
++/// ZaRust start-up R43: `false` reads the menu bundle's three parts (atlas,
++/// panorama, sound list) one after the other on the loader thread, as before.
++const UI_BUNDLE_TOGETHER: bool = true;
++/// ZaRust start-up R43: `false` loads the game's own CPU resources after the core
++/// tables are ready, as before, instead of on the loader thread while it would
++/// only wait for them.
++const GAME_CPU_EARLY: bool = true;
 +
 +/// The world's textures prepared early, with the world border's image they hold.
 +struct EarlyWorld {
@@ -24555,7 +26004,7 @@ index d45b62a..c5a9b01 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19589,15 +21170,23 @@ fn gameplay_tables(
+@@ -19589,15 +21330,23 @@ fn gameplay_tables(
      );
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
@@ -24584,7 +26033,7 @@ index d45b62a..c5a9b01 100644
          motion: motion?,
          behaviour_json,
          facts,
-@@ -19621,6 +21210,33 @@ fn load_resources(
+@@ -19621,6 +21370,35 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -24605,6 +26054,8 @@ index d45b62a..c5a9b01 100644
 +            std::thread::available_parallelism().map_or(0, |n| n.get()),
 +            nice.as_deref().unwrap_or("unknown")
 +        ));
++        // ZaRust R43 (consistency): what the phone has to give as loading starts.
++        system_state_line("as loading starts");
 +        // The start-up bar began with the engine (`host::run`): the data check is
 +        // over, the data file is checked (or written, counted in files) now.
 +        boot_reach("data file");
@@ -24618,9 +26069,27 @@ index d45b62a..c5a9b01 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19663,7 +21279,14 @@ fn load_resources(
-     let (core, loaded_gui) = loop {
-         let (ui, core) = std::thread::scope(|scope| {
+@@ -19632,6 +21410,12 @@ fn load_resources(
+     let load_ui = |root: &std::path::Path| {
+         if headless {
+             UiResources::server(root)
++        } else if UI_BUNDLE_TOGETHER && menu && threads > 1 {
++            UiResources::load_together(root, vanilla_root)
++        } else if menu {
++            sub_timed("menu bundle (atlas, panorama, sound list)", || {
++                UiResources::load(root, vanilla_root)
++            })
+         } else {
+             UiResources::load(root, vanilla_root)
+         }
+@@ -19660,17 +21444,35 @@ fn load_resources(
+             Some(ui)
+         }
+     };
+-    let (core, loaded_gui) = loop {
+-        let (ui, core) = std::thread::scope(|scope| {
++    let (core, loaded_gui, mut early_game_cpu) = loop {
++        let (ui, core, early_game_cpu) = std::thread::scope(|scope| {
              let core = Step::spawn(scope, parallel, || {
 -                load_core(&root, headless, parallel, progress)
 +                load_core(
@@ -24633,8 +26102,28 @@ index d45b62a..c5a9b01 100644
 +                )
              });
              let ui = load_ui(&root).map(|ui| offer(ui, &root));
-             (ui, core.join())
-@@ -19707,7 +21330,6 @@ fn load_resources(
+-            (ui, core.join())
++            // ZaRust start-up R43: this thread has nothing left but to wait for
++            // the core tables. The game's own CPU resources read only files of
++            // this root (entity models, paintings, frames, creative tabs), none
++            // of the tables being built, so they are loaded in that wait. A
++            // failure is kept and reported where it always was.
++            let early_game_cpu = (GAME_CPU_EARLY && menu && parallel && ui.is_ok()).then(|| {
++                sub_timed("game CPU resources (early, beside the core tables)", || {
++                    GameCpuResources::load(&root)
++                })
++            });
++            (ui, core.join(), early_game_cpu)
+         });
+         let packs = root != vanilla_root;
+         let failure = match (ui, core) {
+-            (Ok(gui), Ok(Ok(core))) => break (core, gui),
++            // Loaded for this very root: a failed pack starts again with another.
++            (Ok(gui), Ok(Ok(core))) => break (core, gui, early_game_cpu),
+             (Err(e), _) if packs => e.to_string(),
+             (_, Ok(Err(e))) if packs => e,
+             (_, Ok(Err(e))) => {
+@@ -19707,7 +21509,6 @@ fn load_resources(
          collision,
      } = core;
      let assets = Arc::new(assets);
@@ -24642,7 +26131,7 @@ index d45b62a..c5a9b01 100644
      let biomes = Arc::new(biomes);
      if let Some(folder) = launch_world {
          world_loading::preload_launch_world(folder, &root, assets.registry, biomes.clone());
-@@ -19746,16 +21368,77 @@ fn load_resources(
+@@ -19746,16 +21547,73 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -24673,6 +26162,14 @@ index d45b62a..c5a9b01 100644
 +    // as the ones made here were. Claimed: the event thread gave them to the
 +    // loading renderer (or is doing so), and `Loading::finish` knows.
 +    let early = EARLY_WORLD.settle(&pack.render);
++    // ZaRust start-up R43: the game's CPU resources loaded during the wait for
++    // the core tables, else loaded now as before.
++    let mut game_cpu_resources = |root: &std::path::Path| match early_game_cpu.take() {
++        Some(loaded) => loaded,
++        None => sub_timed("game CPU resources (handoff CPU)", || {
++            GameCpuResources::load(root)
++        }),
++    };
 +    let early_claimed = matches!(early, horizon_core::early_slot::Settled::Claimed);
 +    if menu {
 +        stage_line(format!(
@@ -24688,19 +26185,9 @@ index d45b62a..c5a9b01 100644
 +    let (game_cpu, renderer_cpu) = if let (true, horizon_core::early_slot::Settled::Prepared(early)) =
 +        (menu, early)
 +    {
-+        (
-+            Some(sub_timed("game CPU resources (handoff CPU)", || {
-+                GameCpuResources::load(&root)
-+            })?),
-+            Some(early.prepared),
-+        )
++        (Some(game_cpu_resources(&root)?), Some(early.prepared))
 +    } else if menu && early_claimed {
-+        (
-+            Some(sub_timed("game CPU resources (handoff CPU)", || {
-+                GameCpuResources::load(&root)
-+            })?),
-+            None,
-+        )
++        (Some(game_cpu_resources(&root)?), None)
 +    } else if menu && parallel && HANDOFF_CPU_TOGETHER {
 +        let (game_cpu, textures) = std::thread::scope(|scope| {
 +            let pack = &pack;
@@ -24709,22 +26196,20 @@ index d45b62a..c5a9b01 100644
 +                    prepare_renderer_textures(pack)
 +                })
 +            });
-+            let game_cpu = sub_timed("game CPU resources (handoff CPU)", || {
-+                GameCpuResources::load(&root)
-+            });
++            let game_cpu = game_cpu_resources(&root);
 +            (game_cpu, textures.join().unwrap())
 +        });
 +        (Some(game_cpu?), Some(textures))
 +    } else {
 +        (
-+            menu.then(|| GameCpuResources::load(&root)).transpose()?,
++            menu.then(|| game_cpu_resources(&root)).transpose()?,
 +            menu.then(|| prepare_renderer_textures(&pack)),
 +        )
 +    };
      if menu {
          log::info!(
              "Horizon: handoff CPU resources prepared on worker in {} ms",
-@@ -19767,7 +21450,14 @@ fn load_resources(
+@@ -19767,7 +21625,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -24740,7 +26225,7 @@ index d45b62a..c5a9b01 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19793,10 +21483,11 @@ fn load_resources(
+@@ -19793,10 +21658,11 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -24754,7 +26239,7 @@ index d45b62a..c5a9b01 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +21514,11 @@ fn load_resources(
+@@ -19823,10 +21689,11 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -24768,7 +26253,7 @@ index d45b62a..c5a9b01 100644
          }
          None
      };
-@@ -19864,49 +21556,62 @@ fn load_world_rest(
+@@ -19864,49 +21731,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -24847,7 +26332,7 @@ index d45b62a..c5a9b01 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +21651,21 @@ fn load_world_rest(
+@@ -19946,14 +21826,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -24871,7 +26356,7 @@ index d45b62a..c5a9b01 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -19980,13 +21692,19 @@ fn load_world_rest(
+@@ -19980,13 +21867,19 @@ fn load_world_rest(
  
  /// CPU mip chains for the block sprites and world border.
  fn prepare_renderer_textures(pack: &PackResources) -> horizon_client::gfx::PreparedTextures {
@@ -24893,7 +26378,7 @@ index d45b62a..c5a9b01 100644
      )
      .with_pbr(
          &assets.pbr_normals,
-@@ -20144,6 +21862,7 @@ fn hwnd(window: &Window) -> Option<isize> {
+@@ -20144,6 +22037,7 @@ fn hwnd(window: &Window) -> Option<isize> {
  pub(crate) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
      Frame {
          weather: &[],
@@ -24901,7 +26386,7 @@ index d45b62a..c5a9b01 100644
          weather_time: horizon_client::weather::Time::new(0, 0.0),
          camera: glam::DVec3::new(0.5, 100.0, 0.5),
          yaw: 0.0,
-@@ -20450,6 +22169,9 @@ struct Loading {
+@@ -20450,6 +22344,9 @@ struct Loading {
      loaded: Option<std::result::Result<Loaded, String>>,
      renderer_job: Option<JoinHandle<std::result::Result<Renderer, String>>>,
      prepared_renderer: Option<Renderer>,
@@ -24911,7 +26396,7 @@ index d45b62a..c5a9b01 100644
      /// The loader's `Done` arrived: its channel closing afterwards is expected.
      delivered: bool,
      handle: Option<JoinHandle<()>>,
-@@ -20458,6 +22180,68 @@ struct Loading {
+@@ -20458,6 +22355,75 @@ struct Loading {
      error: Option<Box<dyn std::error::Error>>,
  }
  impl Loading {
@@ -24950,6 +26435,11 @@ index d45b62a..c5a9b01 100644
 +            return;
 +        };
 +        let at = Instant::now();
++        #[cfg(target_os = "android")]
++        let stat_before = {
++            let _ = horizon_client::gfx::take_startup_marks();
++            thread_stat()
++        };
 +        let given = renderer.set_world_assets(
 +            &assets.pixels,
 +            assets.sprite_size,
@@ -24973,6 +26463,8 @@ index d45b62a..c5a9b01 100644
 +        log::info!("Horizon: {text}");
 +        #[cfg(target_os = "android")]
 +        crate::host::timing(&text);
++        #[cfg(target_os = "android")]
++        renderer_step_line("world textures (early)", at, stat_before);
 +        if given.is_ok() {
 +            self.world_assets_given = Some(assets);
 +        }
@@ -24980,7 +26472,7 @@ index d45b62a..c5a9b01 100644
      /// Keep window/input/lifecycle events flowing while Vulkan creates the
      /// full game's textures and pipelines. The worker never owns a surface.
      fn prepare_renderer(&mut self) -> Result<()> {
-@@ -20527,10 +22311,10 @@ impl Loading {
+@@ -20527,10 +22493,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -24993,7 +26485,7 @@ index d45b62a..c5a9b01 100644
                      result
                  })?,
          );
-@@ -20583,6 +22367,8 @@ impl Loading {
+@@ -20583,6 +22549,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -25002,7 +26494,7 @@ index d45b62a..c5a9b01 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20606,6 +22392,12 @@ impl Loading {
+@@ -20606,6 +22574,12 @@ impl Loading {
              stop
          });
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
@@ -25015,7 +26507,7 @@ index d45b62a..c5a9b01 100644
          match loading_renderer(
              window.clone(),
              offscreen,
-@@ -20616,7 +22408,34 @@ impl Loading {
+@@ -20616,7 +22590,34 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -25050,12 +26542,17 @@ index d45b62a..c5a9b01 100644
              }
              Err(e) => {
                  #[cfg(target_os = "windows")]
-@@ -20663,11 +22482,18 @@ impl Loading {
+@@ -20663,11 +22664,25 @@ impl Loading {
          };
          let bundle = self.gui.as_ref().expect("the menu bundle was just set");
          if let Some(renderer) = &mut self.renderer {
 +            #[cfg(target_os = "android")]
 +            let ui_at = Instant::now();
++            #[cfg(target_os = "android")]
++            let ui_stat = {
++                let _ = horizon_client::gfx::take_startup_marks();
++                thread_stat()
++            };
              if let Err(e) = renderer.set_loading_ui(&bundle.atlas, bundle.panorama.as_ref()) {
                  self.error = Some(e);
              } else {
@@ -25066,10 +26563,12 @@ index d45b62a..c5a9b01 100644
 +                "title artwork given to the loading renderer (took {} ms)",
 +                ui_at.elapsed().as_millis()
 +            ));
++            #[cfg(target_os = "android")]
++            renderer_step_line("title artwork", ui_at, ui_stat);
              return;
          }
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-@@ -20683,6 +22509,7 @@ impl Loading {
+@@ -20683,6 +22698,7 @@ impl Loading {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
                  horizon_client::hud::GUI_SCALE.store(self.settings.gui_scale, Ordering::Relaxed);
                  self.renderer = Some(r);
@@ -25077,7 +26576,7 @@ index d45b62a..c5a9b01 100644
              }
              Err(e) => self.error = Some(e),
          }
-@@ -20716,6 +22543,8 @@ impl Loading {
+@@ -20716,6 +22732,8 @@ impl Loading {
              crate::game::exit_app(event_loop);
              return;
          }
@@ -25086,7 +26585,7 @@ index d45b62a..c5a9b01 100644
          #[cfg(target_os = "android")]
          if self.shown
              && self
-@@ -20734,6 +22563,25 @@ impl Loading {
+@@ -20734,6 +22752,25 @@ impl Loading {
              ));
              return;
          }
@@ -25112,7 +26611,7 @@ index d45b62a..c5a9b01 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,6 +22635,13 @@ impl Loading {
+@@ -20787,6 +22824,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -25126,7 +26625,7 @@ index d45b62a..c5a9b01 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20818,6 +22673,14 @@ impl Loading {
+@@ -20818,6 +22862,14 @@ impl Loading {
      }
      fn finish(&mut self, loaded: Loaded) -> Result<Option<split::Split<'static>>> {
          let handoff_at = Instant::now();
@@ -25141,7 +26640,7 @@ index d45b62a..c5a9b01 100644
          let mut options = self.options.take().ok_or("loading already finished")?;
          options.resources = loaded.root.clone();
          // StartupMenu owns world selection until it can hand it to Game.
-@@ -20848,16 +22711,28 @@ impl Loading {
+@@ -20848,16 +22900,35 @@ impl Loading {
              .filter(|r| r.matches_sprite_layout(loaded.pack.render.texture_layers))
          {
              let assets = &loaded.pack.render;
@@ -25165,6 +26664,11 @@ index d45b62a..c5a9b01 100644
 +            crate::host::timing(&format!(
 +                "hand-over: world textures already in the renderer = {given}"
 +            ));
++            #[cfg(target_os = "android")]
++            let stat_before = {
++                let _ = horizon_client::gfx::take_startup_marks();
++                thread_stat()
++            };
 +            if !given {
 +                renderer.set_world_assets(
 +                    &assets.pixels,
@@ -25176,11 +26680,13 @@ index d45b62a..c5a9b01 100644
 +                    (&loaded.pack.forcefield.2, loaded.pack.forcefield.0),
 +                    loaded.renderer_cpu,
 +                )?;
++                #[cfg(target_os = "android")]
++                renderer_step_line("world textures (in the hand-over)", renderer_at, stat_before);
 +            }
              renderer.hud.sprite_animations = gui
                  .atlas
                  .sprite_animations
-@@ -20937,6 +22812,11 @@ impl Loading {
+@@ -20937,6 +23008,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -25192,7 +26698,7 @@ index d45b62a..c5a9b01 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +22916,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +23112,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -25205,7 +26711,7 @@ index d45b62a..c5a9b01 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +22952,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +23148,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -25216,7 +26722,7 @@ index d45b62a..c5a9b01 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +22983,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +23179,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -25246,7 +26752,7 @@ index d45b62a..c5a9b01 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21111,7 +23022,7 @@ fn loading_app(
+@@ -21111,7 +23218,7 @@ fn loading_app(
      let loading = Loading {
          window: None,
          renderer: None,
@@ -25255,7 +26761,7 @@ index d45b62a..c5a9b01 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21126,6 +23037,7 @@ fn loading_app(
+@@ -21126,6 +23233,7 @@ fn loading_app(
          loaded: None,
          renderer_job: None,
          prepared_renderer: None,
@@ -25263,7 +26769,7 @@ index d45b62a..c5a9b01 100644
          delivered: false,
          handle: Some(loader),
          shown: false,
-@@ -21171,7 +23083,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,7 +23279,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -25275,7 +26781,7 @@ index d45b62a..c5a9b01 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +23205,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +23401,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -25284,7 +26790,7 @@ index d45b62a..c5a9b01 100644
      if !synchronous_startup(&options) {
          return run_loading(options, early_settings, vanilla_root, None, started);
      }
-@@ -22237,4 +24152,5 @@ fn write_level_for_role(
+@@ -22237,4 +24348,5 @@ fn write_level_for_role(
  #[cfg(target_os = "android")]
  pub(crate) fn android_reset_bundled_mods() {
      android_bundled::reset();
@@ -52140,7 +53646,7 @@ index 0000000..586629c
 +    }
 +}
 diff --git a/crates/horizon-core/src/lib.rs b/crates/horizon-core/src/lib.rs
-index f04ec21..75a0a99 100644
+index f04ec21..ff4be4d 100644
 --- a/crates/horizon-core/src/lib.rs
 +++ b/crates/horizon-core/src/lib.rs
 @@ -5,8 +5,10 @@
@@ -52154,11 +53660,12 @@ index f04ec21..75a0a99 100644
  pub mod fast_hash;
  pub mod geometry;
  pub mod jmath;
-@@ -17,7 +19,9 @@ pub mod player_texture;
+@@ -17,7 +19,10 @@ pub mod player_texture;
  pub mod position;
  pub mod prepared_files;
  pub mod random;
 +pub mod start_guard;
++pub mod start_notes;
  pub mod storage;
 +pub mod table_file;
  pub mod text;
@@ -52879,6 +54386,211 @@ index 0000000..cb60b78
 +        assert_eq!(next(Last::Finished, None, 7, 9).forgiven_before, 0);
 +        assert_eq!(next(Last::ClosedEarly, Some(guard(0)), 7, 9).forgiven_before, 1);
 +        assert_eq!(next(Last::Failed, Some(guard(1)), 7, 9), Guard { pid: 7, at_ms: 9, forgiven_before: 0 });
++    }
++}
+diff --git a/crates/horizon-core/src/start_notes.rs b/crates/horizon-core/src/start_notes.rs
+new file mode 100644
+index 0000000..749eee6
+--- /dev/null
++++ b/crates/horizon-core/src/start_notes.rs
+@@ -0,0 +1,199 @@
++//! ZaRust start-up R43 (consistency): what the system itself says about a
++//! stage of the start, read from small `/proc` and `/sys` texts. Only the
++//! parsing and the wording live here, so they can be tested without a phone;
++//! the game reads the files. Measuring only: nothing here changes what loads.
++//!
++//! Why: the same stage of the same build took 2 to 18 times longer in some
++//! starts than in others, with the thread on a fast core at the end of it. The
++//! existing lines say how long a thread ran and waited, not what it ran: its
++//! own code, or the kernel on its behalf (memory handed out page by page,
++//! files read in). These notes split that.
++
++/// One thread's counters from `/proc/thread-self/stat`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub struct ThreadStat {
++    /// Pages the thread touched for the first time (given by the kernel).
++    pub minor_faults: u64,
++    /// Pages that had to be read from storage (or back from swap).
++    pub major_faults: u64,
++    /// Clock ticks in the thread's own code.
++    pub user_ticks: u64,
++    /// Clock ticks in the kernel on the thread's behalf.
++    pub kernel_ticks: u64,
++    /// The core it ran on last.
++    pub cpu: u32,
++}
++
++/// The counters in one `stat` line. The name (field 2) may hold spaces and
++/// brackets, so the fields are counted from the last `)`.
++pub fn parse_thread_stat(stat: &str) -> Option<ThreadStat> {
++    let rest = stat.rsplit_once(')')?.1;
++    let fields: Vec<&str> = rest.split_whitespace().collect();
++    // After the name: index 0 is field 3 (state), so field N is index N - 3.
++    let at = |field: usize| fields.get(field - 3)?.parse::<u64>().ok();
++    Some(ThreadStat {
++        minor_faults: at(10)?,
++        major_faults: at(12)?,
++        user_ticks: at(14)?,
++        kernel_ticks: at(15)?,
++        cpu: u32::try_from(at(39)?).ok()?,
++    })
++}
++
++/// ", of that N ms in the kernel, P new pages (M read from storage)": what a
++/// thread did between two readings. `tick_ms` is one clock tick (10 on
++/// Android). Empty when the counters went backwards (another thread's line).
++pub fn stage_note(before: ThreadStat, after: ThreadStat, tick_ms: u64) -> String {
++    let (Some(user), Some(kernel), Some(minor), Some(major)) = (
++        after.user_ticks.checked_sub(before.user_ticks),
++        after.kernel_ticks.checked_sub(before.kernel_ticks),
++        after.minor_faults.checked_sub(before.minor_faults),
++        after.major_faults.checked_sub(before.major_faults),
++    ) else {
++        return String::new();
++    };
++    format!(
++        "; its own code {} ms, the kernel for it {} ms, {} new pages ({} read from storage)",
++        user * tick_ms,
++        kernel * tick_ms,
++        minor,
++        major
++    )
++}
++
++/// The memory the system has, from `/proc/meminfo` text, in MiB:
++/// "memory: 7421 MiB, 1830 available, 212 free, swap 1204 of 4095 free".
++/// Lines the text does not have are left out; `None` without `MemTotal`.
++pub fn memory_note(meminfo: &str) -> Option<String> {
++    let mib = |key: &str| {
++        meminfo.lines().find_map(|line| {
++            let rest = line.strip_prefix(key)?.strip_prefix(':')?;
++            let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
++            Some(kib / 1024)
++        })
++    };
++    let mut text = format!("memory: {} MiB", mib("MemTotal")?);
++    if let Some(v) = mib("MemAvailable") {
++        text.push_str(&format!(", {v} available"));
++    }
++    if let Some(v) = mib("MemFree") {
++        text.push_str(&format!(", {v} free"));
++    }
++    if let (Some(total), Some(free)) = (mib("SwapTotal"), mib("SwapFree")) {
++        text.push_str(&format!(", swap {free} of {total} free"));
++    }
++    Some(text)
++}
++
++/// One group of cores that share a clock (a cpufreq policy).
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct CoreGroup {
++    /// The cores, as the system lists them ("0-5", "6 7").
++    pub cores: String,
++    /// The fastest the cores can go, kHz.
++    pub top_khz: u32,
++    /// The fastest the system lets them go now, kHz.
++    pub allowed_khz: u32,
++    /// What they run at now, kHz.
++    pub now_khz: u32,
++}
++
++/// "cores 0-5: 1804 MHz now, allowed 1804 of 1804; cores 6-7: 2112 MHz now,
++/// allowed 2112 of 2323 (held back)". Slowest group first.
++pub fn cores_note(groups: &[CoreGroup]) -> String {
++    let mut groups = groups.to_vec();
++    groups.sort_by_key(|g| g.top_khz);
++    groups
++        .iter()
++        .map(|g| {
++            format!(
++                "cores {}: {} MHz now, allowed {} of {}{}",
++                g.cores.trim().replace(' ', ","),
++                g.now_khz / 1000,
++                g.allowed_khz / 1000,
++                g.top_khz / 1000,
++                if g.allowed_khz < g.top_khz { " (held back)" } else { "" }
++            )
++        })
++        .collect::<Vec<_>>()
++        .join("; ")
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // A real line's shape: the name holds a space and a bracket.
++    const STAT: &str = "12345 (world (rest) x) R 1 2 3 0 -1 4194368 5000 0 37 0 120 45 0 0 10 -10 30 0 99 123456 789 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 6 0 0 0 0 0";
++
++    #[test]
++    fn stat_fields_are_counted_from_the_last_bracket() {
++        assert_eq!(
++            parse_thread_stat(STAT),
++            Some(ThreadStat {
++                minor_faults: 5000,
++                major_faults: 37,
++                user_ticks: 120,
++                kernel_ticks: 45,
++                cpu: 6,
++            })
++        );
++        assert_eq!(parse_thread_stat("1 (x) R 1 2"), None);
++        assert_eq!(parse_thread_stat("no brackets"), None);
++    }
++
++    #[test]
++    fn a_stage_is_the_difference_of_two_readings() {
++        let before = parse_thread_stat(STAT).unwrap();
++        let after = ThreadStat {
++            minor_faults: 5000 + 16384,
++            major_faults: 37 + 3,
++            user_ticks: 120 + 25,
++            kernel_ticks: 45 + 160,
++            cpu: 7,
++        };
++        assert_eq!(
++            stage_note(before, after, 10),
++            "; its own code 250 ms, the kernel for it 1600 ms, 16384 new pages (3 read from storage)"
++        );
++        // Readings of two different threads: say nothing rather than nonsense.
++        assert_eq!(stage_note(after, before, 10), "");
++    }
++
++    #[test]
++    fn memory_is_told_in_mib_and_only_what_is_there() {
++        let text = "MemTotal:        7599468 kB\nMemFree:          217260 kB\nMemAvailable:    1874000 kB\nSwapTotal:       4194300 kB\nSwapFree:        1233000 kB\n";
++        assert_eq!(
++            memory_note(text).as_deref(),
++            Some("memory: 7421 MiB, 1830 available, 212 free, swap 1204 of 4095 free")
++        );
++        assert_eq!(
++            memory_note("MemTotal: 2048 kB\n").as_deref(),
++            Some("memory: 2 MiB")
++        );
++        assert_eq!(memory_note("MemFree: 1 kB\n"), None);
++        // "MemTotalX" is not "MemTotal".
++        assert_eq!(memory_note("MemTotalX: 5 kB\n"), None);
++    }
++
++    fn group(cores: &str, top: u32, allowed: u32, now: u32) -> CoreGroup {
++        CoreGroup {
++            cores: cores.into(),
++            top_khz: top,
++            allowed_khz: allowed,
++            now_khz: now,
++        }
++    }
++
++    #[test]
++    fn core_groups_read_slowest_first_and_say_when_held_back() {
++        let groups = [
++            group("6 7\n", 2_323_200, 2_112_000, 2_112_000),
++            group("0 1 2 3 4 5\n", 1_804_800, 1_804_800, 1_612_800),
++        ];
++        assert_eq!(
++            cores_note(&groups),
++            "cores 0,1,2,3,4,5: 1612 MHz now, allowed 1804 of 1804; cores 6,7: 2112 MHz now, allowed 2112 of 2323 (held back)"
++        );
 +    }
 +}
 diff --git a/crates/horizon-core/src/table_file.rs b/crates/horizon-core/src/table_file.rs
@@ -54557,10 +56269,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..8c78824
+index 0000000..af0630e
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,26341 @@
+@@ -0,0 +1,26710 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +index 8d067e6..c52d064 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
@@ -54975,6 +56687,320 @@ index 0000000..8c78824
 + /**
 +  * 自动处理按钮样式 - 优化版本
 +  * @param isPressed 按钮是否处于按下的状态
++diff --git a/PetLib/src/main/java/com/movtery/petlib/PetController.kt b/PetLib/src/main/java/com/movtery/petlib/PetController.kt
++index 6a4e395..1514444 100644
++--- a/PetLib/src/main/java/com/movtery/petlib/PetController.kt
+++++ b/PetLib/src/main/java/com/movtery/petlib/PetController.kt
++@@ -25,6 +25,7 @@ import android.graphics.PorterDuffXfermode
++ import android.os.Handler
++ import android.os.HandlerThread
++ import android.os.Looper
+++import android.os.Process
++ import android.util.Log
++ import android.view.Choreographer
++ import android.view.Surface
++@@ -40,10 +41,7 @@ private const val TAG = "PetLib"
++ /** 连续锁画布失败达到该次数后，判定表面已失效并停止帧驱动 */
++ private const val SURFACE_FAILURE_LIMIT = 10
++ 
++-/**
++- * 帧间隔下限
++- */
++-private const val MIN_FRAME_INTERVAL_NANOS = 1_000_000_000L / 60L * 9L / 10L
+++// ZaRust R43: the frame interval floor moved to PetFramePacing.kt (petMinFrameIntervalNanos).
++ 
++ /** 归一化到 (-π, π]，供最短路径回正 */
++ private fun wrapPi(angle: Float): Float {
++@@ -73,7 +71,12 @@ class PetController(
++     arm: ArmModel?,
++     private val defaultYaw: Float = 0f
++ ) : AutoCloseable {
++-    private val thread = HandlerThread("PetLibRender").apply { start() }
+++    // ZaRust R43: display priority, so the scheduler does not leave the raster behind other work.
+++    private val thread = if (PET_RENDER_THREAD_DISPLAY_PRIORITY) {
+++        HandlerThread("PetLibRender", Process.THREAD_PRIORITY_DISPLAY)
+++    } else {
+++        HandlerThread("PetLibRender")
+++    }.apply { start() }
++     private val handler = Handler(thread.looper)
++     private val mainHandler = Handler(Looper.getMainLooper())
++ 
++@@ -98,7 +101,9 @@ class PetController(
++         xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
++     }
++     private var surfaceFailures = 0
++-    private var lastRenderNanos = 0L
+++    // ZaRust R43: render thread only
+++    private val frameClock = PetFrameClock(petMinFrameIntervalNanos())
+++    private val frameStats = PetFrameStats()
++     private var lastSlowLogNanos = 0L
++     private var attachedSurface: Surface? = null
++     private val surfaceRef = AtomicReference<Surface?>(null)
++@@ -327,7 +332,8 @@ class PetController(
++             surfaceRef.set(surface)
++             attachedSurface = surface
++             surfaceFailures = 0
++-            lastRenderNanos = 0L
+++            frameClock.reset()
+++            frameStats.reset()
++             startFrameLoop()
++         }
++     }
++@@ -424,18 +430,11 @@ class PetController(
++         if (width <= 0 || height <= 0) return
++ 
++         // 帧率上限：跳过的帧不推进计时基准，帧间隔随之累积，动画按真实时间推进不受采样率影响
++-        val startedNanos = System.nanoTime()
++-        if (lastRenderNanos != 0L && startedNanos - lastRenderNanos < MIN_FRAME_INTERVAL_NANOS) {
++-            return
++-        }
++-
++         // 帧计时取自渲染线程的真实出帧间隔，帧率下降时动画仍按真实时间推进
++-        val dt = if (lastRenderNanos == 0L) {
++-            1f / 60f
++-        } else {
++-            ((startedNanos - lastRenderNanos) / 1_000_000_000f).coerceIn(0.001f, 0.25f)
++-        }
++-        lastRenderNanos = startedNanos
+++        // ZaRust R43: the same rule, kept in PetFrameClock; without a floor it draws on every
+++        // display frame it can keep up with.
+++        val startedNanos = System.nanoTime()
+++        val dt = frameClock.begin(startedNanos) ?: return
++ 
++         // surface 被系统侧失效时，lockCanvas 可能抛异常，也可能只返回 null 并由
++         // native 层打印错误。先锁画布再渲染，失败帧不产生渲染开销。
++@@ -451,6 +450,9 @@ class PetController(
++             onSurfaceFailure(surface)
++             return
++         }
+++        var lockedNanos = 0L
+++        var rasterStartNanos = 0L
+++        var rasterEndNanos = 0L
++         try {
++             var back = backBuffer
++             if (back == null || back.bitmap.width != width || back.bitmap.height != height) {
++@@ -458,7 +460,14 @@ class PetController(
++                 backBuffer = back
++             }
++             // 渲染直写位图像素，位图为预乘 RGBA，随 SRC 模式整幅覆写画布
++-            PetLibNative.nativeRender(ptr, width, height, startedNanos / 1_000_000_000f, dt, back.bitmap)
+++            // ZaRust R43: one preview in the raster pool at a time (see PetRasterGate).
+++            val target = back.bitmap
+++            lockedNanos = System.nanoTime()
+++            PetRasterGate.exclusive {
+++                rasterStartNanos = System.nanoTime()
+++                PetLibNative.nativeRender(ptr, width, height, startedNanos / 1_000_000_000f, dt, target)
+++                rasterEndNanos = System.nanoTime()
+++            }
++             // 交换：刚完成的帧转为待提交，旧的前台缓冲留给下一轮光栅
++             val previousFront = frontBuffer
++             frontBuffer = back
++@@ -486,7 +495,20 @@ class PetController(
++         }
++         surfaceFailures = 0
++ 
++-        val costMs = (System.nanoTime() - startedNanos) / 1_000_000L
+++        val endedNanos = System.nanoTime()
+++        frameStats.frame(
+++            startedNanos = startedNanos,
+++            waitNanos = rasterStartNanos - lockedNanos,
+++            rasterNanos = rasterEndNanos - rasterStartNanos,
+++            postNanos = (lockedNanos - startedNanos) + (endedNanos - rasterEndNanos),
+++            endedNanos = endedNanos,
+++            width = width,
+++            height = height
+++        )?.let { line ->
+++            Log.i(TAG, line)
+++            PetPreviewLog.sink?.invoke(line)
+++        }
+++        val costMs = (endedNanos - startedNanos) / 1_000_000L
++         if (costMs > 100 && startedNanos - lastSlowLogNanos > 3_000_000_000L) {
++             lastSlowLogNanos = startedNanos
++             Log.i(TAG, "Slow frame: ${costMs}ms (surface ${width}x${height})")
++diff --git a/PetLib/src/main/java/com/movtery/petlib/PetFramePacing.kt b/PetLib/src/main/java/com/movtery/petlib/PetFramePacing.kt
++new file mode 100644
++index 0000000..3ed1d61
++--- /dev/null
+++++ b/PetLib/src/main/java/com/movtery/petlib/PetFramePacing.kt
++@@ -0,0 +1,178 @@
+++/*
+++ * Zalith Launcher 2
+++ * Copyright (C) 2025-2026 MovTery <movtery228@qq.com> and contributors
+++ *
+++ * This program is free software: you can redistribute it and/or modify
+++ * it under the terms of the GNU General Public License as published by
+++ * the Free Software Foundation, either version 3 of the License, or
+++ * (at your option) any later version.
+++ *
+++ * This program is distributed in the hope that it will be useful,
+++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+++ * See the GNU General Public License for more details.
+++ *
+++ * You should have received a copy of the GNU General Public License
+++ * along with this program.  If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
+++ */
+++
+++package com.movtery.petlib
+++
+++import java.util.Locale
+++import java.util.concurrent.locks.ReentrantLock
+++
+++/*
+++ * ZaRust R43: frame pacing of the player model preview.
+++ * Pure Kotlin on purpose (no Android classes), so the rules can be run on a plain JVM.
+++ */
+++
+++/**
+++ * true: the preview draws on every display frame it can keep up with (it follows the
+++ * panel's refresh rate). false: the original ceiling of about 54 frames a second.
+++ * The animation is time based either way, so its speed does not change.
+++ */
+++const val PET_FOLLOW_DISPLAY_REFRESH = true
+++
+++/**
+++ * true: only one preview rasterises at a time. All previews share one raster pool
+++ * whose "finished" signal is global, so two previews drawing together each wait for
+++ * the other's bands as well. false: the original behaviour.
+++ */
+++const val PET_ONE_RASTER_AT_A_TIME = true
+++
+++/** true: the preview's render thread runs at display priority instead of the default. */
+++const val PET_RENDER_THREAD_DISPLAY_PRIORITY = true
+++
+++/** The original ceiling: nine tenths of a 60 Hz frame. */
+++internal const val PET_ORIGINAL_MIN_FRAME_INTERVAL_NANOS = 1_000_000_000L / 60L * 9L / 10L
+++
+++internal fun petMinFrameIntervalNanos(followDisplay: Boolean = PET_FOLLOW_DISPLAY_REFRESH): Long =
+++    if (followDisplay) 0L else PET_ORIGINAL_MIN_FRAME_INTERVAL_NANOS
+++
+++/**
+++ * Decides whether a frame is drawn now and how much animation time it advances.
+++ * Not thread safe: one clock belongs to one render thread.
+++ */
+++internal class PetFrameClock(private val minIntervalNanos: Long) {
+++    private var lastNanos = 0L
+++
+++    /**
+++     * @return seconds of animation time for this frame, or null when the frame is skipped.
+++     * A skipped frame does not move the time base, so the next drawn frame advances by
+++     * the whole real interval and the animation keeps its real-time speed.
+++     */
+++    fun begin(nowNanos: Long): Float? {
+++        val last = lastNanos
+++        if (last != 0L && nowNanos - last < minIntervalNanos) return null
+++        val dt = if (last == 0L) {
+++            1f / 60f
+++        } else {
+++            ((nowNanos - last) / 1_000_000_000f).coerceIn(0.001f, 0.25f)
+++        }
+++        lastNanos = nowNanos
+++        return dt
+++    }
+++
+++    /** The next frame counts as the first one again (new surface). */
+++    fun reset() {
+++        lastNanos = 0L
+++    }
+++}
+++
+++/** One preview rasterises at a time; waiting previews take turns in arrival order. */
+++internal object PetRasterGate {
+++    private val lock = ReentrantLock(true)
+++
+++    fun <T> exclusive(enabled: Boolean = PET_ONE_RASTER_AT_A_TIME, block: () -> T): T {
+++        if (!enabled) return block()
+++        lock.lock()
+++        try {
+++            return block()
+++        } finally {
+++            lock.unlock()
+++        }
+++    }
+++}
+++
+++/** Where the preview's own log lines go besides logcat; the launcher points this at its log file. */
+++object PetPreviewLog {
+++    @Volatile
+++    var sink: ((String) -> Unit)? = null
+++}
+++
+++/**
+++ * Counts the frames really drawn and what each part of a frame cost, and hands back one
+++ * summary line per period. Not thread safe: one instance belongs to one render thread.
+++ */
+++internal class PetFrameStats(private val periodNanos: Long = 5_000_000_000L) {
+++    private var periodStart = 0L
+++    private var frames = 0
+++    private var waitNanos = 0L
+++    private var rasterNanos = 0L
+++    private var postNanos = 0L
+++    private var totalNanos = 0L
+++    private var worstNanos = 0L
+++
+++    /**
+++     * @param startedNanos when the frame began
+++     * @param waitNanos time spent waiting for the raster turn
+++     * @param rasterNanos time inside the native renderer
+++     * @param postNanos time locking the surface and posting the picture
+++     * @param endedNanos when the frame was posted
+++     * @return a summary line once per period, otherwise null
+++     */
+++    fun frame(
+++        startedNanos: Long,
+++        waitNanos: Long,
+++        rasterNanos: Long,
+++        postNanos: Long,
+++        endedNanos: Long,
+++        width: Int,
+++        height: Int
+++    ): String? {
+++        if (frames == 0 && periodStart == 0L) periodStart = startedNanos
+++        frames++
+++        this.waitNanos += waitNanos
+++        this.rasterNanos += rasterNanos
+++        this.postNanos += postNanos
+++        val total = endedNanos - startedNanos
+++        totalNanos += total
+++        if (total > worstNanos) worstNanos = total
+++
+++        val elapsed = endedNanos - periodStart
+++        if (elapsed < periodNanos) return null
+++
+++        val count = frames
+++        val seconds = elapsed / 1_000_000_000.0
+++        fun avgMs(sum: Long) = sum / 1_000_000.0 / count
+++        val line = String.format(
+++            Locale.ROOT,
+++            "player preview %dx%d: %.1f frames a second over %.1f s; one frame %.1f ms " +
+++                "(waiting for its turn %.1f, drawing %.1f, showing %.1f), slowest %.1f ms; " +
+++                "follows the display = %b, one at a time = %b",
+++            width, height, count / seconds, seconds, avgMs(totalNanos),
+++            avgMs(this.waitNanos), avgMs(this.rasterNanos), avgMs(this.postNanos),
+++            worstNanos / 1_000_000.0,
+++            PET_FOLLOW_DISPLAY_REFRESH, PET_ONE_RASTER_AT_A_TIME
+++        )
+++        periodStart = 0L
+++        frames = 0
+++        this.waitNanos = 0L
+++        this.rasterNanos = 0L
+++        this.postNanos = 0L
+++        totalNanos = 0L
+++        worstNanos = 0L
+++        return line
+++    }
+++
+++    /** A pause (surface gone) must not be counted as one long period. */
+++    fun reset() {
+++        periodStart = 0L
+++        frames = 0
+++        waitNanos = 0L
+++        rasterNanos = 0L
+++        postNanos = 0L
+++        totalNanos = 0L
+++        worstNanos = 0L
+++    }
+++}
 +diff --git a/ZalithLauncher/build.gradle.kts b/ZalithLauncher/build.gradle.kts
 +index b4dbdb4..c146a4d 100644
 +--- a/ZalithLauncher/build.gradle.kts
@@ -64356,6 +66382,31 @@ index 0000000..8c78824
 +     } else {
 +         null
 +     }
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/components/_PetLib.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/components/_PetLib.kt
++index b6b2d18..eb64959 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/components/_PetLib.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/components/_PetLib.kt
++@@ -41,7 +41,9 @@ import com.movtery.petlib.PetAnimation
++ import com.movtery.petlib.PetController
++ import com.movtery.petlib.PetGazeRouter
++ import com.movtery.petlib.PetPreview
+++import com.movtery.petlib.PetPreviewLog
++ import com.movtery.petlib.PetTapReaction
+++import com.movtery.zalithlauncher.utils.logging.Logger
++ 
++ /**
++  * 设置皮肤，若皮肤数据传 null，则在 assets 中加载默认皮肤
++@@ -149,6 +151,10 @@ fun PetModelView(
++     safeArea: Dp = 8.dp,
++ ) {
++     val context = LocalContext.current
+++    // ZaRust R43: the preview's frame-rate line goes to the launcher log too.
+++    if (PetPreviewLog.sink == null) {
+++        PetPreviewLog.sink = { line -> Logger.info("PetLib", line) }
+++    }
++     val petController = remember {
++         PetController.create(skin ?: context.loadDefaultSkin(arm), arm)
++     }
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/gyroscope/HorizonGyroscope.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/gyroscope/HorizonGyroscope.kt
 +new file mode 100644
 +index 0000000..19381dc
@@ -65055,7 +67106,7 @@ index 0000000..8c78824
 +                     SearchIdScreen(
 +                         mainScreenKey = backScreenViewModel.mainScreen.currentKey,
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/LauncherScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/LauncherScreen.kt
-+index f1d3e03..71e6f86 100644
++index f1d3e03..917920f 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/LauncherScreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/LauncherScreen.kt
 +@@ -18,6 +18,7 @@
@@ -65079,7 +67130,15 @@ index 0000000..8c78824
 + import androidx.compose.ui.layout.LayoutCoordinates
 + import androidx.compose.ui.layout.boundsInParent
 + import androidx.compose.ui.layout.onGloballyPositioned
-+@@ -140,9 +143,18 @@ fun LauncherScreen(
++@@ -83,6 +86,7 @@ import com.movtery.petlib.PetTapReaction
++ import com.movtery.zalithlauncher.R
++ import com.movtery.zalithlauncher.game.account.AccountsManager
++ import com.movtery.zalithlauncher.game.account.getAccountTypeName
+++import com.movtery.zalithlauncher.game.account.wardrobe.ZaRustCapes
++ import com.movtery.zalithlauncher.game.account.wardrobe.toArmModel
++ import com.movtery.zalithlauncher.game.version.installed.Version
++ import com.movtery.zalithlauncher.game.version.installed.VersionsManager
++@@ -140,9 +144,18 @@ fun LauncherScreen(
 +         startGuideOnce(GuideKeys.Main)
 +     }
 + 
@@ -65099,7 +67158,7 @@ index 0000000..8c78824
 +     ) { isVisible ->
 +         val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
 +         val dockedSide = LauncherSettings.launcherActionMenuSide.state
-+@@ -277,13 +289,29 @@ private fun ContentMenu(
++@@ -277,13 +290,29 @@ private fun ContentMenu(
 +         LocalHomeCardVersionSettings provides onOpenVersionSettings,
 +         LocalServerCardQuickPlay provides onQuickPlayServer
 +     ) {
@@ -65133,6 +67192,28 @@ index 0000000..8c78824
 +     }
 + }
 + 
++@@ -531,9 +560,20 @@ private fun PetModelContent(
++                 ?.inputStream()?.use { it.readBytes() }
++         }
++     }
+++    // ZaRust R43: the cape picked in the wardrobe shows here too, the same way as on the
+++    // account screen (this preview only read the account's own cape file, so a picked cape
+++    // never showed). Read off the main thread, after the screen is up.
++     val capeBytes by produceState<ByteArray?>(null, account, refreshWardrobe, capeStamp) {
++         value = withContext(Dispatchers.IO) {
++-            account?.getCapeFile()?.takeIf { it.exists() }
+++            val chosen = account?.let { ZaRustCapes.chosen(it.uniqueUUID) }
+++            val picked = chosen?.let { id ->
+++                try {
+++                    ZaRustCapes.texture(id)
+++                } catch (_: Throwable) {
+++                    null
+++                }
+++            }
+++            picked ?: account?.getCapeFile()?.takeIf { it.exists() }
++                 ?.inputStream()?.use { it.readBytes() }
++         }
++     }
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/SettingsScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/SettingsScreen.kt
 +index 5e52bff..9eeca1c 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/SettingsScreen.kt
@@ -80902,39 +82983,217 @@ index 0000000..8c78824
 ++    <!-- LoadingOverlay.LOGO_BACKGROUND_COLOR (239, 50, 61) -->
 ++    <color name="zarust_mojang_loading">#FFEF323D</color>
 ++</resources>
+diff --git a/third_party/wgpu-hal/src/vulkan/mod.rs b/third_party/wgpu-hal/src/vulkan/mod.rs
+index 51e7414..287d27f 100644
+--- a/third_party/wgpu-hal/src/vulkan/mod.rs
++++ b/third_party/wgpu-hal/src/vulkan/mod.rs
+@@ -34,6 +34,7 @@ mod instance;
+ mod sampler;
+ mod semaphore_list;
+ mod swapchain;
++pub mod zarust_prerot;
+ 
+ pub use adapter::PhysicalDeviceFeatures;
+ 
 diff --git a/third_party/wgpu-hal/src/vulkan/swapchain/native.rs b/third_party/wgpu-hal/src/vulkan/swapchain/native.rs
-index ef7231b..f1b38fd 100644
+index ef7231b..6287024 100644
 --- a/third_party/wgpu-hal/src/vulkan/swapchain/native.rs
 +++ b/third_party/wgpu-hal/src/vulkan/swapchain/native.rs
-@@ -264,6 +264,28 @@ impl Surface for NativeSurface {
+@@ -104,6 +104,9 @@ impl Surface for NativeSurface {
+             caps.max_image_count
+         };
+ 
++        #[cfg(target_os = "android")]
++        crate::vulkan::zarust_prerot::store_current(caps.current_transform.as_raw());
++
+         // `0xFFFFFFFF` indicates that the extent depends on the created swapchain.
+         let current_extent = if caps.current_extent.width != !0 && caps.current_extent.height != !0
+         {
+@@ -264,6 +267,55 @@ impl Surface for NativeSurface {
              conv::map_present_mode(config.present_mode),
          );
  
 +        // ZaRust Round 39: one line per swapchain, so a phone log says whether the display
 +        // system has to rotate every frame (the surface's current transform is not IDENTITY
-+        // while the swapchain is created with IDENTITY below). Reading only; nothing changes.
++        // while the swapchain is created with IDENTITY).
++        // ZaRust Round 43 (`zarust_prerot`): with the renderer's switch on and a swapchain
++        // asked for in the turned extent, `preTransform` is the surface's current transform
++        // and the renderer hands over turned frames. Otherwise IDENTITY, as before.
 +        #[cfg(target_os = "android")]
-+        match unsafe {
-+            self.functor
-+                .get_physical_device_surface_capabilities(device.shared.physical_device, self.raw)
-+        } {
-+            Ok(caps) => log::info!(
-+                "ZaRust swapchain: surface currentTransform {:?}, supportedTransforms {:?}, currentExtent {}x{}; asked: extent {}x{}, preTransform IDENTITY, present mode {:?}, images {}",
-+                caps.current_transform,
-+                caps.supported_transforms,
-+                caps.current_extent.width,
-+                caps.current_extent.height,
-+                config.extent.width,
-+                config.extent.height,
-+                vk_present_mode,
-+                min_image_count,
-+            ),
-+            Err(e) => log::info!("ZaRust swapchain: surface capabilities not readable: {e}"),
-+        }
++        let pre_transform = {
++            use crate::vulkan::zarust_prerot as prerot;
++            use core::sync::atomic::Ordering;
++            match unsafe {
++                self.functor
++                    .get_physical_device_surface_capabilities(device.shared.physical_device, self.raw)
++            } {
++                Ok(caps) => {
++                    let current = caps.current_transform.as_raw();
++                    prerot::store_current(current);
++                    let used = prerot::decide(
++                        prerot::WANTED.load(Ordering::Relaxed),
++                        current,
++                        caps.supported_transforms.as_raw(),
++                        [caps.current_extent.width, caps.current_extent.height],
++                        [config.extent.width, config.extent.height],
++                    );
++                    log::info!(
++                        "ZaRust swapchain: surface currentTransform {:?}, supportedTransforms {:?}, currentExtent {}x{}; asked: extent {}x{}, preTransform {}, present mode {:?}, images {}",
++                        caps.current_transform,
++                        caps.supported_transforms,
++                        caps.current_extent.width,
++                        caps.current_extent.height,
++                        config.extent.width,
++                        config.extent.height,
++                        prerot::name(used),
++                        vk_present_mode,
++                        min_image_count,
++                    );
++                    prerot::USED.store(used, Ordering::Relaxed);
++                    vk::SurfaceTransformFlagsKHR::from_raw(used)
++                }
++                Err(e) => {
++                    log::info!("ZaRust swapchain: surface capabilities not readable: {e}");
++                    prerot::USED.store(prerot::IDENTITY, Ordering::Relaxed);
++                    vk::SurfaceTransformFlagsKHR::IDENTITY
++                }
++            }
++        };
++        #[cfg(not(target_os = "android"))]
++        let pre_transform = vk::SurfaceTransformFlagsKHR::IDENTITY;
 +
          let mut info = vk::SwapchainCreateInfoKHR::default()
              .flags(raw_flags)
              .surface(self.raw)
+@@ -277,7 +329,7 @@ impl Surface for NativeSurface {
+             .image_array_layers(config.extent.depth_or_array_layers)
+             .image_usage(conv::map_texture_usage(config.usage))
+             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+-            .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
++            .pre_transform(pre_transform)
+             .composite_alpha(conv::map_composite_alpha_mode(config.composite_alpha_mode))
+             .present_mode(vk_present_mode)
+             .clipped(true)
+diff --git a/third_party/wgpu-hal/src/vulkan/zarust_prerot.rs b/third_party/wgpu-hal/src/vulkan/zarust_prerot.rs
+new file mode 100644
+index 0000000..5be9987
+--- /dev/null
++++ b/third_party/wgpu-hal/src/vulkan/zarust_prerot.rs
+@@ -0,0 +1,114 @@
++//! ZaRust Round 43: swapchain pre-rotation (Android).
++//!
++//! A landscape game on a phone whose panel is portrait gets a surface whose
++//! `currentTransform` is ROTATE_90 or ROTATE_270. A swapchain created with
++//! `preTransform = IDENTITY` then makes the display system turn every frame.
++//! With the switch on, the swapchain is created with `preTransform =
++//! currentTransform`, and the renderer hands over frames it has already turned.
++//!
++//! The renderer and this backend only share the three values below; the
++//! decision itself (`decide`) is plain arithmetic and is unit tested.
++use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++
++/// `VkSurfaceTransformFlagBitsKHR` values.
++pub const IDENTITY: u32 = 1;
++pub const ROTATE_90: u32 = 2;
++pub const ROTATE_180: u32 = 4;
++pub const ROTATE_270: u32 = 8;
++
++/// Set by the renderer before it configures a surface: pre-rotation is asked for.
++pub static WANTED: AtomicBool = AtomicBool::new(false);
++/// The surface's `currentTransform` as last read (capabilities query or
++/// swapchain creation). 0: never read.
++pub static CURRENT: AtomicU32 = AtomicU32::new(0);
++/// The `preTransform` the last swapchain was created with. 0: none created.
++pub static USED: AtomicU32 = AtomicU32::new(0);
++
++/// The `preTransform` for a swapchain of `asked` pixels on a surface that
++/// reports `current`, `supported` and `current_extent` (in the window's own
++/// orientation; `u32::MAX` when the platform leaves it open).
++///
++/// Anything but IDENTITY only when the switch is on, the surface supports the
++/// transform, and the asked extent already is the turned one: for a quarter
++/// turn the window's extent with its sides swapped, for a half turn the
++/// window's extent. Everything else is today's behaviour.
++pub fn decide(
++    wanted: bool,
++    current: u32,
++    supported: u32,
++    current_extent: [u32; 2],
++    asked: [u32; 2],
++) -> u32 {
++    if !wanted || supported & current == 0 {
++        return IDENTITY;
++    }
++    let [w, h] = current_extent;
++    if w == u32::MAX || h == u32::MAX || w == 0 || h == 0 {
++        return IDENTITY;
++    }
++    match current {
++        // A square window cannot tell a turned extent from a plain one.
++        ROTATE_90 | ROTATE_270 if w != h && asked == [h, w] => current,
++        ROTATE_180 if asked == [w, h] => current,
++        _ => IDENTITY,
++    }
++}
++
++pub fn name(transform: u32) -> &'static str {
++    match transform {
++        IDENTITY => "IDENTITY",
++        ROTATE_90 => "ROTATE_90",
++        ROTATE_180 => "ROTATE_180",
++        ROTATE_270 => "ROTATE_270",
++        0 => "unknown",
++        _ => "other",
++    }
++}
++
++pub fn store_current(transform: u32) {
++    CURRENT.store(transform, Ordering::Relaxed);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    const ALL: u32 = IDENTITY | ROTATE_90 | ROTATE_180 | ROTATE_270;
++
++    #[test]
++    fn off_is_always_identity() {
++        for current in [IDENTITY, ROTATE_90, ROTATE_180, ROTATE_270] {
++            for asked in [[2400, 1080], [1080, 2400]] {
++                assert_eq!(decide(false, current, ALL, [2400, 1080], asked), IDENTITY);
++            }
++        }
++    }
++    #[test]
++    fn a_quarter_turn_needs_the_swapped_extent() {
++        assert_eq!(decide(true, ROTATE_90, ALL, [2400, 1080], [1080, 2400]), ROTATE_90);
++        assert_eq!(decide(true, ROTATE_270, ALL, [2400, 1080], [1080, 2400]), ROTATE_270);
++        // The renderer asked for the window's own extent: nothing changes.
++        assert_eq!(decide(true, ROTATE_90, ALL, [2400, 1080], [2400, 1080]), IDENTITY);
++        assert_eq!(decide(true, ROTATE_270, ALL, [2400, 1080], [2400, 1080]), IDENTITY);
++        // Some other size (a resize raced): nothing changes.
++        assert_eq!(decide(true, ROTATE_90, ALL, [2400, 1080], [1000, 2400]), IDENTITY);
++    }
++    #[test]
++    fn a_half_turn_keeps_the_extent() {
++        assert_eq!(decide(true, ROTATE_180, ALL, [2400, 1080], [2400, 1080]), ROTATE_180);
++        assert_eq!(decide(true, ROTATE_180, ALL, [2400, 1080], [1080, 2400]), IDENTITY);
++    }
++    #[test]
++    fn an_upright_surface_stays_identity() {
++        assert_eq!(decide(true, IDENTITY, ALL, [2400, 1080], [2400, 1080]), IDENTITY);
++        assert_eq!(decide(true, IDENTITY, ALL, [2400, 1080], [1080, 2400]), IDENTITY);
++    }
++    #[test]
++    fn unsupported_open_or_square_surfaces_stay_identity() {
++        assert_eq!(decide(true, ROTATE_90, IDENTITY, [2400, 1080], [1080, 2400]), IDENTITY);
++        assert_eq!(decide(true, ROTATE_90, ALL, [u32::MAX, u32::MAX], [1080, 2400]), IDENTITY);
++        assert_eq!(decide(true, ROTATE_90, ALL, [0, 0], [0, 0]), IDENTITY);
++        assert_eq!(decide(true, ROTATE_90, ALL, [1080, 1080], [1080, 1080]), IDENTITY);
++        // Mirrored transforms (bits 16 and up) are never taken.
++        assert_eq!(decide(true, 32, !0, [2400, 1080], [1080, 2400]), IDENTITY);
++    }
++}
 diff --git a/third_party/winit/src/platform/android.rs b/third_party/winit/src/platform/android.rs
 index 42038b5..ed1c7e3 100644
 --- a/third_party/winit/src/platform/android.rs

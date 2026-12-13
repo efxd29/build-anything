@@ -118,7 +118,12 @@ rustc "+$RUST_VERSION" --edition 2024 --test "$WORK/tabtps_test.rs" -o "$WORK/ta
   || fail "The TabTPS rules do not compile."
 "$WORK/tabtps_test" || fail "The TabTPS rule tests failed; nothing was built."
 # Voice chat / enhanced groups behaviour core (protocol, crypto, routing, config).
-cargo "+$RUST_VERSION" test --manifest-path "$HERE/hsrv/voicechat/mixins/voicechat/engine/Cargo.toml" \
+# Tested on a copy: cargo writes Cargo.lock and target/ beside the manifest, and
+# horizon-mixins refuses a bundle crate that ships a Cargo.lock (run 89 failed
+# exactly there), so the bundle in the checkout must stay untouched.
+cp -r "$HERE/hsrv/voicechat/mixins/voicechat/engine" "$WORK/voicechat-core-test"
+cargo "+$RUST_VERSION" test --features opus \
+  --manifest-path "$WORK/voicechat-core-test/Cargo.toml" \
   || fail "The voicechat core tests failed; nothing was built."
 echo "::endgroup::"
 
@@ -156,6 +161,11 @@ mkdir -p "$WORK/mods"
 for mod_id in "${MODS[@]}"; do
   cp -r "$HERE/hsrv/$mod_id/mixins/$mod_id" "$WORK/mods/$mod_id"
 done
+# A bundle crate builds against Horizon's Cargo.lock; one of its own (or a
+# target/ from a stray cargo run in the checkout) makes horizon-mixins refuse.
+if find "$WORK/mods" \( -name Cargo.lock -o -name target \) -print | grep -q .; then
+  fail "A mod bundle holds a Cargo.lock or target/; horizon-mixins would refuse it."
+fi
 STAGE="$WORK/stage"
 RUSTUP_TOOLCHAIN="$RUST_VERSION" "$WORK/tools/bin/horizon-mixins" apply \
   --workspace "$SOURCE" --mods "$WORK/mods" --out "$STAGE" \
@@ -171,7 +181,10 @@ allowed = {
     "crates/horizon-client/src/game/native_hooks.rs",
     "Cargo.toml", "Cargo.lock", "crates/horizon-client/Cargo.toml",
     ".horizon-mixins-stage.json", "native-post-build.json",
-}
+} | {"native-crates/voicechat/engine/" + name for name in (
+    "Cargo.toml", "src/audio.rs", "src/config.rs", "src/crypto.rs",
+    "src/enhanced.rs", "src/groups.rs", "src/lib.rs", "src/opus.rs",
+    "src/proto.rs", "src/recording.rs")}
 def files(root):
     found = set()
     for folder, _, names in os.walk(root):
@@ -180,9 +193,8 @@ def files(root):
     return found
 a, b = files(source), files(stage)
 differ = (a ^ b) | {f for f in a & b if not filecmp.cmp(os.path.join(source, f), os.path.join(stage, f), shallow=False)}
-extra = {f for f in differ if f not in allowed and not f.startswith("native-crates/")}
 print("\n".join(sorted(differ)))
-assert not extra, sorted(extra)
+assert differ == allowed, sorted(differ ^ allowed)
 PY
 grep -q "vc_tick(&mut \*self, phase)" "$STAGE/crates/horizon-client/src/game/native_hooks.rs" \
   || fail "The voicechat hook is not in the staged source."
@@ -191,8 +203,9 @@ grep -q "eg_command" "$STAGE/crates/horizon-client/src/game/native_hooks.rs" \
 echo "::endgroup::"
 echo "::group::Android fixes (horizon-client-input build fixes, file locks through flock)"
 python3 "$HERE/hsrv/android.py" "$STAGE" || fail "The Android build fixes do not fit the pinned source."
-# After the platform fixes, the staged source differs from Horizon's in exactly: the mod's
-# two files, the two files horizon-mixins adds, and the files android.py lists (FILES).
+# After the platform fixes, the staged source differs from Horizon's in exactly: the mods'
+# two files, the workspace manifests, the staged voicechat crate, the two files
+# horizon-mixins adds, and the files android.py lists (FILES).
 python3 - "$SOURCE" "$STAGE" "$HERE/hsrv" <<'PY' || fail "The staged source differs from Horizon's in files the mod and the Android fixes do not name."
 import filecmp, os, sys
 source, stage, hsrv = sys.argv[1:4]
@@ -201,7 +214,11 @@ import android
 allowed = set(android.FILES) | {
     "crates/horizon-client/src/game.rs", "crates/horizon-client/src/game/native_hooks.rs",
     "Cargo.toml", "Cargo.lock", "crates/horizon-client/Cargo.toml",
-    ".horizon-mixins-stage.json", "native-post-build.json"}
+    ".horizon-mixins-stage.json", "native-post-build.json",
+} | {"native-crates/voicechat/engine/" + name for name in (
+    "Cargo.toml", "src/audio.rs", "src/config.rs", "src/crypto.rs",
+    "src/enhanced.rs", "src/groups.rs", "src/lib.rs", "src/opus.rs",
+    "src/proto.rs", "src/recording.rs")}
 def files(root):
     found = set()
     for folder, _, names in os.walk(root):
@@ -211,8 +228,7 @@ def files(root):
 a, b = files(source), files(stage)
 differ = (a ^ b) | {f for f in a & b if not filecmp.cmp(os.path.join(source, f), os.path.join(stage, f), shallow=False)}
 print("\n".join(sorted(differ)))
-extra = {f for f in differ if f not in allowed and not f.startswith("native-crates/")}
-assert not extra, sorted(extra)
+assert differ == allowed, sorted(differ ^ allowed)
 PY
 echo "::endgroup::"
 

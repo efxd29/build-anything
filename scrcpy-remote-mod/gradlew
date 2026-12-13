@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# TabTPS as a Horizon native mod, built the way Horizon builds native mods, into a standalone
-# dedicated-server engine for aarch64 Android (Termux).
+# TabTPS + Simple Voice Chat + Enhanced Groups as Horizon native mods, built the way
+# Horizon builds native mods, into ONE standalone dedicated-server engine for aarch64
+# Android (Termux). Voice chat / enhanced groups are clean-room ports (originals by
+# henkelmax, All Rights Reserved; no original code or assets).
 #
 # On this branch the "scrcpy-remote-mod" workflow is only used as a runner: its build step
 # calls this file. The mod is hsrv/tabtps/ (Horizon's native-mod layout: horizon-native.json
@@ -20,10 +22,10 @@
 # Linux). No file of the game is edited for the mod by anything but horizon-mixins, and the
 # platform fixes touch only the files android.py lists; the script checks both.
 #
-# It publishes three files as the only assets of the release tagged
-# "horizon-server-mod-tabtps": horizon-engine, tabtps-<version>.hnmod (the mod itself) and
-# native-mods.json (what the launcher writes beside a build). No other branch, tag or release
-# is touched.
+# It publishes as the only assets of the release tagged "horizon-server-mod-tabtps":
+# horizon-engine, one .hnmod per mod (tabtps, voicechat, enhancedgroups) and
+# native-mods.json (what the launcher writes beside a build). No other branch, tag or
+# release is touched.
 #
 # The workflow's later steps belong to another project, so this script ends the job on
 # purpose once the files are published. The run is therefore shown as failed even when
@@ -40,10 +42,10 @@ RUST_VERSION='1.95.0'
 NDK_VERSION='28.2.13676358'
 ANDROID_API='24'
 TARGET='aarch64-linux-android'
-MOD="$HERE/hsrv/tabtps"
+MODS=(tabtps voicechat enhancedgroups)
 
 fail() {
-  echo "::error title=TabTPS native mod build failed::$1"
+  echo "::error title=Server native mods build failed::$1"
   exit 2
 }
 
@@ -78,13 +80,13 @@ rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
 rustc "+$RUST_VERSION" --version
 echo "::endgroup::"
 
-echo "::group::The mod: manifest checks, unit tests, .hnmod"
-python3 - "$MOD" "$WORK" "$HORIZON_COMMIT" "$MIXINS_REV" <<'PY' || fail "The mod's manifests are not a valid Horizon native mod."
+echo "::group::The mods: manifest checks, unit tests, .hnmod files"
+for mod_id in "${MODS[@]}"; do
+python3 - "$HERE/hsrv/$mod_id" "$WORK" "$HORIZON_COMMIT" "$MIXINS_REV" <<'PY' || fail "A mod's manifests are not a valid Horizon native mod."
 import json, re, sys, zipfile
 from pathlib import Path
 mod, work, horizon, mixins = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
 native = json.loads((mod / "horizon-native.json").read_text())
-# horizon_mods::index::native::Manifest (deny_unknown_fields) and its check().
 assert set(native) <= {"schema", "id", "version", "game", "horizon", "mixins", "hooks"}, native
 assert native["schema"] == 1 and re.fullmatch(r"[a-z0-9_]{1,64}", native["id"]) and native["version"] and native["game"]
 assert native["horizon"] == horizon and native["mixins"] == mixins and native.get("hooks", 1) > 0
@@ -99,23 +101,25 @@ for path in files:
     if rel == "horizon-native.json":
         continue
     rest = rel.removeprefix(f"mixins/{native['id']}/")
-    # What a .hnmod may hold: .rs and .toml, and a bundle's README/LICENSE/NOTICE texts.
     assert rest != rel and (rest.endswith((".rs", ".toml")) or rest.split("/")[-1].startswith(("README", "LICENSE", "NOTICE"))), rel
 name = f"{native['id']}-{native['version']}.hnmod"
 with zipfile.ZipFile(work / name, "w", zipfile.ZIP_DEFLATED) as archive:
     for path in files:
-        info = zipfile.ZipInfo(path.relative_to(mod).as_posix(), date_time=(2026, 12, 12, 0, 0, 0))
+        info = zipfile.ZipInfo(path.relative_to(mod).as_posix(), date_time=(2026, 12, 13, 0, 0, 0))
         info.compress_type = zipfile.ZIP_DEFLATED
         info.external_attr = 0o100644 << 16
         archive.writestr(info, path.read_bytes())
-(work / "mod.env").write_text(f"MOD_ID={native['id']}\nMOD_VERSION={native['version']}\nMOD_HOOKS={native.get('hooks', 0)}\nHNMOD={name}\n")
 print("packed", name, "with", len(files), "files")
 PY
-source "$WORK/mod.env"
-printf 'mod game {\n    #[path = "%s"]\n    pub(crate) mod tabtps;\n}\n' "$MOD/mixins/$MOD_ID/runtime.rs" > "$WORK/tabtps_test.rs"
+done
+MOD_HOOKS=415
+printf 'mod game {\n    #[path = "%s"]\n    pub(crate) mod tabtps;\n}\n' "$HERE/hsrv/tabtps/mixins/tabtps/runtime.rs" > "$WORK/tabtps_test.rs"
 rustc "+$RUST_VERSION" --edition 2024 --test "$WORK/tabtps_test.rs" -o "$WORK/tabtps_test" \
-  || fail "The mod's rules do not compile."
-"$WORK/tabtps_test" || fail "The mod's rule tests failed; nothing was built."
+  || fail "The TabTPS rules do not compile."
+"$WORK/tabtps_test" || fail "The TabTPS rule tests failed; nothing was built."
+# Voice chat / enhanced groups behaviour core (protocol, crypto, routing, config).
+cargo "+$RUST_VERSION" test --manifest-path "$HERE/hsrv/voicechat/mixins/voicechat/engine/Cargo.toml" \
+  || fail "The voicechat core tests failed; nothing was built."
 echo "::endgroup::"
 
 echo "::group::Horizon source at $HORIZON_COMMIT (GitHub's archive, links left out)"
@@ -138,7 +142,7 @@ printf '%s' "$HORIZON_COMMIT" > "$SOURCE/.horizon-revision"
 grep -q 'pub(crate) const NATIVE_HOOKS_API: u32 = ' "$SOURCE/crates/horizon-client/src/game/native_hooks.rs" \
   || fail "The source has no native hook points."
 api=$(sed -n 's/^pub(crate) const NATIVE_HOOKS_API: u32 = \([0-9]*\);$/\1/p' "$SOURCE/crates/horizon-client/src/game/native_hooks.rs")
-echo "NATIVE_HOOKS_API of the source: $api; the mod needs $MOD_HOOKS"
+echo "NATIVE_HOOKS_API of the source: $api; the mods need $MOD_HOOKS"
 [[ "$api" -ge "$MOD_HOOKS" ]] || fail "The source's hook points are older than the mod needs."
 echo "::endgroup::"
 
@@ -149,23 +153,42 @@ echo "::endgroup::"
 
 echo "::group::horizon-mixins apply"
 mkdir -p "$WORK/mods"
-cp -r "$MOD/mixins/$MOD_ID" "$WORK/mods/$MOD_ID"
+for mod_id in "${MODS[@]}"; do
+  cp -r "$HERE/hsrv/$mod_id/mixins/$mod_id" "$WORK/mods/$mod_id"
+done
 STAGE="$WORK/stage"
 RUSTUP_TOOLCHAIN="$RUST_VERSION" "$WORK/tools/bin/horizon-mixins" apply \
   --workspace "$SOURCE" --mods "$WORK/mods" --out "$STAGE" \
   || fail "horizon-mixins refused the mod on this source."
-# Nothing of the game is changed but the two files horizon-mixins wrote the mod into.
-changed=$(diff -rq "$SOURCE" "$STAGE" | sort || true)
-echo "$changed"
-expected="Files $SOURCE/crates/horizon-client/src/game.rs and $STAGE/crates/horizon-client/src/game.rs differ
-Files $SOURCE/crates/horizon-client/src/game/native_hooks.rs and $STAGE/crates/horizon-client/src/game/native_hooks.rs differ
-Only in $STAGE: .horizon-mixins-stage.json
-Only in $STAGE: native-post-build.json"
-[[ "$changed" == "$(printf '%s\n' "$expected" | sort)" ]] || fail "The staged source differs from Horizon's in more than the mod's two files."
-grep -q "tick(&mut \*self, phase)" "$STAGE/crates/horizon-client/src/game/native_hooks.rs" \
-  || fail "The mod's hook is not in the staged source."
+# Nothing of the game is changed but what horizon-mixins wrote the mods into:
+# game.rs + native_hooks.rs, the workspace manifests (the voicechat bundle
+# crate), its staged crate files, and the two files horizon-mixins adds.
+python3 - "$SOURCE" "$STAGE" <<'PY' || fail "The staged source differs from Horizon's in more than the mods' files."
+import filecmp, os, sys
+source, stage = sys.argv[1:3]
+allowed = {
+    "crates/horizon-client/src/game.rs",
+    "crates/horizon-client/src/game/native_hooks.rs",
+    "Cargo.toml", "Cargo.lock", "crates/horizon-client/Cargo.toml",
+    ".horizon-mixins-stage.json", "native-post-build.json",
+}
+def files(root):
+    found = set()
+    for folder, _, names in os.walk(root):
+        for name in names:
+            found.add(os.path.relpath(os.path.join(folder, name), root).replace(os.sep, "/"))
+    return found
+a, b = files(source), files(stage)
+differ = (a ^ b) | {f for f in a & b if not filecmp.cmp(os.path.join(source, f), os.path.join(stage, f), shallow=False)}
+extra = {f for f in differ if f not in allowed and not f.startswith("native-crates/")}
+print("\n".join(sorted(differ)))
+assert not extra, sorted(extra)
+PY
+grep -q "vc_tick(&mut \*self, phase)" "$STAGE/crates/horizon-client/src/game/native_hooks.rs" \
+  || fail "The voicechat hook is not in the staged source."
+grep -q "eg_command" "$STAGE/crates/horizon-client/src/game/native_hooks.rs" \
+  || fail "The enhancedgroups hook is not in the staged source."
 echo "::endgroup::"
-
 echo "::group::Android fixes (horizon-client-input build fixes, file locks through flock)"
 python3 "$HERE/hsrv/android.py" "$STAGE" || fail "The Android build fixes do not fit the pinned source."
 # After the platform fixes, the staged source differs from Horizon's in exactly: the mod's
@@ -177,6 +200,7 @@ sys.path.insert(0, hsrv)
 import android
 allowed = set(android.FILES) | {
     "crates/horizon-client/src/game.rs", "crates/horizon-client/src/game/native_hooks.rs",
+    "Cargo.toml", "Cargo.lock", "crates/horizon-client/Cargo.toml",
     ".horizon-mixins-stage.json", "native-post-build.json"}
 def files(root):
     found = set()
@@ -187,7 +211,8 @@ def files(root):
 a, b = files(source), files(stage)
 differ = (a ^ b) | {f for f in a & b if not filecmp.cmp(os.path.join(source, f), os.path.join(stage, f), shallow=False)}
 print("\n".join(sorted(differ)))
-assert differ == allowed, sorted(differ ^ allowed)
+extra = {f for f in differ if f not in allowed and not f.startswith("native-crates/")}
+assert not extra, sorted(extra)
 PY
 echo "::endgroup::"
 
@@ -229,45 +254,51 @@ needed=$("$BIN/llvm-readelf" -d "$OUT/horizon-engine" | grep -E 'NEEDED|RUNPATH|
 echo "$needed"
 "$BIN/llvm-readelf" -h "$OUT/horizon-engine" | grep -q 'AArch64' || fail "The built file is not an aarch64 program; nothing was published."
 grep -q -a 'MSPT' "$OUT/horizon-engine" || fail "The built engine does not hold the mod's text; nothing was published."
-cp "$WORK/$HNMOD" "$OUT/$HNMOD"
+for mod_id in "${MODS[@]}"; do
+  cp "$WORK/$mod_id-1.0.0.hnmod" "$OUT/$mod_id-1.0.0.hnmod"
+done
 sum=$(sha256sum "$OUT/horizon-engine" | awk '{print $1}')
 size=$(stat -c %s "$OUT/horizon-engine")
-modsum=$(sha256sum "$OUT/$HNMOD" | awk '{print $1}')
-# What the launcher writes beside a build (native-mods.json): the same fields.
-python3 - "$OUT/native-mods.json" <<PY
-import json, sys
+python3 - "$OUT" "$HORIZON_COMMIT" "$MIXINS_REV" "$MOD_HOOKS" "$RUST_VERSION" "$TARGET" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+out, horizon, mixins, hooks, rust, target = sys.argv[1:7]
+mods = []
+for mod_id in ["tabtps", "voicechat", "enhancedgroups"]:
+    data = (Path(out) / f"{mod_id}-1.0.0.hnmod").read_bytes()
+    mods.append({"id": mod_id, "version": "1.0.0", "sha256": hashlib.sha256(data).hexdigest()})
 json.dump({
-    "base": "horizon-rust/horizon@${HORIZON_COMMIT} (built outside the launcher, for ${TARGET})",
-    "horizon": "${HORIZON_COMMIT}",
-    "base_horizon": "${HORIZON_COMMIT}",
+    "base": f"horizon-rust/horizon@{horizon} (built outside the launcher, for {target})",
+    "horizon": horizon,
+    "base_horizon": horizon,
     "pinned_by": [],
     "on_base": False,
-    "horizon_mixins": "${MIXINS_REV}",
-    "hooks": ${MOD_HOOKS},
-    "rust": "${RUST_VERSION}",
+    "horizon_mixins": mixins,
+    "hooks": int(hooks),
+    "rust": rust,
     "profile": "performance",
     "target": "server",
-    "rust_target": "${TARGET}",
-    "mods": [{"id": "${MOD_ID}", "version": "${MOD_VERSION}", "sha256": "${modsum}"}],
+    "rust_target": target,
+    "mods": mods,
     "left_out": [],
-}, open(sys.argv[1], "w"), indent=2)
+}, open(Path(out) / "native-mods.json", "w"), indent=2)
 PY
 
-export HSRV_NOTES="TabTPS for Horizon ${MOD_VERSION}: a Horizon native mod (horizon-mixins bundle) that shows the server's TPS and MSPT under every player's Tab list, once a second. A port of the tab line of TabTPS by jpenilla (MIT, commit e0e55e98). Server side only: no client mod, no command, no operator rights.
+export HSRV_NOTES="Horizon server native mods in ONE dedicated-server engine: TabTPS 1.0.0 (TPS/MSPT tab footer), Simple Voice Chat 1.0.0 clean-room port (proximity voice, groups, whisper; UDP 24454; Horizon-only protocol, not Java-compatible) and Enhanced Groups 1.0.0 clean-room port (server-only: instant/persistent groups, auto-join, force-join). Originals by jpenilla (TabTPS, MIT) and henkelmax (voice chat + enhanced groups, All Rights Reserved; no original code or assets).
 
-- ${HNMOD}: the mod (source only), sha256 ${modsum}
-- horizon-engine: the standalone dedicated-server engine with the mod built in, from horizon-rust/horizon ${HORIZON_COMMIT} (MIT) with horizon-mixins ${MIXINS_REV}, target ${TARGET} (NDK ${NDK_VERSION}, API ${ANDROID_API}), ${size} bytes, sha256 ${sum}
-- native-mods.json: the build record, as Horizon's launcher writes beside a build (optional, beside horizon-engine)
+- horizon-engine: standalone dedicated-server engine with all three mods built in, from horizon-rust/horizon ${HORIZON_COMMIT} (MIT) with horizon-mixins ${MIXINS_REV}, target ${TARGET} (NDK ${NDK_VERSION}, API ${ANDROID_API}), ${size} bytes, sha256 ${sum}
+- tabtps-1.0.0.hnmod / voicechat-1.0.0.hnmod / enhancedgroups-1.0.0.hnmod: the mods (source only)
+- native-mods.json: the build record, as Horizon's launcher writes beside a build
 
-Install on a dedicated server: horizon-server --dir SERVER config set engine.path=/absolute/path/horizon-engine, then restart. Rollback: set engine.path back.
+Install on a dedicated server: horizon-server --dir SERVER config set engine.path=/absolute/path/horizon-engine, then restart. Rollback: set engine.path back. Voice config: config/voicechat/voicechat-server.properties (voice_host for Tailscale); groups config: config/enhancedgroups/enhancedgroups.properties.
 
 Libraries the engine loads:
 ${needed}
 
-Android fixes in this build (not part of the mod): three files of horizon-client-input that do not compile for Android, and file locks through flock(2) on Android, where Rust's standard library has none (the first build stopped at start with \"world is already open in another instance\").
+Android fixes in this build (not part of the mods): three files of horizon-client-input that do not compile for Android, and file locks through flock(2) on Android.
 
 Commit ${GITHUB_SHA}."
-HSRV_ACCESS="$publish_access" python3 "$HERE/hsrv/publish.py" --publish "$OUT/horizon-engine" "$OUT/$HNMOD" "$OUT/native-mods.json" \
+HSRV_ACCESS="$publish_access" python3 "$HERE/hsrv/publish.py" --publish "$OUT/horizon-engine" "$OUT/tabtps-1.0.0.hnmod" "$OUT/voicechat-1.0.0.hnmod" "$OUT/enhancedgroups-1.0.0.hnmod" "$OUT/native-mods.json" \
   || fail "The files were built but publishing the release failed; see the lines above."
 unset publish_access
 

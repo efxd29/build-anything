@@ -17,7 +17,7 @@ import urllib.error
 import urllib.request
 
 TAG = 'horizon-server-mod-tabtps'
-TITLE = 'TabTPS native mod for Horizon + standalone server engine (aarch64 Android/Termux)'
+TITLE = 'TabTPS + Simple Voice Chat + Enhanced Groups native mods for Horizon + standalone server engine (aarch64 Android/Termux)'
 ASSET = 'horizon-engine'
 REPOSITORY = os.environ['GITHUB_REPOSITORY']
 API = f'https://api.github.com/repos/{REPOSITORY}'

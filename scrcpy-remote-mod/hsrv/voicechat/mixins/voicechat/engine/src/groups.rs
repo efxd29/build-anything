@@ -9,7 +9,7 @@
 
 use crate::config::ServerConfig;
 use crate::proto::{GroupInfo, GroupType};
-use crate::{Uuid, ZERO_UUID};
+use crate::{parse_uuid, Uuid, ZERO_UUID};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +96,16 @@ impl Groups {
         self.by_id
             .values()
             .find(|g| g.name.eq_ignore_ascii_case(name))
+    }
+    /// `/voicechat join <group-name-or-id>`: exact UUID (dashed or not)
+    /// first, then case-insensitive name.
+    pub fn find_by_name_or_id(&self, name_or_id: &str) -> Option<&Group> {
+        if let Some(id) = parse_uuid(name_or_id.trim()) {
+            if let Some(g) = self.by_id.get(&id) {
+                return Some(g);
+            }
+        }
+        self.find_by_name(name_or_id)
     }
     pub fn group_of(&self, player: Uuid) -> Option<Uuid> {
         self.by_id
@@ -190,6 +200,11 @@ pub fn receivers(
     }
     let range = if whisper {
         cfg.whisper_distance as f64
+    } else if cfg.broadcast_range >= 0.0 {
+        // broadcast_range (>= 0) widens packet delivery beyond audible
+        // max_voice_distance; client attenuation still uses max distance.
+        // -1 (default) = delivery range is max_voice_distance.
+        (cfg.max_voice_distance as f64).max(cfg.broadcast_range as f64)
     } else {
         cfg.max_voice_distance as f64
     };
@@ -322,6 +337,24 @@ mod tests {
         groups.join(1, pid, "", false).unwrap();
         groups.leave(1);
         assert!(groups.get(pid).is_some(), "persistent group survives empty");
+    }
+
+    #[test]
+    fn broadcast_range_and_join_by_id() {
+        let mut cfg = ServerConfig::default();
+        let mut groups = Groups::new();
+        let gid = groups.create("Base", GroupType::Normal, None, true, false);
+        assert_eq!(groups.find_by_name_or_id(&crate::uuid_string(gid)).unwrap().id, gid);
+        assert_eq!(groups.find_by_name_or_id("base").unwrap().id, gid);
+        assert!(groups.find_by_name_or_id("nope").is_none());
+        let s = player(1, 0.0, None);
+        let far = player(2, 80.0, None); // beyond 48, within broadcast 100
+        let all = vec![s.clone(), far];
+        assert!(receivers(&s, false, &all, &groups, &cfg).is_empty());
+        cfg.broadcast_range = 100.0;
+        assert_eq!(receivers(&s, false, &all, &groups, &cfg).len(), 1);
+        // Whisper is not widened by broadcast_range.
+        assert!(receivers(&s, true, &all, &groups, &cfg).is_empty());
     }
 
     #[test]

@@ -605,6 +605,28 @@ pub fn decode_server_datagram(secret: &[u8; 16], data: &[u8]) -> Option<VoicePac
     VoicePacket::from_body(kind, &body)
 }
 
+/// Unauthenticated external ping (`allow_pings`): MAGIC + version +
+/// PacketType::Ping + u64-LE timestamp, echoed verbatim by the server.
+/// Horizon-only format (not wire-compatible with the Java original's ping);
+/// same-size reply, so no amplification.
+pub fn encode_external_ping(ts: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12);
+    out.extend_from_slice(&MAGIC);
+    out.push(PROTOCOL_VERSION);
+    out.push(PacketType::Ping as u8);
+    out.extend_from_slice(&ts.to_le_bytes());
+    out
+}
+pub fn decode_external_ping(data: &[u8]) -> Option<u64> {
+    if data.len() != 12 || data[..2] != MAGIC || data[2] != PROTOCOL_VERSION {
+        return None;
+    }
+    if PacketType::from_u8(data[3])? != PacketType::Ping {
+        return None;
+    }
+    Some(u64::from_le_bytes(data[4..12].try_into().ok()?))
+}
+
 pub fn is_zero(u: Uuid) -> bool {
     u == ZERO_UUID
 }
@@ -654,6 +676,13 @@ mod tests {
         assert_eq!(GroupInfo::decode(&g.encode()).unwrap(), g);
         let (n, p, k) = decode_create_group(&encode_create_group("a", "b", GroupType::Open)).unwrap();
         assert_eq!((n.as_str(), p.as_str(), k), ("a", "b", GroupType::Open));
+    }
+
+    #[test]
+    fn external_ping_roundtrip() {
+        assert_eq!(decode_external_ping(&encode_external_ping(42)), Some(42));
+        assert_eq!(decode_external_ping(&[0u8; 12]), None);
+        assert_eq!(decode_external_ping(&encode_external_ping(1)[..11]), None);
     }
 
     #[test]

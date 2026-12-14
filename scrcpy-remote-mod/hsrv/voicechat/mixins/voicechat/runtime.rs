@@ -2,6 +2,13 @@
 // Original mod by henkelmax (All Rights Reserved): behaviour, config keys,
 // commands and channel names mirrored from documented behaviour; no original
 // code or assets. Horizon-only wire protocol (see voicechat-core crate).
+// Permissions (original nodes): voicechat.listen / voicechat.speak /
+// voicechat.groups default to everyone, voicechat.admin to ops. Horizon has
+// permission levels but no per-node system, so equivalence is: listen/
+// speak/groups impose no restriction (everyone, exactly the original
+// default; there is no way to revoke them per-player here), and admin-gated
+// actions (/voicechat test) require permission level >= 2 (ops). The
+// original has no config toggles for these, so none were invented.
 // Enhanced Groups (same author, server-only addon) hooks into this module
 // through the pub(crate) `eg_*` functions; the two bundles ship together in
 // one engine binary with TabTPS.
@@ -41,6 +48,9 @@ struct VoicePlayer {
     permission: u8,
     mic_window_start: Instant,
     mic_count: u32,
+    tcp_window_start: Instant,
+    tcp_count: u32,
+    force_kicked: bool,
 }
 
 struct Inner {
@@ -55,6 +65,7 @@ struct Inner {
     started: bool,
     config_dir: PathBuf,
     summary_pending: Vec<Uuid>,
+    last_keep_alive: Instant,
 }
 
 static STATE: OnceLock<Arc<Mutex<Inner>>> = OnceLock::new();
@@ -76,6 +87,7 @@ fn state() -> Arc<Mutex<Inner>> {
                 started: false,
                 config_dir: PathBuf::new(),
                 summary_pending: Vec::new(),
+                last_keep_alive: Instant::now(),
             }))
         })
         .clone()
@@ -124,29 +136,35 @@ fn send_payload(game: &mut Game, uuid: Uuid, channel: &str, data: &[u8]) {
     let _ = game.native_send_custom_payload_to_player(uuid, channel, data);
 }
 
-fn player_state(inner: &Inner, uuid: Uuid) -> Option<PlayerState> {
+/// State as seen by `viewer`: a hidden group's id is masked (ZERO) for
+/// non-members so hidden groups are neither listed nor synced to outsiders.
+fn player_state_for(inner: &Inner, uuid: Uuid, viewer: Uuid) -> Option<PlayerState> {
     let p = inner.players.get(&uuid)?;
+    let group = inner.groups.group_of(uuid).unwrap_or(ZERO_UUID);
+    let group = match inner.groups.get(group) {
+        Some(g) if g.hidden && !g.members.contains(&viewer) => ZERO_UUID,
+        _ => group,
+    };
     Some(PlayerState {
         player: uuid,
         name: p.name.clone(),
         muted: p.muted,
         disabled: p.disabled,
-        group: inner.groups.group_of(uuid).unwrap_or(ZERO_UUID),
+        group,
         disconnected: !p.has_client,
     })
 }
 
 fn broadcast_state(game: &mut Game, inner: &Inner, uuid: Uuid) {
-    if let Some(st) = player_state(inner, uuid) {
-        let data = st.encode();
-        let targets: Vec<Uuid> = inner
-            .players
-            .iter()
-            .filter(|(_, p)| p.has_client)
-            .map(|(u, _)| *u)
-            .collect();
-        for t in targets {
-            send_payload(game, t, CH_PLAYER_STATE, &data);
+    let targets: Vec<Uuid> = inner
+        .players
+        .iter()
+        .filter(|(_, p)| p.has_client)
+        .map(|(u, _)| *u)
+        .collect();
+    for t in targets {
+        if let Some(st) = player_state_for(inner, uuid, t) {
+            send_payload(game, t, CH_PLAYER_STATE, &st.encode());
         }
     }
 }
@@ -219,6 +237,25 @@ pub(crate) fn init(game: &mut Game) {
         &EnhancedGroupsConfig::default().to_properties(),
     );
     inner.eg_cfg = EnhancedGroupsConfig::parse(&eg_text);
+    // Migrate pre-parity EG key names in place (all values preserved).
+    // Server properties are NOT rewritten: the non-original `enabled`
+    // master switch is read from that file and never written back, so a
+    // rewrite would silently drop it.
+    let eg_canonical = inner.eg_cfg.to_properties();
+    if eg_text != eg_canonical {
+        let _ = std::fs::write(
+            config_dir
+                .join("enhancedgroups")
+                .join("enhancedgroups.properties"),
+            &eg_canonical,
+        );
+    }
+    if inner.cfg.threaded_server_support {
+        eprintln!("[voicechat] threaded_server_support=true ignored: Horizon game logic is single-threaded");
+    }
+    if !inner.cfg.use_natives {
+        eprintln!("[voicechat] use_natives=false: no native libraries are used by this port either way");
+    }
     inner.groups.seed(u128::from_le_bytes(random_secret()) as u128);
     if let Ok(t) = std::fs::read_to_string(
         config_dir
@@ -271,6 +308,18 @@ fn udp_loop(socket: Arc<UdpSocket>) {
             }
         };
         let data = buf[..n].to_vec();
+        // Unauthenticated external ping (allow_pings): echo same-size reply.
+        if let Some(ts) = decode_external_ping(&data) {
+            let arc = state();
+            let allowed = {
+                let inner = arc.lock().unwrap();
+                inner.cfg.enabled && inner.cfg.allow_pings
+            };
+            if allowed {
+                let _ = socket.send_to(&encode_external_ping(ts), from);
+            }
+            continue;
+        }
         let arc = state();
         // Resolve secret + snapshot under lock, send outside it.
         let mut sends: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
@@ -390,20 +439,29 @@ fn udp_loop(socket: Arc<UdpSocket>) {
                 VoicePacket::LocationSound { at, seq, opus } => {
                     // Addon-style location sound: proximity to a world position.
                     let snapshot = inner.snapshot.clone();
-                    let speaker_dim = snapshot
-                        .iter()
-                        .find(|p| p.uuid == sender)
-                        .map(|p| p.dimension.clone());
+                    let speaker = snapshot.iter().find(|p| p.uuid == sender).cloned();
+                    if speaker.as_ref().map(|p| p.spectator).unwrap_or(false)
+                        && !cfg.spectator_interaction
+                    {
+                        continue;
+                    }
+                    let speaker_dim = speaker.map(|p| p.dimension);
+                    let range = if cfg.broadcast_range >= 0.0 {
+                        (cfg.max_voice_distance as f64).max(cfg.broadcast_range as f64)
+                    } else {
+                        cfg.max_voice_distance as f64
+                    };
                     for p in &snapshot {
                         if p.uuid == sender || p.disabled {
+                            continue;
+                        }
+                        if p.spectator && !cfg.spectator_player_possession {
                             continue;
                         }
                         if Some(&p.dimension) != speaker_dim.as_ref() {
                             continue;
                         }
-                        if voicechat_core::groups::dist(p.position, at)
-                            > cfg.max_voice_distance as f64
-                        {
+                        if voicechat_core::groups::dist(p.position, at) > range {
                             continue;
                         }
                         if let (Some(secret), Some(addr)) = (
@@ -433,7 +491,7 @@ pub(crate) fn shutdown() {
     let arc = state();
     if let Ok(inner) = arc.lock() {
         save_eg_stores(&inner);
-    }
+    };
 }
 
 pub(crate) fn tick(game: &mut Game) {
@@ -442,6 +500,7 @@ pub(crate) fn tick(game: &mut Game) {
     let players = game.native_server_players();
     let mut kicks: Vec<Uuid> = Vec::new();
     let mut summaries: Vec<(Uuid, Vec<String>)> = Vec::new();
+    let mut keep_alives: Vec<(Arc<UdpSocket>, SocketAddr, Vec<u8>)> = Vec::new();
     {
         let mut inner = arc.lock().unwrap();
         if !inner.cfg.enabled {
@@ -462,6 +521,9 @@ pub(crate) fn tick(game: &mut Game) {
                 permission: p.permission,
                 mic_window_start: Instant::now(),
                 mic_count: 0,
+                tcp_window_start: Instant::now(),
+                tcp_count: 0,
+                force_kicked: false,
             });
             entry.name = p.name.clone();
             entry.permission = p.permission;
@@ -483,9 +545,37 @@ pub(crate) fn tick(game: &mut Game) {
         if inner.cfg.force_voice_chat {
             let timeout = Duration::from_millis(inner.cfg.login_timeout.max(0) as u64);
             for p in &players {
-                if let Some(vp) = inner.players.get(&p.uuid) {
-                    if !vp.has_client && vp.joined.elapsed() > timeout {
-                        kicks.push(p.uuid);
+                let kick = inner
+                    .players
+                    .get(&p.uuid)
+                    .map(|vp| {
+                        !vp.has_client && !vp.force_kicked && vp.joined.elapsed() > timeout
+                    })
+                    .unwrap_or(false);
+                if kick {
+                    if let Some(vp) = inner.players.get_mut(&p.uuid) {
+                        vp.force_kicked = true; // kick once, not every tick
+                    }
+                    kicks.push(p.uuid);
+                }
+            }
+        }
+        // Server keep-alive to connected voice clients (keep_alive ms).
+        if inner.cfg.keep_alive > 0
+            && inner.last_keep_alive.elapsed()
+                >= Duration::from_millis(inner.cfg.keep_alive as u64)
+        {
+            inner.last_keep_alive = Instant::now();
+            if let Some(sock) = inner.socket.clone() {
+                for vp in inner.players.values() {
+                    if let (true, Some(secret), Some(addr)) =
+                        (vp.has_client, vp.secret, vp.addr)
+                    {
+                        keep_alives.push((
+                            sock.clone(),
+                            addr,
+                            encode_datagram(&secret, None, nonce(), &VoicePacket::KeepAlive),
+                        ));
                     }
                 }
             }
@@ -500,6 +590,9 @@ pub(crate) fn tick(game: &mut Game) {
                 }
             }
         }
+    }
+    for (sock, addr, bytes) in keep_alives {
+        let _ = sock.send_to(&bytes, addr);
     }
     for uuid in kicks {
         game.native_kick(
@@ -531,6 +624,9 @@ pub(crate) fn on_logged_in(_game: &mut Game, player: Uuid, name: &str) {
             permission: 0,
             mic_window_start: Instant::now(),
             mic_count: 0,
+            tcp_window_start: Instant::now(),
+            tcp_count: 0,
+            force_kicked: false,
         },
     );
 }
@@ -607,8 +703,26 @@ pub(crate) fn on_payload(game: &mut Game, player: Uuid, channel: &str, data: &[u
     if !inner.cfg.enabled {
         return;
     }
-    // Rate limit control messages per player (tcp_rate_limit per second is
-    // approximated by the mic counter window; payloads are small).
+    // tcp_rate_limit: max control-plane (TCP/plugin-channel) packets per
+    // second per player; <= 0 means unlimited.
+    {
+        let limit = inner.cfg.tcp_rate_limit;
+        if limit > 0 {
+            let now = Instant::now();
+            let mut over = false;
+            if let Some(p) = inner.players.get_mut(&player) {
+                if now.duration_since(p.tcp_window_start) > Duration::from_secs(1) {
+                    p.tcp_window_start = now;
+                    p.tcp_count = 0;
+                }
+                p.tcp_count += 1;
+                over = p.tcp_count > limit as u32;
+            }
+            if over {
+                return;
+            }
+        }
+    }
     match channel {
         CH_REQUEST_SECRET => {
             if decode_request_secret(data).is_none() {
@@ -633,6 +747,9 @@ pub(crate) fn on_payload(game: &mut Game, player: Uuid, channel: &str, data: &[u
                 permission: 0,
                 mic_window_start: Instant::now(),
                 mic_count: 0,
+                tcp_window_start: Instant::now(),
+                tcp_count: 0,
+                force_kicked: false,
             });
             entry.secret = Some(secret);
             entry.has_client = true;
@@ -660,17 +777,24 @@ pub(crate) fn on_payload(game: &mut Game, player: Uuid, channel: &str, data: &[u
             let states: Vec<PlayerState> = inner
                 .players
                 .keys()
-                .filter_map(|u| player_state(&inner, *u))
+                .filter_map(|u| player_state_for(&inner, *u, player))
                 .collect();
             send_payload(game, player, CH_PLAYER_STATES, &PlayerState::encode_list(&states));
             broadcast_state(game, &inner, player);
             // Enhanced Groups: auto-join + summary on voice connect.
-            if let Some(aj) = inner.eg.auto_join_for(player).cloned() {
-                if let Some(g) = inner.groups.find_by_name(&aj.group_name).map(|g| g.id) {
-                    let _ = join_group_internal(game, &mut inner, player, g, &aj.password, false);
+            if inner.groups.group_of(player).is_none() {
+                if let Some(aj) = inner.eg.auto_join_for(player).cloned() {
+                    if let Some(g) =
+                        inner.groups.find_by_name(&aj.group_name).map(|g| g.id)
+                    {
+                        let _ =
+                            join_group_internal(game, &mut inner, player, g, &aj.password, false);
+                    }
                 }
             }
-            inner.summary_pending.push(player);
+            if !inner.summary_pending.contains(&player) {
+                inner.summary_pending.push(player);
+            }
         }
         CH_UPDATE_STATE => {
             if let Some((muted, disabled)) = decode_update_state(data) {
@@ -720,6 +844,8 @@ pub(crate) fn on_payload(game: &mut Game, player: Uuid, channel: &str, data: &[u
     }
 }
 
+/// force_group_type applies only to GUI-created groups (CH_CREATE_GROUP).
+/// Persistent/instant groups keep their explicitly chosen/default type.
 fn forced_kind(inner: &Inner, kind: GroupType) -> GroupType {
     match inner.eg_cfg.force_group_type.to_ascii_uppercase().as_str() {
         "NORMAL" => GroupType::Normal,
@@ -756,30 +882,42 @@ pub(crate) fn perform_command(game: &mut Game, player: Uuid, permission: u8, com
     init(game);
     let arc = state();
     let mut inner = arc.lock().unwrap();
-    let _ = permission;
+    // voicechat.groups = everyone; voicechat.admin = ops (level >= 2).
     match parts.get(1).copied() {
         None | Some("help") => {
             feedback(game, "Simple Voice Chat commands:", GREEN);
+            feedback(game, "/voicechat help - show this help", GRAY);
             feedback(game, "/voicechat test <player> - test a player's voice chat connection", GRAY);
             feedback(game, "/voicechat invite <player> - invite a player to your group", GRAY);
-            feedback(game, "/voicechat join <group> - join a group", GRAY);
+            feedback(game, "/voicechat join <group> - join a group by name or id", GRAY);
             feedback(game, "/voicechat leave - leave your group", GRAY);
         }
         Some("leave") => {
-            leave_group_internal(game, &mut inner, player);
-            feedback(game, "You left the group", GREEN);
+            if inner.groups.group_of(player).is_none() {
+                feedback(game, "You are not in a group", RED);
+            } else {
+                leave_group_internal(game, &mut inner, player);
+                feedback(game, "You left the group", GREEN);
+            }
         }
         Some("join") => {
+            if !inner.cfg.enable_groups {
+                feedback(game, "Groups are disabled on this server", RED);
+                return true;
+            }
             let name = parts[2..].join(" ");
-            match inner.groups.find_by_name(&name).map(|g| g.id) {
-                Some(gid) => {
+            match inner.groups.find_by_name_or_id(&name).map(|g| (g.id, g.name.clone())) {
+                Some((gid, gname)) => {
                     let invited = inner
                         .invites
                         .get(&player)
-                        .map(|(g, _)| *g == gid)
+                        .map(|(g, when)| *g == gid && when.elapsed() < Duration::from_secs(120))
                         .unwrap_or(false);
                     match join_group_internal(game, &mut inner, player, gid, "", invited) {
-                        Ok(()) => feedback(game, format!("Joined group {name}"), GREEN),
+                        Ok(()) => {
+                            inner.invites.remove(&player);
+                            feedback(game, format!("Joined group {gname}"), GREEN)
+                        }
                         Err(r) => feedback(game, r, RED),
                     }
                 }
@@ -787,6 +925,10 @@ pub(crate) fn perform_command(game: &mut Game, player: Uuid, permission: u8, com
             }
         }
         Some("invite") => {
+            if !inner.cfg.enable_groups {
+                feedback(game, "Groups are disabled on this server", RED);
+                return true;
+            }
             let target_name = parts.get(2).copied().unwrap_or("");
             let target = inner
                 .players
@@ -794,6 +936,9 @@ pub(crate) fn perform_command(game: &mut Game, player: Uuid, permission: u8, com
                 .find(|(_, p)| p.name.eq_ignore_ascii_case(target_name))
                 .map(|(u, _)| *u);
             match (inner.groups.group_of(player), target) {
+                (Some(_), Some(t)) if t == player => {
+                    feedback(game, "You cannot invite yourself", RED)
+                }
                 (Some(gid), Some(t)) => {
                     inner.invites.insert(t, (gid, Instant::now()));
                     let gname = inner
@@ -806,10 +951,17 @@ pub(crate) fn perform_command(game: &mut Game, player: Uuid, permission: u8, com
                         .get(&player)
                         .map(|p| p.name.clone())
                         .unwrap_or_default();
+                    // Original sends a clickable [Accept]; Horizon's Text
+                    // API here exposes colored text only (no click event),
+                    // so the accept command (by group id, unambiguous for
+                    // hidden/password groups) is spelled out instead.
                     tell(
                         game,
                         t,
-                        format!("{sender} invited you to the voice chat group '{gname}'. Use /voicechat join {gname} to accept."),
+                        format!(
+                            "{sender} invited you to join the voice chat group '{gname}'. [Accept] /voicechat join {}",
+                            uuid_string(gid)
+                        ),
                         GREEN,
                     );
                     feedback(game, format!("Invited {target_name}"), GREEN);
@@ -819,6 +971,11 @@ pub(crate) fn perform_command(game: &mut Game, player: Uuid, permission: u8, com
             }
         }
         Some("test") => {
+            // voicechat.admin: ops only.
+            if permission < 2 {
+                feedback(game, "You do not have permission to use this command", RED);
+                return true;
+            }
             let target_name = parts.get(2).copied().unwrap_or("");
             let info = inner
                 .players
@@ -829,6 +986,11 @@ pub(crate) fn perform_command(game: &mut Game, player: Uuid, permission: u8, com
                 Some((true, true, false)) => {
                     feedback(game, format!("{target_name}'s voice chat is connected"), GREEN)
                 }
+                Some((true, true, true)) => feedback(
+                    game,
+                    format!("{target_name}'s voice chat is connected but disabled"),
+                    RED,
+                ),
                 Some((true, false, _)) => feedback(
                     game,
                     format!("{target_name} has the mod but no voice connection (UDP port blocked?)"),
@@ -889,16 +1051,26 @@ pub(crate) fn eg_perform_command(
     let arc = state();
     let mut inner = arc.lock().unwrap();
     let cfg = inner.eg_cfg.clone();
+    if !inner.cfg.enable_groups {
+        feedback(game, "Groups are disabled on this server", RED);
+        return true;
+    }
     match root {
         "instantgroup" => {
             if !cfg.perm_instantgroup.allows(permission) {
                 feedback(game, "You do not have permission to use this command", RED);
                 return true;
             }
-            let range = parts
-                .get(1)
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(cfg.default_instant_group_range as f64);
+            let range = match parts.get(1) {
+                Some(v) => match v.parse::<i64>() {
+                    Ok(r) if r > 0 => r as f64,
+                    _ => {
+                        feedback(game, "Range must be a positive number", RED);
+                        return true;
+                    }
+                },
+                None => cfg.default_instant_group_range as f64,
+            };
             let snapshot = inner.snapshot.clone();
             let Some(sender) = snapshot.iter().find(|p| p.uuid == player).cloned() else {
                 feedback(game, "You are not in the world", RED);
@@ -937,7 +1109,16 @@ pub(crate) fn eg_perform_command(
                         .by_id
                         .values()
                         .filter(|g| g.persistent)
-                        .map(|g| format!("{} ({})", g.name, g.kind.name()))
+                        .map(|g| {
+                            format!(
+                                "{} ({}{}, {} members, id {})",
+                                g.name,
+                                g.kind.name(),
+                                if g.hidden { ", hidden" } else { "" },
+                                g.members.len(),
+                                uuid_string(g.id)
+                            )
+                        })
                         .collect();
                     if names.is_empty() {
                         feedback(game, "No persistent groups", GRAY);
@@ -951,7 +1132,7 @@ pub(crate) fn eg_perform_command(
                     let name = parts.get(2).copied().unwrap_or("");
                     match inner
                         .groups
-                        .find_by_name(name)
+                        .find_by_name_or_id(name)
                         .filter(|g| g.persistent)
                         .map(|g| g.id)
                     {
@@ -979,11 +1160,28 @@ pub(crate) fn eg_perform_command(
                         feedback(game, "A group with that name already exists", RED);
                         return true;
                     }
-                    let kind = parts
-                        .get(3)
-                        .and_then(|v| GroupType::parse(v))
-                        .unwrap_or(GroupType::Normal);
-                    let hidden = parts.get(4).map(|v| *v == "true").unwrap_or(false);
+                    let kind = match parts.get(3) {
+                        Some(v) => match GroupType::parse(v) {
+                            Some(k) => k,
+                            None => {
+                                feedback(
+                                    game,
+                                    "Group type must be normal, open or isolated",
+                                    RED,
+                                );
+                                return true;
+                            }
+                        },
+                        None => GroupType::Normal,
+                    };
+                    let hidden = match parts.get(4).copied() {
+                        None | Some("false") => false,
+                        Some("true") => true,
+                        Some(_) => {
+                            feedback(game, "Hidden must be true or false", RED);
+                            return true;
+                        }
+                    };
                     let password = parts.get(5).map(|v| v.to_string());
                     let gid = inner.groups.create(name, kind, password, true, hidden);
                     broadcast_group(game, &inner, gid);
@@ -1013,17 +1211,17 @@ pub(crate) fn eg_perform_command(
                 Some("set") => {
                     let name = parts.get(idx + 1).copied().unwrap_or("");
                     let password = parts.get(idx + 2).copied().unwrap_or("").to_owned();
-                    let is_persistent = inner
+                    let canonical = inner
                         .groups
-                        .find_by_name(name)
-                        .map(|g| g.persistent)
-                        .unwrap_or(false);
-                    if !is_persistent {
+                        .find_by_name_or_id(name)
+                        .filter(|g| g.persistent)
+                        .map(|g| g.name.clone());
+                    let Some(canonical) = canonical else {
                         feedback(game, "Auto join only works with persistent groups", RED);
                         return true;
-                    }
+                    };
                     let aj = AutoJoin {
-                        group_name: name.to_owned(),
+                        group_name: canonical.clone(),
                         password,
                     };
                     if global {
@@ -1032,7 +1230,7 @@ pub(crate) fn eg_perform_command(
                         inner.eg.auto_join.insert(player, aj);
                     }
                     save_eg_stores(&inner);
-                    feedback(game, format!("Auto join group set to {name}"), GREEN);
+                    feedback(game, format!("Auto join group set to {canonical}"), GREEN);
                 }
                 Some("remove") => {
                     if global {
@@ -1089,6 +1287,5 @@ pub(crate) fn eg_perform_command(
         }
         _ => unreachable!(),
     }
-    let _ = uuid_string(player);
     true
 }

@@ -103,9 +103,12 @@ fn nonce() -> [u8; 12] {
 
 fn random_secret() -> [u8; 16] {
     let mut buf = [0u8; 16];
-    if let Ok(bytes) = std::fs::read("/dev/urandom") {
-        if bytes.len() >= 16 {
-            buf.copy_from_slice(&bytes[..16]);
+    // Read EXACTLY 16 bytes. A read_to_end on urandom never EOFs and
+    // urandom never EOFs: that was the unbounded startup allocation that
+    // grew RSS 1.2->2.9 GB and got Termux killed (r71).
+    use std::io::Read;
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
             return buf;
         }
     }
@@ -216,6 +219,40 @@ fn save_eg_stores(inner: &Inner) {
     let _ = std::fs::write(dir.join("auto-join.txt"), inner.eg.serialize_auto_join());
 }
 
+
+// Internal startup memory guard (r71): independent thread, spawned before
+// any init work, samples own RSS + MemAvailable for the first 180 s.
+// Trip (RSS > 850 MB or MemAvailable < 1.4 GB) exits 70 so the wrapper
+// falls back to the original engine instead of Android LMK killing Termux.
+fn spawn_startup_memory_guard() {
+    std::thread::spawn(|| {
+        let start = Instant::now();
+        let mut peak_kb = 0u64;
+        while start.elapsed() < Duration::from_secs(180) {
+            let rss_kb = std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|t| t.lines().find(|l| l.starts_with("VmRSS:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|v| v.parse::<u64>().ok()))
+                .unwrap_or(0);
+            peak_kb = peak_kb.max(rss_kb);
+            let avail_kb = std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|t| t.lines().find(|l| l.starts_with("MemAvailable:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|v| v.parse::<u64>().ok()))
+                .unwrap_or(u64::MAX);
+            if rss_kb > 850 * 1024 || avail_kb < 1400 * 1024 {
+                eprintln!("[voicechat] startup memory guard trip: rss={} MB peak={} MB avail={} MB, exiting for wrapper fallback",
+                    rss_kb / 1024, peak_kb / 1024, avail_kb / 1024);
+                std::process::exit(70);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        eprintln!("[voicechat] startup memory guard ok: peak rss={} MB", peak_kb / 1024);
+    });
+}
+
 pub(crate) fn init(game: &mut Game) {
     let arc = state();
     let mut inner = arc.lock().unwrap();
@@ -223,6 +260,7 @@ pub(crate) fn init(game: &mut Game) {
         return;
     }
     inner.started = true;
+    spawn_startup_memory_guard();
     let config_dir = Game::native_config_dir().unwrap_or_else(|_| PathBuf::from("config"));
     inner.config_dir = config_dir.clone();
     let cfg_text = load_or_create(

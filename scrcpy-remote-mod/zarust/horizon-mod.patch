@@ -13432,7 +13432,7 @@ index 666d935..8d6bea6 100644
      return level * 16.0;
  }
 diff --git a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-render/src/touch.rs
-index 9a49d22..5f0d7ca 100644
+index 9a49d22..900299c 100644
 --- a/crates/horizon-client-render/src/touch.rs
 +++ b/crates/horizon-client-render/src/touch.rs
 @@ -32,7 +32,91 @@ pub mod custom;
@@ -14740,7 +14740,27 @@ index 9a49d22..5f0d7ca 100644
                  None => Role::Look {
                      start: point,
                      since: Instant::now(),
-@@ -1179,17 +2066,23 @@ impl TouchControls {
+@@ -1176,20 +2063,43 @@ impl TouchControls {
+         }
+         [0.0; 2]
+     }
++    /// ZaRust touch-freeze fix: end ONE cancelled finger, without a tap and
++    /// without touching the other fingers still down. The old cancel path
++    /// cleared every finger, and held fingers are never re-adopted on move,
++    /// so one cancel (palm rejection, system gesture) froze all touch until
++    /// every finger lifted and re-pressed.
++    pub fn cancel_pointer(&mut self, id: u64) {
++        if self.settings.control_style == ControlStyle::Zalith {
++            let _ = self.zalith_update(id, [0.0; 2], false, true);
++        }
++        let _ = self.custom_update(id, [0.0; 2], false, true);
++        self.fingers.remove(&id);
++        self.passthrough_fingers.remove(&id);
++        self.builtin_swipe_ctrl.remove(&id);
++        if self.interact_finger == Some(id) {
++            self.interact_finger = None;
++        }
++    }
      pub fn clear(&mut self) {
          self.inventory_shift = false;
          self.clear_custom();
@@ -14765,7 +14785,7 @@ index 9a49d22..5f0d7ca 100644
          self.holding_use = false;
          self.holding = false;
          self.chat_requested = false;
-@@ -1202,8 +2095,30 @@ impl TouchControls {
+@@ -1202,8 +2112,30 @@ impl TouchControls {
      pub fn take_tap(&mut self) -> Option<bool> {
          self.pending_tap.take()
      }
@@ -14796,7 +14816,7 @@ index 9a49d22..5f0d7ca 100644
          self.aim = self.tap_aim.take();
          self.holding_use = false;
          self.holding = false;
-@@ -1262,6 +2177,13 @@ impl TouchControls {
+@@ -1262,6 +2194,13 @@ impl TouchControls {
          if (self.settings.sprint_toggle || self.placement(Control::Sprint).toggleable)
              && self.settings.sprint_button
              && self.sprint_latched
@@ -14810,7 +14830,7 @@ index 9a49d22..5f0d7ca 100644
          {
              state.set(Button::LeftStick, true);
          }
-@@ -1309,6 +2231,33 @@ impl TouchControls {
+@@ -1309,6 +2248,33 @@ impl TouchControls {
                  _ => {}
              }
          }
@@ -14844,7 +14864,7 @@ index 9a49d22..5f0d7ca 100644
          if !self.inventory_mode && !self.in_menu {
              for token in self.held_custom_tokens() {
                  match token {
-@@ -1592,6 +2541,38 @@ fn nine(
+@@ -1592,6 +2558,38 @@ fn nine(
  fn sprite(b: &mut HudBatch, a: &HudAtlas, name: &str, [x, y, w, h]: [f32; 4], color: u32) {
      fitted_sprite(b, a, name, [x, y, w, h], color);
  }
@@ -14883,7 +14903,7 @@ index 9a49d22..5f0d7ca 100644
  fn mining_radius(radius: f32, progress: f32) -> f32 {
      if progress.is_finite() {
          (radius - 1.5).max(0.0) * progress.clamp(0.0, 1.0)
-@@ -1672,7 +2653,11 @@ pub fn draw_single_mcpe_control(
+@@ -1672,7 +2670,11 @@ pub fn draw_single_mcpe_control(
                  b,
                  a,
                  "ui/joystick_knob",
@@ -14896,7 +14916,7 @@ index 9a49d22..5f0d7ca 100644
                  color,
              );
          } else {
-@@ -1722,10 +2707,16 @@ pub fn draw_single_mcpe_control(
+@@ -1722,10 +2724,16 @@ pub fn draw_single_mcpe_control(
          Control::Sprint => "ui/sprint",
          Control::Attack => "ui/attack",
          Control::Use => "ui/interact",
@@ -14915,7 +14935,7 @@ index 9a49d22..5f0d7ca 100644
          Control::Sneak if tc.mounted => "controls/dismount",
          Control::Jump if tc.settings.mode == Mode::Dpad => "controls/jump_dpad",
          Control::Sneak if tc.settings.mode == Mode::Dpad => "controls/sneak_dpad",
-@@ -2196,6 +3187,90 @@ mod tests {
+@@ -2196,6 +3204,90 @@ mod tests {
              }
          }
      }
@@ -23679,10 +23699,10 @@ index 0282883..f6887a3 100644
      }
 diff --git a/crates/horizon-client/src/android/host.rs b/crates/horizon-client/src/android/host.rs
 new file mode 100644
-index 0000000..edec60f
+index 0000000..120b74e
 --- /dev/null
 +++ b/crates/horizon-client/src/android/host.rs
-@@ -0,0 +1,2001 @@
+@@ -0,0 +1,2011 @@
 +//! Host mode: the engine runs inside another launcher's Activity.
 +//!
 +//! The embedding launcher (a Kotlin/Java app) owns the Activity, the surface, every
@@ -25595,7 +25615,12 @@ index 0000000..edec60f
 +    y: jfloat,
 +    event_time: jni::sys::jlong,
 +) {
-+    if horizon_client::android_runtime::host_mcpe() == 0 || !(0..=3).contains(&phase) {
++    //ZaRust touch-freeze fix: up/cancel (phase >= 2) always go through, even
++    //if the control style flipped mid-gesture; dropping them left the engine
++    //with fingers stuck down forever.
++    if !(0..=3).contains(&phase)
++        || (phase < 2 && horizon_client::android_runtime::host_mcpe() == 0)
++    {
 +        return;
 +    }
 +    horizon_client::android_runtime::touch_latency::arrived(event_time);
@@ -25637,7 +25662,12 @@ index 0000000..edec60f
 +    x: jfloat,
 +    y: jfloat,
 +) {
-+    if horizon_client::android_runtime::host_mcpe() == 0 || !(0..=3).contains(&phase) {
++    //ZaRust touch-freeze fix: up/cancel (phase >= 2) always go through, even
++    //if the control style flipped mid-gesture; dropping them left the engine
++    //with fingers stuck down forever.
++    if !(0..=3).contains(&phase)
++        || (phase < 2 && horizon_client::android_runtime::host_mcpe() == 0)
++    {
 +        return;
 +    }
 +    push_host_input(HostInput::Touch {
@@ -26534,7 +26564,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..01d21c2 100644
+index d45b62a..3725fc8 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -55,6 +55,7 @@ mod agent;
@@ -28183,10 +28213,13 @@ index d45b62a..01d21c2 100644
              if self.pad.touch.editor.is_some() {
                  let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
                  let mut b = HudBatch::new([size.width, size.height]);
-@@ -16691,6 +17534,13 @@ impl Game<'_> {
+@@ -16691,7 +17534,18 @@ impl Game<'_> {
                  }
              }
              if touch.phase == TouchPhase::Cancelled {
+-                self.pad.touch.clear();
++                //ZaRust touch-freeze fix: proof line for Ben's log.
++                log::info!("ZaRust touch reset: cancelled finger {} cleared", touch.id);
 +                // Round 34: a cancelled finger is gone from the screens too.
 +                if pad::HOST_MCPE_R34 && horizon_client::android_runtime::host_mode() {
 +                    self.pad.menu_fingers.retain(|f| *f != touch.id);
@@ -28194,10 +28227,13 @@ index d45b62a..01d21c2 100644
 +                        self.pad.touch_ui.cancel();
 +                    }
 +                }
-                 self.pad.touch.clear();
++                //ZaRust touch-freeze fix: end only the cancelled finger;
++                //clearing all fingers froze every finger still held down.
++                self.pad.touch.cancel_pointer(touch.id);
                  return;
              }
-@@ -16703,6 +17553,9 @@ impl Game<'_> {
+             let overlay_point = [
+@@ -16703,6 +17557,9 @@ impl Game<'_> {
              self.pad.touch.in_menu = in_menu && !waiting_for_key;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -28207,7 +28243,7 @@ index d45b62a..01d21c2 100644
              let touch_controls_hidden = !crate::touch_visible()
                  && self.pad.touch.hud_opacity_scale <= 0.01
                  && self.pad.touch.editor.is_none();
-@@ -16779,6 +17632,25 @@ impl Game<'_> {
+@@ -16779,6 +17636,25 @@ impl Game<'_> {
                  {
                      return;
                  }
@@ -28233,7 +28269,7 @@ index d45b62a..01d21c2 100644
                  self.pad.in_use = true;
                  if !self.pad_in_menu() && !self.captured && self.focused {
                      self.capture(true);
-@@ -16791,7 +17663,9 @@ impl Game<'_> {
+@@ -16791,7 +17667,9 @@ impl Game<'_> {
                      ];
                      if let Some(slot) =
                          horizon_client::touch::hotbar_slot(batch.width, batch.height, point)
@@ -28244,7 +28280,7 @@ index d45b62a..01d21c2 100644
                              touch.location.x as f32 / size.width.max(1) as f32,
                              touch.location.y as f32 / size.height.max(1) as f32,
                          ])
-@@ -16849,8 +17723,18 @@ impl Game<'_> {
+@@ -16849,8 +17727,18 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -28264,7 +28300,7 @@ index d45b62a..01d21c2 100644
                      self.pad.touch.clear();
                      if let Err(error) = self.key_pressed(KeyCode::KeyT) {
                          log::warn!("Touch chat: {error}");
-@@ -16861,19 +17745,34 @@ impl Game<'_> {
+@@ -16861,19 +17749,34 @@ impl Game<'_> {
                      self.audio.play_button_click();
                      self.open_options(false);
                  } else if std::mem::take(&mut self.pad.touch.debug_requested) {
@@ -28301,7 +28337,7 @@ index d45b62a..01d21c2 100644
                  if !self.android_inventory_controls() {
                      self.pad.touch.clear_world_gesture();
                  }
-@@ -16886,6 +17785,22 @@ impl Game<'_> {
+@@ -16886,6 +17789,22 @@ impl Game<'_> {
                      self.android_virtual_touch(touch, event_loop, id);
                      return;
                  }
@@ -28324,7 +28360,7 @@ index d45b62a..01d21c2 100644
                  self.handle_window_event(
                      event_loop,
                      id,
-@@ -16894,7 +17809,19 @@ impl Game<'_> {
+@@ -16894,7 +17813,19 @@ impl Game<'_> {
                          position: touch.location,
                      },
                  );
@@ -28345,7 +28381,7 @@ index d45b62a..01d21c2 100644
                      self.handle_window_event(
                          event_loop,
                          id,
-@@ -16954,6 +17881,10 @@ impl Game<'_> {
+@@ -16954,6 +17885,10 @@ impl Game<'_> {
              }
          }
          if let WindowEvent::Focused(false) = &event {
@@ -28356,7 +28392,7 @@ index d45b62a..01d21c2 100644
              #[cfg(target_os = "android")]
              {
                  self.os_mouse_captured = false;
-@@ -16972,7 +17903,10 @@ impl Game<'_> {
+@@ -16972,7 +17907,10 @@ impl Game<'_> {
                  &mut self.physical_keys,
                  &self.settings.keys,
                  &mut self.toggles,
@@ -28368,7 +28404,7 @@ index d45b62a..01d21c2 100644
                  [
                      self.pad
                          .holds_action(&self.settings.controller, "key.sneak"),
-@@ -17124,6 +18058,45 @@ impl Game<'_> {
+@@ -17124,6 +18062,45 @@ impl Game<'_> {
          {
              return;
          }
@@ -28414,7 +28450,7 @@ index d45b62a..01d21c2 100644
          if self.pending_save.is_some() {
              match event {
                  WindowEvent::CloseRequested => {
-@@ -17322,7 +18295,7 @@ impl Game<'_> {
+@@ -17322,7 +18299,7 @@ impl Game<'_> {
                          // player sneaking or sprinting until the key is tapped.
                          for (slot, needs_toggle) in [
                              self.settings.toggle_crouch,
@@ -28423,7 +28459,7 @@ index d45b62a..01d21c2 100644
                              self.settings.toggle_attack,
                              self.settings.toggle_use,
                          ]
-@@ -17481,7 +18454,11 @@ impl Game<'_> {
+@@ -17481,7 +18458,11 @@ impl Game<'_> {
                      let bundle = bundles::takes_bundle_wheel(self.screen)
                          && d != 0.0
                          && self.bundle_scroll(scaled(raw_x), scaled(raw_y));
@@ -28436,7 +28472,7 @@ index d45b62a..01d21c2 100644
                          self.creative_screen.wheel(f64::from(d), &self.pack.names);
                      }
                      if self.screen == Screen::Inventory
-@@ -17572,26 +18549,7 @@ impl Game<'_> {
+@@ -17572,26 +18553,7 @@ impl Game<'_> {
                      button: MouseButton::Left,
                      ..
                  } if self.title.is_some() && state == ElementState::Pressed => {
@@ -28464,7 +28500,7 @@ index d45b62a..01d21c2 100644
                  }
                  WindowEvent::MouseInput { .. } if self.title.is_some() => {}
                  WindowEvent::MouseInput { state, button, .. } if self.book.is_some() => {
-@@ -18166,12 +19124,34 @@ impl Game<'_> {
+@@ -18166,12 +19128,34 @@ impl Game<'_> {
                      self.mods_frame(elapsed);
                      self.poll_moved_extras();
                      self.extras_retry()?;
@@ -28499,7 +28535,7 @@ index d45b62a..01d21c2 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18196,6 +19176,10 @@ impl Game<'_> {
+@@ -18196,6 +19180,10 @@ impl Game<'_> {
                      }
                      #[cfg(target_os = "android")]
                      let mut performance_sample = None;
@@ -28510,7 +28546,7 @@ index d45b62a..01d21c2 100644
                      if let Some(r) = self.renderer.as_mut() {
                          let cpu = now.elapsed().saturating_sub(r.last_wait);
                          if rendered {
-@@ -18218,8 +19202,78 @@ impl Game<'_> {
+@@ -18218,8 +19206,78 @@ impl Game<'_> {
                                  ms(render),
                              ];
                              self.frame_stats.record_phases(phases);
@@ -28589,7 +28625,7 @@ index d45b62a..01d21c2 100644
                                  performance_sample = crate::performance::record(
                                      ms(elapsed),
                                      ms(cpu),
-@@ -18235,6 +19289,11 @@ impl Game<'_> {
+@@ -18235,6 +19293,11 @@ impl Game<'_> {
                      if let Some(sample) = performance_sample {
                          crate::performance::submit(sample, self.android_performance_context());
                      }
@@ -28601,7 +28637,7 @@ index d45b62a..01d21c2 100644
                      self.limit_frame();
                      self.pause = self.pauses_game();
                      if let Some(server) = &self.integrated {
-@@ -18277,12 +19336,63 @@ impl Game<'_> {
+@@ -18277,12 +19340,63 @@ impl Game<'_> {
                      if !consumed && let Some(Err(error)) = finished {
                          log::warn!("Horizon: couldn't save the world icon: {error}");
                      }
@@ -28665,7 +28701,7 @@ index d45b62a..01d21c2 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18360,6 +19470,16 @@ impl Game<'_> {
+@@ -18360,6 +19474,16 @@ impl Game<'_> {
                  return;
              }
          }
@@ -28682,7 +28718,7 @@ index d45b62a..01d21c2 100644
          if self.pending_save.is_some() {
              match self.poll_closing_save() {
                  Ok(true) => crate::game::exit_app(event_loop),
-@@ -18379,7 +19499,12 @@ impl Game<'_> {
+@@ -18379,7 +19503,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -28696,7 +28732,7 @@ index d45b62a..01d21c2 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18392,12 +19517,23 @@ impl Game<'_> {
+@@ -18392,12 +19521,23 @@ impl Game<'_> {
              event_loop.exit();
              return;
          }
@@ -28721,7 +28757,7 @@ index d45b62a..01d21c2 100644
          self.pause_if_inactive();
          if self.options.frames.is_some() && self.started.elapsed() > self.options.timeout {
              self.error = Some("frame-limited run timed out".into());
-@@ -18433,6 +19569,17 @@ impl Game<'_> {
+@@ -18433,6 +19573,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -28739,7 +28775,7 @@ index d45b62a..01d21c2 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +19648,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +19652,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -28747,7 +28783,7 @@ index d45b62a..01d21c2 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +19693,10 @@ impl<'a> Game<'a> {
+@@ -18545,6 +19697,10 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -28758,7 +28794,7 @@ index d45b62a..01d21c2 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -18558,6 +19710,8 @@ impl<'a> Game<'a> {
+@@ -18558,6 +19714,8 @@ impl<'a> Game<'a> {
              destroying: HashMap::new(),
              destroy_delay: 0,
              use_delay: 0,
@@ -28767,7 +28803,7 @@ index d45b62a..01d21c2 100644
              creative,
              mode: if creative {
                  horizon_client::command::args::GameMode::Creative
-@@ -18719,6 +19873,8 @@ impl<'a> Game<'a> {
+@@ -18719,6 +19877,8 @@ impl<'a> Game<'a> {
              avatar: Default::default(),
              flash: 0,
              rain_sound_time: 0,
@@ -28776,7 +28812,7 @@ index d45b62a..01d21c2 100644
              lightning_seen: [0; 2],
              sleeping: None,
              sleep_timer: 0,
-@@ -18795,6 +19951,11 @@ impl<'a> Game<'a> {
+@@ -18795,6 +19955,11 @@ impl<'a> Game<'a> {
                  downloads
              }),
              skin_profiles: RefCell::new(horizon_client::skins::Resolver::new()),
@@ -28788,7 +28824,7 @@ index d45b62a..01d21c2 100644
              skin_slots: horizon_client::skins::SkinSlots::new(horizon_client::hud::SKIN_SLOTS),
              trim_slots: Vec::new(),
              cart_models: prepared.cart_models,
-@@ -18885,6 +20046,8 @@ impl<'a> Game<'a> {
+@@ -18885,6 +20050,8 @@ impl<'a> Game<'a> {
              text_selection: Default::default(),
              saved_for_exit: false,
              pending_save: None,
@@ -28797,7 +28833,7 @@ index d45b62a..01d21c2 100644
              world_icon: None,
              forced_hit: None,
              tick_hit: None,
-@@ -18936,6 +20099,9 @@ impl<'a> Game<'a> {
+@@ -18936,6 +20103,9 @@ impl<'a> Game<'a> {
              border_renderer: Default::default(),
              border_state: Default::default(),
              tab_list: Default::default(),
@@ -28807,7 +28843,7 @@ index d45b62a..01d21c2 100644
              subtitles: Default::default(),
              adv: Default::default(),
              restore_player_state: true,
-@@ -19054,68 +20220,321 @@ impl WorldRestLoader {
+@@ -19054,67 +20224,320 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -28927,7 +28963,6 @@ index d45b62a..01d21c2 100644
 -            Some(PendingWorldEntry::Local {
 -                folder,
 -                name,
--                seed,
 +        if self.title.is_some() || self.pack_reload.is_some() {
 +            return None;
 +        }
@@ -29181,11 +29216,10 @@ index d45b62a..01d21c2 100644
 +            Some(PendingWorldEntry::Local {
 +                folder,
 +                name,
-+                seed,
+                 seed,
                  creative,
                  create,
-             }) => {
-@@ -19160,14 +20579,31 @@ impl Game<'_> {
+@@ -19160,14 +20583,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -29220,7 +29254,7 @@ index d45b62a..01d21c2 100644
              return;
          }
          if !self
-@@ -19403,6 +20839,24 @@ impl Progress {
+@@ -19403,6 +20843,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -29245,7 +29279,7 @@ index d45b62a..01d21c2 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19467,7 +20921,8 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
+@@ -19467,7 +20925,8 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
  /// `load_resources` binds them into the pack tables and `WorldCore`.
  struct CoreTables {
      assets: Assets,
@@ -29255,7 +29289,7 @@ index d45b62a..01d21c2 100644
      item_renderer: horizon_client::item_render::ItemRenderer,
      visibility: horizon_world::block_render::FaceVisibility,
      gameplay: GameplayTables,
-@@ -19487,6 +20942,302 @@ struct GameplayTables {
+@@ -19487,6 +20946,302 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -29558,7 +29592,7 @@ index d45b62a..01d21c2 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19495,8 +21246,32 @@ fn load_core(
+@@ -19495,8 +21250,32 @@ fn load_core(
      headless: bool,
      parallel: bool,
      progress: &Progress,
@@ -29592,7 +29626,7 @@ index d45b62a..01d21c2 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,17 +21283,45 @@ fn load_core(
+@@ -19508,17 +21287,45 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -29648,7 +29682,7 @@ index d45b62a..01d21c2 100644
                  Ok((render, item_renderer))
              });
              // Nor the face visibility the mesher and the block entity
-@@ -19527,18 +21330,22 @@ fn load_core(
+@@ -19527,18 +21334,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -29676,7 +29710,7 @@ index d45b62a..01d21c2 100644
              (
                  render.join(),
                  gameplay,
-@@ -19566,21 +21373,76 @@ fn load_core(
+@@ -19566,21 +21377,76 @@ fn load_core(
          render,
      }))
  }
@@ -29760,7 +29794,7 @@ index d45b62a..01d21c2 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19589,15 +21451,23 @@ fn gameplay_tables(
+@@ -19589,15 +21455,23 @@ fn gameplay_tables(
      );
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
@@ -29789,7 +29823,7 @@ index d45b62a..01d21c2 100644
          motion: motion?,
          behaviour_json,
          facts,
-@@ -19621,6 +21491,35 @@ fn load_resources(
+@@ -19621,6 +21495,35 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -29825,7 +29859,7 @@ index d45b62a..01d21c2 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19632,6 +21531,12 @@ fn load_resources(
+@@ -19632,6 +21535,12 @@ fn load_resources(
      let load_ui = |root: &std::path::Path| {
          if headless {
              UiResources::server(root)
@@ -29838,7 +29872,7 @@ index d45b62a..01d21c2 100644
          } else {
              UiResources::load(root, vanilla_root)
          }
-@@ -19660,17 +21565,35 @@ fn load_resources(
+@@ -19660,17 +21569,35 @@ fn load_resources(
              Some(ui)
          }
      };
@@ -29879,7 +29913,7 @@ index d45b62a..01d21c2 100644
              (Err(e), _) if packs => e.to_string(),
              (_, Ok(Err(e))) if packs => e,
              (_, Ok(Err(e))) => {
-@@ -19707,7 +21630,6 @@ fn load_resources(
+@@ -19707,7 +21634,6 @@ fn load_resources(
          collision,
      } = core;
      let assets = Arc::new(assets);
@@ -29887,7 +29921,7 @@ index d45b62a..01d21c2 100644
      let biomes = Arc::new(biomes);
      if let Some(folder) = launch_world {
          world_loading::preload_launch_world(folder, &root, assets.registry, biomes.clone());
-@@ -19746,16 +21668,73 @@ fn load_resources(
+@@ -19746,16 +21672,73 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -29965,7 +29999,7 @@ index d45b62a..01d21c2 100644
      if menu {
          log::info!(
              "Horizon: handoff CPU resources prepared on worker in {} ms",
-@@ -19767,7 +21746,14 @@ fn load_resources(
+@@ -19767,7 +21750,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -29981,7 +30015,7 @@ index d45b62a..01d21c2 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19793,10 +21779,11 @@ fn load_resources(
+@@ -19793,10 +21783,11 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -29995,7 +30029,7 @@ index d45b62a..01d21c2 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +21810,11 @@ fn load_resources(
+@@ -19823,10 +21814,11 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -30009,7 +30043,7 @@ index d45b62a..01d21c2 100644
          }
          None
      };
-@@ -19864,49 +21852,62 @@ fn load_world_rest(
+@@ -19864,49 +21856,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -30088,7 +30122,7 @@ index d45b62a..01d21c2 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +21947,21 @@ fn load_world_rest(
+@@ -19946,14 +21951,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -30112,7 +30146,7 @@ index d45b62a..01d21c2 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -19980,13 +21988,19 @@ fn load_world_rest(
+@@ -19980,13 +21992,19 @@ fn load_world_rest(
  
  /// CPU mip chains for the block sprites and world border.
  fn prepare_renderer_textures(pack: &PackResources) -> horizon_client::gfx::PreparedTextures {
@@ -30134,7 +30168,7 @@ index d45b62a..01d21c2 100644
      )
      .with_pbr(
          &assets.pbr_normals,
-@@ -20144,6 +22158,7 @@ fn hwnd(window: &Window) -> Option<isize> {
+@@ -20144,6 +22162,7 @@ fn hwnd(window: &Window) -> Option<isize> {
  pub(crate) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
      Frame {
          weather: &[],
@@ -30142,7 +30176,7 @@ index d45b62a..01d21c2 100644
          weather_time: horizon_client::weather::Time::new(0, 0.0),
          camera: glam::DVec3::new(0.5, 100.0, 0.5),
          yaw: 0.0,
-@@ -20450,6 +22465,9 @@ struct Loading {
+@@ -20450,6 +22469,9 @@ struct Loading {
      loaded: Option<std::result::Result<Loaded, String>>,
      renderer_job: Option<JoinHandle<std::result::Result<Renderer, String>>>,
      prepared_renderer: Option<Renderer>,
@@ -30152,7 +30186,7 @@ index d45b62a..01d21c2 100644
      /// The loader's `Done` arrived: its channel closing afterwards is expected.
      delivered: bool,
      handle: Option<JoinHandle<()>>,
-@@ -20458,6 +22476,75 @@ struct Loading {
+@@ -20458,6 +22480,75 @@ struct Loading {
      error: Option<Box<dyn std::error::Error>>,
  }
  impl Loading {
@@ -30228,7 +30262,7 @@ index d45b62a..01d21c2 100644
      /// Keep window/input/lifecycle events flowing while Vulkan creates the
      /// full game's textures and pipelines. The worker never owns a surface.
      fn prepare_renderer(&mut self) -> Result<()> {
-@@ -20527,10 +22614,10 @@ impl Loading {
+@@ -20527,10 +22618,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -30241,7 +30275,7 @@ index d45b62a..01d21c2 100644
                      result
                  })?,
          );
-@@ -20583,6 +22670,8 @@ impl Loading {
+@@ -20583,6 +22674,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -30250,7 +30284,7 @@ index d45b62a..01d21c2 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20606,6 +22695,12 @@ impl Loading {
+@@ -20606,6 +22699,12 @@ impl Loading {
              stop
          });
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
@@ -30263,7 +30297,7 @@ index d45b62a..01d21c2 100644
          match loading_renderer(
              window.clone(),
              offscreen,
-@@ -20616,7 +22711,34 @@ impl Loading {
+@@ -20616,7 +22715,34 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -30298,7 +30332,7 @@ index d45b62a..01d21c2 100644
              }
              Err(e) => {
                  #[cfg(target_os = "windows")]
-@@ -20663,11 +22785,25 @@ impl Loading {
+@@ -20663,11 +22789,25 @@ impl Loading {
          };
          let bundle = self.gui.as_ref().expect("the menu bundle was just set");
          if let Some(renderer) = &mut self.renderer {
@@ -30324,7 +30358,7 @@ index d45b62a..01d21c2 100644
              return;
          }
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-@@ -20683,6 +22819,7 @@ impl Loading {
+@@ -20683,6 +22823,7 @@ impl Loading {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
                  horizon_client::hud::GUI_SCALE.store(self.settings.gui_scale, Ordering::Relaxed);
                  self.renderer = Some(r);
@@ -30332,7 +30366,7 @@ index d45b62a..01d21c2 100644
              }
              Err(e) => self.error = Some(e),
          }
-@@ -20716,6 +22853,8 @@ impl Loading {
+@@ -20716,6 +22857,8 @@ impl Loading {
              crate::game::exit_app(event_loop);
              return;
          }
@@ -30341,7 +30375,7 @@ index d45b62a..01d21c2 100644
          #[cfg(target_os = "android")]
          if self.shown
              && self
-@@ -20734,6 +22873,25 @@ impl Loading {
+@@ -20734,6 +22877,25 @@ impl Loading {
              ));
              return;
          }
@@ -30367,7 +30401,7 @@ index d45b62a..01d21c2 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,6 +22945,13 @@ impl Loading {
+@@ -20787,6 +22949,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -30381,7 +30415,7 @@ index d45b62a..01d21c2 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20818,6 +22983,14 @@ impl Loading {
+@@ -20818,6 +22987,14 @@ impl Loading {
      }
      fn finish(&mut self, loaded: Loaded) -> Result<Option<split::Split<'static>>> {
          let handoff_at = Instant::now();
@@ -30396,7 +30430,7 @@ index d45b62a..01d21c2 100644
          let mut options = self.options.take().ok_or("loading already finished")?;
          options.resources = loaded.root.clone();
          // StartupMenu owns world selection until it can hand it to Game.
-@@ -20848,16 +23021,35 @@ impl Loading {
+@@ -20848,16 +23025,35 @@ impl Loading {
              .filter(|r| r.matches_sprite_layout(loaded.pack.render.texture_layers))
          {
              let assets = &loaded.pack.render;
@@ -30442,7 +30476,7 @@ index d45b62a..01d21c2 100644
              renderer.hud.sprite_animations = gui
                  .atlas
                  .sprite_animations
-@@ -20937,6 +23129,11 @@ impl Loading {
+@@ -20937,6 +23133,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -30454,7 +30488,7 @@ index d45b62a..01d21c2 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +23233,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +23237,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -30467,7 +30501,7 @@ index d45b62a..01d21c2 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +23269,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +23273,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -30478,7 +30512,7 @@ index d45b62a..01d21c2 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +23300,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +23304,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -30508,7 +30542,7 @@ index d45b62a..01d21c2 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21111,7 +23339,7 @@ fn loading_app(
+@@ -21111,7 +23343,7 @@ fn loading_app(
      let loading = Loading {
          window: None,
          renderer: None,
@@ -30517,7 +30551,7 @@ index d45b62a..01d21c2 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21126,6 +23354,7 @@ fn loading_app(
+@@ -21126,6 +23358,7 @@ fn loading_app(
          loaded: None,
          renderer_job: None,
          prepared_renderer: None,
@@ -30525,7 +30559,7 @@ index d45b62a..01d21c2 100644
          delivered: false,
          handle: Some(loader),
          shown: false,
-@@ -21171,7 +23400,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,7 +23404,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -30537,7 +30571,7 @@ index d45b62a..01d21c2 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +23522,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +23526,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -30546,7 +30580,7 @@ index d45b62a..01d21c2 100644
      if !synchronous_startup(&options) {
          return run_loading(options, early_settings, vanilla_root, None, started);
      }
-@@ -22237,4 +24469,5 @@ fn write_level_for_role(
+@@ -22237,4 +24473,5 @@ fn write_level_for_role(
  #[cfg(target_os = "android")]
  pub(crate) fn android_reset_bundled_mods() {
      android_bundled::reset();
@@ -65971,12 +66005,12 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..78f3bd8
+index 0000000..e1ecadf
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,27495 @@
+@@ -0,0 +1,27593 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
-+index 8d067e6..c52d064 100644
++index 8d067e6..164a698 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 ++++ b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +@@ -68,6 +68,9 @@ import com.movtery.layer_controller.utils.getWidgetPosition
@@ -66037,16 +66071,47 @@ index 0000000..78f3bd8
 + 
 +     val density = LocalDensity.current
 +     val screenSize = remember(maxWidth, maxHeight) {
-+@@ -196,7 +206,7 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
++@@ -180,10 +190,25 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
++                     while (true) {
++                         val event = awaitPointerEvent(pass = PointerEventPass.Initial)
++ 
+++                        //ZaRust touch-freeze fix: collect visible widgets once
+++                        //per event, not once per finger change. Under heavy
+++                        //multi-touch the per-change full filter+alloc fell
+++                        //behind the hardware event rate and touch froze.
+++                        val visibleWidgets = if (currentHideAll) emptyList() else collectVisibleWidgets(
+++                            layers = layers,
+++                            hideLayerWhen = currentHideLayerWhen,
+++                            isCursorGrabbing = currentIsCursorGrabbing,
+++                        )
+++
++                         event.changes.forEach { change ->
++                             val pointerId = change.id
++                             //手指抬起，清理该指针所有状态
++                             if (!change.pressed) {
+++                                //ZaRust touch-freeze fix: a lifted finger must clear
+++                                //the parent occupied/move-only bookkeeping too, in
+++                                //both control styles (MCPE has no touchpad layer
+++                                //to do it). Leaked ids are reused and went dead.
+++                                onReleasePointer(pointerId)
++                                 pointerEventBus.endPointer(pointerId).forEach { widget ->
++                                     //释放该指针事件
++                                     widget.onReleaseEvent(eventHandler, reversedLayers)
++@@ -195,13 +220,6 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
++                                 return@forEach //跳过已消费或被占用的指针
 +                             }
 + 
-+                             //收集可见控件
++-                            //收集可见控件
 +-                            val visibleWidgets = collectVisibleWidgets(
-++                            val visibleWidgets = if (currentHideAll) emptyList() else collectVisibleWidgets(
-+                                 layers = layers,
-+                                 hideLayerWhen = currentHideLayerWhen,
-+                                 isCursorGrabbing = currentIsCursorGrabbing,
-+@@ -228,6 +238,7 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
++-                                layers = layers,
++-                                hideLayerWhen = currentHideLayerWhen,
++-                                isCursorGrabbing = currentIsCursorGrabbing,
++-                            )
++-
++                             currentTouchProcessor.processFrame(
++                                 session = pointerEventBus,
++                                 change = change,
++@@ -228,6 +246,7 @@ private fun BoxWithConstraintsScope.BaseControlBoxLayout(
 +             eventHandler = eventHandler,
 +             isCursorGrabbing = currentIsCursorGrabbing,
 +             hideLayerWhen = currentHideLayerWhen,
@@ -66054,7 +66119,7 @@ index 0000000..78f3bd8
 +             onOccupiedPointer = onOccupiedPointer,
 +             onReleasePointer = onReleasePointer
 +         )
-+@@ -246,6 +257,7 @@ private fun ControlsRendererLayer(
++@@ -246,6 +265,7 @@ private fun ControlsRendererLayer(
 +     eventHandler: EventHandler,
 +     isCursorGrabbing: Boolean,
 +     hideLayerWhen: HideLayerWhen,
@@ -66062,7 +66127,7 @@ index 0000000..78f3bd8
 +     onOccupiedPointer: (PointerId) -> Unit,
 +     onReleasePointer: (PointerId) -> Unit
 + ) {
-+@@ -254,7 +266,7 @@ private fun ControlsRendererLayer(
++@@ -254,7 +274,7 @@ private fun ControlsRendererLayer(
 +         content = {
 +             //按图层顺序渲染所有可见的控件
 +             layers.forEach { layer ->
@@ -69179,10 +69244,10 @@ index 0000000..78f3bd8
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
 +new file mode 100644
-+index 0000000..33cd7cb
++index 0000000..f91d769
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/bridge/HorizonBridge.kt
-+@@ -0,0 +1,1212 @@
++@@ -0,0 +1,1214 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -69629,7 +69694,9 @@ index 0000000..78f3bd8
 ++     */
 ++    @JvmStatic
 ++    fun touch(id: Int, phase: Int, x: Float, y: Float) {
-++        if (started && mcpeMode != 0) nativeTouch(id, phase, x, y)
+++        //ZaRust touch-freeze fix: up/cancel always go through, even if the
+++        //style flipped mid-gesture, or the engine keeps the finger down forever.
+++        if (started && (mcpeMode != 0 || phase >= 2)) nativeTouch(id, phase, x, y)
 ++    }
 ++
 ++    /**
@@ -69638,7 +69705,7 @@ index 0000000..78f3bd8
 ++     */
 ++    @JvmStatic
 ++    fun touchAt(id: Int, phase: Int, x: Float, y: Float, eventTime: Long) {
-++        if (started && mcpeMode != 0) nativeTouchAt(id, phase, x, y, eventTime)
+++        if (started && (mcpeMode != 0 || phase >= 2)) nativeTouchAt(id, phase, x, y, eventTime)
 ++    }
 ++
 ++    /** The engine accepted its start and has not reported its exit yet. */
@@ -77328,7 +77395,7 @@ index 0000000..78f3bd8
 +                 cursorShape = cursorShape,
 +                 mouseSize = mouseSize,
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/mouse/TouchInput.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/mouse/TouchInput.kt
-+index e22d4a9..404b3cf 100644
++index e22d4a9..f6070cb 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/mouse/TouchInput.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/control/mouse/TouchInput.kt
 +@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
@@ -77339,7 +77406,18 @@ index 0000000..78f3bd8
 + import com.movtery.zalithlauncher.game.sdl.SdlBridge
 + import com.movtery.zalithlauncher.setting.enums.MouseControlMode
 + import com.movtery.zalithlauncher.setting.enums.MouseTouchBlockMode
-+@@ -233,6 +234,8 @@ fun TouchpadLayout(
++@@ -223,6 +224,10 @@ fun TouchpadLayout(
++                         longPressJobs.clear()
++                         occupiedPointers.forEach { onReleasePointer(it) }
++                         occupiedPointers.clear()
+++                        //ZaRust touch-freeze fix: move-only and active ids too,
+++                        //so no pointer id stays poisoned in the parent set.
+++                        moveOnlyPointers.forEach { onReleasePointer(it) }
+++                        activePointer?.let { onReleasePointer(it) }
++                         moveOnlyPointers.clear()
++                         scrollGesturePointers.clear()
++                         scrollGestureActive = false
++@@ -233,6 +238,8 @@ fun TouchpadLayout(
 +                         try {
 +                             while (true) {
 +                                 val event = awaitPointerEvent()
@@ -77348,7 +77426,19 @@ index 0000000..78f3bd8
 +                                 event.changes
 +                                     .filter { it.changedToDown() }
 +                                     .forEach { change ->
-+@@ -379,10 +382,12 @@ fun TouchpadLayout(
++@@ -261,6 +268,11 @@ fun TouchpadLayout(
++                                             } else {
++                                                 //如果已有活跃指针，仅处理滑动
++                                                 moveOnlyPointers.add(pointerId)
+++                                                //ZaRust touch-freeze fix: the move handler
+++                                                //requires a drag state; without one this
+++                                                //finger could never slide.
+++                                                dragStates[pointerId] =
+++                                                    DragState(startPosition = change.position)
++                                             }
++                                         } else if (activePointer == null && !change.isConsumed) {
++                                             //如果没有活跃指针，且当前指针未被消费，则开始处理这个指针
++@@ -379,10 +391,12 @@ fun TouchpadLayout(
 +                                                                     ?.cancel() //取消长按计时
 +                                                             }
 + 
@@ -77365,6 +77455,24 @@ index 0000000..78f3bd8
 +                                                         } else {
 +                                                             dragState.isDragging = true
 +                                                             val delta = moveChange.positionChange()
++@@ -463,10 +477,13 @@ fun TouchpadLayout(
++                                         //从 moveOnly 指针集合中移除
++                                         moveOnlyPointers.remove(pointerId)
++ 
++-                                        if (!isMoveOnly && pointerId in occupiedPointers) {
++-                                            occupiedPointers.remove(pointerId)
++-                                            onReleasePointer(pointerId)
++-                                        }
+++                                        //ZaRust touch-freeze fix: always release, move-only
+++                                        //included. The parent's move-only set was only
+++                                        //cleaned here, and excluding move-only pointers
+++                                        //leaked their ids forever (ids are reused, so
+++                                        //every finger eventually went dead).
+++                                        occupiedPointers.remove(pointerId)
+++                                        onReleasePointer(pointerId)
++                                     }
++ 
++                                 if (!event.changes.any { it.pressed }) {
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/NormalNavKey.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/NormalNavKey.kt
 +index 100ebf7..bc2b303 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/NormalNavKey.kt
@@ -80539,7 +80647,7 @@ index 0000000..78f3bd8
 + 
 +             Row(
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
-+index 3d0dcf1..8e19628 100644
++index 3d0dcf1..ac216a7 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/GameScreen.kt
 +@@ -18,6 +18,9 @@
@@ -80767,7 +80875,7 @@ index 0000000..78f3bd8
 +                 //手柄事件监听
 +                 GamepadKeyListener(
 +                     gamepadViewModel = gamepadViewModel,
-+@@ -675,11 +770,73 @@ fun GameScreen(
++@@ -675,25 +770,96 @@ fun GameScreen(
 +                 )
 +             }
 + 
@@ -80809,7 +80917,10 @@ index 0000000..78f3bd8
 ++                    opacity = { (controlsOpacity.toFloat() / 100f).coerceIn(0f, 1f) },
 ++                    markPointerAsMoveOnly = { viewModel.moveOnlyPointers.add(it) },
 ++                    onOccupiedPointer = { viewModel.occupiedPointers.add(it) },
-++                    onReleasePointer = { viewModel.occupiedPointers.remove(it) },
+++                    onReleasePointer = {
+++                        viewModel.occupiedPointers.remove(it)
+++                        viewModel.moveOnlyPointers.remove(it)
+++                    },
 ++                    isCursorGrabbing = isGrabbing,
 ++                    hideLayerWhen = viewModel.controlLayerHideState,
 ++                    isDark = isLauncherInDarkTheme(),
@@ -80842,8 +80953,13 @@ index 0000000..78f3bd8
 +                 eventHandler = viewModel.eventHandler,
 +                 checkOccupiedPointers = { viewModel.occupiedPointers.contains(it) },
 +                 opacity = { (controlsOpacity.toFloat() / 100f).coerceIn(0f, 1f) },
-+@@ -688,12 +845,15 @@ fun GameScreen(
-+                 onReleasePointer = { viewModel.occupiedPointers.remove(it) },
++                 markPointerAsMoveOnly = { viewModel.moveOnlyPointers.add(it) },
++                 onOccupiedPointer = { viewModel.occupiedPointers.add(it) },
++-                onReleasePointer = { viewModel.occupiedPointers.remove(it) },
+++                onReleasePointer = {
+++                        viewModel.occupiedPointers.remove(it)
+++                        viewModel.moveOnlyPointers.remove(it)
+++                    },
 +                 isCursorGrabbing = isGrabbing,
 +                 hideLayerWhen = viewModel.controlLayerHideState,
 +-                isDark = isLauncherInDarkTheme()
@@ -80860,7 +80976,7 @@ index 0000000..78f3bd8
 +                     cursorMode = cursorMode,
 +                     screenSize = screenSize,
 +                     displayLayoutState = displayLayoutState,
-+@@ -725,19 +885,30 @@ fun GameScreen(
++@@ -725,19 +891,30 @@ fun GameScreen(
 +                 onOccupiedPointer = { viewModel.occupiedPointers.add(it) },
 +                 onReleasePointer = { viewModel.occupiedPointers.remove(it) }
 +             )
@@ -80894,7 +81010,7 @@ index 0000000..78f3bd8
 +                 },
 +                 sampleRate = ControlSettings.gyroscopeSampleRate.state,
 +                 smoothing = ControlSettings.gyroscopeSmoothing.state,
-+@@ -780,10 +951,6 @@ fun GameScreen(
++@@ -780,10 +957,6 @@ fun GameScreen(
 +             enableTerracotta = MiscSettings.enableTerracotta.state,
 +             onOpenTerracottaMenu = { terracottaViewModel.openMenu() },
 +             onRefreshWindowSize = { eventViewModel.sendEvent(EventViewModel.Event.Game.RefreshSize) },
@@ -80905,7 +81021,7 @@ index 0000000..78f3bd8
 +             onReplacementControl = { viewModel.replacementControlState = ReplacementControlState.Show },
 +             onEditLayout = {
 +                 viewModel.startControlEditor(
-+@@ -792,7 +959,9 @@ fun GameScreen(
++@@ -792,7 +965,9 @@ fun GameScreen(
 +             },
 +             onShowToast = { text, duration ->
 +                 eventViewModel.sendToast(text, duration)
@@ -80916,7 +81032,7 @@ index 0000000..78f3bd8
 +         )
 + 
 +         if (ControlSettings.gamepadControl.state) {
-+@@ -815,6 +984,7 @@ fun GameScreen(
++@@ -815,6 +990,7 @@ fun GameScreen(
 +                 ControlEditor(
 +                     viewModel = editorViewModel,
 +                     targetFile = it,
@@ -80924,7 +81040,7 @@ index 0000000..78f3bd8
 +                     exit = {
 +                         viewModel.exitControlEditor()
 +                     },
-+@@ -861,6 +1031,31 @@ fun GameScreen(
++@@ -861,6 +1037,31 @@ fun GameScreen(
 +                 )
 +             }
 +         }
@@ -80956,7 +81072,7 @@ index 0000000..78f3bd8
 +     }
 + 
 +     LaunchedEffect(Unit) {
-+@@ -869,7 +1064,10 @@ fun GameScreen(
++@@ -869,7 +1070,10 @@ fun GameScreen(
 +             .collect { event ->
 +                 when (event) {
 +                     is EventViewModel.Event.Game.OnBack -> {
@@ -83634,6 +83750,22 @@ index 0000000..78f3bd8
 ++        }
 ++    }
 ++}
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/PreviewLayout.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/PreviewLayout.kt
++index 8c5c99a..5c1f2bb 100644
++--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/PreviewLayout.kt
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/PreviewLayout.kt
++@@ -59,7 +59,10 @@ fun BoxWithConstraintsScope.PreviewControlBox(
++         checkOccupiedPointers = { occupiedPointers.contains(it) },
++         markPointerAsMoveOnly = { moveOnlyPointers.add(it) },
++         onOccupiedPointer = { occupiedPointers.add(it) },
++-        onReleasePointer = { occupiedPointers.remove(it) },
+++        onReleasePointer = {
+++            occupiedPointers.remove(it)
+++            moveOnlyPointers.remove(it)
+++        },
++         isCursorGrabbing = previewScenario.isCursorGrabbing,
++         hideLayerWhen = previewHideLayerWhen,
++         isDark = isLauncherInDarkTheme()
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/edit_widget/EditTextStyle.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/edit_widget/EditTextStyle.kt
 +index e3afa86..025a234 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/edit_widget/EditTextStyle.kt
@@ -93701,10 +93833,10 @@ index 42038b5..ed1c7e3 100644
  #[cfg(android_platform)]
  pub fn native_device_id(id: crate::event::DeviceId) -> i32 {
 diff --git a/third_party/winit/src/platform_impl/android/mod.rs b/third_party/winit/src/platform_impl/android/mod.rs
-index e7f62d1..38448eb 100644
+index e7f62d1..e9be7ba 100644
 --- a/third_party/winit/src/platform_impl/android/mod.rs
 +++ b/third_party/winit/src/platform_impl/android/mod.rs
-@@ -40,6 +40,123 @@ pub(crate) fn set_gamepad_devices(ids: &[i32]) {
+@@ -40,6 +40,191 @@ pub(crate) fn set_gamepad_devices(ids: &[i32]) {
  }
  static NATIVE_TEXT_INPUT_ACTIVE: AtomicBool = AtomicBool::new(false);
  
@@ -93727,7 +93859,75 @@ index e7f62d1..38448eb 100644
 +static HOST_WAKER: Mutex<Option<AndroidAppWaker>> = Mutex::new(None);
 +
 +pub(crate) fn push_host_input(input: HostInput) {
-+    HOST_INPUT.lock().unwrap_or_else(|e| e.into_inner()).push_back(input);
++    //ZaRust touch-freeze fix: coalesce high-rate moves so a burst of fingers
++    //cannot build an unbounded backlog the engine must chew through before
++    //the next frame. Only the latest move per finger matters; cursor deltas
++    //sum. Down/up/cancel/keys/buttons are never coalesced or dropped.
++    {
++        let mut queue = HOST_INPUT.lock().unwrap_or_else(|e| e.into_inner());
++        match input {
++            HostInput::Touch { id, phase: 1, x, y } => {
++                //Scan back only until this finger's down/up/cancel: a move
++                //must never merge across a release/re-press of the same id.
++                let mut found = None;
++                for e in queue.iter_mut().rev() {
++                    match e {
++                        HostInput::Touch { id: eid, phase: 1, .. } if *eid == id => {
++                            found = Some(e);
++                            break;
++                        }
++                        HostInput::Touch { id: eid, .. } if *eid == id => break,
++                        _ => {}
++                    }
++                }
++                if let Some(HostInput::Touch { x: ox, y: oy, .. }) = found {
++                    *ox = x;
++                    *oy = y;
++                } else {
++                    queue.push_back(HostInput::Touch { id, phase: 1, x, y });
++                }
++            }
++            HostInput::CursorDelta(dx, dy) => {
++                let mut found = None;
++                for e in queue.iter_mut().rev() {
++                    match e {
++                        HostInput::CursorDelta(..) => {
++                            found = Some(e);
++                            break;
++                        }
++                        HostInput::MouseButton { .. } | HostInput::Key { .. } => break,
++                        _ => {}
++                    }
++                }
++                if let Some(HostInput::CursorDelta(ox, oy)) = found {
++                    *ox += dx;
++                    *oy += dy;
++                } else {
++                    queue.push_back(HostInput::CursorDelta(dx, dy));
++                }
++            }
++            HostInput::CursorPosition(x, y) => {
++                let mut found = None;
++                for e in queue.iter_mut().rev() {
++                    match e {
++                        HostInput::CursorPosition(..) => {
++                            found = Some(e);
++                            break;
++                        }
++                        HostInput::MouseButton { .. } | HostInput::Key { .. } => break,
++                        _ => {}
++                    }
++                }
++                if let Some(HostInput::CursorPosition(ox, oy)) = found {
++                    *ox = x;
++                    *oy = y;
++                } else {
++                    queue.push_back(HostInput::CursorPosition(x, y));
++                }
++            }
++            other => queue.push_back(other),
++        }
++    }
 +    if let Some(waker) = HOST_WAKER.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
 +        waker.wake();
 +    }
@@ -93828,7 +94028,7 @@ index e7f62d1..38448eb 100644
  pub(crate) fn set_native_text_input_active(active: bool) {
      NATIVE_TEXT_INPUT_ACTIVE.store(active, Ordering::Release);
  }
-@@ -262,6 +379,7 @@ impl<T: 'static> EventLoop<T> {
+@@ -262,6 +447,7 @@ impl<T: 'static> EventLoop<T> {
               Android",
          );
          let redraw_flag = SharedFlag::new();
@@ -93836,7 +94036,7 @@ index e7f62d1..38448eb 100644
  
          Ok(Self {
              android_app: android_app.clone(),
-@@ -420,6 +538,15 @@ impl<T: 'static> EventLoop<T> {
+@@ -420,6 +606,15 @@ impl<T: 'static> EventLoop<T> {
              }
          }
  
@@ -93852,7 +94052,7 @@ index e7f62d1..38448eb 100644
          // Empty the user event buffer
          {
              while let Ok(event) = self.user_events_receiver.try_recv() {
-@@ -462,6 +589,162 @@ impl<T: 'static> EventLoop<T> {
+@@ -462,6 +657,162 @@ impl<T: 'static> EventLoop<T> {
          self.pending_redraw = pending_redraw | self.redraw_flag.get_and_reset();
      }
  

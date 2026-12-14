@@ -12859,7 +12859,7 @@ index 2ed843e..75fd101 100644
          }
      }
 diff --git a/crates/horizon-client-render/src/options_ui.rs b/crates/horizon-client-render/src/options_ui.rs
-index 1b409ff..d5da439 100644
+index 1b409ff..d9d61c9 100644
 --- a/crates/horizon-client-render/src/options_ui.rs
 +++ b/crates/horizon-client-render/src/options_ui.rs
 @@ -144,8 +144,8 @@ impl Opt {
@@ -12894,7 +12894,7 @@ index 1b409ff..d5da439 100644
                      all[usize::from(next(i as u8, all.len() as u8))],
                  );
              }
-@@ -1535,6 +1535,12 @@ enum Act {
+@@ -1535,6 +1535,16 @@ enum Act {
      NativeKey(usize, usize),
      NativeButton(usize, usize),
      OpenModFolder,
@@ -12902,12 +12902,45 @@ index 1b409ff..d5da439 100644
 +    /// Mod Menu: select a mod in the list (details pane), open its link.
 +    SelectMod(usize),
 +    OpenModLink(String),
++    /// Mod Menu filters button (show/hide library mods), sorting button.
++    ModFilters,
++    ModSort,
++    ModLibraries,
 +    /// ZaRust host mode: Options > "Show Coordinate".
 +    ShowCoordinates,
      /// Credits & Attribution's Credits button (WinScreen without the poem).
      Credits,
      CopyAgentDetails,
-@@ -1645,6 +1651,8 @@ pub enum Event {
+@@ -1568,6 +1578,20 @@ enum WKind {
+         selected: bool,
+         code: String,
+     },
++    /// Mod Menu list entry (original): icon, name, summary, badges on a
++    /// plain list row -- never a grey settings button.
++    ModRow {
++        name: String,
++        summary: String,
++        badges: Vec<(String, u32)>,
++        icon_color: u32,
++        initial: String,
++        selected: bool,
++        active: bool,
++        on: bool,
++        update: bool,
++        index: usize,
++    },
+ }
+ struct Widget {
+     x: f32,
+@@ -1601,6 +1625,7 @@ fn focus_id(i: usize, wd: &Widget) -> FocusId {
+         } => FocusId::Cycle(*opt),
+         WKind::Button { act, .. } if *act != Act::None => FocusId::Act(act.clone()),
+         WKind::LanguageRow { code, .. } => FocusId::Lang(code.clone()),
++        WKind::ModRow { index, .. } => FocusId::Act(Act::SelectMod(*index)),
+         _ => FocusId::Index(i),
+     }
+ }
+@@ -1645,6 +1670,8 @@ pub enum Event {
      /// Data Packs' Open Pack Folder: create the folder if needed and open it.
      OpenDataPackFolder(std::path::PathBuf),
      OpenModFolder,
@@ -12916,24 +12949,26 @@ index 1b409ff..d5da439 100644
      /// The Shader Packs page opened: list `shaderpacks/` into `shader_packs`.
      ListShaderPacks,
      /// A shader pack was picked or turned off: save and apply it.
-@@ -1721,6 +1729,8 @@ pub struct OptionsUi {
+@@ -1721,6 +1748,9 @@ pub struct OptionsUi {
      language_choice: Option<String>,
      language_search: ui::EditBox,
      pub(crate) settings_search: ui::EditBox,
 +    /// Mod Menu: the selected mod id (details pane).
 +    pub selected_mod: Option<String>,
++    pub modmenu_filters: bool,
      /// Packs: the packs found and the selection the screen opens with.
      pub pack_infos: Vec<crate::pack_screen::PackInfo>,
      pub pack_selection: Vec<String>,
-@@ -1788,6 +1798,7 @@ impl Default for OptionsUi {
+@@ -1788,6 +1818,8 @@ impl Default for OptionsUi {
              language_choice: None,
              language_search: search,
              settings_search,
 +            selected_mod: None,
++            modmenu_filters: false,
              pack_infos: Vec::new(),
              pack_selection: Vec::new(),
              pack_screen: None,
-@@ -2230,7 +2241,7 @@ impl OptionsUi {
+@@ -2230,7 +2262,7 @@ impl OptionsUi {
      }
      fn settings_search_active(&self) -> bool {
          self.settings_search.focused
@@ -12942,7 +12977,7 @@ index 1b409ff..d5da439 100644
      }
      #[cfg(target_os = "android")]
      pub fn android_edit_value(&mut self, atlas: &HudAtlas) -> String {
-@@ -2368,7 +2379,7 @@ impl OptionsUi {
+@@ -2368,7 +2400,7 @@ impl OptionsUi {
          self.scrollbar_drag_y = None;
          self.focus = None;
          self.can_change_value = false;
@@ -12951,7 +12986,16 @@ index 1b409ff..d5da439 100644
              self.settings_search.set_value("");
              self.settings_search.focused = false;
          }
-@@ -2654,6 +2665,11 @@ impl OptionsUi {
+@@ -2444,6 +2476,8 @@ impl OptionsUi {
+             + match self.page() {
+                 Page::KeyBinds | Page::PadBinds => 178.0,
+                 Page::Language => 118.0,
++                // Mod Menu: scrollbar at the left list pane's right edge.
++                Page::Mods => -14.0,
+                 _ => 163.0,
+             }
+     }
+@@ -2654,6 +2688,11 @@ impl OptionsUi {
                      Opt::Gamma,
                      Opt::GraphicsBackend,
                  ]));
@@ -12963,7 +13007,7 @@ index 1b409ff..d5da439 100644
                  rows.push(Row::Header("options.video.quality.header"));
                  rows.push(Row::Big(Opt::Preset));
                  rows.extend(pairs(&[
-@@ -2880,15 +2896,43 @@ impl OptionsUi {
+@@ -2880,15 +2919,43 @@ impl OptionsUi {
              }
              Page::Font => pairs(&[Opt::ForceUnicode, Opt::JapaneseGlyphs]),
              Page::Mods => {
@@ -13013,7 +13057,7 @@ index 1b409ff..d5da439 100644
                              .append(on_off(s.mods.is_on(i)));
                          if installed.problem.as_deref() == Some(crate::mod_list::NOT_BUILT) {
                              label = label.append(tr("horizon.mods.not_built"));
-@@ -2904,12 +2948,12 @@ impl OptionsUi {
+@@ -2904,12 +2971,12 @@ impl OptionsUi {
                                  !page.keys.is_empty() || !page.buttons.is_empty()
                              })
                          {
@@ -13028,7 +13072,7 @@ index 1b409ff..d5da439 100644
                                  Act::ModSettings(i),
                              );
                              Row::Buttons(
-@@ -2917,10 +2961,10 @@ impl OptionsUi {
+@@ -2917,10 +2984,10 @@ impl OptionsUi {
                                  Some(settings),
                              )
                          } else {
@@ -13041,16 +13085,250 @@ index 1b409ff..d5da439 100644
                      .collect()
              }
              Page::NativeMod(i) => self.native_rows(s, i),
-@@ -2971,7 +3015,7 @@ impl OptionsUi {
+@@ -2965,12 +3032,242 @@ impl OptionsUi {
+             }
+         }
+     }
++
++    /// Mod Menu screen, original two-pane layout at every width (the
++    /// original never collapses to a button list): search + filters over
++    /// the left mod list (icon, name, summary, badges), details pane on
++    /// the right (icon, name, version, authors, badges, description,
++    /// links, Configure top-right), footer Open Mods Folder / Open
++    /// Configs Folder / Done.
++    fn modmenu_layout(&mut self, s: &Settings, w: f32, h: f32) -> (Vec<Widget>, f32, f32, f32) {
++        crate::modmenu::start_update_check(&s.modmenu);
++        let mut entries = crate::modmenu::all(Vec::new());
++        crate::modmenu::apply_updates(&mut entries);
++        let cfg = &s.modmenu;
++        let query = self.settings_search.value.clone();
++        let mut order: Vec<usize> = (0..s.mods.installed.len())
++            .filter(|&i| {
++                let m = &s.mods.installed[i];
++                entries.iter().find(|e| e.id == m.id).map_or_else(
++                    || crate::modmenu::matches(
++                        &crate::modmenu::Entry { id: m.id.clone(), name: m.title.clone(), ..Default::default() },
++                        &query),
++                    |e| crate::modmenu::matches(e, &query))
++            })
++            .filter(|&i| {
++                cfg.show_libraries || !entries.iter()
++                    .find(|e| e.id == s.mods.installed[i].id)
++                    .is_some_and(|e| e.is_library())
++            })
++            .collect();
++        order.sort_by(|&a, &b| s.mods.installed[a].title.to_lowercase()
++            .cmp(&s.mods.installed[b].title.to_lowercase()));
++        if cfg.sorting == crate::modmenu::Sorting::Descending {
++            order.reverse();
++        }
++        let mut out = Vec::new();
++        // ModsScreen.init: paneWidth = width/2 - 8, rightPaneX =
++        // width - paneWidth, paneY = 48 + 19, RIGHT_PANE_Y = 48.
++        let left_w = w / 2.0 - 8.0;
++        let left_x = 0.0;
++        let right_x = w - left_w;
++        let right_w = left_w;
++        let top = 67.0;
++        let bottom = h - 36.0;
++        // Title, original: "Mods (N)" centred at the top.
++        out.push(Widget { x: 0.0, y: 8.0, w: left_w, h: 9.0,
++            kind: WKind::Text { text: Text::literal("Mods"),
++                color: u32::MAX, centered: true },
++            list: false, row: 0 });
++        // Search box over the list only, filters + sorting buttons beside
++        // it, as the original.
++        // Search: width paneWidth-32-22, centred offset by filters/2,
++        // y=22 h=20; filters sprite button 20x20 beside it.
++        let search_w = left_w - 54.0;
++        self.settings_search.x = left_w / 2.0 - search_w / 2.0 - 11.0;
++        self.settings_search.y = 22.0;
++        self.settings_search.width = search_w;
++        self.settings_search.height = 20.0;
++        out.push(button(left_w / 2.0 + search_w / 2.0 - 8.0, 22.0, 20.0,
++            Text::literal("\u{2261}"), Act::ModFilters));
++        // Showing-count line under search (y=52), original.
++        out.push(Widget { x: self.settings_search.x, y: 52.0, w: left_w, h: 9.0,
++            kind: WKind::Text { text: Text::literal(
++                format!("Showing {} mods", order.len())),
++                color: u32::MAX, centered: false },
++            list: false, row: 0 });
++        if self.modmenu_filters {
++            // Sorting + libraries buttons at y=45, original labels.
++            let sort_label = if cfg.sorting == crate::modmenu::Sorting::Descending {
++                "Sort: Z-A" } else { "Sort: A-Z" };
++            let lib_label = if cfg.show_libraries {
++                "Libraries: Shown" } else { "Libraries: Hidden" };
++            let sw = sort_label.len() as f32 * 6.0 + 28.0;
++            let lw = lib_label.len() as f32 * 6.0 + 20.0;
++            let fx = (left_w - sw - lw - 2.0).max(0.0);
++            out.push(button(fx, 45.0, sw, Text::literal(sort_label), Act::ModSort));
++            out.push(button(fx + sw + 2.0, 45.0, lw,
++                Text::literal(lib_label), Act::ModLibraries));
++        }
++        // Left list rows.
++        let mut y = top + 2.0 - self.scroll;
++        if order.is_empty() {
++            out.push(Widget { x: left_x, y: top + 6.0, w: left_w, h: 9.0,
++                kind: WKind::Text { text: tr("horizon.mods.empty"),
++                    color: 0xFFA0A0A0, centered: true },
++                list: false, row: 0 });
++        }
++        for &i in &order {
++            let installed = &s.mods.installed[i];
++            let entry = entries.iter().find(|e| e.id == installed.id);
++            let badges = if cfg.show_badges {
++                entry.map(|e| e.badges.iter()
++                    .map(|b| (b.label().to_string(), b.color())).collect())
++                    .unwrap_or_default()
++            } else { Vec::new() };
++            let summary = entry.map(|e| e.summary.clone())
++                .filter(|v| !v.is_empty())
++                .unwrap_or_else(|| installed.description.clone());
++            out.push(Widget { x: left_x + 4.0, y, w: left_w - 12.0, h: 36.0,
++                kind: WKind::ModRow {
++                    name: installed.title.clone(),
++                    summary,
++                    badges,
++                    icon_color: crate::modmenu::icon_color(&installed.id),
++                    initial: crate::modmenu::icon_initial(&installed.title),
++                    selected: self.selected_mod.as_deref() == Some(installed.id.as_str()),
++                    active: !(installed.dev || installed.id.is_empty()),
++                    on: s.mods.is_on(i),
++                    update: entry.is_some_and(|e| e.update_available),
++                    index: i,
++                },
++                list: true, row: 0 });
++            y += 38.0;
++        }
++        let content = y + self.scroll - top;
++        // Right details pane for the selected (or first) mod.
++        let selected_i = self.selected_mod.as_deref()
++            .and_then(|id| s.mods.installed.iter().position(|m| m.id == id))
++            .or_else(|| order.first().copied());
++        if let Some(i) = selected_i {
++            let installed = &s.mods.installed[i];
++            let fallback;
++            let entry = match entries.iter().find(|e| e.id == installed.id) {
++                Some(e) => e,
++                None => {
++                    fallback = crate::modmenu::Entry {
++                        id: installed.id.clone(), name: installed.title.clone(),
++                        summary: installed.description.clone(),
++                        description: installed.description.clone(),
++                        ..Default::default()
++                    };
++                    &fallback
++                }
++            };
++            let mut dy = 48.0;
++            // Icon 32x32 at (rightPaneX, RIGHT_PANE_Y), original.
++            out.push(Widget { x: right_x, y: dy, w: 32.0, h: 32.0,
++                kind: WKind::Text { text: Text::empty(),
++                    color: crate::modmenu::icon_color(&entry.id), centered: false },
++                list: false, row: 0 });
++            out.push(Widget { x: right_x + 11.0, y: dy + 11.0, w: 12.0, h: 9.0,
++                kind: WKind::Text { text: Text::literal(
++                    crate::modmenu::icon_initial(&entry.name)),
++                    color: u32::MAX, centered: false },
++                list: false, row: 0 });
++            // Configure top-right of the pane, original placement.
++            let has_config = installed.has_settings
++                || installed.native.as_ref().is_some_and(|page| {
++                    !page.keys.is_empty() || !page.buttons.is_empty()
++                });
++            if has_config && !cfg.hide_config_button {
++                // Configure sprite button 20x20 at (width-24, 48).
++                out.push(button(w - 24.0, dy, 20.0,
++                    Text::literal("\u{2699}"), Act::ModSettings(i)));
++            }
++            let tx = right_x + 36.0;
++            let mut ty = dy + 1.0;
++            for (line, color) in [
++                (entry.name.clone(), u32::MAX),
++                (format!("Version {}", entry.version), 0xFFA0A0A0),
++            ] {
++                if !line.trim().is_empty() && line != "Version " {
++                    out.push(Widget { x: tx, y: ty, w: right_w - 40.0, h: 9.0,
++                        kind: WKind::Text { text: Text::literal(line),
++                            color, centered: false },
++                        list: false, row: 0 });
++                    ty += 11.0;
++                }
++            }
++            if !entry.authors.is_empty() {
++                out.push(Widget { x: tx, y: ty, w: right_w - 40.0, h: 9.0,
++                    kind: WKind::Text { text: Text::literal(
++                        format!("By {}", entry.authors.join(", "))),
++                        color: 0xFFA0A0A0, centered: false },
++                    list: false, row: 0 });
++            }
++            dy = 108.0; // description list y = RIGHT_PANE_Y + 60
++            // Badges, update, description, links, credits, license.
++            let wrap = ((right_w / 6.0) as usize).max(16);
++            for (line, color) in crate::modmenu::details_lines(entry).into_iter().skip(3) {
++                let mut rest = line.as_str();
++                loop {
++                    let cut = if rest.len() > wrap {
++                        rest[..wrap].rfind(' ').unwrap_or(wrap)
++                    } else { rest.len() };
++                    if dy > bottom - 46.0 { break; }
++                    out.push(Widget { x: right_x, y: dy, w: right_w, h: 9.0,
++                        kind: WKind::Text { text: Text::literal(&rest[..cut]),
++                            color, centered: false },
++                        list: false, row: 0 });
++                    dy += 11.0;
++                    if cut >= rest.len() { break; }
++                    rest = rest[cut..].trim_start();
++                }
++                if dy > bottom - 46.0 { break; }
++            }
++            // Website / Issues buttons at RIGHT_PANE_Y+36, half pane each.
++            let url_w = right_w / 2.0 - 2.0;
++            let website = entry.links.iter()
++                .find(|(l, _)| l == "Homepage" || l == "Website");
++            let issues = entry.links.iter().find(|(l, _)| l == "Issues");
++            let wb = button(right_x, 84.0, url_w, Text::literal("Website"),
++                website.map(|(_, u)| Act::OpenModLink(u.clone())).unwrap_or(Act::None));
++            out.push(if website.is_some() { wb } else { inactive(wb) });
++            let ib = button(right_x + url_w + 4.0, 84.0, url_w,
++                Text::literal("Issues"),
++                issues.map(|(_, u)| Act::OpenModLink(u.clone())).unwrap_or(Act::None));
++            out.push(if issues.is_some() { ib } else { inactive(ib) });
++            // ZaRust embedded mods can be turned off; the toggle sits in
++            // the details pane (original has no toggle, rows never do).
++            let label = Text::literal("Enabled: ").append(on_off(s.mods.is_on(i)));
++            out.push(button(right_x, h - 52.0, 120.0, label, Act::ToggleMod(i)));
++        }
++        // Footer, original: Open Mods Folder / Open Configs Folder / Done.
++        // Footer original: Open Mods Folder (width/2-154) + Done
++        // (width/2+4), both 150x20 at height-28. No configs button.
++        out.push(button(w / 2.0 - 154.0, h - 28.0, 150.0,
++            Text::literal("Open Mods Folder"), Act::OpenModFolder));
++        out.push(button(w / 2.0 + 4.0, h - 28.0, 150.0,
++            tr("gui.done"), Act::Done));
++        let previous_scroll = self.scroll;
++        self.clamp_scroll(top, bottom, content);
++        for widget in &mut out {
++            if widget.list {
++                widget.y += previous_scroll - self.scroll;
++            }
++        }
++        (out, top, bottom, content)
++    }
+     /// Build every widget of the current page.
+     fn layout(&mut self, s: &Settings, w: f32, h: f32) -> (Vec<Widget>, f32, f32, f32) {
+         let mut out = Vec::new();
          let mut rows = ListRows::default();
          let page = self.page();
          let cx = (w / 2.0).floor();
--        if matches!(page, Page::Video | Page::Controls | Page::KeyBinds) {
-+        if matches!(page, Page::Video | Page::Controls | Page::KeyBinds | Page::Mods) {
++        if page == Page::Mods {
++            return self.modmenu_layout(s, w, h);
++        }
+         if matches!(page, Page::Video | Page::Controls | Page::KeyBinds) {
              self.settings_search.x = cx - 100.0;
              self.settings_search.y = 17.0;
-         }
-@@ -3031,6 +3075,22 @@ impl OptionsUi {
+@@ -3031,6 +3328,22 @@ impl OptionsUi {
                      let b = button(x, y, 150.0, tr(key), page.map_or(Act::None, Act::Push));
                      out.push(if page.is_some() { b } else { inactive(b) });
                  }
@@ -13073,7 +13351,7 @@ index 1b409ff..d5da439 100644
                  out.push(done(h - 27.0));
                  top = 0.0;
                  bottom = 0.0;
-@@ -3553,6 +3613,70 @@ impl OptionsUi {
+@@ -3553,6 +3866,70 @@ impl OptionsUi {
                  }
                  content = y + self.scroll - top + 2.0;
                  out[list_start..].iter_mut().for_each(|w| w.list = true);
@@ -13144,7 +13422,7 @@ index 1b409ff..d5da439 100644
                  let folder = match page {
                      Page::Mods => Some(("horizon.mods.open_folder", Act::OpenModFolder)),
                      Page::ShaderPacks => Some(("pack.openFolder", Act::OpenShaderPackFolder)),
-@@ -3562,7 +3686,23 @@ impl OptionsUi {
+@@ -3562,7 +3939,23 @@ impl OptionsUi {
                      }
                      _ => None,
                  };
@@ -13169,7 +13447,58 @@ index 1b409ff..d5da439 100644
                      out.push(button(cx - 154.0, h - 27.0, 150.0, tr(label), act));
                      out.push(button(cx + 4.0, h - 27.0, 150.0, tr("gui.done"), Act::Done));
                  } else {
-@@ -3974,7 +4114,7 @@ impl OptionsUi {
+@@ -3911,6 +4304,50 @@ impl OptionsUi {
+                         batch.text_styled(atlas, text, wd.x, wd.y, *color, true);
+                     }
+                 }
++                WKind::ModRow {
++                    name, summary, badges, icon_color, initial,
++                    selected, active, on, update, ..
++                } => {
++                    // Original entry: plain row, white selection border,
++                    // icon square, name over grey summary, badge chips.
++                    if *selected || is_focused {
++                        batch.fill(atlas, wd.x, wd.y, wd.w, wd.h, u32::MAX);
++                        batch.fill(atlas, wd.x + 1.0, wd.y + 1.0,
++                            wd.w - 2.0, wd.h - 2.0, rgba(0, 0, 0, 255));
++                    } else if hover {
++                        batch.fill(atlas, wd.x, wd.y, wd.w, wd.h,
++                            rgba(255, 255, 255, 32));
++                    }
++                    batch.fill(atlas, wd.x, wd.y, 32.0, 32.0, *icon_color);
++                    let iw = atlas.font.width_text(&Text::literal(initial.clone()));
++                    batch.text_styled(atlas, &Text::literal(initial.clone()),
++                        wd.x + (32.0 - iw) / 2.0, wd.y + 11.0, u32::MAX, true);
++                    let name_color = if *active && *on { u32::MAX } else { 0xFFA0A0A0 };
++                    batch.text_styled(atlas, &Text::literal(name.clone()),
++                        wd.x + 35.0, wd.y + 1.0, name_color, true);
++                    let mut bx = wd.x + 35.0
++                        + atlas.font.width_text(&Text::literal(name.clone())) + 4.0;
++                    for (label, color) in badges {
++                        let bw = atlas.font.width_text(&Text::literal(label.clone())) + 6.0;
++                        if bx + bw > wd.x + wd.w - 2.0 { break; }
++                        batch.fill(atlas, bx, wd.y, bw, 11.0, rgba(0, 0, 0, 160));
++                        batch.text_styled(atlas, &Text::literal(label.clone()),
++                            bx + 3.0, wd.y + 1.0, *color, true);
++                        bx += bw + 3.0;
++                    }
++                    if *update {
++                        batch.fill(atlas, wd.x + wd.w - 8.0, wd.y + 4.0, 5.0, 5.0,
++                            0xFF55_FFFF);
++                    }
++                    let max = ((wd.w - 42.0) / 6.0) as usize;
++                    let shown: String = summary.chars().take(max.max(4)).collect();
++                    batch.text_styled(atlas, &Text::literal(shown),
++                        wd.x + 39.0, wd.y + 11.0, 0xFF808080, true);
++                    if !on {
++                        batch.text_styled(atlas, &Text::literal("OFF"),
++                            wd.x + wd.w - 24.0, wd.y + 24.0, 0xFFFF_5555, true);
++                    }
++                }
+                 WKind::LanguageRow {
+                     label, selected, ..
+                 } => {
+@@ -3974,7 +4411,7 @@ impl OptionsUi {
              }
              self.language_search = search;
          }
@@ -13178,7 +13507,23 @@ index 1b409ff..d5da439 100644
              let mut search = self.settings_search.clone();
              if self.focus == Some(FocusId::Search) {
                  search.focused = true;
-@@ -4124,7 +4264,7 @@ impl OptionsUi {
+@@ -3988,9 +4425,14 @@ impl OptionsUi {
+                 }
+             });
+             if search.value.is_empty() && !search.focused {
++                let hint = if self.page() == Page::Mods {
++                    Text::literal("Search for mods").with_color(text::GRAY).italic()
++                } else {
++                    tr("horizon.options.search").with_color(text::GRAY).italic()
++                };
+                 batch.text_styled(
+                     atlas,
+-                    &tr("horizon.options.search").with_color(text::GRAY).italic(),
++                    &hint,
+                     search.text_x(),
+                     search.text_y(),
+                     u32::MAX,
+@@ -4124,7 +4566,7 @@ impl OptionsUi {
          self.size = size;
          self.framebuffer = framebuffer;
          let mut events = Vec::new();
@@ -13187,13 +13532,43 @@ index 1b409ff..d5da439 100644
              let search = &mut self.settings_search;
              search.focused = ui::hovered((x, y), search.x, search.y, search.width, search.height);
              if search.focused {
-@@ -4332,6 +4472,15 @@ impl OptionsUi {
+@@ -4255,6 +4697,13 @@ impl OptionsUi {
+                 continue;
+             }
+             self.focus = Some(focus_id(wd_idx, &wd));
++            if let WKind::ModRow { index, active, .. } = wd.kind {
++                if active {
++                    self.selected_mod = s.mods.installed.get(index).map(|m| m.id.clone());
++                    events.push(Event::ButtonClick);
++                }
++                return events;
++            }
+             match wd.kind {
+                 WKind::Button {
+                     active: true, act, ..
+@@ -4332,6 +4781,31 @@ impl OptionsUi {
                          }
                          Act::NativeButton(i, b) => events.push(Event::NativeButton(i, b)),
                          Act::OpenModFolder => events.push(Event::OpenModFolder),
 +                        Act::OpenConfigsFolder => events.push(Event::OpenConfigsFolder),
 +                        Act::SelectMod(i) => {
 +                            self.selected_mod = s.mods.installed.get(i).map(|m| m.id.clone());
++                        }
++                        Act::ModFilters => {
++                            self.modmenu_filters = !self.modmenu_filters;
++                        }
++                        Act::ModLibraries => {
++                            s.modmenu.show_libraries = !s.modmenu.show_libraries;
++                            events.push(Event::Changed);
++                        }
++                        Act::ModSort => {
++                            s.modmenu.sorting = if s.modmenu.sorting
++                                == crate::modmenu::Sorting::Descending {
++                                crate::modmenu::Sorting::Ascending
++                            } else {
++                                crate::modmenu::Sorting::Descending
++                            };
++                            events.push(Event::Changed);
 +                        }
 +                        Act::OpenModLink(url) => events.push(Event::OpenModLink(url)),
 +                        Act::ShowCoordinates => {
@@ -13203,13 +13578,29 @@ index 1b409ff..d5da439 100644
                          Act::PickShaderPack(i) => {
                              if let Some(pack) = s.shader_packs.get(i) {
                                  s.horizon.shader_pack = if s.horizon.shader_pack == pack.file {
-@@ -5274,6 +5423,15 @@ impl OptionsUi {
+@@ -5274,6 +5748,31 @@ impl OptionsUi {
                          }
                          Act::NativeButton(i, b) => events.push(Event::NativeButton(i, b)),
                          Act::OpenModFolder => events.push(Event::OpenModFolder),
 +                        Act::OpenConfigsFolder => events.push(Event::OpenConfigsFolder),
 +                        Act::SelectMod(i) => {
 +                            self.selected_mod = s.mods.installed.get(i).map(|m| m.id.clone());
++                        }
++                        Act::ModFilters => {
++                            self.modmenu_filters = !self.modmenu_filters;
++                        }
++                        Act::ModLibraries => {
++                            s.modmenu.show_libraries = !s.modmenu.show_libraries;
++                            events.push(Event::Changed);
++                        }
++                        Act::ModSort => {
++                            s.modmenu.sorting = if s.modmenu.sorting
++                                == crate::modmenu::Sorting::Descending {
++                                crate::modmenu::Sorting::Ascending
++                            } else {
++                                crate::modmenu::Sorting::Descending
++                            };
++                            events.push(Event::Changed);
 +                        }
 +                        Act::OpenModLink(url) => events.push(Event::OpenModLink(url)),
 +                        Act::ShowCoordinates => {
@@ -13219,28 +13610,32 @@ index 1b409ff..d5da439 100644
                          Act::PickShaderPack(i) => {
                              if let Some(pack) = s.shader_packs.get(i) {
                                  s.horizon.shader_pack = if s.horizon.shader_pack == pack.file {
-@@ -5826,14 +5984,18 @@ mod tests {
-                 matches!(
-                     w.kind,
-                     WKind::Button {
+@@ -5822,18 +6321,14 @@ mod tests {
+         let (widgets, ..) = ui.layout(&s, size.0, size.1);
+         let rows: Vec<_> = widgets
+             .iter()
+-            .filter(|w| {
+-                matches!(
+-                    w.kind,
+-                    WKind::Button {
 -                        act: Act::ToggleMod(_),
-+                        act: Act::SelectMod(_),
-                         ..
-                     }
-                 )
-             })
+-                        ..
+-                    }
+-                )
+-            })
++            .filter(|w| matches!(w.kind, WKind::ModRow { .. }))
              .collect();
          assert_eq!(rows.len(), 3);
 -        for (i, row) in rows.iter().enumerate() {
 +        for row in rows.iter() {
 +            let i = match row.kind {
-+                WKind::Button { act: Act::SelectMod(i), .. } => i,
++                WKind::ModRow { index, .. } => index,
 +                _ => unreachable!(),
 +            };
              let events = ui.click(
                  &mut s,
                  &atlas,
-@@ -5844,29 +6006,31 @@ mod tests {
+@@ -5844,29 +6339,31 @@ mod tests {
                  false,
                  false,
              );
@@ -13273,7 +13668,7 @@ index 1b409ff..d5da439 100644
 +        // Select the normal mod, then toggle it off and on via the
 +        // narrow-layout toggle button above the footer.
 +        let row = rows.iter().find(|w| matches!(
-+            w.kind, WKind::Button { act: Act::SelectMod(0), .. })).unwrap();
++            w.kind, WKind::ModRow { index: 0, .. })).unwrap();
 +        ui.click(&mut s, &atlas, row.x + 1.0, row.y + 1.0, size, [480, 240], false, false);
 +        assert_eq!(ui.selected_mod.as_deref(), Some("normal"));
 +        for want_on in [true, false] {
@@ -13289,7 +13684,7 @@ index 1b409ff..d5da439 100644
          assert!(!ui.back(&mut s).contains(&Event::Close));
          assert_eq!(ui.page(), Page::Main);
      }
-@@ -5919,7 +6083,7 @@ mod tests {
+@@ -5919,7 +6416,7 @@ mod tests {
      }
  
      #[test]
@@ -13298,26 +13693,26 @@ index 1b409ff..d5da439 100644
          let atlas = atlas();
          let mut s = Settings::default();
          let mut ui = OptionsUi::default();
-@@ -5941,19 +6105,25 @@ mod tests {
+@@ -5941,19 +6438,17 @@ mod tests {
                  ..
              }
          )));
 -        let toggle = widgets
 +        let select = widgets
              .iter()
-             .find(|w| {
-                 matches!(
-                     w.kind,
-                     WKind::Button {
+-            .find(|w| {
+-                matches!(
+-                    w.kind,
+-                    WKind::Button {
 -                        act: Act::ToggleMod(0),
-+                        act: Act::SelectMod(0),
-                         ..
-                     }
-                 )
-             })
+-                        ..
+-                    }
+-                )
+-            })
++            .find(|w| matches!(w.kind, WKind::ModRow { index: 0, .. }))
              .unwrap();
 -        assert_eq!(toggle.w, 310.0);
-+        assert_eq!(select.w, 310.0);
++        assert_eq!(select.h, 36.0);
 +        ui.click(&mut s, &atlas, select.x + 1.0, select.y + 1.0,
 +            (480.0, 240.0), [480, 240], false, false);
 +        assert_eq!(ui.selected_mod.as_deref(), Some("no_settings"));

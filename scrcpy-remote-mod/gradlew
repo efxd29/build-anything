@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# TabTPS + Simple Voice Chat + Enhanced Groups as Horizon native mods, built the way
+# TabTPS + Simple Voice Chat + Enhanced Groups + ZaRust cape relay as Horizon native
+# mods, built the way
 # Horizon builds native mods, into ONE standalone dedicated-server engine for aarch64
 # Android (Termux). Voice chat / enhanced groups are clean-room ports (originals by
 # henkelmax, All Rights Reserved; no original code or assets).
@@ -23,9 +24,9 @@
 # platform fixes touch only the files android.py lists; the script checks both.
 #
 # It publishes as the only assets of the release tagged "horizon-server-mod-tabtps":
-# horizon-engine, one .hnmod per mod (tabtps, voicechat, enhancedgroups) and
-# native-mods.json (what the launcher writes beside a build). No other branch, tag or
-# release is touched.
+# horizon-engine, one .hnmod per mod (tabtps, voicechat, enhancedgroups, zarustcape),
+# native-mods.json (what the launcher writes beside a build), the RAM-capped wrapper
+# and chunkloaders.hmod. No other branch, tag or release is touched.
 #
 # The workflow's later steps belong to another project, so this script ends the job on
 # purpose once the files are published. The run is therefore shown as failed even when
@@ -42,7 +43,7 @@ RUST_VERSION='1.95.0'
 NDK_VERSION='28.2.13676358'
 ANDROID_API='24'
 TARGET='aarch64-linux-android'
-MODS=(tabtps voicechat enhancedgroups)
+MODS=(tabtps voicechat enhancedgroups zarustcape)
 
 fail() {
   echo "::error title=Server native mods build failed::$1"
@@ -68,7 +69,12 @@ status=$(HSRV_ACCESS="$publish_access" python3 "$HERE/hsrv/publish.py" --check) 
   || fail "The job's repository access was refused by GitHub before the build started."
 echo "Release access check: $status"
 
-export CARGO_BUILD_JOBS=2
+# jobs=4 OOM-killed the link, jobs=2 timed out; 3 is the middle that fits both.
+# Incremental only costs memory/disk on a cold CI runner (no cache survives the
+# run), so it is off; the produced engine is unchanged. The NDK clang linker is
+# already lld, and the engine is llvm-stripped after the build below.
+export CARGO_BUILD_JOBS=3
+export CARGO_INCREMENTAL=false
 export HORIZON_TELEMETRY_URL=off
 WORK="${RUNNER_TEMP:-/tmp}/hsrv"
 rm -rf "$WORK"
@@ -89,14 +95,367 @@ fi
 
 # Fail in seconds, not after the ~10 min engine build, if a file the later
 # stages copy/decode/publish is missing from the pushed payload (the wrapper
-# and chunkloaders b64 are only touched after the build, at publish time).
-for asset in hsrv/android.py hsrv/publish.py hsrv/horizon-engine-limited.sh hsrv/chunkloaders.hmod.b64; do
+# and chunkloaders asset are only touched after the build, at publish time).
+for asset in hsrv/android.py hsrv/publish.py hsrv/horizon-engine-limited.sh; do
   [[ -f "$HERE/$asset" ]] || fail "Payload file $asset is missing from the checkout; nothing was built."
 done
-base64 -d "$HERE/hsrv/chunkloaders.hmod.b64" > "$WORK/chunkloaders.check" \
-  || fail "hsrv/chunkloaders.hmod.b64 does not decode; nothing was built."
-[[ -s "$WORK/chunkloaders.check" ]] || fail "hsrv/chunkloaders.hmod.b64 decodes to an empty file; nothing was built."
-echo "Extra release assets present: wrapper $(stat -c %s "$HERE/hsrv/horizon-engine-limited.sh") bytes, chunkloaders.hmod $(stat -c %s "$WORK/chunkloaders.check") bytes."
+# chunkloaders.hmod is byte-identical to the client's embedded copy (merge-r75
+# repack). CI run 49287148336 lost hsrv/chunkloaders.hmod.b64 from the checkout
+# even though it was in the push manifest, so the same base64 is embedded here
+# as a fallback; either source must decode to the pinned sha256 or the build
+# stops before anything is compiled.
+CHUNKLOADERS_SHA256='6d95176a4d6af0167e186be7e3000063faa63980d9240fee76c2e62e5c7647b0'
+CHUNKLOADERS_HMOD="$WORK/chunkloaders.hmod"
+if [[ -f "$HERE/hsrv/chunkloaders.hmod.b64" ]]; then
+  base64 -d "$HERE/hsrv/chunkloaders.hmod.b64" > "$CHUNKLOADERS_HMOD" \
+    || fail "hsrv/chunkloaders.hmod.b64 does not decode; nothing was built."
+else
+  echo "::warning::hsrv/chunkloaders.hmod.b64 missing from the checkout; using the copy embedded in gradlew."
+  base64 -d > "$CHUNKLOADERS_HMOD" <<'CHUNKLOADERS_HMOD_B64'
+UEsDBBQAAAAIAAAAjl0aX0xDwwAAALEFAAA6AAAAYXNzZXRzL2NodW5rbG9hZGVycy9ibG9ja3N0
+YXRlcy9hZHZhbmNlZF9jaHVua19sb2FkZXIuanNvbr1SyQqDMBC9+xWSs9Dl0lbwWyRNYhXTRLJo
+i/jvjRZtD7EKNTnkMPN48xbSBmEIaigKyJQEcdia2WwyiAp2S3QV8YqwJINUkgk1+J1jQs0CoFyz
+knKIiZDxlXJU7iCuIUMEpwOWvkEwMLvIel4J/d/1tD9jlcC8YZtliEbqw9AO5/1vwY1SrRFlXKjc
+TczLkqCLmHZRybW7lNP4nK/5y4Cb1GtMNEQqLyUcTwv6HjqY8UCgpw7sH/Ej76GC0ULQvy54AVBL
+AwQUAAAACAAAAI5dI+YbPsEAAACNBQAANwAAAGFzc2V0cy9jaHVua2xvYWRlcnMvYmxvY2tzdGF0
+ZXMvYmFzaWNfY2h1bmtfbG9hZGVyLmpzb269kssOgjAQRfd8BemaxMdGJeFbyFCKEGpL+gAN4d8t
+GNBFERKpiy6mNzNnTtPW831UgyiAKYlCvzW1uckAF+wa6SrgFWFRBlSSKTX5jaeEmguEc81KyiEl
+QoYJ5bjcJSALHA9B/ErQ0NYF1tlK6B9Gx/0M6/yUN2yb7YOx7256Duf9d9oWPmuIjAuVOxC8LNE2
+F7QTJdeO/KbyMf+6H3QHvms2aIhU7vWPpwW4a/uZBQj8w97+895s1/Ij3+tP5z0BUEsDBBQAAAAI
+AAAAjl10mYCUwgAAAJkFAAA4AAAAYXNzZXRzL2NodW5rbG9hZGVycy9ibG9ja3N0YXRlcy9zaW5n
+bGVfY2h1bmtfbG9hZGVyLmpzb269kssOgjAQRfd8BemaxMdGJeFbSIVBCLVj+hAN4d8tGNBFERIp
+iy5mbu6cuZPWnu+TOxUF5UqS0K9NbToZTQp+ifQtwBvwKKNMwqAa/YopMNMgSa55yZCmIGR4ZpiU
+G2mcDOJOid8S6XxNYB2uhP5ndtwOsQJSrPhC+we98WFMu+P2N26RRHOQHIXKXUQ8TeGWj2hHStSu
+Eg7lc/zAX3gXieesUIFUKxxgf5igO88/sgHQVfLbv98H7jx+v4DXvsZ7AVBLAwQUAAAACAAAAI5d
+AQ7gHMMAAACxBQAAOgAAAGFzc2V0cy9jaHVua2xvYWRlcnMvYmxvY2tzdGF0ZXMvdWx0aW1hdGVf
+Y2h1bmtfbG9hZGVyLmpzb269UksKgzAQ3XsKyVroZ9NW8CyS6ljFmEg+tUW8e6NF20WsQk0WWcw8
+3rwPaT3fR3fMC0ylQKHf6llvMpwU9BapOmA10CjDRMCEarxiKRC9QEmuaEkYToGL8EpYUu4UkUWF
+JcQDFr9BNDC7wHhecvXf9bg/Y5RIWUM3yxCM1IemHc7734IbpVojShmXuZ2YlyVBGzHNooIpeymn
+8Tlf85cBO6nXmGhASCclHE8L+g46mPEA2FEH5o/4kXdQwWjB61/nvQBQSwMEFAAAAAgAAACOXTfP
+tXBSAAAAawAAADQAAABhc3NldHMvY2h1bmtsb2FkZXJzL2l0ZW1zL2FkdmFuY2VkX2NodW5rX2xv
+YWRlci5qc29uNYvLCoAgEADvfoXsOejuz8jibiT5CLMgxH9vSTwOM9OU1hAzcQCjm4BgfU8WgugT
+u4JbNSNYhp41uP1OR8hIXC7jK8cV6cHkmOyv7HAgW1ddfVBLAwQUAAAACAAAAI5dsgCfOFAAAABo
+AAAAMQAAAGFzc2V0cy9jaHVua2xvYWRlcnMvaXRlbXMvYmFzaWNfY2h1bmtfbG9hZGVyLmpzb26r
+5lJQUMrNT0nNUbJSqAZygNySyoJUIE8pNzMvNbkoMa3ECqJAByINU62UnFGal52Tn5iSWlRslVmS
+mquflFicmRwPFo+HSCgB9dRy1XIBAFBLAwQUAAAACAAAAI5dh3Za9lEAAABpAAAAMgAAAGFzc2V0
+cy9jaHVua2xvYWRlcnMvaXRlbXMvc2luZ2xlX2NodW5rX2xvYWRlci5qc29uq+ZSUFDKzU9JzVGy
+UqgGcoDcksqCVCBPKTczLzW5KDGtxAqiQAciDVOtlJxRmpedk5+YklpUbJVZkpqrX5yZl56TGg+W
+iIfIKAE11XLVcgEAUEsDBBQAAAAIAAAAjl0xoXJFUgAAAGsAAAA0AAAAYXNzZXRzL2NodW5rbG9h
+ZGVycy9pdGVtcy91bHRpbWF0ZV9jaHVua19sb2FkZXIuanNvbjWLMQrAIAwAd18hmQvd/YyIplRq
+tNg4FPHvDRXH4+660hqoBExgdBcQ5PdGIaCY0Vd3sJnBNvWqwZ8tX6m4gPUxkZH2ljiSY7S/stOB
+bEMN9QFQSwMEFAAAAAgAAACOXWlUGwuKAAAArwEAACMAAABhc3NldHMvY2h1bmtsb2FkZXJzL2xh
+bmcvZW5fdXMuanNvbqvmUlBQSsrJT87WS84ozcvOyU9MSS0q1ivOzEvPSY0Hi8VDBJWsFJSCwcIK
+ziBhBR+IsA4OI5ISizOTMUxwAokSZ0BiSlliXnJqCoYZjlAJ4owpzSnJzE0swfRMKFQCizGZJam5
+7kX5pQUoRoE0IastxqeYGJ3J+XkliZl5qUWoOhFORHEZVy0XAFBLAwQUAAAACAAAAI5dxXJN8XYA
+AAD/AAAAOwAAAGFzc2V0cy9jaHVua2xvYWRlcnMvbW9kZWxzL2Jsb2NrL2FkdmFuY2VkX2NodW5r
+X2xvYWRlci5qc29ulc5BCoQwDAXQfU9Ruh5w72VKmmZQ1EbaVAbEuxu1zN5l8vM+2Y21boVMSVxv
+3TImwgxf6cPMOHVYA/nAIrx44dV9rnOhn9RMRcGu87XRSDUONU0zQ6RcWgHEDRJS9Hfmn/BfpbSM
+kV7ZGzT8fPaKN6L+MIc5AVBLAwQUAAAACAAAAI5dtNi78HsAAAAEAQAAQAAAAGFzc2V0cy9jaHVu
+a2xvYWRlcnMvbW9kZWxzL2Jsb2NrL2FkdmFuY2VkX2NodW5rX2xvYWRlcl9vcGVuLmpzb26Vzk0O
+hCAMBeA9pyCsTdx7mYafTsaolEAxkxjvPgW5gMv29XvppbQ2yWaMbBZtjjWiz/bDi9vJb7OvDsER
+Mx3AlMzUzhl/XDMWAZfMbSORaP+tcdvJBsxlFNhw2ugxQM/gCVsVUMLY+8SXNeCrgg4Gft57xQcR
+f6tb/QFQSwMEFAAAAAgAAACOXQ0We2pyAAAA9gAAADgAAABhc3NldHMvY2h1bmtsb2FkZXJzL21v
+ZGVscy9ibG9jay9iYXNpY19jaHVua19sb2FkZXIuanNvbo3OwQqAIAwG4LtPIZ6D7r2M6Foklgud
+EETv3irp3HH7/2/sUFqbzWVMbAZt1pAQspt48AtB7KF6tJ6YabVMm+nuOuPONWMRcMh8byQSDXNN
+cSE3Yi7tgHclgH0C+ybfHXEljPgfPu0m35/+29YXfKpTXVBLAwQUAAAACAAAAI5dgYQpeHgAAAD7
+AAAAPQAAAGFzc2V0cy9jaHVua2xvYWRlcnMvbW9kZWxzL2Jsb2NrL2Jhc2ljX2NodW5rX2xvYWRl
+cl9vcGVuLmpzb26NzkEKxCAMBdC9pxDXA7PvZYKmGUbaGtEIA6V3n2g9QJfm//fxNNa67AslcYt1
+R0yExX9kCTvj9sYWCAKL8AHC2b16XegnrVBVcOq7XzRSjd+Wtp39SqXOgeBrRBgB3EnfAc6Uxpji
+Gld6rkd7yvtjz+3sK77MZf5QSwMEFAAAAAgAAACOXazZfFhzAAAA+QAAADkAAABhc3NldHMvY2h1
+bmtsb2FkZXJzL21vZGVscy9ibG9jay9zaW5nbGVfY2h1bmtfbG9hZGVyLmpzb26VzsEKgCAMBuC7
+TyGeg+69jKitksyFTgiid2+ZdO+4/f83dgop1W4SRFKDVJuP4JKZaLAB3dq7YkFbJMJNE+6qe+oE
+B5UEmcHJ87PhiLVbSlwDmhFSbgeyj3MAXRP9Rt8hhtmP8EPWeqPvVz9wA6wvcYkbUEsDBBQAAAAI
+AAAAjl1xJvdYeQAAAP4AAAA+AAAAYXNzZXRzL2NodW5rbG9hZGVycy9tb2RlbHMvYmxvY2svc2lu
+Z2xlX2NodW5rX2xvYWRlcl9vcGVuLmpzb26VzkEKxCAMBdC9pxDXhdn3MkFtZkZqjWiEgdK7T7Re
+oMvk531yKq1NtgUTm1WbIyT0xb55dZH8/vLNIThipgOYsln6OeOPW8Eq4JS5byQS7b8t7ZHshqXO
+ghrSJyKMBO6oFwFlTKNNdA0bPuDjfNL7tQd4AtGXutQfUEsDBBQAAAAIAAAAjl30JUaCdgAAAP8A
+AAA7AAAAYXNzZXRzL2NodW5rbG9hZGVycy9tb2RlbHMvYmxvY2svdWx0aW1hdGVfY2h1bmtfbG9h
+ZGVyLmpzb26VzkEKxCAMBdC9pxDXA7PvZURthpGqKfqFgdK7T9pK910mP++TTWltVlepwEza5Fgo
+VPfB5BOH5R26J+sZ4GzBq3kd56AfeqUmYJP52EgkOnx7WRK7mWobBT0hZgeyZ2av8K4S2uJMj+wJ
+Br4+e8QHEb+rXf0BUEsDBBQAAAAIAAAAjl2HZwuteQAAAAQBAABAAAAAYXNzZXRzL2NodW5rbG9h
+ZGVycy9tb2RlbHMvYmxvY2svdWx0aW1hdGVfY2h1bmtfbG9hZGVyX29wZW4uanNvbpXOQQrEIAwF
+0L2nENcDs+9lgtoMI1UjGmGg9O4TrRfoMvl5n5xKa1Nsxcxm0yaFjL7aD28ukj/evjsER8yUgKmY
+1zhn/HGv2AScMo+NRKL9t+cjkt2xtlXQI4dkGWFmcIejCqhgnn3iW9jxUcEEC9/vPeKLiL/Upf5Q
+SwMEFAAAAAgAAACOXb6RVhU1AAAAOwAAADoAAABhc3NldHMvY2h1bmtsb2FkZXJzL21vZGVscy9p
+dGVtL2FkdmFuY2VkX2NodW5rX2xvYWRlci5qc29uq+ZSUFAqSCxKzStRslJQSs4ozcvOyU9MSS0q
+tkrKyU/O1k9MKUvMS05NiQfLxUMklbhquQBQSwMEFAAAAAgAAACOXRqINsAyAAAAOAAAADcAAABh
+c3NldHMvY2h1bmtsb2FkZXJzL21vZGVscy9pdGVtL2Jhc2ljX2NodW5rX2xvYWRlci5qc29uq+ZS
+UFAqSCxKzStRslJQSs4ozcvOyU9MSS0qtkrKyU/O1k9KLM5MjgdLxENklLhquQBQSwMEFAAAAAgA
+AACOXQj8vlczAAAAOQAAADgAAABhc3NldHMvY2h1bmtsb2FkZXJzL21vZGVscy9pdGVtL3Npbmds
+ZV9jaHVua19sb2FkZXIuanNvbqvmUlBQKkgsSs0rUbJSUErOKM3LzslPTEktKrZKyslPztYvzsxL
+z0mNB8vEQ6SUuGq5AFBLAwQUAAAACAAAAI5doMwGqjUAAAA7AAAAOgAAAGFzc2V0cy9jaHVua2xv
+YWRlcnMvbW9kZWxzL2l0ZW0vdWx0aW1hdGVfY2h1bmtfbG9hZGVyLmpzb26r5lJQUCpILErNK1Gy
+UlBKzijNy87JT0xJLSq2SsrJT87WL80pycxNLEmNB8vFQySVuGq5AFBLAwQUAAAACAAAAI5d+qbA
+0S8BAAAqAQAAQwAAAGFzc2V0cy9jaHVua2xvYWRlcnMvdGV4dHVyZXMvYmxvY2svYWR2YW5jZWRf
+Y2h1bmtfbG9hZGVyX2JvdHRvbS5wbmcBKgHV/olQTkcNChoKAAAADUlIRFIAAAAQAAAAEAgCAAAA
+kJFoNgAAAPFJREFUeJyVkjEKwjAYhZ+SQkPBFgpOjq7OQvEM0smp6CWKuImbQw+h4tRJegYRnF17
+BQeF0EA6OATin1oovin8ea//l0d7h/UI/4gBWO2nr9uz0+pH4XFzZwBet+elKDsDsdlglOUVACHV
+MOBC1maeLrg596lbX3iuI2QtpDJu/aFmgGYADAP+67aQPJcJWWd5dT1PzHCWPDQkwJsbKPSlKGkN
+nuu0IAmpPNfqoFUU6fvWeD6mnO0Bre1yMEseQiqNkS54llsBqyXTiXYLqWhvzQBxM/rW3elNMxYS
+uXDI2NrAAPhRGKNbfhSiKHv//t4fsaBjC+a6g7cAAAAASUVORK5CYIJQSwMEFAAAAAgAAACOXQnM
+juBLAQAARgEAAEEAAABhc3NldHMvY2h1bmtsb2FkZXJzL3RleHR1cmVzL2Jsb2NrL2FkdmFuY2Vk
+X2NodW5rX2xvYWRlcl9zaWRlLnBuZwFGAbn+iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQ
+kWg2AAABDUlEQVR4nJVSMYrCQBR9WYYlDLIJRkyTxt29w2IOEXKDNBbaL7KVtYX2FhabGyzBI0iy
+ewZFrAQFQVOMMqTY4mMcJRr8xfD+573/3gyjfXcdPFIMQND/2MfbUqrhWuHXHwOwj7c/0bxU4OcO
+VKMoI5AK6dQqqZAqu+0xXAkArHeCwGy1U+e2yXP8VOi+mPZvBTsLXvizbXLb5IvPKmmotU2uxjsL
+aJq0dAB46wBIJr18V05jqsCpVZrjY9LSMWwAaI6PJZFSIVMhiUenuvvaAadXOsjsdSDUSfkr3akL
+B9pE2dS7FQvaHgvqDEC4yYK6fgIM0MNNdiEwXMun7ncJwPfeCwBguBaiufbo9/4H6wljHdTPW1EA
+AAAASUVORK5CYIJQSwMEFAAAAAgAAACOXRuuRgdQAQAASwEAAEAAAABhc3NldHMvY2h1bmtsb2Fk
+ZXJzL3RleHR1cmVzL2Jsb2NrL2FkdmFuY2VkX2NodW5rX2xvYWRlcl90b3AucG5nAUsBtP6JUE5H
+DQoaCgAAAA1JSERSAAAAEAAAABAIAgAAAJCRaDYAAAESSURBVHicY1xQJsNACmBhYGCI7zD/eOwt
+QaX8VsILK06yMDAwfDz2dsOmOwQ1BMBtgIAZm/5AGDvmaMAFPVJuQBgZflCVTGjG7JijsWHTHX6J
+sA2b7mzYdAdZMxYNENXxYiwMDAzxaVUzNv3B1MOEVTUEHN9Sh6kHxQaEauVMuB40J7Egcxa++gPV
+06sIEbGc8wPuXeye1p70Cc62nPODj4sNTQFCg0fKjQA/lbIILss5PyCqGRgYolz+BfipwAMX3Uke
+KTd2zNFgYLiz8NUfiEsC/FTC8u7h9AOSHgT307dfyA5DaMjwYwnwU2FgYNiw6Q6cAdGMnHBYGBgY
++K2EA5AsgajGZPBbCTNsusNIavIGAD0lbU4WlGe7AAAAAElFTkSuQmCCUEsDBBQAAAAIAAAAjl1F
+m8XtUQEAAEwBAABFAAAAYXNzZXRzL2NodW5rbG9hZGVycy90ZXh0dXJlcy9ibG9jay9hZHZhbmNl
+ZF9jaHVua19sb2FkZXJfdG9wX29wZW4ucG5nAUwBs/6JUE5HDQoaCgAAAA1JSERSAAAAEAAAABAI
+AgAAAJCRaDYAAAETSURBVHicY1xQJsNACmBhYGCI7zD/eOwtQaX8VsILK06yMDAwfDz2dsOmO8hy
+8WlVDAwMC2e1IQsGwG2AgBmb/kAYx7fUwbVZ+jRB2Bl+UJVMaPYe31IHMXjhrLaFs9rgmuGACVN1
+vBgLxPgZm/5g6mHCqhougqmHCdmXCNXKmZj+YUDzNAMDw8JXf6B6ehUhIpZzfsC9i2IDPAS1J32C
+y1nO+cHHxYamAOEHS5+m+LSqsgguyzk/IKoZGBiiXP4hBy66kyx9mo5vqWNgaFv46g/EJfFpVe5h
+HchqUDQg6UFwP337BXcYioYMP5YAPxWIcyGMDZvu7JijAWGgaOC3Eg5AsgSiGpPBbyXMsOkOI6nJ
+GwBfL3VD0rYyOwAAAABJRU5ErkJgglBLAwQUAAAACAAAAI5dw3emSSEBAAAcAQAAQAAAAGFzc2V0
+cy9jaHVua2xvYWRlcnMvdGV4dHVyZXMvYmxvY2svYmFzaWNfY2h1bmtfbG9hZGVyX2JvdHRvbS5w
+bmcBHAHj/olQTkcNChoKAAAADUlIRFIAAAAQAAAAEAgCAAAAkJFoNgAAAONJREFUeJyVkr0KwjAU
+hY9SmtJSOvU5HAWfwqIU20F8AhFddXIWfARxsBJa9CkKHfswKUknh0BMf6D0TOHmOzfnXjLZH88Y
+IwPA/XbNi3IQXcxnh9PFAJAXJaXpiBeUvkkGgAvmub6oK1VfRit1nuq0vLCII+qKC6Zo2aht0D0A
+PNfv0o1IxLRFXX2T7PVJVDEOIhmy5wU9NKWpvgaLOD0GLhgxbQzpH0mfNQzXes5+g9Rmt42DiAsm
+Y3SHbmxJXUuaC6bvrW1QtJpE2t6Pp+5pRGo165UBYDGfDXISozSdjP3ePzmMYqFR7I1VAAAAAElF
+TkSuQmCCUEsDBBQAAAAIAAAAjl0AjzIITQEAAEgBAAA+AAAAYXNzZXRzL2NodW5rbG9hZGVycy90
+ZXh0dXJlcy9ibG9jay9iYXNpY19jaHVua19sb2FkZXJfc2lkZS5wbmcBSAG3/olQTkcNChoKAAAA
+DUlIRFIAAAAQAAAAEAgCAAAAkJFoNgAAAQ9JREFUeJxjzCuqYSAFsDAwMEzobT528iJBpVbm+gXF
+tSwMDAzHTl5ctWoNCTZAwI51OyCMbz8+CwtIff/xGVmdR5AHugYGBoYPn19DGM9f30MWF+AVhbOZ
+sNo75dEDXE5CaODk4BXgFRXgFeWaPx+iB8IV4BX9huQ8hAaIo39N6mJgYAjlYmBgYGi5ehoixcXB
+i0XDtx+fOTl42fLKGBgYFDfvL9u7v0bbFJ+TuDh4v//4/O3HZ4geCMmJZDYEYAmlX79/MCQmfkMS
+IRxKeACKDRCTODl4kWPtG2oMIjTA43KTgxMDA4PfgX0QRtCBfegarMz1kYU2vXrHwMAQFhYCZ0DE
+rcz1V61aw0hq8gYAWoJfXBagrXUAAAAASUVORK5CYIJQSwMEFAAAAAgAAACOXYnpQo1HAQAAQgEA
+AD0AAABhc3NldHMvY2h1bmtsb2FkZXJzL3RleHR1cmVzL2Jsb2NrL2Jhc2ljX2NodW5rX2xvYWRl
+cl90b3AucG5nAUIBvf6JUE5HDQoaCgAAAA1JSERSAAAAEAAAABAIAgAAAJCRaDYAAAEJSURBVHic
+Y8wrqmEgBbAwMDBM6G0+dvIiQaVW5voFxbUsDAwMx05eXLVqDQk2QMCOdTsgjHkr5sAFkyJSIAyP
+IA8IgwnNgHkr5qxateaZrv6qVWtWrVqDrBmLBojqTQ5ODAwMNs3NO9btwNTDglU1BLRcPV2jbQqX
+wmIDXHUoF0IPTk8zMDD4HdgH0aO4eT9EhC2vDO5d7J7+k5YJZ7PllXFy8KIpQGhIikgJCwsJigpl
+yyuDqGZgYLD3sg4LC4EHLrqTkiJSoGFyYB9DkAcDA0NYWEh2QiFOP6DogXG//fjMheQwhAY0z61a
+tSYsLAQ5QBEarMz1GTBAWFgIGsPKXH/VqjWMpCZvADTeZtMbtvRrAAAAAElFTkSuQmCCUEsDBBQA
+AAAIAAAAjl0ziDJDVgEAAFEBAABCAAAAYXNzZXRzL2NodW5rbG9hZGVycy90ZXh0dXJlcy9ibG9j
+ay9iYXNpY19jaHVua19sb2FkZXJfdG9wX29wZW4ucG5nAVEBrv6JUE5HDQoaCgAAAA1JSERSAAAA
+EAAAABAIAgAAAJCRaDYAAAEYSURBVHicY8wrqmEgBbAwMDBM6G0+dvIiQaVW5voFxbUsDAwMx05e
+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
+cy9jaHVua2xvYWRlcnMvdGV4dHVyZXMvYmxvY2svdWx0aW1hdGVfY2h1bmtfbG9hZGVyX3RvcC5w
+bmfrDPBz5+WS4mJgYOD19HAJAtICIMzBBCQnTMwwY2Bg5Pd0cQypmJMc8jLygANXQmJCQodGX33R
+d1XHpUanHmlXiW8yMDCw2fn704k2WRbTGywVDrkNDfG1wgo8y505zv5+Y6PAs20RU8vkCY2XF8q6
+m73ZkSuyqirPtIX7OjOjz4xV33MuJiQkAAV/rc4/NJHXeoKuy8WGNVJMcnqWXSvZj7K1ZLnr7ZAz
+MV+cUfBxJ2Po84pPiZeftvtOf5q85mMmUKfBbhnm9Nt3TyWkPz64MnH+3HbfBvb41N67a3k6stjY
+2v5bapoxyp1gbBVaA3TKHL63FocOPDhU0Ny7sKGx8aDagccrvDk2SX2paHjh+Ozfj5+tzXPZu9k6
+rCqkLDclgoxSWaPYycQkEVolNmHKDwlP33sMs7tKss8e4ZgHDCEGT1c/l3VOCU0AUEsDBBQAAAAI
+AAAAjl2R2GkiXwEAAFoBAABFAAAAYXNzZXRzL2NodW5rbG9hZGVycy90ZXh0dXJlcy9ibG9jay91
+bHRpbWF0ZV9jaHVua19sb2FkZXJfdG9wX29wZW4ucG5nAVoBpf6JUE5HDQoaCgAAAA1JSERSAAAA
+EAAAABAIAgAAAJCRaDYAAAEhSURBVHicY1TpWcBACmBhYGCIKI5/cvclQaUyyuIreheyMDAwPLn7
+8siGHchyt41CGRgYVM+tRha0CfCA2gABv/omQBgPlxyFa5OPsYaw2YoKIAwmNHsfLjkKMVj13GrV
+c6vhmuGACVP1ni0aEON/9U3A1MOEVTVcBFMPE7IvEaoduTD9g8VJLj43oOocTz5suvyw6TLc0+g2
+wEPQ7HIMXM7uVgY7Gw+aAoQN8jHWt41C+Spr7G5lQFQzMDD8z0lBDlwG5HiA6Hm45KhqEYMLww02
+hgKI09WS3JHVoGiA60Hm/vj5hYOdB4sGp0M7GBgYjmzYkSj3mYGBYf4j3kS5z06HdhzZsAOSKBB+
+kFEWhwvBGRBtyCIyyuIMDAyMpCZvAF6afFMbyY9nAAAAAElFTkSuQmCCUEsDBBQAAAAIAAAAjl2Y
+hUI4cQAAAAwBAAA4AAAAZGF0YS9jaHVua2xvYWRlcnMvaG9yaXpvbi9jcmVhdGl2ZV90YWIvY2h1
+bmtsb2FkZXJzLmpzb26r5lJQUCrJLMlJVbJSUMosSc11L8ovLdBLzijNy87JT0xJLSpW0gEpykzO
+zwOpQZaxKs0pycxNLEmNB4vGQ4Sh6oFmFQM1RAM5CmjaijPz0nOwaEJXl5RYnJlMWFliSlliXnJq
+CmGV2N0LVBjLVcsFAFBLAwQUAAAACAAAAI5dMEuMyx4AAAAlAAAAKgAAAGRhdGEvY2h1bmtsb2Fk
+ZXJzL2hvcml6b24vbWVudS9sb2FkZXIuanNvbqvmUlBQKs7JLylWslIw1AHxUhJLEuNhQkYGXLVc
+AFBLAwQUAAAACAAAAI5dIN9BS6oAAABpAQAAPgAAAGRhdGEvY2h1bmtsb2FkZXJzL2xvb3RfdGFi
+bGUvYmxvY2tzL2FkdmFuY2VkX2NodW5rX2xvYWRlci5qc29udZDBDsIgEETv/Qqy5ybGa3/FGIKw
+RlLYrUAbTdN/l2Jbm6gXAvNmZ4CxEgLSs0NoBHhLqIO6pubiWLdQz7BjdjHTUz4IMZY1y5rJ2GSZ
+MlrFn1GxD4MdMEp8dI7jPLHYp3oNQ0rB4qdl3/Qn1ib0UO89pHzx6FtPrWNlMMRGmUGRRiOLKt8y
+bGPTsjtvVwnsynOP1coLg6DIsJcR7z3mwK+i8mPx8Kdvql5QSwMEFAAAAAgAAACOXSQUeSqoAAAA
+YwEAADsAAABkYXRhL2NodW5rbG9hZGVycy9sb290X3RhYmxlL2Jsb2Nrcy9iYXNpY19jaHVua19s
+b2FkZXIuanNvbnWQwQ6DIBBE734F4WzS9OqvNA1B3KZE2LUsmhrjvxepWg/2QmDe7AwwFULIOHYg
+KyG9RTBBP2JVOzKtLBfYETlO9JYOQkx5TbIhbGy0hAlt4mkU92GwA7CCd+eIl4nVPpdbGGAMFn4t
+x6Y/sTaCl+XRg9pnj3n22DrSDQSuas3WqCypryb3mXnd3fd7BHL5rddi45nJoLEhrxhePaA5aVm+
+iy9nZXPxAVBLAwQUAAAACAAAAI5dEvvIk6kAAABlAQAAPAAAAGRhdGEvY2h1bmtsb2FkZXJzL2xv
+b3RfdGFibGUvYmxvY2tzL3NpbmdsZV9jaHVua19sb2FkZXIuanNvbnWQwQ7CIBBE7/0KwrmJ8dpf
+MYYgXZUUditLG03Tf5diW5tYLwTmzc4AQyGEjK8WZCWktwgm6GusLo5MI8sJtkSOEz2lgxBDXpNs
+CGsbLWFCi7gbxV3obQ+s4Nk64mlito/lEgYYg4Vvy7bpT6yN4GW59aD22WPuHTaOdA2BK7Z4c6Cy
+pj6iXIfGeXdeLxLI5ccei4VnJoPGmrxieHSA5rcm/xcfdtvG4g1QSwMEFAAAAAgAAACOXfZtKz+q
+AAAAaQEAAD4AAABkYXRhL2NodW5rbG9hZGVycy9sb290X3RhYmxlL2Jsb2Nrcy91bHRpbWF0ZV9j
+aHVua19sb2FkZXIuanNvbnWQzQ7CIBCE730KwrmJ8dpXMYYgXeOmsFv5MZqm7y7FtjbRXgjMNzsD
+DJUQMr56kI2QDgmM19fYXCybTtYT7JltyPSUD0IMZc2yYWoxIlNGi/g3KiT/wAcEBc/ecpgmZvtY
+L2FA0SN8W7ZNO7EYwcl66yHtisfcEnWWdQs+NMlGdDqCKqr6yHIdG+fdeb2KZ1uee6wWXpj0mlp2
+KsA9AZnfovJj4bDTN1ZvUEsDBBQAAAAIAAAAjl1CFjizpgAAADUBAAAzAAAAZGF0YS9jaHVua2xv
+YWRlcnMvcmVjaXBlL2FkdmFuY2VkX2NodW5rX2xvYWRlci5qc29uZY5BDoMgEEX3nsKw7glc6sJD
+NA0ZYapECgSwjTXevQPWNsbN5M/P+/NnKcqSxdkhq0r2UAaFh3us8lSm52EAh5JdEiYgYm/9vKFB
+bO6IyVhI0lIfz3Qa3sidfUn0mSakPSK91ZJTk4070CRADJMZtQUKhqqDoATPFt88Ruia6x3EiN5Q
+5vp9oa1/VU27y+SSuuWMxzDp+P9ayVMlyCcYgfLcWqzFB1BLAwQUAAAACAAAAI5diCyxqqQAAAAk
+AQAAMAAAAGRhdGEvY2h1bmtsb2FkZXJzL3JlY2lwZS9iYXNpY19jaHVua19sb2FkZXIuanNvblWO
+MQ6DMAxFd06BMvcE7AydOEBVRSZxIYI6UWIGhLh7nVBasUQ/38//e6vqWvEaUDW1ejtCE+HFTXkd
+DTqNENCqW8YMMA4+rgeazOFOmI1NpHzu1xgXPWmJ8VxYAbor4PvkrAM6x+11jGQx6oAQZyXAXgoD
+MGMkIR/f0u7+i2+7U2ZX1LPsREzLzP87nc1FZlxomj1ISWp6SM7oYunDK5XVXn0AUEsDBBQAAAAI
+AAAAjl0wnpZdhgAAAO8AAAA8AAAAZGF0YS9jaHVua2xvYWRlcnMvcmVjaXBlL2Jhc2ljX2NodW5r
+X2xvYWRlcl9mcm9tX3NpbmdsZS5qc29uZY0xDsMgDEV3ToGYewKuwVhVyAU3QaEEgTNEUe4eByp1
+YLG+n//3P4SUivaMSkv1DQldgQ/pNkOabJ0ho1eP2+aAcFrL3q3VdbrgDQ6WvJj75uYtLXEFj6Xq
+yl8i2sZsh4q9Z8tmIMKSOPT85Y1pX0fJ6tUyBesW6V8Z/ND5hhrcWClOcQFQSwMEFAAAAAgAAACO
+XRHkPmeDAAAA0QAAADwAAABkYXRhL2NodW5rbG9hZGVycy9yZWNpcGUvc2luZ2xlX2NodW5rX2xv
+YWRlcl9mcm9tX2Jhc2ljLmpzb25ljUEOwyAMBO+8AnHOB8pXqgpRcBOrFCIMhyjK32OglygXS7ue
+3d2FlKpsKygt1Q8juGw/RfeLcTa02BUCEKmpkc4WmFPeBk1uuAxm8AixED+ebDV0qfEbkvWQSb8t
+oTPdMsNTTL16OgPVUDi4/4OpxiYf09Do29qljngxwK3vEIc4AVBLAwQUAAAACAAAAI5d+o3qda0A
+AABRAQAAMwAAAGRhdGEvY2h1bmtsb2FkZXJzL3JlY2lwZS91bHRpbWF0ZV9jaHVua19sb2FkZXIu
+anNvbmWQQQqEMAxF955Cup4TuBP0Am6HoZQmo0VNpa0DIt590jo6iJuS/veTn3bN8lyEZUJR5GI0
+hNqpdyjSaaiVvlMTgnhEm1YBW+uW3er1rvYYhZVLvjTXMQ7BB0uYnIyrKwajRktw0PpKkQCdxOXs
+LiPX3Uz9YBUzXyj4KNIIMqlylwW7t7TapEJAR9z2/K1XNWdYWR9lVLl6pR6Hfh7C/0UGbqnMzch/
+cU/NtuwLUEsDBBQAAAAIAAAAjl2Dqd7UUgAAALgAAAAvAAAAZGF0YS9taW5lY3JhZnQvdGFncy9i
+bG9jay9taW5lYWJsZS9waWNrYXhlLmpzb26r5lJQUCpLzClNLVayUogG8oD85IzSvOyc/MSU1KJi
+q+LMvPSc1HiwWDxEUEkHi7qkxOLMZMLKElPKEvOSU1MIqyzNKcnMTSxBsxqoMJarlgsAUEsDBBQA
+AAAIAAAAjl2Dqd7UUgAAALgAAAAvAAAAZGF0YS9taW5lY3JhZnQvdGFncy9ibG9jay9uZWVkc19z
+dG9uZV90b29sLmpzb26r5lJQUCpLzClNLVayUogG8oD85IzSvOyc/MSU1KJiq+LMvPSc1HiwWDxE
+UEkHi7qkxOLMZMLKElPKEvOSU1MIqyzNKcnMTSxBsxqoMJarlgsAUEsDBBQAAAAIAAAAjl3WdUmA
+vgAAAAwBAAAQAAAAaG9yaXpvbi1tb2QudG9tbD2OsWrDQAxA9/sKcVldk3QMdGizZmrJkpJBvhO2
+6FkyJ9nQv6+dtF0EeuLxtINTIZSnqjpCUnESh1HzEToacGGdK6iU7wawFEAzcgOt3LNgaQNneIGY
+hlm+imKmajEIjrTR00bh/IeXdbLKdtm3h3YfQyZLlSf/pR8sfaEG3tA4NfCaF5REGVAyXIrziE5w
+T8F/C2cftNqqf8Yrvs/m8RZw4kflOQbjfH+mUx9iSDhhx4Wd6eFU6tm8ruvq/QBQSwECFAMUAAAA
+CAAAAI5dGl9MQ8MAAACxBQAAOgAAAAAAAAAAAAAApAEAAAAAYXNzZXRzL2NodW5rbG9hZGVycy9i
+bG9ja3N0YXRlcy9hZHZhbmNlZF9jaHVua19sb2FkZXIuanNvblBLAQIUAxQAAAAIAAAAjl0j5hs+
+wQAAAI0FAAA3AAAAAAAAAAAAAACkARsBAABhc3NldHMvY2h1bmtsb2FkZXJzL2Jsb2Nrc3RhdGVz
+L2Jhc2ljX2NodW5rX2xvYWRlci5qc29uUEsBAhQDFAAAAAgAAACOXXSZgJTCAAAAmQUAADgAAAAA
+AAAAAAAAAKQBMQIAAGFzc2V0cy9jaHVua2xvYWRlcnMvYmxvY2tzdGF0ZXMvc2luZ2xlX2NodW5r
+X2xvYWRlci5qc29uUEsBAhQDFAAAAAgAAACOXQEO4BzDAAAAsQUAADoAAAAAAAAAAAAAAKQBSQMA
+AGFzc2V0cy9jaHVua2xvYWRlcnMvYmxvY2tzdGF0ZXMvdWx0aW1hdGVfY2h1bmtfbG9hZGVyLmpz
+b25QSwECFAMUAAAACAAAAI5dN8+1cFIAAABrAAAANAAAAAAAAAAAAAAApAFkBAAAYXNzZXRzL2No
+dW5rbG9hZGVycy9pdGVtcy9hZHZhbmNlZF9jaHVua19sb2FkZXIuanNvblBLAQIUAxQAAAAIAAAA
+jl2yAJ84UAAAAGgAAAAxAAAAAAAAAAAAAACkAQgFAABhc3NldHMvY2h1bmtsb2FkZXJzL2l0ZW1z
+L2Jhc2ljX2NodW5rX2xvYWRlci5qc29uUEsBAhQDFAAAAAgAAACOXYd2WvZRAAAAaQAAADIAAAAA
+AAAAAAAAAKQBpwUAAGFzc2V0cy9jaHVua2xvYWRlcnMvaXRlbXMvc2luZ2xlX2NodW5rX2xvYWRl
+ci5qc29uUEsBAhQDFAAAAAgAAACOXTGhckVSAAAAawAAADQAAAAAAAAAAAAAAKQBSAYAAGFzc2V0
+cy9jaHVua2xvYWRlcnMvaXRlbXMvdWx0aW1hdGVfY2h1bmtfbG9hZGVyLmpzb25QSwECFAMUAAAA
+CAAAAI5daVQbC4oAAACvAQAAIwAAAAAAAAAAAAAApAHsBgAAYXNzZXRzL2NodW5rbG9hZGVycy9s
+YW5nL2VuX3VzLmpzb25QSwECFAMUAAAACAAAAI5dxXJN8XYAAAD/AAAAOwAAAAAAAAAAAAAApAG3
+BwAAYXNzZXRzL2NodW5rbG9hZGVycy9tb2RlbHMvYmxvY2svYWR2YW5jZWRfY2h1bmtfbG9hZGVy
+Lmpzb25QSwECFAMUAAAACAAAAI5dtNi78HsAAAAEAQAAQAAAAAAAAAAAAAAApAGGCAAAYXNzZXRz
+L2NodW5rbG9hZGVycy9tb2RlbHMvYmxvY2svYWR2YW5jZWRfY2h1bmtfbG9hZGVyX29wZW4uanNv
+blBLAQIUAxQAAAAIAAAAjl0NFntqcgAAAPYAAAA4AAAAAAAAAAAAAACkAV8JAABhc3NldHMvY2h1
+bmtsb2FkZXJzL21vZGVscy9ibG9jay9iYXNpY19jaHVua19sb2FkZXIuanNvblBLAQIUAxQAAAAI
+AAAAjl2BhCl4eAAAAPsAAAA9AAAAAAAAAAAAAACkAScKAABhc3NldHMvY2h1bmtsb2FkZXJzL21v
+ZGVscy9ibG9jay9iYXNpY19jaHVua19sb2FkZXJfb3Blbi5qc29uUEsBAhQDFAAAAAgAAACOXazZ
+fFhzAAAA+QAAADkAAAAAAAAAAAAAAKQB+goAAGFzc2V0cy9jaHVua2xvYWRlcnMvbW9kZWxzL2Js
+b2NrL3NpbmdsZV9jaHVua19sb2FkZXIuanNvblBLAQIUAxQAAAAIAAAAjl1xJvdYeQAAAP4AAAA+
+AAAAAAAAAAAAAACkAcQLAABhc3NldHMvY2h1bmtsb2FkZXJzL21vZGVscy9ibG9jay9zaW5nbGVf
+Y2h1bmtfbG9hZGVyX29wZW4uanNvblBLAQIUAxQAAAAIAAAAjl30JUaCdgAAAP8AAAA7AAAAAAAA
+AAAAAACkAZkMAABhc3NldHMvY2h1bmtsb2FkZXJzL21vZGVscy9ibG9jay91bHRpbWF0ZV9jaHVu
+a19sb2FkZXIuanNvblBLAQIUAxQAAAAIAAAAjl2HZwuteQAAAAQBAABAAAAAAAAAAAAAAACkAWgN
+AABhc3NldHMvY2h1bmtsb2FkZXJzL21vZGVscy9ibG9jay91bHRpbWF0ZV9jaHVua19sb2FkZXJf
+b3Blbi5qc29uUEsBAhQDFAAAAAgAAACOXb6RVhU1AAAAOwAAADoAAAAAAAAAAAAAAKQBPw4AAGFz
+c2V0cy9jaHVua2xvYWRlcnMvbW9kZWxzL2l0ZW0vYWR2YW5jZWRfY2h1bmtfbG9hZGVyLmpzb25Q
+SwECFAMUAAAACAAAAI5dGog2wDIAAAA4AAAANwAAAAAAAAAAAAAApAHMDgAAYXNzZXRzL2NodW5r
+bG9hZGVycy9tb2RlbHMvaXRlbS9iYXNpY19jaHVua19sb2FkZXIuanNvblBLAQIUAxQAAAAIAAAA
+jl0I/L5XMwAAADkAAAA4AAAAAAAAAAAAAACkAVMPAABhc3NldHMvY2h1bmtsb2FkZXJzL21vZGVs
+cy9pdGVtL3NpbmdsZV9jaHVua19sb2FkZXIuanNvblBLAQIUAxQAAAAIAAAAjl2gzAaqNQAAADsA
+AAA6AAAAAAAAAAAAAACkAdwPAABhc3NldHMvY2h1bmtsb2FkZXJzL21vZGVscy9pdGVtL3VsdGlt
+YXRlX2NodW5rX2xvYWRlci5qc29uUEsBAhQDFAAAAAgAAACOXfqmwNEvAQAAKgEAAEMAAAAAAAAA
+AAAAAKQBaRAAAGFzc2V0cy9jaHVua2xvYWRlcnMvdGV4dHVyZXMvYmxvY2svYWR2YW5jZWRfY2h1
+bmtfbG9hZGVyX2JvdHRvbS5wbmdQSwECFAMUAAAACAAAAI5dCcyO4EsBAABGAQAAQQAAAAAAAAAA
+AAAApAH5EQAAYXNzZXRzL2NodW5rbG9hZGVycy90ZXh0dXJlcy9ibG9jay9hZHZhbmNlZF9jaHVu
+a19sb2FkZXJfc2lkZS5wbmdQSwECFAMUAAAACAAAAI5dG65GB1ABAABLAQAAQAAAAAAAAAAAAAAA
+pAGjEwAAYXNzZXRzL2NodW5rbG9hZGVycy90ZXh0dXJlcy9ibG9jay9hZHZhbmNlZF9jaHVua19s
+b2FkZXJfdG9wLnBuZ1BLAQIUAxQAAAAIAAAAjl1Fm8XtUQEAAEwBAABFAAAAAAAAAAAAAACkAVEV
+AABhc3NldHMvY2h1bmtsb2FkZXJzL3RleHR1cmVzL2Jsb2NrL2FkdmFuY2VkX2NodW5rX2xvYWRl
+cl90b3Bfb3Blbi5wbmdQSwECFAMUAAAACAAAAI5dw3emSSEBAAAcAQAAQAAAAAAAAAAAAAAApAEF
+FwAAYXNzZXRzL2NodW5rbG9hZGVycy90ZXh0dXJlcy9ibG9jay9iYXNpY19jaHVua19sb2FkZXJf
+Ym90dG9tLnBuZ1BLAQIUAxQAAAAIAAAAjl0AjzIITQEAAEgBAAA+AAAAAAAAAAAAAACkAYQYAABh
+c3NldHMvY2h1bmtsb2FkZXJzL3RleHR1cmVzL2Jsb2NrL2Jhc2ljX2NodW5rX2xvYWRlcl9zaWRl
+LnBuZ1BLAQIUAxQAAAAIAAAAjl2J6UKNRwEAAEIBAAA9AAAAAAAAAAAAAACkAS0aAABhc3NldHMv
+Y2h1bmtsb2FkZXJzL3RleHR1cmVzL2Jsb2NrL2Jhc2ljX2NodW5rX2xvYWRlcl90b3AucG5nUEsB
+AhQDFAAAAAgAAACOXTOIMkNWAQAAUQEAAEIAAAAAAAAAAAAAAKQBzxsAAGFzc2V0cy9jaHVua2xv
+YWRlcnMvdGV4dHVyZXMvYmxvY2svYmFzaWNfY2h1bmtfbG9hZGVyX3RvcF9vcGVuLnBuZ1BLAQIU
+AxQAAAAIAAAAjl3ohzabHgEAABkBAABBAAAAAAAAAAAAAACkAYUdAABhc3NldHMvY2h1bmtsb2Fk
+ZXJzL3RleHR1cmVzL2Jsb2NrL3NpbmdsZV9jaHVua19sb2FkZXJfYm90dG9tLnBuZ1BLAQIUAxQA
+AAAIAAAAjl12bGdNNwEAADQBAAA/AAAAAAAAAAAAAACkAQIfAABhc3NldHMvY2h1bmtsb2FkZXJz
+L3RleHR1cmVzL2Jsb2NrL3NpbmdsZV9jaHVua19sb2FkZXJfc2lkZS5wbmdQSwECFAMUAAAACAAA
+AI5d5r4KLEcBAABCAQAAPgAAAAAAAAAAAAAApAGWIAAAYXNzZXRzL2NodW5rbG9hZGVycy90ZXh0
+dXJlcy9ibG9jay9zaW5nbGVfY2h1bmtfbG9hZGVyX3RvcC5wbmdQSwECFAMUAAAACAAAAI5dZ2uB
+CU8BAABKAQAAQwAAAAAAAAAAAAAApAE5IgAAYXNzZXRzL2NodW5rbG9hZGVycy90ZXh0dXJlcy9i
+bG9jay9zaW5nbGVfY2h1bmtfbG9hZGVyX3RvcF9vcGVuLnBuZ1BLAQIUAxQAAAAIAAAAjl1vS+KS
+JgEAACEBAABDAAAAAAAAAAAAAACkAekjAABhc3NldHMvY2h1bmtsb2FkZXJzL3RleHR1cmVzL2Js
+b2NrL3VsdGltYXRlX2NodW5rX2xvYWRlcl9ib3R0b20ucG5nUEsBAhQDFAAAAAgAAACOXVroie0+
+AQAAOwEAAEEAAAAAAAAAAAAAAKQBcCUAAGFzc2V0cy9jaHVua2xvYWRlcnMvdGV4dHVyZXMvYmxv
+Y2svdWx0aW1hdGVfY2h1bmtfbG9hZGVyX3NpZGUucG5nUEsBAhQDFAAAAAgAAACOXYeOEZxLAQAA
+SAEAAEAAAAAAAAAAAAAAAKQBDScAAGFzc2V0cy9jaHVua2xvYWRlcnMvdGV4dHVyZXMvYmxvY2sv
+dWx0aW1hdGVfY2h1bmtfbG9hZGVyX3RvcC5wbmdQSwECFAMUAAAACAAAAI5dkdhpIl8BAABaAQAA
+RQAAAAAAAAAAAAAApAG2KAAAYXNzZXRzL2NodW5rbG9hZGVycy90ZXh0dXJlcy9ibG9jay91bHRp
+bWF0ZV9jaHVua19sb2FkZXJfdG9wX29wZW4ucG5nUEsBAhQDFAAAAAgAAACOXZiFQjhxAAAADAEA
+ADgAAAAAAAAAAAAAAKQBeCoAAGRhdGEvY2h1bmtsb2FkZXJzL2hvcml6b24vY3JlYXRpdmVfdGFi
+L2NodW5rbG9hZGVycy5qc29uUEsBAhQDFAAAAAgAAACOXTBLjMseAAAAJQAAACoAAAAAAAAAAAAA
+AKQBPysAAGRhdGEvY2h1bmtsb2FkZXJzL2hvcml6b24vbWVudS9sb2FkZXIuanNvblBLAQIUAxQA
+AAAIAAAAjl0g30FLqgAAAGkBAAA+AAAAAAAAAAAAAACkAaUrAABkYXRhL2NodW5rbG9hZGVycy9s
+b290X3RhYmxlL2Jsb2Nrcy9hZHZhbmNlZF9jaHVua19sb2FkZXIuanNvblBLAQIUAxQAAAAIAAAA
+jl0kFHkqqAAAAGMBAAA7AAAAAAAAAAAAAACkAassAABkYXRhL2NodW5rbG9hZGVycy9sb290X3Rh
+YmxlL2Jsb2Nrcy9iYXNpY19jaHVua19sb2FkZXIuanNvblBLAQIUAxQAAAAIAAAAjl0S+8iTqQAA
+AGUBAAA8AAAAAAAAAAAAAACkAawtAABkYXRhL2NodW5rbG9hZGVycy9sb290X3RhYmxlL2Jsb2Nr
+cy9zaW5nbGVfY2h1bmtfbG9hZGVyLmpzb25QSwECFAMUAAAACAAAAI5d9m0rP6oAAABpAQAAPgAA
+AAAAAAAAAAAApAGvLgAAZGF0YS9jaHVua2xvYWRlcnMvbG9vdF90YWJsZS9ibG9ja3MvdWx0aW1h
+dGVfY2h1bmtfbG9hZGVyLmpzb25QSwECFAMUAAAACAAAAI5dQhY4s6YAAAA1AQAAMwAAAAAAAAAA
+AAAApAG1LwAAZGF0YS9jaHVua2xvYWRlcnMvcmVjaXBlL2FkdmFuY2VkX2NodW5rX2xvYWRlci5q
+c29uUEsBAhQDFAAAAAgAAACOXYgssaqkAAAAJAEAADAAAAAAAAAAAAAAAKQBrDAAAGRhdGEvY2h1
+bmtsb2FkZXJzL3JlY2lwZS9iYXNpY19jaHVua19sb2FkZXIuanNvblBLAQIUAxQAAAAIAAAAjl0w
+npZdhgAAAO8AAAA8AAAAAAAAAAAAAACkAZ4xAABkYXRhL2NodW5rbG9hZGVycy9yZWNpcGUvYmFz
+aWNfY2h1bmtfbG9hZGVyX2Zyb21fc2luZ2xlLmpzb25QSwECFAMUAAAACAAAAI5dEeQ+Z4MAAADR
+AAAAPAAAAAAAAAAAAAAApAF+MgAAZGF0YS9jaHVua2xvYWRlcnMvcmVjaXBlL3NpbmdsZV9jaHVu
+a19sb2FkZXJfZnJvbV9iYXNpYy5qc29uUEsBAhQDFAAAAAgAAACOXfqN6nWtAAAAUQEAADMAAAAA
+AAAAAAAAAKQBWzMAAGRhdGEvY2h1bmtsb2FkZXJzL3JlY2lwZS91bHRpbWF0ZV9jaHVua19sb2Fk
+ZXIuanNvblBLAQIUAxQAAAAIAAAAjl2Dqd7UUgAAALgAAAAvAAAAAAAAAAAAAACkAVk0AABkYXRh
+L21pbmVjcmFmdC90YWdzL2Jsb2NrL21pbmVhYmxlL3BpY2theGUuanNvblBLAQIUAxQAAAAIAAAA
+jl2Dqd7UUgAAALgAAAAvAAAAAAAAAAAAAACkAfg0AABkYXRhL21pbmVjcmFmdC90YWdzL2Jsb2Nr
+L25lZWRzX3N0b25lX3Rvb2wuanNvblBLAQIUAxQAAAAIAAAAjl3WdUmAvgAAAAwBAAAQAAAAAAAA
+AAAAAACkAZc1AABob3Jpem9uLW1vZC50b21sUEsFBgAAAAAzADMAoRQAAIM2AAAAAA==
+CHUNKLOADERS_HMOD_B64
+fi
+chunkloaders_sum=$(sha256sum "$CHUNKLOADERS_HMOD" | awk '{print $1}')
+[[ "$chunkloaders_sum" == "$CHUNKLOADERS_SHA256" ]] \
+  || fail "chunkloaders.hmod sha256 $chunkloaders_sum does not match the pinned client copy $CHUNKLOADERS_SHA256; nothing was built."
+echo "Extra release assets present: wrapper $(stat -c %s "$HERE/hsrv/horizon-engine-limited.sh") bytes, chunkloaders.hmod $(stat -c %s "$CHUNKLOADERS_HMOD") bytes, sha256 $chunkloaders_sum."
 
 echo "::group::The mods: manifest checks, unit tests, .hnmod files"
 for mod_id in "${MODS[@]}"; do
@@ -218,6 +577,8 @@ grep -q "vc_tick(&mut \*self, phase)" "$STAGE/crates/horizon-client/src/game/nat
   || fail "The voicechat hook is not in the staged source."
 grep -q "eg_command" "$STAGE/crates/horizon-client/src/game/native_hooks.rs" \
   || fail "The enhancedgroups hook is not in the staged source."
+grep -q "zc_payload" "$STAGE/crates/horizon-client/src/game/native_hooks.rs" \
+  || fail "The zarustcape hook is not in the staged source."
 echo "::endgroup::"
 echo "::group::Android fixes (horizon-client-input build fixes, file locks through flock)"
 python3 "$HERE/hsrv/android.py" "$STAGE" || fail "The Android build fixes do not fit the pinned source."
@@ -294,7 +655,7 @@ done
 # Extra release assets (not built into the engine): the RAM-capped launcher
 # wrapper and the Chunk Loaders content mod, byte-identical to the client's.
 cp "$HERE/hsrv/horizon-engine-limited.sh" "$OUT/horizon-engine-limited.sh"
-base64 -d "$HERE/hsrv/chunkloaders.hmod.b64" > "$OUT/chunkloaders.hmod"
+cp "$CHUNKLOADERS_HMOD" "$OUT/chunkloaders.hmod"
 sum=$(sha256sum "$OUT/horizon-engine" | awk '{print $1}')
 size=$(stat -c %s "$OUT/horizon-engine")
 python3 - "$OUT" "$HORIZON_COMMIT" "$MIXINS_REV" "$MOD_HOOKS" "$RUST_VERSION" "$TARGET" <<'PY'
@@ -302,7 +663,7 @@ import hashlib, json, sys
 from pathlib import Path
 out, horizon, mixins, hooks, rust, target = sys.argv[1:7]
 mods = []
-for mod_id in ["tabtps", "voicechat", "enhancedgroups"]:
+for mod_id in ["tabtps", "voicechat", "enhancedgroups", "zarustcape"]:
     data = (Path(out) / f"{mod_id}-1.0.0.hnmod").read_bytes()
     mods.append({"id": mod_id, "version": "1.0.0", "sha256": hashlib.sha256(data).hexdigest()})
 json.dump({
@@ -322,10 +683,10 @@ json.dump({
 }, open(Path(out) / "native-mods.json", "w"), indent=2)
 PY
 
-export HSRV_NOTES="Horizon server native mods in ONE dedicated-server engine: TabTPS 1.0.0 (TPS/MSPT tab footer), Simple Voice Chat 1.0.0 clean-room port (proximity voice, groups, whisper; UDP 24454; Horizon-only protocol, not Java-compatible) and Enhanced Groups 1.0.0 clean-room port (server-only: instant/persistent groups, auto-join, force-join). Originals by jpenilla (TabTPS, MIT) and henkelmax (voice chat + enhanced groups, All Rights Reserved; no original code or assets).
+export HSRV_NOTES="Horizon server native mods in ONE dedicated-server engine: TabTPS 1.0.0 (TPS/MSPT tab footer), Simple Voice Chat 1.0.0 clean-room port (proximity voice, groups, whisper; UDP 24454; Horizon-only protocol, not Java-compatible), Enhanced Groups 1.0.0 clean-room port (server-only: instant/persistent groups, auto-join, force-join) and ZaRust cape relay 1.0.0 (server side of the ZaRust custom cape: caches wearers' cape containers by hash and relays them to other ZaRust clients on the zarust:cape channel; stock clients never see it). Originals by jpenilla (TabTPS, MIT) and henkelmax (voice chat + enhanced groups, All Rights Reserved; no original code or assets).
 
-- horizon-engine: standalone dedicated-server engine with all three mods built in, from horizon-rust/horizon ${HORIZON_COMMIT} (MIT) with horizon-mixins ${MIXINS_REV}, target ${TARGET} (NDK ${NDK_VERSION}, API ${ANDROID_API}), ${size} bytes, sha256 ${sum}
-- tabtps-1.0.0.hnmod / voicechat-1.0.0.hnmod / enhancedgroups-1.0.0.hnmod: the mods (source only)
+- horizon-engine: standalone dedicated-server engine with all four mods built in, from horizon-rust/horizon ${HORIZON_COMMIT} (MIT) with horizon-mixins ${MIXINS_REV}, target ${TARGET} (NDK ${NDK_VERSION}, API ${ANDROID_API}), ${size} bytes, sha256 ${sum}
+- tabtps-1.0.0.hnmod / voicechat-1.0.0.hnmod / enhancedgroups-1.0.0.hnmod / zarustcape-1.0.0.hnmod: the mods (source only)
 - native-mods.json: the build record, as Horizon's launcher writes beside a build
 - horizon-engine-limited.sh: RAM-capped launcher for a low-RAM phone. Put it beside horizon-engine (it runs ./horizon-engine, caps RSS at 900 MB, allocator/thread tuning, and falls back to the original Termux engine if the cap is hit), chmod +x, and point engine.path at the script instead of the engine. Rollback: clear engine.path.
 - chunkloaders.hmod: Chunk Loaders content mod (identical file to the client's). NOTE: the chunk-loader engine module is NOT in this engine yet (it needs engine-internal hooks the native-mod bundle route cannot express), so do not install this file alone yet; once an engine with the module ships, place it in the server's horizon-mods/ folder beside server.properties and restart.
@@ -336,7 +697,7 @@ ${needed}
 Android fixes in this build (not part of the mods): three files of horizon-client-input that do not compile for Android, and file locks through flock(2) on Android.
 
 Commit ${GITHUB_SHA}."
-HSRV_ACCESS="$publish_access" python3 "$HERE/hsrv/publish.py" --publish "$OUT/horizon-engine" "$OUT/tabtps-1.0.0.hnmod" "$OUT/voicechat-1.0.0.hnmod" "$OUT/enhancedgroups-1.0.0.hnmod" "$OUT/native-mods.json" "$OUT/horizon-engine-limited.sh" "$OUT/chunkloaders.hmod" \
+HSRV_ACCESS="$publish_access" python3 "$HERE/hsrv/publish.py" --publish "$OUT/horizon-engine" "$OUT/tabtps-1.0.0.hnmod" "$OUT/voicechat-1.0.0.hnmod" "$OUT/enhancedgroups-1.0.0.hnmod" "$OUT/zarustcape-1.0.0.hnmod" "$OUT/native-mods.json" "$OUT/horizon-engine-limited.sh" "$OUT/chunkloaders.hmod" \
   || fail "The files were built but publishing the release failed; see the lines above."
 unset publish_access
 

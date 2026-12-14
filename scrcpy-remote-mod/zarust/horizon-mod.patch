@@ -173,6 +173,19 @@ index e6b738c..4a79812 100644
  horizon-client-render = { path = "../horizon-client-render" }
  horizon-chat-filter = { path = "../horizon-chat-filter" }
  horizon-narrator = { path = "../horizon-narrator" }
+diff --git a/crates/horizon-client-input/src/keybinds.rs b/crates/horizon-client-input/src/keybinds.rs
+index bdd9a1a..42334af 100644
+--- a/crates/horizon-client-input/src/keybinds.rs
++++ b/crates/horizon-client-input/src/keybinds.rs
+@@ -40,6 +40,8 @@ pub const MAPPINGS: &[(&str, &str, &str)] = &[
+     ("key.saveToolbarActivator", "key.keyboard.c", "creative"),
+     ("key.loadToolbarActivator", "key.keyboard.x", "creative"),
+     ("key.advancements", "key.keyboard.l", "misc"),
++    // Mod Menu (original): "Open Mod Menu", unbound by default.
++    ("key.modmenu.open_menu", "key.keyboard.unknown", "misc"),
+     ("key.quickActions", "key.keyboard.g", "misc"),
+     ("key.debug.overlay", "key.keyboard.f3", "debug"),
+     ("key.debug.modifier", "key.keyboard.f3", "debug"),
 diff --git a/crates/horizon-client-input/src/lib.rs b/crates/horizon-client-input/src/lib.rs
 index f5e8509..b663c7c 100644
 --- a/crates/horizon-client-input/src/lib.rs
@@ -10601,7 +10614,7 @@ index 5c13bc7..decf53d 100644
  /// like `LevelLoadingScreen`'s text and bar.
  pub fn draw_progress(batch: &mut HudBatch, atlas: &HudAtlas, line: &str, progress: f32) {
 diff --git a/crates/horizon-client-render/src/lib.rs b/crates/horizon-client-render/src/lib.rs
-index 446dcfa..77e4c43 100644
+index 446dcfa..a61e237 100644
 --- a/crates/horizon-client-render/src/lib.rs
 +++ b/crates/horizon-client-render/src/lib.rs
 @@ -27,9 +27,11 @@ pub mod containers;
@@ -10616,7 +10629,15 @@ index 446dcfa..77e4c43 100644
  pub mod fast_hash;
  pub mod file_lock;
  pub mod fog;
-@@ -94,6 +96,7 @@ pub mod sprites;
+@@ -56,6 +58,7 @@ pub mod minimap;
+ pub mod mipmap;
+ pub mod mod_browser;
+ pub mod mod_list;
++pub mod modmenu;
+ pub mod model_library;
+ pub mod models;
+ pub mod multiline_edit;
+@@ -94,6 +97,7 @@ pub mod sprites;
  pub mod streaming;
  pub mod structure_block;
  pub mod tab_list;
@@ -11882,10 +11903,10 @@ index 4119483..0f44432 100644
              0
          };
 diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
-index 734a697..ab6a48f 100644
+index 734a697..de07102 100644
 --- a/crates/horizon-client-render/src/minimap.rs
 +++ b/crates/horizon-client-render/src/minimap.rs
-@@ -253,6 +253,44 @@ fn brightness(color: u8, height: i16, north: Option<i16>, depth: u8, parity: i32
+@@ -253,6 +253,50 @@ fn brightness(color: u8, height: i16, north: Option<i16>, depth: u8, parity: i32
          1
      }
  }
@@ -11906,6 +11927,12 @@ index 734a697..ab6a48f 100644
 +        let palette = &slot.as_ref().unwrap().1;
 +        scan_tile(chunk, palette, world.air.0, Layer::Surface, world.revision)
 +    });
++    Some(tile_colors(&tile))
++}
++
++/// A scanned tile as ARGB map pixels; columns with no map colour stay
++/// near-black.
++fn tile_colors(tile: &Tile) -> [u32; 256] {
 +    let mut out = [0xFF14_1414u32; 256];
 +    for z in 0..16 {
 +        for x in 0..16 {
@@ -11924,12 +11951,56 @@ index 734a697..ab6a48f 100644
 +            out[i] = 0xFF00_0000 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(bl);
 +        }
 +    }
-+    Some(out)
++    out
 +}
 +
  const UNKNOWN: [u8; 4] = [20, 20, 20, 200];
  const BORDER: [u8; 4] = [10, 10, 10, 230];
  
+@@ -496,6 +540,43 @@ mod tests {
+         assert_eq!(packed_rgba(0, 2), [0; 4]);
+     }
+ 
++    #[test]
++    fn chunk_terrain_colors_are_varied_not_grey() {
++        // A desert-meets-water chunk: sand-coloured stone (11) west,
++        // grass (1) east, a water strip between. The chunk loader map
++        // must show these terrain colours, not uniform dark grey.
++        let p = palette();
++        let mut c = Chunk::empty(3, -2);
++        for z in 0..16 {
++            for x in 0..16 {
++                let id = if x < 6 {
++                    2
++                } else if x < 8 {
++                    c.set(x, 63, z, 2);
++                    3
++                } else {
++                    1
++                };
++                c.set(x, 64, z, id);
++            }
++        }
++        let tile = scan_tile(&c, &p, 0, Layer::Surface, 0);
++        let colors = tile_colors(&tile);
++        let distinct: std::collections::HashSet<u32> = colors.iter().copied().collect();
++        assert!(distinct.len() >= 3, "varied terrain, got {distinct:?}");
++        assert!(
++            colors.iter().all(|&c| c != 0xFF2A_2A2A && c != 0xFF14_1414),
++            "no unknown-chunk grey"
++        );
++        // Sand/stone west is grey-ish, grass east is green-dominant,
++        // water between is blue-dominant.
++        let chan = |c: u32, sh: u32| c >> sh & 255;
++        let grass = colors[8];
++        assert!(chan(grass, 8) > chan(grass, 16) && chan(grass, 8) > chan(grass, 0));
++        let water = colors[6];
++        assert!(chan(water, 0) > chan(water, 16));
++    }
++
+     fn world_with(chunks: Vec<Chunk>) -> World {
+         let mut w = World::new(horizon_world::registry::BlockStateId(0), 0);
+         for c in chunks {
 diff --git a/crates/horizon-client-render/src/mod_list.rs b/crates/horizon-client-render/src/mod_list.rs
 index 5b1cff4..e11d316 100644
 --- a/crates/horizon-client-render/src/mod_list.rs
@@ -12233,6 +12304,545 @@ index db249cd..4be4cab 100644
                  root.join(format!("assets/{namespace}/blockstates/{path}.json")),
              )
              .map_err(|e| e.to_string())
+diff --git a/crates/horizon-client-render/src/modmenu.rs b/crates/horizon-client-render/src/modmenu.rs
+new file mode 100644
+index 0000000..4a4a5f1
+--- /dev/null
++++ b/crates/horizon-client-render/src/modmenu.rs
+@@ -0,0 +1,533 @@
++//! Mod Menu (TerraformersMC, MIT): pure port of the original mods screen
++//! behaviour for ZaRust/Horizon. The original is client-only; there is no
++//! server component. Server mods are shown from the list the connected
++//! server announces (see `server_entries`), never installed by Mod Menu.
++//!
++//! Original layout: title "Mods", search bar + filters button over a left
++//! list (icon, name, summary, badges, update dot), right details pane
++//! (icon, name, version, authors, description, links, credits, Configure
++//! button top-right), footer Open Mods Folder / Open Configs Folder / Done.
++//! Library mods are hidden by default; badges are Library / Client /
++//! Deprecated; the update checker flags Modrinth-hosted mods.
++
++use std::collections::BTreeSet;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Badge {
++    Library,
++    Client,
++    Deprecated,
++}
++impl Badge {
++    pub fn label(self) -> &'static str {
++        match self {
++            Badge::Library => "Library",
++            Badge::Client => "Client",
++            Badge::Deprecated => "Deprecated",
++        }
++    }
++    /// Original badge colours (dark chip, coloured text).
++    pub fn color(self) -> u32 {
++        match self {
++            Badge::Library => 0xFF_FF_A5_00,
++            Badge::Client => 0xFF_55_FF_FF,
++            Badge::Deprecated => 0xFF_FF_55_55,
++        }
++    }
++}
++
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct Entry {
++    pub id: String,
++    pub name: String,
++    pub version: String,
++    pub summary: String,
++    pub description: String,
++    pub authors: Vec<String>,
++    pub contributors: Vec<String>,
++    pub license: String,
++    /// (label, url): Homepage, Sources, Issues, Discord, ...
++    pub links: Vec<(String, String)>,
++    pub badges: Vec<Badge>,
++    pub parent: Option<String>,
++    pub has_config: bool,
++    pub update_available: bool,
++    pub icon: Option<String>,
++}
++impl Entry {
++    pub fn is_library(&self) -> bool {
++        self.badges.contains(&Badge::Library)
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Sorting {
++    Ascending,
++    Descending,
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ButtonStyle {
++    Classic,
++    Icon,
++    Shrink,
++}
++impl ButtonStyle {
++    pub fn name(self) -> &'static str {
++        match self {
++            ButtonStyle::Classic => "classic",
++            ButtonStyle::Icon => "icon",
++            ButtonStyle::Shrink => "shrink",
++        }
++    }
++    pub fn parse(v: &str) -> Self {
++        match v {
++            "icon" => ButtonStyle::Icon,
++            "shrink" => ButtonStyle::Shrink,
++            _ => ButtonStyle::Classic,
++        }
++    }
++}
++
++/// Mod Menu's own config (`modmenu.json` in the original), original
++/// option names and defaults.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Config {
++    pub sorting: Sorting,
++    pub count_libraries: bool,
++    pub count_children: bool,
++    pub show_mod_count: bool,
++    pub title_menu_button_style: ButtonStyle,
++    pub game_menu_button_style: ButtonStyle,
++    pub show_badges: bool,
++    pub check_for_updates: bool,
++    pub update_channel: String,
++    pub mod_list: String,
++    pub hide_mod_list: bool,
++    pub hide_config_button: bool,
++    pub show_libraries: bool,
++}
++impl Default for Config {
++    fn default() -> Self {
++        Self {
++            sorting: Sorting::Ascending,
++            count_libraries: false,
++            count_children: false,
++            show_mod_count: true,
++            title_menu_button_style: ButtonStyle::Classic,
++            game_menu_button_style: ButtonStyle::Icon,
++            show_badges: true,
++            check_for_updates: true,
++            update_channel: "release".into(),
++            mod_list: String::new(),
++            hide_mod_list: false,
++            hide_config_button: false,
++            show_libraries: false,
++        }
++    }
++}
++impl Config {
++    pub fn parse(text: &str) -> Self {
++        // Original file is JSON (`config/modmenu.json`); key=value lines
++        // from the first port still parse.
++        let mut c = Self::default();
++        for line in text.lines().filter_map(|l| l.split_once(['=', ':'])) {
++            let (k, v) = (line.0.trim().trim_matches(['"', '{', '}', ',']),
++                          line.1.trim().trim_matches(['"', ',', '}']));
++            let b = v == "true";
++            match k {
++                "sorting" => {
++                    c.sorting = if v == "descending" {
++                        Sorting::Descending
++                    } else {
++                        Sorting::Ascending
++                    }
++                }
++                "countLibraries" => c.count_libraries = b,
++                "countChildren" => c.count_children = b,
++                "showModCount" => c.show_mod_count = b,
++                "showBadges" => c.show_badges = b,
++                "checkForUpdates" => c.check_for_updates = b,
++                "hideModList" => c.hide_mod_list = b,
++                "hideConfigButton" => c.hide_config_button = b,
++                "showLibraries" => c.show_libraries = b,
++                "updateChannel" => c.update_channel = v.into(),
++                "titleMenuButtonStyle" => c.title_menu_button_style = ButtonStyle::parse(v),
++                "gameMenuButtonStyle" => c.game_menu_button_style = ButtonStyle::parse(v),
++                _ => {}
++            }
++        }
++        c
++    }
++    /// Original JSON form, original option names and values.
++    pub fn serialize(&self) -> String {
++        format!(
++            "{{\n  \"sorting\": \"{}\",\n  \"countLibraries\": {},\n  \"countChildren\": {},\n  \"showModCount\": {},\n  \"titleMenuButtonStyle\": \"{}\",\n  \"gameMenuButtonStyle\": \"{}\",\n  \"showBadges\": {},\n  \"checkForUpdates\": {},\n  \"updateChannel\": \"{}\",\n  \"hideModList\": {},\n  \"hideConfigButton\": {},\n  \"showLibraries\": {}\n}}\n",
++            if self.sorting == Sorting::Descending { "descending" } else { "ascending" },
++            self.count_libraries, self.count_children, self.show_mod_count,
++            self.title_menu_button_style.name(), self.game_menu_button_style.name(),
++            self.show_badges, self.check_for_updates, self.update_channel,
++            self.hide_mod_list, self.hide_config_button, self.show_libraries,
++        )
++    }
++    /// `config/modmenu.json` beside the game folder, as the original.
++    pub fn path(game_dir: &std::path::Path) -> std::path::PathBuf {
++        game_dir.join("config").join("modmenu.json")
++    }
++    pub fn load(game_dir: &std::path::Path) -> Self {
++        std::fs::read_to_string(Self::path(game_dir))
++            .map(|t| Self::parse(&t))
++            .unwrap_or_default()
++    }
++    pub fn save(&self, game_dir: &std::path::Path) {
++        let path = Self::path(game_dir);
++        if let Some(dir) = path.parent() {
++            let _ = std::fs::create_dir_all(dir);
++        }
++        let _ = std::fs::write(path, self.serialize());
++    }
++}
++
++/// The original search: name, id, authors and badge keywords match.
++pub fn matches(e: &Entry, query: &str) -> bool {
++    let q = query.trim().to_lowercase();
++    if q.is_empty() {
++        return true;
++    }
++    e.name.to_lowercase().contains(&q)
++        || e.id.to_lowercase().contains(&q)
++        || e.authors.iter().any(|a| a.to_lowercase().contains(&q))
++        || e.badges.iter().any(|b| b.label().to_lowercase().contains(&q))
++        || (e.update_available && "update".contains(&q))
++}
++
++/// Visible list: library filter (hidden by default), search, sorting.
++pub fn visible<'a>(entries: &'a [Entry], cfg: &Config, query: &str) -> Vec<&'a Entry> {
++    let mut out: Vec<&Entry> = entries
++        .iter()
++        .filter(|e| cfg.show_libraries || !e.is_library())
++        .filter(|e| matches(e, query))
++        .collect();
++    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
++    if cfg.sorting == Sorting::Descending {
++        out.reverse();
++    }
++    out
++}
++
++/// The title-screen mod count, honouring countLibraries/countChildren.
++pub fn mod_count(entries: &[Entry], cfg: &Config) -> usize {
++    entries
++        .iter()
++        .filter(|e| cfg.count_libraries || !e.is_library())
++        .filter(|e| cfg.count_children || e.parent.is_none())
++        .count()
++}
++
++/// "Mods" button text, with the count like the original.
++pub fn mods_button_text(entries: &[Entry], cfg: &Config) -> String {
++    if cfg.show_mod_count {
++        format!("Mods ({})", mod_count(entries, cfg))
++    } else {
++        "Mods".into()
++    }
++}
++
++fn e(
++    id: &str, name: &str, version: &str, summary: &str, authors: &[&str],
++    license: &str, badges: &[Badge], has_config: bool,
++) -> Entry {
++    Entry {
++        id: id.into(),
++        name: name.into(),
++        version: version.into(),
++        summary: summary.into(),
++        description: summary.into(),
++        authors: authors.iter().map(|s| s.to_string()).collect(),
++        license: license.into(),
++        badges: badges.to_vec(),
++        has_config,
++        ..Default::default()
++    }
++}
++
++/// Every mod embedded in ZaRust, with its real metadata. Content mods in
++/// `horizon-mods/` are merged in by the caller from their manifests.
++pub fn embedded() -> Vec<Entry> {
++    use Badge::*;
++    vec![
++        e("modmenu", "Mod Menu", "20.0.1",
++          "Adds a mod menu to view the list of mods you have installed.",
++          &["Prospector", "TerraformersMC"], "MIT", &[Client], true),
++        e("zoom", "Zoom", "1.0.0", "Hold Z to zoom; configurable in Options > Mods",
++          &["Horizon"], "MIT", &[Client], true),
++        e("minimap", "Minimap", "1.0.0", "A configurable map in the screen corner",
++          &["Horizon"], "MIT", &[Client], true),
++        e("recipes", "Recipes", "1.0.0", "Item recipes and uses beside the inventory",
++          &["Horizon"], "MIT", &[Client], true),
++        e("smartf3", "SmartF3", "1.0.0", "Configurable modules for the F3 debug screen",
++          &["Horizon"], "MIT", &[Client], true),
++        e("appleskin", "AppleSkin", "1.0.0",
++          "Food and saturation on the HUD and in item tooltips",
++          &["squeek502"], "Public Domain", &[Client], true),
++        e("mousetweaks", "Mouse Tweaks", "1.0.0",
++          "Drag and wheel item moving in inventories",
++          &["YaLTeR"], "BSD-3-Clause", &[Client], true),
++        e("inventorysorter", "Inventory Sorter", "1.0.0",
++          "A sort button, key and double click for containers",
++          &["cpw"], "MIT", &[], true),
++        e("locatorheads", "Locator Heads", "1.0.0",
++          "Player heads instead of dots on the locator bar",
++          &["Horizon"], "MIT", &[Client], true),
++        e("chatheads", "Chat Heads", "1.0.0",
++          "Player heads next to their chat messages",
++          &["dzwdz"], "MIT", &[Client], true),
++        e("dynamiclights", "Dynamic Lights", "1.0.0",
++          "Held and dropped light sources light up the world",
++          &["Horizon"], "MIT", &[Client], true),
++        e("chunkloaders", "Chunk Loaders", "1.0.0",
++          "Chunk loaders that keep chunks loaded and ticking",
++          &["SuperMartijn642"], "All Rights Reserved", &[], true),
++        e("voicechat", "Simple Voice Chat", "1.0.0",
++          "A working voice chat in Minecraft!",
++          &["henkelmax"], "All Rights Reserved", &[], true),
++        e("enhancedgroups", "Enhanced Groups", "1.0.0",
++          "Enhanced voice chat groups",
++          &["henkelmax"], "All Rights Reserved", &[], true),
++        e("tabtps", "TabTPS", "1.0.0",
++          "Shows TPS and MSPT in the player list",
++          &["jpenilla"], "MIT", &[], true),
++        e("capes", "Capes", "1.0.0", "Custom capes in the wardrobe",
++          &["Star1xr"], "MIT", &[Client], true),
++        e("statistics", "Statistics", "1.0.0", "Player statistics screens",
++          &["Star1xr"], "MIT", &[Client], false),
++    ]
++    .into_iter()
++    .map(|mut entry| {
++        entry.links = match entry.id.as_str() {
++            "modmenu" => vec![
++                ("Homepage".into(), "https://modrinth.com/mod/modmenu".into()),
++                ("Sources".into(), "https://github.com/TerraformersMC/ModMenu".into()),
++                ("Issues".into(), "https://github.com/TerraformersMC/ModMenu/issues".into()),
++            ],
++            "voicechat" => vec![("Homepage".into(),
++                "https://modrinth.com/plugin/simple-voice-chat".into())],
++            "chunkloaders" => vec![("Homepage".into(),
++                "https://modrinth.com/mod/chunk-loaders".into())],
++            _ => Vec::new(),
++        };
++        entry
++    })
++    .collect()
++}
++
++/// Server mods announced by the connected server, for display only.
++/// Mod Menu itself has no server component in the original.
++pub fn server_entries(announced: &[(String, String)]) -> Vec<Entry> {
++    announced
++        .iter()
++        .map(|(id, version)| {
++            let mut entry = embedded()
++                .into_iter()
++                .find(|x| &x.id == id)
++                .unwrap_or_else(|| e(id, id, version, "", &[], "", &[], false));
++            entry.version = version.clone();
++            entry
++        })
++        .collect()
++}
++
++/// Merge embedded + content-manifest entries, deduped by id.
++pub fn all(content: Vec<Entry>) -> Vec<Entry> {
++    let mut seen = BTreeSet::new();
++    embedded()
++        .into_iter()
++        .chain(content)
++        .filter(|x| seen.insert(x.id.clone()))
++        .collect()
++}
++
++
++/// Deterministic icon chip colour per mod (own icon, no original art):
++/// the list and details pane draw this square with the name's initial.
++pub fn icon_color(id: &str) -> u32 {
++    let mut h: u32 = 0x811c_9dc5;
++    for b in id.bytes() {
++        h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
++    }
++    0xFF00_0000 | (h & 0x00FF_FFFF) | 0x0040_4040
++}
++pub fn icon_initial(name: &str) -> String {
++    name.chars().next().map_or_else(|| "?".into(), |c| c.to_uppercase().collect())
++}
++
++/// Details pane lines exactly as the original orders them:
++/// name, version, authors, badges, description, links, credits, license.
++pub fn details_lines(e: &Entry) -> Vec<(String, u32)> {
++    let mut out = vec![
++        (e.name.clone(), u32::MAX),
++        (format!("Version {}", e.version), 0xFFA0_A0A0),
++    ];
++    if !e.authors.is_empty() {
++        out.push((format!("By {}", e.authors.join(", ")), 0xFFA0_A0A0));
++    }
++    for b in &e.badges {
++        out.push((format!("[{}]", b.label()), b.color()));
++    }
++    if e.update_available {
++        out.push(("Update available!".into(), 0xFF55_FFFF));
++    }
++    if !e.description.is_empty() {
++        out.push((e.description.clone(), u32::MAX));
++    }
++    for (label, url) in &e.links {
++        out.push((format!("{label}: {url}"), 0xFF55_55FF));
++    }
++    if !e.contributors.is_empty() {
++        out.push((format!("Contributors: {}", e.contributors.join(", ")), 0xFFA0_A0A0));
++    }
++    if !e.license.is_empty() {
++        out.push((format!("License: {}", e.license), 0xFFA0_A0A0));
++    }
++    out
++}
++
++/// Modrinth project slug for the update checker, where the mod is hosted
++/// there (the original checks Modrinth by file hash; embedded mods have
++/// no jar, so the project version list is compared instead).
++pub fn modrinth_slug(id: &str) -> Option<&'static str> {
++    Some(match id {
++        "modmenu" => "modmenu",
++        "appleskin" => "appleskin",
++        "mousetweaks" => "mouse-tweaks",
++        "inventorysorter" => "inventory-sorter",
++        "chatheads" => "chat-heads",
++        "dynamiclights" => "dynamic-lights",
++        "chunkloaders" => "chunk-loaders",
++        "voicechat" => "simple-voice-chat",
++        "enhancedgroups" => "enhanced-groups",
++        "tabtps" => "tabtps",
++        _ => return None,
++    })
++}
++
++/// Newest version number on the channel from a Modrinth versions JSON
++/// array (`version_number` / `version_type` fields), if any.
++pub fn newest_on_channel(json: &str, channel: &str) -> Option<String> {
++    let mut best = None;
++    for chunk in json.split("\"version_number\"").skip(1) {
++        let number = chunk.split('"').nth(1)?;
++        let kind = chunk
++            .split("\"version_type\"")
++            .nth(1)
++            .and_then(|s| s.split('"').nth(1))
++            .unwrap_or("release");
++        let allowed = match channel {
++            "alpha" => true,
++            "beta" => kind != "alpha",
++            _ => kind == "release",
++        };
++        if allowed {
++            best = Some(number.to_string());
++            break; // Modrinth lists newest first.
++        }
++    }
++    best
++}
++
++static UPDATES: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> =
++    std::sync::Mutex::new(None);
++static CHECK_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Start the update checker once (background thread, Modrinth lookup per
++/// hosted mod). Results land in `update_available_ids`.
++pub fn start_update_check(cfg: &Config) {
++    if !cfg.check_for_updates
++        || CHECK_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst)
++    {
++        return;
++    }
++    let channel = cfg.update_channel.clone();
++    std::thread::spawn(move || {
++        let mut found = std::collections::BTreeSet::new();
++        for entry in embedded() {
++            let Some(slug) = modrinth_slug(&entry.id) else { continue };
++            let url = format!("https://api.modrinth.com/v2/project/{slug}/version");
++            if let Ok(resp) = ureq::get(&url)
++                .set("User-Agent", "ZaRust Mod Menu port")
++                .timeout(std::time::Duration::from_secs(10))
++                .call()
++            {
++                if let Ok(body) = resp.into_string() {
++                    if let Some(newest) = newest_on_channel(&body, &channel) {
++                        if newest != entry.version {
++                            found.insert(entry.id.clone());
++                        }
++                    }
++                }
++            }
++        }
++        if let Ok(mut slot) = UPDATES.lock() {
++            *slot = Some(found);
++        }
++    });
++}
++pub fn update_available_ids() -> std::collections::BTreeSet<String> {
++    UPDATES.lock().ok().and_then(|s| s.clone()).unwrap_or_default()
++}
++/// Apply checker results onto entries (cyan update dot in the list).
++pub fn apply_updates(entries: &mut [Entry]) {
++    let ids = update_available_ids();
++    for e in entries.iter_mut() {
++        if ids.contains(&e.id) {
++            e.update_available = true;
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn library_hidden_by_default_and_counted_on_request() {
++        let mut lib = e("lib", "Lib", "1", "", &[], "MIT", &[Badge::Library], false);
++        lib.parent = Some("modmenu".into());
++        let entries = vec![lib, embedded()[0].clone()];
++        let cfg = Config::default();
++        assert_eq!(visible(&entries, &cfg, "").len(), 1);
++        assert_eq!(mod_count(&entries, &cfg), 1);
++        let cfg = Config { show_libraries: true, count_libraries: true, ..cfg };
++        assert_eq!(visible(&entries, &cfg, "").len(), 2);
++        assert_eq!(mod_count(&entries, &cfg), 1); // child not counted
++    }
++    #[test]
++    fn search_sort_and_config_round_trip() {
++        let entries = embedded();
++        assert!(visible(&entries, &Config::default(), "voice")
++            .iter().any(|x| x.id == "voicechat"));
++        assert!(visible(&entries, &Config::default(), "client").len() > 3);
++        let desc = Config { sorting: Sorting::Descending, ..Default::default() };
++        let names: Vec<_> = visible(&entries, &desc, "").iter().map(|x| x.name.clone()).collect();
++        let mut sorted = names.clone();
++        sorted.sort_by(|a, b| b.to_lowercase().cmp(&a.to_lowercase()));
++        assert_eq!(names, sorted);
++        assert_eq!(Config::parse(&desc.serialize()), desc);
++        assert!(mods_button_text(&entries, &Config::default()).starts_with("Mods ("));
++    }
++    #[test]
++    fn config_json_disk_and_details_and_update_channel() {
++        let cfg = Config::default();
++        assert_eq!(Config::parse(&cfg.serialize()), cfg);
++        let dir = std::env::temp_dir().join("modmenu-r76-test");
++        cfg.save(&dir);
++        assert_eq!(Config::load(&dir), cfg);
++        let _ = std::fs::remove_dir_all(&dir);
++        let entry = &embedded()[0];
++        let lines = details_lines(entry);
++        assert_eq!(lines[0].0, "Mod Menu");
++        assert!(lines.iter().any(|(l, _)| l.starts_with("Version ")));
++        assert!(lines.iter().any(|(l, _)| l.starts_with("Homepage: ")));
++        let json = r#"[{"version_number":"21.0.0-beta","version_type":"beta"},{"version_number":"20.0.1","version_type":"release"}]"#;
++        assert_eq!(newest_on_channel(json, "release").as_deref(), Some("20.0.1"));
++        assert_eq!(newest_on_channel(json, "beta").as_deref(), Some("21.0.0-beta"));
++    }
++}
 diff --git a/crates/horizon-client-render/src/native_emissive.rs b/crates/horizon-client-render/src/native_emissive.rs
 index 2ed843e..75fd101 100644
 --- a/crates/horizon-client-render/src/native_emissive.rs
@@ -12247,7 +12857,7 @@ index 2ed843e..75fd101 100644
          }
      }
 diff --git a/crates/horizon-client-render/src/options_ui.rs b/crates/horizon-client-render/src/options_ui.rs
-index 1b409ff..5f1e648 100644
+index 1b409ff..d5da439 100644
 --- a/crates/horizon-client-render/src/options_ui.rs
 +++ b/crates/horizon-client-render/src/options_ui.rs
 @@ -144,8 +144,8 @@ impl Opt {
@@ -12282,16 +12892,64 @@ index 1b409ff..5f1e648 100644
                      all[usize::from(next(i as u8, all.len() as u8))],
                  );
              }
-@@ -1535,6 +1535,8 @@ enum Act {
+@@ -1535,6 +1535,12 @@ enum Act {
      NativeKey(usize, usize),
      NativeButton(usize, usize),
      OpenModFolder,
++    OpenConfigsFolder,
++    /// Mod Menu: select a mod in the list (details pane), open its link.
++    SelectMod(usize),
++    OpenModLink(String),
 +    /// ZaRust host mode: Options > "Show Coordinate".
 +    ShowCoordinates,
      /// Credits & Attribution's Credits button (WinScreen without the poem).
      Credits,
      CopyAgentDetails,
-@@ -2654,6 +2656,11 @@ impl OptionsUi {
+@@ -1645,6 +1651,8 @@ pub enum Event {
+     /// Data Packs' Open Pack Folder: create the folder if needed and open it.
+     OpenDataPackFolder(std::path::PathBuf),
+     OpenModFolder,
++    OpenConfigsFolder,
++    OpenModLink(String),
+     /// The Shader Packs page opened: list `shaderpacks/` into `shader_packs`.
+     ListShaderPacks,
+     /// A shader pack was picked or turned off: save and apply it.
+@@ -1721,6 +1729,8 @@ pub struct OptionsUi {
+     language_choice: Option<String>,
+     language_search: ui::EditBox,
+     pub(crate) settings_search: ui::EditBox,
++    /// Mod Menu: the selected mod id (details pane).
++    pub selected_mod: Option<String>,
+     /// Packs: the packs found and the selection the screen opens with.
+     pub pack_infos: Vec<crate::pack_screen::PackInfo>,
+     pub pack_selection: Vec<String>,
+@@ -1788,6 +1798,7 @@ impl Default for OptionsUi {
+             language_choice: None,
+             language_search: search,
+             settings_search,
++            selected_mod: None,
+             pack_infos: Vec::new(),
+             pack_selection: Vec::new(),
+             pack_screen: None,
+@@ -2230,7 +2241,7 @@ impl OptionsUi {
+     }
+     fn settings_search_active(&self) -> bool {
+         self.settings_search.focused
+-            && matches!(self.page(), Page::Video | Page::Controls | Page::KeyBinds)
++            && matches!(self.page(), Page::Video | Page::Controls | Page::KeyBinds | Page::Mods)
+     }
+     #[cfg(target_os = "android")]
+     pub fn android_edit_value(&mut self, atlas: &HudAtlas) -> String {
+@@ -2368,7 +2379,7 @@ impl OptionsUi {
+         self.scrollbar_drag_y = None;
+         self.focus = None;
+         self.can_change_value = false;
+-        if matches!(page, Page::Video | Page::Controls | Page::KeyBinds) {
++        if matches!(page, Page::Video | Page::Controls | Page::KeyBinds | Page::Mods) {
+             self.settings_search.set_value("");
+             self.settings_search.focused = false;
+         }
+@@ -2654,6 +2665,11 @@ impl OptionsUi {
                      Opt::Gamma,
                      Opt::GraphicsBackend,
                  ]));
@@ -12303,7 +12961,94 @@ index 1b409ff..5f1e648 100644
                  rows.push(Row::Header("options.video.quality.header"));
                  rows.push(Row::Big(Opt::Preset));
                  rows.extend(pairs(&[
-@@ -3031,6 +3038,22 @@ impl OptionsUi {
+@@ -2880,15 +2896,43 @@ impl OptionsUi {
+             }
+             Page::Font => pairs(&[Opt::ForceUnicode, Opt::JapaneseGlyphs]),
+             Page::Mods => {
++                // Mod Menu (original): searchable, sorted list with badges;
++                // embedded mods carry real metadata, content mods their manifest.
++                crate::modmenu::start_update_check(&s.modmenu);
++                let mut entries = crate::modmenu::all(Vec::new());
++                crate::modmenu::apply_updates(&mut entries);
++                let cfg = &s.modmenu;
++                let query = self.settings_search.value.clone();
++                let mut order: Vec<usize> = (0..s.mods.installed.len())
++                    .filter(|&i| {
++                        let m = &s.mods.installed[i];
++                        entries.iter().find(|e| e.id == m.id).map_or_else(
++                            || crate::modmenu::matches(
++                                &crate::modmenu::Entry { id: m.id.clone(), name: m.title.clone(), ..Default::default() },
++                                &query),
++                            |e| crate::modmenu::matches(e, &query))
++                    })
++                    .collect();
++                order.sort_by(|&a, &b| s.mods.installed[a].title.to_lowercase()
++                    .cmp(&s.mods.installed[b].title.to_lowercase()));
+                 if s.mods.installed.is_empty() {
+                     return vec![Row::Header("horizon.mods.empty")];
+                 }
+-                s.mods
+-                    .installed
+-                    .iter()
+-                    .enumerate()
+-                    .map(|(i, installed)| {
+-                        let mut label = Text::literal(format!("{}: ", installed.title))
++                let header = Row::Note(crate::modmenu::mods_button_text(&entries, cfg));
++                std::iter::once(header).chain(order.into_iter()
++                    .map(|i| { let installed = &s.mods.installed[i];
++                        let entry = entries.iter().find(|e| e.id == installed.id);
++                        let badges = if cfg.show_badges {
++                            entry.map(|e| e.badges.iter()
++                                .map(|b| format!(" [{}]", b.label())).collect::<String>())
++                                .unwrap_or_default()
++                        } else { String::new() };
++                        let dot = if entry.is_some_and(|e| e.update_available) { " ●" } else { "" };
++                        let selected = self.selected_mod.as_deref() == Some(installed.id.as_str());
++                        let mark = if selected { "▸ " } else { "" };
++                        let mut label = Text::literal(format!(
++                            "{mark}[{}] {}{badges}{dot}: ",
++                            crate::modmenu::icon_initial(&installed.title), installed.title))
+                             .append(on_off(s.mods.is_on(i)));
+                         if installed.problem.as_deref() == Some(crate::mod_list::NOT_BUILT) {
+                             label = label.append(tr("horizon.mods.not_built"));
+@@ -2904,12 +2948,12 @@ impl OptionsUi {
+                                 !page.keys.is_empty() || !page.buttons.is_empty()
+                             })
+                         {
+-                            let toggle = button(0.0, 0.0, 150.0, label, Act::ToggleMod(i));
++                            let toggle = button(0.0, 0.0, 150.0, label, Act::SelectMod(i));
+                             let settings = button(
+                                 0.0,
+                                 0.0,
+                                 150.0,
+-                                tr("horizon.mods.settings"),
++                                Text::literal("Configure..."),
+                                 Act::ModSettings(i),
+                             );
+                             Row::Buttons(
+@@ -2917,10 +2961,10 @@ impl OptionsUi {
+                                 Some(settings),
+                             )
+                         } else {
+-                            let widget = button(0.0, 0.0, 310.0, label, Act::ToggleMod(i));
++                            let widget = button(0.0, 0.0, 310.0, label, Act::SelectMod(i));
+                             Row::Buttons(if dead { inactive(widget) } else { widget }, None)
+                         }
+-                    })
++                    }))
+                     .collect()
+             }
+             Page::NativeMod(i) => self.native_rows(s, i),
+@@ -2971,7 +3015,7 @@ impl OptionsUi {
+         let mut rows = ListRows::default();
+         let page = self.page();
+         let cx = (w / 2.0).floor();
+-        if matches!(page, Page::Video | Page::Controls | Page::KeyBinds) {
++        if matches!(page, Page::Video | Page::Controls | Page::KeyBinds | Page::Mods) {
+             self.settings_search.x = cx - 100.0;
+             self.settings_search.y = 17.0;
+         }
+@@ -3031,6 +3075,22 @@ impl OptionsUi {
                      let b = button(x, y, 150.0, tr(key), page.map_or(Act::None, Act::Push));
                      out.push(if page.is_some() { b } else { inactive(b) });
                  }
@@ -12326,10 +13071,129 @@ index 1b409ff..5f1e648 100644
                  out.push(done(h - 27.0));
                  top = 0.0;
                  bottom = 0.0;
-@@ -4332,6 +4355,10 @@ impl OptionsUi {
+@@ -3553,6 +3613,70 @@ impl OptionsUi {
+                 }
+                 content = y + self.scroll - top + 2.0;
+                 out[list_start..].iter_mut().for_each(|w| w.list = true);
++                // Mod Menu two-pane (original): list left, details right.
++                if page == Page::Mods && w >= 640.0 {
++                    for wd in out.iter_mut().filter(|wd| wd.list) {
++                        wd.x -= 170.0;
++                    }
++                    let mut entries = crate::modmenu::all(Vec::new());
++                    crate::modmenu::apply_updates(&mut entries);
++                    let selected = self.selected_mod.as_deref()
++                        .and_then(|id| entries.iter().find(|e| e.id == id))
++                        .or_else(|| entries.first());
++                    if let Some(entry) = selected {
++                        let dx = cx + 10.0;
++                        let mut dy = top + 2.0;
++                        // Icon chip with initial (own icon art).
++                        out.push(Widget { x: dx, y: dy, w: 32.0, h: 32.0,
++                            kind: WKind::Text { text: Text::empty(),
++                                color: crate::modmenu::icon_color(&entry.id), centered: false },
++                            list: false, row: 0 });
++                        out.push(Widget { x: dx + 11.0, y: dy + 12.0, w: 12.0, h: 9.0,
++                            kind: WKind::Text { text: Text::literal(
++                                crate::modmenu::icon_initial(&entry.name)),
++                                color: u32::MAX, centered: false },
++                            list: false, row: 0 });
++                        if entry.has_config && !s.modmenu.hide_config_button {
++                            if let Some(i) = s.mods.installed.iter().position(|m| m.id == entry.id) {
++                                out.push(button(dx + 170.0, dy, 110.0,
++                                    Text::literal("Configure..."), Act::ModSettings(i)));
++                            }
++                        }
++                        dy += 38.0;
++                        for (line, color) in crate::modmenu::details_lines(entry) {
++                            // Wrap at 46 chars like the original pane width.
++                            let mut rest = line.as_str();
++                            loop {
++                                let cut = if rest.len() > 46 {
++                                    rest[..46].rfind(' ').unwrap_or(46)
++                                } else { rest.len() };
++                                out.push(Widget { x: dx, y: dy, w: 290.0, h: 9.0,
++                                    kind: WKind::Text { text: Text::literal(&rest[..cut]),
++                                        color, centered: false },
++                                    list: false, row: 0 });
++                                dy += 11.0;
++                                if cut >= rest.len() { break; }
++                                rest = rest[cut..].trim_start();
++                                if dy > bottom - 24.0 { break; }
++                            }
++                            if dy > bottom - 24.0 { break; }
++                        }
++                        for (label, url) in &entry.links {
++                            if dy > bottom - 24.0 { break; }
++                            out.push(button(dx, dy, 150.0,
++                                Text::literal(label.clone()), Act::OpenModLink(url.clone())));
++                            dy += 24.0;
++                        }
++                        if let Some(i) = s.mods.installed.iter().position(|m| m.id == entry.id) {
++                            if dy <= bottom - 24.0 {
++                                let mut label = Text::literal(format!("{}: ", entry.name))
++                                    .append(on_off(s.mods.is_on(i)));
++                                let _ = &mut label;
++                                out.push(button(dx, dy, 150.0, label, Act::ToggleMod(i)));
++                            }
++                        }
++                    }
++                }
+                 let folder = match page {
+                     Page::Mods => Some(("horizon.mods.open_folder", Act::OpenModFolder)),
+                     Page::ShaderPacks => Some(("pack.openFolder", Act::OpenShaderPackFolder)),
+@@ -3562,7 +3686,23 @@ impl OptionsUi {
+                     }
+                     _ => None,
+                 };
+-                if let Some((label, act)) = folder {
++                if page == Page::Mods && w < 640.0 {
++                    if let Some(i) = self.selected_mod.as_deref().and_then(|id| {
++                        s.mods.installed.iter().position(|m| m.id == id)
++                    }) {
++                        let label = Text::literal(format!("{}: ", s.mods.installed[i].title))
++                            .append(on_off(s.mods.is_on(i)));
++                        out.push(button(cx + 82.0, h - 51.0, 150.0, label, Act::ToggleMod(i)));
++                    }
++                }
++                if page == Page::Mods {
++                    // Original footer: Open Mods Folder / Open Configs Folder / Done.
++                    out.push(button(cx - 232.0, h - 27.0, 150.0,
++                        Text::literal("Open Mods Folder"), Act::OpenModFolder));
++                    out.push(button(cx - 75.0, h - 27.0, 150.0,
++                        Text::literal("Open Configs Folder"), Act::OpenConfigsFolder));
++                    out.push(button(cx + 82.0, h - 27.0, 150.0, tr("gui.done"), Act::Done));
++                } else if let Some((label, act)) = folder {
+                     out.push(button(cx - 154.0, h - 27.0, 150.0, tr(label), act));
+                     out.push(button(cx + 4.0, h - 27.0, 150.0, tr("gui.done"), Act::Done));
+                 } else {
+@@ -3974,7 +4114,7 @@ impl OptionsUi {
+             }
+             self.language_search = search;
+         }
+-        if matches!(self.page(), Page::Video | Page::Controls | Page::KeyBinds) {
++        if matches!(self.page(), Page::Video | Page::Controls | Page::KeyBinds | Page::Mods) {
+             let mut search = self.settings_search.clone();
+             if self.focus == Some(FocusId::Search) {
+                 search.focused = true;
+@@ -4124,7 +4264,7 @@ impl OptionsUi {
+         self.size = size;
+         self.framebuffer = framebuffer;
+         let mut events = Vec::new();
+-        if !drag && matches!(self.page(), Page::Video | Page::Controls | Page::KeyBinds) {
++        if !drag && matches!(self.page(), Page::Video | Page::Controls | Page::KeyBinds | Page::Mods) {
+             let search = &mut self.settings_search;
+             search.focused = ui::hovered((x, y), search.x, search.y, search.width, search.height);
+             if search.focused {
+@@ -4332,6 +4472,15 @@ impl OptionsUi {
                          }
                          Act::NativeButton(i, b) => events.push(Event::NativeButton(i, b)),
                          Act::OpenModFolder => events.push(Event::OpenModFolder),
++                        Act::OpenConfigsFolder => events.push(Event::OpenConfigsFolder),
++                        Act::SelectMod(i) => {
++                            self.selected_mod = s.mods.installed.get(i).map(|m| m.id.clone());
++                        }
++                        Act::OpenModLink(url) => events.push(Event::OpenModLink(url)),
 +                        Act::ShowCoordinates => {
 +                            s.horizon.show_coordinates = !s.horizon.show_coordinates;
 +                            events.push(Event::Changed);
@@ -12337,10 +13201,15 @@ index 1b409ff..5f1e648 100644
                          Act::PickShaderPack(i) => {
                              if let Some(pack) = s.shader_packs.get(i) {
                                  s.horizon.shader_pack = if s.horizon.shader_pack == pack.file {
-@@ -5274,6 +5301,10 @@ impl OptionsUi {
+@@ -5274,6 +5423,15 @@ impl OptionsUi {
                          }
                          Act::NativeButton(i, b) => events.push(Event::NativeButton(i, b)),
                          Act::OpenModFolder => events.push(Event::OpenModFolder),
++                        Act::OpenConfigsFolder => events.push(Event::OpenConfigsFolder),
++                        Act::SelectMod(i) => {
++                            self.selected_mod = s.mods.installed.get(i).map(|m| m.id.clone());
++                        }
++                        Act::OpenModLink(url) => events.push(Event::OpenModLink(url)),
 +                        Act::ShowCoordinates => {
 +                            s.horizon.show_coordinates = !s.horizon.show_coordinates;
 +                            events.push(Event::Changed);
@@ -12348,6 +13217,114 @@ index 1b409ff..5f1e648 100644
                          Act::PickShaderPack(i) => {
                              if let Some(pack) = s.shader_packs.get(i) {
                                  s.horizon.shader_pack = if s.horizon.shader_pack == pack.file {
+@@ -5826,14 +5984,18 @@ mod tests {
+                 matches!(
+                     w.kind,
+                     WKind::Button {
+-                        act: Act::ToggleMod(_),
++                        act: Act::SelectMod(_),
+                         ..
+                     }
+                 )
+             })
+             .collect();
+         assert_eq!(rows.len(), 3);
+-        for (i, row) in rows.iter().enumerate() {
++        for row in rows.iter() {
++            let i = match row.kind {
++                WKind::Button { act: Act::SelectMod(i), .. } => i,
++                _ => unreachable!(),
++            };
+             let events = ui.click(
+                 &mut s,
+                 &atlas,
+@@ -5844,29 +6006,31 @@ mod tests {
+                 false,
+                 false,
+             );
++            // Mod Menu: clicking a row selects it (details pane), the
++            // toggle lives in the details/footer, not on the row.
+             if i == 0 {
+-                assert!(events.contains(&Event::Changed));
+                 assert!(events.contains(&Event::ButtonClick));
+             } else {
+                 assert!(events.is_empty());
+             }
+         }
+-        assert!(s.mods.is_on(0));
+-        assert!(s.mods.is_on(1));
+-        assert!(!s.mods.is_on(2));
+-        assert_eq!(s.mods.serialize(), "mod.normal:true\n");
+-        let row = rows[0];
+-        ui.click(
+-            &mut s,
+-            &atlas,
+-            row.x + 1.0,
+-            row.y + 1.0,
+-            size,
+-            [480, 240],
+-            false,
+-            false,
+-        );
+-        assert!(!s.mods.is_on(0));
++        assert_eq!(ui.selected_mod.as_deref(), Some("normal"));
++        // Select the normal mod, then toggle it off and on via the
++        // narrow-layout toggle button above the footer.
++        let row = rows.iter().find(|w| matches!(
++            w.kind, WKind::Button { act: Act::SelectMod(0), .. })).unwrap();
++        ui.click(&mut s, &atlas, row.x + 1.0, row.y + 1.0, size, [480, 240], false, false);
++        assert_eq!(ui.selected_mod.as_deref(), Some("normal"));
++        for want_on in [true, false] {
++            let (widgets, ..) = ui.layout(&s, size.0, size.1);
++            let toggle = widgets.iter().find(|w| matches!(
++                w.kind, WKind::Button { act: Act::ToggleMod(0), .. })).unwrap();
++            let events = ui.click(&mut s, &atlas, toggle.x + 1.0, toggle.y + 1.0,
++                size, [480, 240], false, false);
++            assert!(events.contains(&Event::Changed));
++            assert_eq!(s.mods.is_on(0), want_on);
++        }
++        assert_eq!(s.mods.serialize(), "");
+         assert!(!ui.back(&mut s).contains(&Event::Close));
+         assert_eq!(ui.page(), Page::Main);
+     }
+@@ -5919,7 +6083,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn native_mod_without_settings_has_only_a_full_width_toggle() {
++    fn native_mod_without_settings_selects_and_toggles_from_details() {
+         let atlas = atlas();
+         let mut s = Settings::default();
+         let mut ui = OptionsUi::default();
+@@ -5941,19 +6105,25 @@ mod tests {
+                 ..
+             }
+         )));
+-        let toggle = widgets
++        let select = widgets
+             .iter()
+             .find(|w| {
+                 matches!(
+                     w.kind,
+                     WKind::Button {
+-                        act: Act::ToggleMod(0),
++                        act: Act::SelectMod(0),
+                         ..
+                     }
+                 )
+             })
+             .unwrap();
+-        assert_eq!(toggle.w, 310.0);
++        assert_eq!(select.w, 310.0);
++        ui.click(&mut s, &atlas, select.x + 1.0, select.y + 1.0,
++            (480.0, 240.0), [480, 240], false, false);
++        assert_eq!(ui.selected_mod.as_deref(), Some("no_settings"));
++        let (widgets, ..) = ui.layout(&s, 480.0, 240.0);
++        let toggle = widgets.iter().find(|w| matches!(
++            w.kind, WKind::Button { act: Act::ToggleMod(0), .. })).unwrap();
+         let events = ui.click(
+             &mut s,
+             &atlas,
 diff --git a/crates/horizon-client-render/src/packs.rs b/crates/horizon-client-render/src/packs.rs
 index 6849e51..d21ae9b 100644
 --- a/crates/horizon-client-render/src/packs.rs
@@ -12562,11 +13539,34 @@ index 6dccea6..110ccba 100644
          {
              out.insert(format!("minecraft:{prefix}{name}"), v);
 diff --git a/crates/horizon-client-render/src/settings.rs b/crates/horizon-client-render/src/settings.rs
-index 1881f61..8c96178 100644
+index 1881f61..20c49ad 100644
 --- a/crates/horizon-client-render/src/settings.rs
 +++ b/crates/horizon-client-render/src/settings.rs
-@@ -351,7 +351,7 @@ impl Settings {
+@@ -201,6 +201,8 @@ pub struct Settings {
+     pub extras: crate::extras::Extras,
+     /// The Horizon mods turned on (`horizon-mods.txt`), all off by default.
+     pub mods: crate::mod_list::ModList,
++    /// Mod Menu's own config (`config/modmenu.json`), original defaults.
++    pub modmenu: crate::modmenu::Config,
+     /// The packs in `shaderpacks/`, listed when the Shader Packs page opens; the pick is
+     /// `horizon.shader_pack`.
+     pub shader_packs: Vec<crate::shader_pack_list::Entry>,
+@@ -290,6 +292,7 @@ impl Default for Settings {
+             keypad: Default::default(),
+             extras: Default::default(),
+             mods: Default::default(),
++            modmenu: Default::default(),
+             shader_packs: Vec::new(),
+             shader_options: None,
+         }
+@@ -349,9 +352,13 @@ impl Settings {
+             .parent()
+             .map(crate::mod_list::ModList::load)
              .unwrap_or_default();
++        let modmenu = path
++            .parent()
++            .map(crate::modmenu::Config::load)
++            .unwrap_or_default();
          let keypad = crate::keypad::Settings::load(&path.with_file_name("horizon-keypad.json"));
          let touch = crate::touch::Settings::load_from(&path.with_file_name("horizon-touch.json"));
 -        let settings = match fs::read(path) {
@@ -12574,6 +13574,46 @@ index 1881f61..8c96178 100644
              Ok(bytes) => Self {
                  horizon,
                  controller,
+@@ -359,6 +366,7 @@ impl Settings {
+                 keypad,
+                 extras,
+                 mods,
++                modmenu,
+                 ..Self::parse(&String::from_utf8_lossy(&bytes))
+             },
+             Err(_) => Self {
+@@ -368,6 +376,7 @@ impl Settings {
+                 keypad,
+                 extras,
+                 mods,
++                modmenu,
+                 ..Self::default()
+             },
+         };
+@@ -482,6 +491,7 @@ impl Settings {
+             keypad: Default::default(),
+             extras: Default::default(),
+             mods: Default::default(),
++            modmenu: Default::default(),
+             shader_packs: Vec::new(),
+             shader_options: None,
+             auto_jump: f.bool("autoJump"),
+@@ -650,6 +660,7 @@ impl Settings {
+             controller: self.controller.clone(),
+             extras: self.extras.clone(),
+             mods: self.mods.clone(),
++            modmenu: self.modmenu.clone(),
+             video_modes: self.video_modes.clone(),
+             ..Self::from_file(file)
+         })
+@@ -669,6 +680,7 @@ impl Settings {
+             let _ = self.touch.save_to(&dir.join("horizon-touch.json"));
+             self.extras.save(dir);
+             self.mods.save(dir);
++            self.modmenu.save(dir);
+         }
+     }
+     /// Volume of a sound source (master excluded).
 diff --git a/crates/horizon-client-render/src/shader_pack_list.rs b/crates/horizon-client-render/src/shader_pack_list.rs
 index 3e88014..ad94c3f 100644
 --- a/crates/horizon-client-render/src/shader_pack_list.rs
@@ -27307,7 +28347,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..d10f38f 100644
+index d45b62a..1c47a30 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -55,6 +55,7 @@ mod agent;
@@ -28217,7 +29257,7 @@ index d45b62a..d10f38f 100644
          body(
              &format!("environment/celestial/moon/{phase}"),
              sky.moon_angle,
-@@ -11524,7 +11980,12 @@ impl Game<'_> {
+@@ -11524,8 +11980,16 @@ impl Game<'_> {
          match action {
              // A splitscreen player's title never ends the process (P1's does).
              Action::Quit if self.options.split_guest => {}
@@ -28229,9 +29269,13 @@ index d45b62a..d10f38f 100644
 +                crate::game::exit_app(event_loop)
 +            }
              Action::Options => self.open_options(true),
++            Action::Mods => {
++                self.open_options_at(true, horizon_client::options_ui::Page::Mods)
++            }
              Action::Accessibility => {
                  self.open_options_at(true, horizon_client::options_ui::Page::Accessibility)
-@@ -11541,15 +12002,25 @@ impl Game<'_> {
+             }
+@@ -11541,15 +12005,25 @@ impl Game<'_> {
                  use horizon_client::clipboard::Clipboard;
                  self.clipboard.set(&text);
              }
@@ -28259,7 +29303,7 @@ index d45b62a..d10f38f 100644
                  self.connect_server_with_options(&address, &self.options.player_name(), None, lan)?
              }
              Action::DataPacks { dir, selected } => {
-@@ -11572,6 +12043,18 @@ impl Game<'_> {
+@@ -11572,6 +12046,18 @@ impl Game<'_> {
          creative: bool,
          create: Option<&horizon_client::title::WorldOptions>,
      ) -> Result<()> {
@@ -28278,7 +29322,7 @@ index d45b62a..d10f38f 100644
          // openWorldLoadLevelData: an existing world whose level data does not read opens
          // RecoverWorldDataScreen instead.
          if create.is_none()
-@@ -11591,6 +12074,12 @@ impl Game<'_> {
+@@ -11591,6 +12077,12 @@ impl Game<'_> {
              return Ok(());
          }
          self.join_world_rest()?;
@@ -28291,7 +29335,7 @@ index d45b62a..d10f38f 100644
          // Create World's data packs, in the world before it opens.
          if let Some(dir) = create.and_then(|o| o.pack_dir.as_deref()) {
              let world = std::env::current_dir()?.join("saves").join(folder);
-@@ -11686,6 +12175,7 @@ impl Game<'_> {
+@@ -11686,6 +12178,7 @@ impl Game<'_> {
          let dim = Dim::from_id(&level.dimension);
          self.level_shapes = shapes;
          self.world_root = save_root.clone();
@@ -28299,7 +29343,7 @@ index d45b62a..d10f38f 100644
          // The world's packs over the game's biomes (`Biomes::with_packs`),
          // the table its chunks were built with.
          self.world_biomes = self.packed_biomes();
-@@ -12103,6 +12593,9 @@ impl Game<'_> {
+@@ -12103,6 +12596,9 @@ impl Game<'_> {
                  std::thread::sleep(Duration::from_millis(1));
              }
          }
@@ -28309,7 +29353,7 @@ index d45b62a..d10f38f 100644
          if self.title.is_some() || self.saved_for_exit {
              return Ok(());
          }
-@@ -12530,15 +13023,17 @@ impl Game<'_> {
+@@ -12530,15 +13026,17 @@ impl Game<'_> {
              .items()
              .get(&stack.item)
              .and_then(|i| i.block_transformer.clone())?;
@@ -28336,7 +29380,7 @@ index d45b62a..d10f38f 100644
          let face_name = match face {
              [0, -1, 0] => "down",
              [0, 1, 0] => "up",
-@@ -13589,7 +14084,12 @@ impl Game<'_> {
+@@ -13589,7 +14087,12 @@ impl Game<'_> {
                  self.settings.touch.auto_jump = self.settings.auto_jump;
                  let _ = self.settings.touch.save();
              }
@@ -28350,7 +29394,7 @@ index d45b62a..d10f38f 100644
                  let s = self.settings.toggle_sprint || self.settings.touch.sprint_toggle;
                  self.settings.touch.sprint_toggle = s;
                  self.settings.touch.toggle_sprint = s;
-@@ -13701,6 +14201,10 @@ impl Game<'_> {
+@@ -13701,6 +14204,10 @@ impl Game<'_> {
          } else {
              15
          };
@@ -28361,7 +29405,7 @@ index d45b62a..d10f38f 100644
          let radius = self.settings.weather_radius.clamp(0, max_radius);
          let side = (radius * 2 + 1).max(0) as usize;
          let eye = camera.to_array();
-@@ -14007,7 +14511,12 @@ impl Game<'_> {
+@@ -14007,7 +14514,12 @@ impl Game<'_> {
          if self.enough_slept() {
              if self.ui.rules.bool("advance_time") {
                  let t = self.world.day_time;
@@ -28375,7 +29419,7 @@ index d45b62a..d10f38f 100644
              }
              // Level.isRaining: the rain level is above 0.2.
              if self.ui.rules.bool("advance_weather") && self.world.weather.levels(1.0).0 > 0.2 {
-@@ -14174,6 +14683,15 @@ impl Game<'_> {
+@@ -14174,6 +14686,15 @@ impl Game<'_> {
              }
              search.draw(batch, atlas, None);
          }
@@ -28391,7 +29435,7 @@ index d45b62a..d10f38f 100644
          // The hovered stack, and whether it is a grid slot (`CustomCreativeSlot`).
          let mut hovered: Option<(ItemStack, bool)> = None;
          if tab.inventory {
-@@ -14197,6 +14715,8 @@ impl Game<'_> {
+@@ -14197,6 +14718,8 @@ impl Game<'_> {
                  self.draw_slot_highlight(batch, true, ox + tx, oy + ty);
              }
              self.draw_hovered_slot_highlight(batch, true, ox, oy);
@@ -28400,7 +29444,7 @@ index d45b62a..d10f38f 100644
          } else {
              let items = self.creative_screen.items(&self.pack.names);
              let first = self.creative_screen.first_row(&self.pack.names);
-@@ -14372,6 +14892,11 @@ impl Game<'_> {
+@@ -14372,6 +14895,11 @@ impl Game<'_> {
          let batch = HudBatch::new(size);
          let (ox, oy) = Self::creative_origin(&batch);
          let (cx, cy) = self.cursor;
@@ -28412,7 +29456,7 @@ index d45b62a..d10f38f 100644
          // NeoForge's page buttons, when mods add tabs.
          if let Some(step) =
              Self::creative_page_button(ox, oy, (cx, cy), self.creative_screen.pages())
-@@ -14387,6 +14912,19 @@ impl Game<'_> {
+@@ -14387,6 +14915,19 @@ impl Game<'_> {
              }
              return;
          }
@@ -28432,7 +29476,7 @@ index d45b62a..d10f38f 100644
          let tabs = self.creative_screen.tabs.clone();
          for (i, t) in tabs.iter().enumerate() {
              if !self.creative_screen.on_page(t) {
-@@ -14405,7 +14943,11 @@ impl Game<'_> {
+@@ -14405,7 +14946,11 @@ impl Game<'_> {
          }
          if self.creative_inventory_open() {
              if Self::creative_trash_hovered(&batch, self.cursor) {
@@ -28445,7 +29489,7 @@ index d45b62a..d10f38f 100644
                      let before = self.player_equipment();
                      self.inventory.fill(None);
                      self.armor.fill(None);
-@@ -14593,6 +15135,7 @@ impl Game<'_> {
+@@ -14593,6 +15138,7 @@ impl Game<'_> {
          self.save_game_metadata()
      }
      fn save_game_metadata(&mut self) -> Result<()> {
@@ -28453,7 +29497,7 @@ index d45b62a..d10f38f 100644
          self.save_maps();
          self.save_random_sequences();
          self.save_fight();
-@@ -14813,6 +15356,20 @@ impl Game<'_> {
+@@ -14813,6 +15359,20 @@ impl Game<'_> {
                  );
                  return renderer.render(&loading_frame(&hud));
              }
@@ -28474,7 +29518,7 @@ index d45b62a..d10f38f 100644
              return Ok(false);
          }
          // A pack reload covers the frame with its progress
-@@ -14838,20 +15395,24 @@ impl Game<'_> {
+@@ -14838,20 +15398,24 @@ impl Game<'_> {
          else {
              return Ok(false);
          };
@@ -28505,7 +29549,7 @@ index d45b62a..d10f38f 100644
          #[cfg(not(target_os = "android"))]
          let in_world_stationary_overlay = false;
          let menu_blur = if in_world_stationary_overlay {
-@@ -14859,7 +15420,10 @@ impl Game<'_> {
+@@ -14859,7 +15423,10 @@ impl Game<'_> {
          } else {
              raw_menu_blur
          };
@@ -28517,7 +29561,7 @@ index d45b62a..d10f38f 100644
              && !self.shows_panorama()
              && menu_blur.is_some())
              || in_world_stationary_overlay;
-@@ -14958,7 +15522,9 @@ impl Game<'_> {
+@@ -14958,7 +15525,9 @@ impl Game<'_> {
          );
          // visual/water_fog_color: no dimension sets it, its default is #050533.
          let water_fog = blend(|b| Some(b.water_fog), [0.0; 3]);
@@ -28528,7 +29572,7 @@ index d45b62a..d10f38f 100644
          let (rain, thunder) = if self.dim == Dim::Overworld {
              self.world.weather.levels(alpha as f32)
          } else {
-@@ -15091,8 +15657,34 @@ impl Game<'_> {
+@@ -15091,8 +15660,34 @@ impl Game<'_> {
          } else {
              Vec::new()
          };
@@ -28563,7 +29607,7 @@ index d45b62a..d10f38f 100644
          {
              self.pad.touch.auxiliary_only =
                  self.settings.keypad.enabled && self.pad.touch.editor.is_none();
-@@ -15131,10 +15723,53 @@ impl Game<'_> {
+@@ -15131,10 +15726,53 @@ impl Game<'_> {
              self.pad.touch.in_menu = hud_in_menu;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -28617,7 +29661,7 @@ index d45b62a..d10f38f 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -15147,10 +15782,32 @@ impl Game<'_> {
+@@ -15147,10 +15785,32 @@ impl Game<'_> {
                      self.pad.touch.settings.contextual_interact && self.touch_context_use();
                  self.pad.touch.vertical_movement = self.player.as_ref().is_some_and(|p| p.flying);
                  self.pad.touch.swimming = self.player.as_ref().is_some_and(|p| p.swimming);
@@ -28650,7 +29694,7 @@ index d45b62a..d10f38f 100644
                  self.pad.touch.draw(&mut hud, &self.gui.atlas);
              }
              if !self.settings.keypad.enabled && (in_menu || !self.ui.hide_gui) {
-@@ -15245,6 +15902,13 @@ impl Game<'_> {
+@@ -15245,6 +15905,13 @@ impl Game<'_> {
          self.see_through_vertices.clear();
          self.glowing_vertices.get_mut().clear();
          self.shadow_only_vertices.get_mut().clear();
@@ -28664,7 +29708,7 @@ index d45b62a..d10f38f 100644
          let skip_world = title || skip_world_for_blur;
          if !skip_world {
              entities = horizon_client::spans::time("entity_geometry", || {
-@@ -15303,10 +15967,19 @@ impl Game<'_> {
+@@ -15303,10 +15970,19 @@ impl Game<'_> {
          }
          let weather = if !skip_world && self.dim == Dim::Overworld && self.settings.horizon.weather
          {
@@ -28685,7 +29729,7 @@ index d45b62a..d10f38f 100644
          let border = (!skip_world)
              .then(|| self.border_draw(camera.to_array(), alpha as f32))
              .flatten();
-@@ -15330,6 +16003,7 @@ impl Game<'_> {
+@@ -15330,6 +16006,7 @@ impl Game<'_> {
          let shadow_only = std::mem::take(self.shadow_only_vertices.get_mut());
          let frame = Frame {
              weather: &weather,
@@ -28693,7 +29737,7 @@ index d45b62a..d10f38f 100644
              weather_time: horizon_client::weather::Time::new(self.world.game_time, alpha as f32),
              nether_lighting: self.dim == Dim::Nether,
              camera,
-@@ -15483,6 +16157,13 @@ impl Game<'_> {
+@@ -15483,6 +16160,13 @@ impl Game<'_> {
                  self.settings.chunk_fade
              },
          };
@@ -28707,7 +29751,7 @@ index d45b62a..d10f38f 100644
          let result = match self.renderer.as_mut() {
              Some(renderer) => {
                  renderer.set_pass_timing(self.debug);
-@@ -15490,6 +16171,8 @@ impl Game<'_> {
+@@ -15490,6 +16174,8 @@ impl Game<'_> {
              }
              None => Err("renderer".into()),
          };
@@ -28716,7 +29760,7 @@ index d45b62a..d10f38f 100644
          // Restore storage even when rendering fails (for example, a lost surface).
          self.entity_vertices = entities;
          *self.entity_spans.get_mut() = entity_spans;
-@@ -15587,6 +16270,97 @@ impl Game<'_> {
+@@ -15587,6 +16273,97 @@ impl Game<'_> {
              .chain(self.spectated_post_effect.map(str::to_owned))
              .collect()
      }
@@ -28814,7 +29858,7 @@ index d45b62a..d10f38f 100644
      /// `Screen.extractBlurredBackground` over the panorama or the world and
      /// HUD, when `menuBackgroundBlurriness` is at least 1.
      fn menu_blur(&self) -> Option<f32> {
-@@ -16029,8 +16803,20 @@ impl Game<'_> {
+@@ -16029,8 +16806,20 @@ impl Game<'_> {
          self.streaming
              .extra
              .extend(waiting.into_iter().map(|chunk| (chunk, 0)));
@@ -28835,7 +29879,7 @@ index d45b62a..d10f38f 100644
          self.streaming.extra.truncate(areas);
          self.spawn_fresh_chunks();
          // Before the unloaded chunks' block entities are written and dropped.
-@@ -16206,6 +16992,10 @@ impl Game<'_> {
+@@ -16206,6 +16995,10 @@ impl Game<'_> {
  impl ApplicationHandler for Game<'_> {
      #[cfg(target_os = "android")]
      fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
@@ -28846,7 +29890,7 @@ index d45b62a..d10f38f 100644
          // Android may recreate the surface while the IME changes window size.
          // Preserve the text session; Android hides its window on real backgrounding.
          self.android_release_touch_keys(true);
-@@ -16313,6 +17103,10 @@ impl ApplicationHandler for Game<'_> {
+@@ -16313,6 +17106,10 @@ impl ApplicationHandler for Game<'_> {
          {
              // MouseHandler.onMove with the pointer grabbed; applied once per frame.
              #[cfg(target_os = "android")]
@@ -28857,7 +29901,7 @@ index d45b62a..d10f38f 100644
              let (x, y) = {
                  if !horizon_client::android_runtime::note_input(
                      horizon_client::android_gamepad::InputMode::KeyboardMouse,
-@@ -16371,6 +17165,13 @@ impl Game<'_> {
+@@ -16371,6 +17168,13 @@ impl Game<'_> {
          if !ours {
              return;
          }
@@ -28871,7 +29915,7 @@ index d45b62a..d10f38f 100644
          #[cfg(target_os = "android")]
          if let WindowEvent::KeyboardInput { event, .. } = &mut event
              && !matches!(event.physical_key, PhysicalKey::Code(_))
-@@ -16494,6 +17295,19 @@ impl Game<'_> {
+@@ -16494,6 +17298,19 @@ impl Game<'_> {
          {
              return;
          }
@@ -28891,7 +29935,7 @@ index d45b62a..d10f38f 100644
          #[cfg(target_os = "android")]
          if matches!(&event,WindowEvent::KeyboardInput {event,..} if event.state==ElementState::Pressed && event.logical_key==winit::keyboard::Key::Named(winit::keyboard::NamedKey::BrowserBack))
          {
-@@ -16608,22 +17422,21 @@ impl Game<'_> {
+@@ -16608,22 +17425,21 @@ impl Game<'_> {
          #[cfg(target_os = "android")]
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
@@ -28919,7 +29963,7 @@ index d45b62a..d10f38f 100644
                      if horizon_client::touch_ui::output_dismisses(&out) {
                          crate::platform::hide();
                      }
-@@ -16634,30 +17447,89 @@ impl Game<'_> {
+@@ -16634,30 +17450,89 @@ impl Game<'_> {
                  && !txt.is_empty()
              {
                  let out = horizon_client::osk::Output::Text(txt.to_owned());
@@ -28944,7 +29988,6 @@ index d45b62a..d10f38f 100644
 -            self.pad.menu.keyboard_focus = false;
 -            let size = if let Some(r) = self.renderer.as_ref() {
 -                winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
--            } else if let Some(w) = self.window.as_ref() {
 +        if let WindowEvent::KeyboardInput { event, .. } = &event
 +            && event.state == ElementState::Pressed
 +            && (self
@@ -28992,7 +30035,7 @@ index d45b62a..d10f38f 100644
 +            self.pad.menu.keyboard_focus = false;
 +            let size = if let Some(r) = self.renderer.as_ref() {
 +                winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
-+            } else if let Some(w) = self.window.as_ref() {
+             } else if let Some(w) = self.window.as_ref() {
                  w.inner_size()
              } else {
                  return;
@@ -29022,7 +30065,7 @@ index d45b62a..d10f38f 100644
              if self.pad.touch.editor.is_some() {
                  let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
                  let mut b = HudBatch::new([size.width, size.height]);
-@@ -16691,7 +17563,18 @@ impl Game<'_> {
+@@ -16691,7 +17566,18 @@ impl Game<'_> {
                  }
              }
              if touch.phase == TouchPhase::Cancelled {
@@ -29042,7 +30085,7 @@ index d45b62a..d10f38f 100644
                  return;
              }
              let overlay_point = [
-@@ -16703,6 +17586,9 @@ impl Game<'_> {
+@@ -16703,6 +17589,9 @@ impl Game<'_> {
              self.pad.touch.in_menu = in_menu && !waiting_for_key;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -29052,7 +30095,7 @@ index d45b62a..d10f38f 100644
              let touch_controls_hidden = !crate::touch_visible()
                  && self.pad.touch.hud_opacity_scale <= 0.01
                  && self.pad.touch.editor.is_none();
-@@ -16779,6 +17665,25 @@ impl Game<'_> {
+@@ -16779,6 +17668,25 @@ impl Game<'_> {
                  {
                      return;
                  }
@@ -29078,7 +30121,7 @@ index d45b62a..d10f38f 100644
                  self.pad.in_use = true;
                  if !self.pad_in_menu() && !self.captured && self.focused {
                      self.capture(true);
-@@ -16791,7 +17696,9 @@ impl Game<'_> {
+@@ -16791,7 +17699,9 @@ impl Game<'_> {
                      ];
                      if let Some(slot) =
                          horizon_client::touch::hotbar_slot(batch.width, batch.height, point)
@@ -29089,7 +30132,7 @@ index d45b62a..d10f38f 100644
                              touch.location.x as f32 / size.width.max(1) as f32,
                              touch.location.y as f32 / size.height.max(1) as f32,
                          ])
-@@ -16849,8 +17756,18 @@ impl Game<'_> {
+@@ -16849,8 +17759,18 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -29109,7 +30152,7 @@ index d45b62a..d10f38f 100644
                      self.pad.touch.clear();
                      if let Err(error) = self.key_pressed(KeyCode::KeyT) {
                          log::warn!("Touch chat: {error}");
-@@ -16861,19 +17778,34 @@ impl Game<'_> {
+@@ -16861,19 +17781,34 @@ impl Game<'_> {
                      self.audio.play_button_click();
                      self.open_options(false);
                  } else if std::mem::take(&mut self.pad.touch.debug_requested) {
@@ -29146,7 +30189,7 @@ index d45b62a..d10f38f 100644
                  if !self.android_inventory_controls() {
                      self.pad.touch.clear_world_gesture();
                  }
-@@ -16886,6 +17818,22 @@ impl Game<'_> {
+@@ -16886,6 +17821,22 @@ impl Game<'_> {
                      self.android_virtual_touch(touch, event_loop, id);
                      return;
                  }
@@ -29169,7 +30212,7 @@ index d45b62a..d10f38f 100644
                  self.handle_window_event(
                      event_loop,
                      id,
-@@ -16894,7 +17842,19 @@ impl Game<'_> {
+@@ -16894,7 +17845,19 @@ impl Game<'_> {
                          position: touch.location,
                      },
                  );
@@ -29190,7 +30233,7 @@ index d45b62a..d10f38f 100644
                      self.handle_window_event(
                          event_loop,
                          id,
-@@ -16954,6 +17914,10 @@ impl Game<'_> {
+@@ -16954,6 +17917,10 @@ impl Game<'_> {
              }
          }
          if let WindowEvent::Focused(false) = &event {
@@ -29201,7 +30244,7 @@ index d45b62a..d10f38f 100644
              #[cfg(target_os = "android")]
              {
                  self.os_mouse_captured = false;
-@@ -16972,7 +17936,10 @@ impl Game<'_> {
+@@ -16972,7 +17939,10 @@ impl Game<'_> {
                  &mut self.physical_keys,
                  &self.settings.keys,
                  &mut self.toggles,
@@ -29213,7 +30256,7 @@ index d45b62a..d10f38f 100644
                  [
                      self.pad
                          .holds_action(&self.settings.controller, "key.sneak"),
-@@ -17124,6 +18091,45 @@ impl Game<'_> {
+@@ -17124,6 +18094,45 @@ impl Game<'_> {
          {
              return;
          }
@@ -29259,7 +30302,7 @@ index d45b62a..d10f38f 100644
          if self.pending_save.is_some() {
              match event {
                  WindowEvent::CloseRequested => {
-@@ -17322,7 +18328,7 @@ impl Game<'_> {
+@@ -17322,7 +18331,7 @@ impl Game<'_> {
                          // player sneaking or sprinting until the key is tapped.
                          for (slot, needs_toggle) in [
                              self.settings.toggle_crouch,
@@ -29268,7 +30311,7 @@ index d45b62a..d10f38f 100644
                              self.settings.toggle_attack,
                              self.settings.toggle_use,
                          ]
-@@ -17481,7 +18487,11 @@ impl Game<'_> {
+@@ -17481,7 +18490,11 @@ impl Game<'_> {
                      let bundle = bundles::takes_bundle_wheel(self.screen)
                          && d != 0.0
                          && self.bundle_scroll(scaled(raw_x), scaled(raw_y));
@@ -29281,7 +30324,7 @@ index d45b62a..d10f38f 100644
                          self.creative_screen.wheel(f64::from(d), &self.pack.names);
                      }
                      if self.screen == Screen::Inventory
-@@ -17572,26 +18582,7 @@ impl Game<'_> {
+@@ -17572,26 +18585,7 @@ impl Game<'_> {
                      button: MouseButton::Left,
                      ..
                  } if self.title.is_some() && state == ElementState::Pressed => {
@@ -29309,7 +30352,24 @@ index d45b62a..d10f38f 100644
                  }
                  WindowEvent::MouseInput { .. } if self.title.is_some() => {}
                  WindowEvent::MouseInput { state, button, .. } if self.book.is_some() => {
-@@ -18166,12 +19157,34 @@ impl Game<'_> {
+@@ -18028,6 +19022,16 @@ impl Game<'_> {
+                     {
+                         return Ok(());
+                     }
++                    // Mod Menu "Open Mod Menu" keybind (unbound by default).
++                    if self.screen == Screen::Playing
++                        && event.state == ElementState::Pressed
++                        && !event.repeat
++                        && horizon_client::keybinds::key_name(key).is_some_and(|n| {
++                            self.settings.keys.get("key.modmenu.open_menu") == n
++                        })
++                    {
++                        self.open_options_at(false, horizon_client::options_ui::Page::Mods);
++                    }
+                     // key.smoothCamera toggles the cinematic camera.
+                     if self.screen == Screen::Playing
+                         && event.state == ElementState::Pressed
+@@ -18166,12 +19170,34 @@ impl Game<'_> {
                      self.mods_frame(elapsed);
                      self.poll_moved_extras();
                      self.extras_retry()?;
@@ -29344,7 +30404,7 @@ index d45b62a..d10f38f 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18196,6 +19209,10 @@ impl Game<'_> {
+@@ -18196,6 +19222,10 @@ impl Game<'_> {
                      }
                      #[cfg(target_os = "android")]
                      let mut performance_sample = None;
@@ -29355,7 +30415,7 @@ index d45b62a..d10f38f 100644
                      if let Some(r) = self.renderer.as_mut() {
                          let cpu = now.elapsed().saturating_sub(r.last_wait);
                          if rendered {
-@@ -18218,8 +19235,78 @@ impl Game<'_> {
+@@ -18218,8 +19248,78 @@ impl Game<'_> {
                                  ms(render),
                              ];
                              self.frame_stats.record_phases(phases);
@@ -29434,7 +30494,7 @@ index d45b62a..d10f38f 100644
                                  performance_sample = crate::performance::record(
                                      ms(elapsed),
                                      ms(cpu),
-@@ -18235,6 +19322,11 @@ impl Game<'_> {
+@@ -18235,6 +19335,11 @@ impl Game<'_> {
                      if let Some(sample) = performance_sample {
                          crate::performance::submit(sample, self.android_performance_context());
                      }
@@ -29446,7 +30506,7 @@ index d45b62a..d10f38f 100644
                      self.limit_frame();
                      self.pause = self.pauses_game();
                      if let Some(server) = &self.integrated {
-@@ -18277,12 +19369,63 @@ impl Game<'_> {
+@@ -18277,12 +19382,63 @@ impl Game<'_> {
                      if !consumed && let Some(Err(error)) = finished {
                          log::warn!("Horizon: couldn't save the world icon: {error}");
                      }
@@ -29510,7 +30570,7 @@ index d45b62a..d10f38f 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18360,6 +19503,16 @@ impl Game<'_> {
+@@ -18360,6 +19516,16 @@ impl Game<'_> {
                  return;
              }
          }
@@ -29527,7 +30587,7 @@ index d45b62a..d10f38f 100644
          if self.pending_save.is_some() {
              match self.poll_closing_save() {
                  Ok(true) => crate::game::exit_app(event_loop),
-@@ -18379,7 +19532,12 @@ impl Game<'_> {
+@@ -18379,7 +19545,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -29541,7 +30601,7 @@ index d45b62a..d10f38f 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18392,12 +19550,23 @@ impl Game<'_> {
+@@ -18392,12 +19563,23 @@ impl Game<'_> {
              event_loop.exit();
              return;
          }
@@ -29566,7 +30626,7 @@ index d45b62a..d10f38f 100644
          self.pause_if_inactive();
          if self.options.frames.is_some() && self.started.elapsed() > self.options.timeout {
              self.error = Some("frame-limited run timed out".into());
-@@ -18433,6 +19602,17 @@ impl Game<'_> {
+@@ -18433,6 +19615,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -29584,7 +30644,7 @@ index d45b62a..d10f38f 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +19681,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +19694,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -29592,7 +30652,7 @@ index d45b62a..d10f38f 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +19726,10 @@ impl<'a> Game<'a> {
+@@ -18545,6 +19739,10 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -29603,7 +30663,7 @@ index d45b62a..d10f38f 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -18558,6 +19743,8 @@ impl<'a> Game<'a> {
+@@ -18558,6 +19756,8 @@ impl<'a> Game<'a> {
              destroying: HashMap::new(),
              destroy_delay: 0,
              use_delay: 0,
@@ -29612,7 +30672,7 @@ index d45b62a..d10f38f 100644
              creative,
              mode: if creative {
                  horizon_client::command::args::GameMode::Creative
-@@ -18719,6 +19906,8 @@ impl<'a> Game<'a> {
+@@ -18719,6 +19919,8 @@ impl<'a> Game<'a> {
              avatar: Default::default(),
              flash: 0,
              rain_sound_time: 0,
@@ -29621,7 +30681,7 @@ index d45b62a..d10f38f 100644
              lightning_seen: [0; 2],
              sleeping: None,
              sleep_timer: 0,
-@@ -18795,7 +19984,13 @@ impl<'a> Game<'a> {
+@@ -18795,7 +19997,13 @@ impl<'a> Game<'a> {
                  downloads
              }),
              skin_profiles: RefCell::new(horizon_client::skins::Resolver::new()),
@@ -29635,7 +30695,7 @@ index d45b62a..d10f38f 100644
              trim_slots: Vec::new(),
              cart_models: prepared.cart_models,
              riding: None,
-@@ -18885,6 +20080,8 @@ impl<'a> Game<'a> {
+@@ -18885,6 +20093,8 @@ impl<'a> Game<'a> {
              text_selection: Default::default(),
              saved_for_exit: false,
              pending_save: None,
@@ -29644,7 +30704,7 @@ index d45b62a..d10f38f 100644
              world_icon: None,
              forced_hit: None,
              tick_hit: None,
-@@ -18936,6 +20133,10 @@ impl<'a> Game<'a> {
+@@ -18936,6 +20146,10 @@ impl<'a> Game<'a> {
              border_renderer: Default::default(),
              border_state: Default::default(),
              tab_list: Default::default(),
@@ -29655,7 +30715,7 @@ index d45b62a..d10f38f 100644
              subtitles: Default::default(),
              adv: Default::default(),
              restore_player_state: true,
-@@ -19054,70 +20255,323 @@ impl WorldRestLoader {
+@@ -19054,66 +20268,319 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -29774,10 +30834,6 @@ index d45b62a..d10f38f 100644
 -        match self.pending_entry.take() {
 -            Some(PendingWorldEntry::Local {
 -                folder,
--                name,
--                seed,
--                creative,
--                create,
 +        if self.title.is_some() || self.pack_reload.is_some() {
 +            return None;
 +        }
@@ -30030,14 +31086,10 @@ index d45b62a..d10f38f 100644
 +        match self.pending_entry.take() {
 +            Some(PendingWorldEntry::Local {
 +                folder,
-+                name,
-+                seed,
-+                creative,
-+                create,
-             }) => {
-                 self.open_world(&folder, name.as_deref(), seed, creative, create.as_deref())?;
-             }
-@@ -19160,14 +20614,31 @@ impl Game<'_> {
+                 name,
+                 seed,
+                 creative,
+@@ -19160,14 +20627,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -30072,7 +31124,7 @@ index d45b62a..d10f38f 100644
              return;
          }
          if !self
-@@ -19403,6 +20874,24 @@ impl Progress {
+@@ -19403,6 +20887,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -30097,7 +31149,7 @@ index d45b62a..d10f38f 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19467,7 +20956,8 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
+@@ -19467,7 +20969,8 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
  /// `load_resources` binds them into the pack tables and `WorldCore`.
  struct CoreTables {
      assets: Assets,
@@ -30107,7 +31159,7 @@ index d45b62a..d10f38f 100644
      item_renderer: horizon_client::item_render::ItemRenderer,
      visibility: horizon_world::block_render::FaceVisibility,
      gameplay: GameplayTables,
-@@ -19487,6 +20977,302 @@ struct GameplayTables {
+@@ -19487,6 +20990,302 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -30410,7 +31462,7 @@ index d45b62a..d10f38f 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19495,8 +21281,32 @@ fn load_core(
+@@ -19495,8 +21294,32 @@ fn load_core(
      headless: bool,
      parallel: bool,
      progress: &Progress,
@@ -30444,7 +31496,7 @@ index d45b62a..d10f38f 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,17 +21318,45 @@ fn load_core(
+@@ -19508,17 +21331,45 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -30500,7 +31552,7 @@ index d45b62a..d10f38f 100644
                  Ok((render, item_renderer))
              });
              // Nor the face visibility the mesher and the block entity
-@@ -19527,18 +21365,22 @@ fn load_core(
+@@ -19527,18 +21378,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -30528,7 +31580,7 @@ index d45b62a..d10f38f 100644
              (
                  render.join(),
                  gameplay,
-@@ -19566,21 +21408,76 @@ fn load_core(
+@@ -19566,21 +21421,76 @@ fn load_core(
          render,
      }))
  }
@@ -30612,7 +31664,7 @@ index d45b62a..d10f38f 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19589,15 +21486,23 @@ fn gameplay_tables(
+@@ -19589,15 +21499,23 @@ fn gameplay_tables(
      );
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
@@ -30641,7 +31693,7 @@ index d45b62a..d10f38f 100644
          motion: motion?,
          behaviour_json,
          facts,
-@@ -19621,6 +21526,35 @@ fn load_resources(
+@@ -19621,6 +21539,35 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -30677,7 +31729,7 @@ index d45b62a..d10f38f 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19632,6 +21566,12 @@ fn load_resources(
+@@ -19632,6 +21579,12 @@ fn load_resources(
      let load_ui = |root: &std::path::Path| {
          if headless {
              UiResources::server(root)
@@ -30690,7 +31742,7 @@ index d45b62a..d10f38f 100644
          } else {
              UiResources::load(root, vanilla_root)
          }
-@@ -19660,17 +21600,35 @@ fn load_resources(
+@@ -19660,17 +21613,35 @@ fn load_resources(
              Some(ui)
          }
      };
@@ -30731,7 +31783,7 @@ index d45b62a..d10f38f 100644
              (Err(e), _) if packs => e.to_string(),
              (_, Ok(Err(e))) if packs => e,
              (_, Ok(Err(e))) => {
-@@ -19707,7 +21665,6 @@ fn load_resources(
+@@ -19707,7 +21678,6 @@ fn load_resources(
          collision,
      } = core;
      let assets = Arc::new(assets);
@@ -30739,7 +31791,7 @@ index d45b62a..d10f38f 100644
      let biomes = Arc::new(biomes);
      if let Some(folder) = launch_world {
          world_loading::preload_launch_world(folder, &root, assets.registry, biomes.clone());
-@@ -19746,16 +21703,73 @@ fn load_resources(
+@@ -19746,16 +21716,73 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -30817,7 +31869,7 @@ index d45b62a..d10f38f 100644
      if menu {
          log::info!(
              "Horizon: handoff CPU resources prepared on worker in {} ms",
-@@ -19767,7 +21781,14 @@ fn load_resources(
+@@ -19767,7 +21794,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -30833,7 +31885,7 @@ index d45b62a..d10f38f 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19793,10 +21814,11 @@ fn load_resources(
+@@ -19793,10 +21827,11 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -30847,7 +31899,7 @@ index d45b62a..d10f38f 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +21845,11 @@ fn load_resources(
+@@ -19823,10 +21858,11 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -30861,7 +31913,7 @@ index d45b62a..d10f38f 100644
          }
          None
      };
-@@ -19864,49 +21887,62 @@ fn load_world_rest(
+@@ -19864,49 +21900,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -30940,7 +31992,7 @@ index d45b62a..d10f38f 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +21982,21 @@ fn load_world_rest(
+@@ -19946,14 +21995,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -30964,7 +32016,7 @@ index d45b62a..d10f38f 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -19980,13 +22023,19 @@ fn load_world_rest(
+@@ -19980,13 +22036,19 @@ fn load_world_rest(
  
  /// CPU mip chains for the block sprites and world border.
  fn prepare_renderer_textures(pack: &PackResources) -> horizon_client::gfx::PreparedTextures {
@@ -30986,7 +32038,7 @@ index d45b62a..d10f38f 100644
      )
      .with_pbr(
          &assets.pbr_normals,
-@@ -20144,6 +22193,7 @@ fn hwnd(window: &Window) -> Option<isize> {
+@@ -20144,6 +22206,7 @@ fn hwnd(window: &Window) -> Option<isize> {
  pub(crate) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
      Frame {
          weather: &[],
@@ -30994,7 +32046,7 @@ index d45b62a..d10f38f 100644
          weather_time: horizon_client::weather::Time::new(0, 0.0),
          camera: glam::DVec3::new(0.5, 100.0, 0.5),
          yaw: 0.0,
-@@ -20450,6 +22500,9 @@ struct Loading {
+@@ -20450,6 +22513,9 @@ struct Loading {
      loaded: Option<std::result::Result<Loaded, String>>,
      renderer_job: Option<JoinHandle<std::result::Result<Renderer, String>>>,
      prepared_renderer: Option<Renderer>,
@@ -31004,7 +32056,7 @@ index d45b62a..d10f38f 100644
      /// The loader's `Done` arrived: its channel closing afterwards is expected.
      delivered: bool,
      handle: Option<JoinHandle<()>>,
-@@ -20458,6 +22511,75 @@ struct Loading {
+@@ -20458,6 +22524,75 @@ struct Loading {
      error: Option<Box<dyn std::error::Error>>,
  }
  impl Loading {
@@ -31080,7 +32132,7 @@ index d45b62a..d10f38f 100644
      /// Keep window/input/lifecycle events flowing while Vulkan creates the
      /// full game's textures and pipelines. The worker never owns a surface.
      fn prepare_renderer(&mut self) -> Result<()> {
-@@ -20527,10 +22649,10 @@ impl Loading {
+@@ -20527,10 +22662,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -31093,7 +32145,7 @@ index d45b62a..d10f38f 100644
                      result
                  })?,
          );
-@@ -20583,6 +22705,8 @@ impl Loading {
+@@ -20583,6 +22718,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -31102,7 +32154,7 @@ index d45b62a..d10f38f 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20606,6 +22730,12 @@ impl Loading {
+@@ -20606,6 +22743,12 @@ impl Loading {
              stop
          });
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
@@ -31115,7 +32167,7 @@ index d45b62a..d10f38f 100644
          match loading_renderer(
              window.clone(),
              offscreen,
-@@ -20616,7 +22746,34 @@ impl Loading {
+@@ -20616,7 +22759,34 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -31150,7 +32202,7 @@ index d45b62a..d10f38f 100644
              }
              Err(e) => {
                  #[cfg(target_os = "windows")]
-@@ -20663,11 +22820,25 @@ impl Loading {
+@@ -20663,11 +22833,25 @@ impl Loading {
          };
          let bundle = self.gui.as_ref().expect("the menu bundle was just set");
          if let Some(renderer) = &mut self.renderer {
@@ -31176,7 +32228,7 @@ index d45b62a..d10f38f 100644
              return;
          }
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-@@ -20683,6 +22854,7 @@ impl Loading {
+@@ -20683,6 +22867,7 @@ impl Loading {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
                  horizon_client::hud::GUI_SCALE.store(self.settings.gui_scale, Ordering::Relaxed);
                  self.renderer = Some(r);
@@ -31184,7 +32236,7 @@ index d45b62a..d10f38f 100644
              }
              Err(e) => self.error = Some(e),
          }
-@@ -20716,6 +22888,8 @@ impl Loading {
+@@ -20716,6 +22901,8 @@ impl Loading {
              crate::game::exit_app(event_loop);
              return;
          }
@@ -31193,7 +32245,7 @@ index d45b62a..d10f38f 100644
          #[cfg(target_os = "android")]
          if self.shown
              && self
-@@ -20734,6 +22908,25 @@ impl Loading {
+@@ -20734,6 +22921,25 @@ impl Loading {
              ));
              return;
          }
@@ -31219,7 +32271,7 @@ index d45b62a..d10f38f 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,6 +22980,13 @@ impl Loading {
+@@ -20787,6 +22993,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -31233,7 +32285,7 @@ index d45b62a..d10f38f 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20818,6 +23018,14 @@ impl Loading {
+@@ -20818,6 +23031,14 @@ impl Loading {
      }
      fn finish(&mut self, loaded: Loaded) -> Result<Option<split::Split<'static>>> {
          let handoff_at = Instant::now();
@@ -31248,7 +32300,7 @@ index d45b62a..d10f38f 100644
          let mut options = self.options.take().ok_or("loading already finished")?;
          options.resources = loaded.root.clone();
          // StartupMenu owns world selection until it can hand it to Game.
-@@ -20848,16 +23056,35 @@ impl Loading {
+@@ -20848,16 +23069,35 @@ impl Loading {
              .filter(|r| r.matches_sprite_layout(loaded.pack.render.texture_layers))
          {
              let assets = &loaded.pack.render;
@@ -31294,7 +32346,7 @@ index d45b62a..d10f38f 100644
              renderer.hud.sprite_animations = gui
                  .atlas
                  .sprite_animations
-@@ -20937,6 +23164,11 @@ impl Loading {
+@@ -20937,6 +23177,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -31306,7 +32358,7 @@ index d45b62a..d10f38f 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +23268,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +23281,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -31319,7 +32371,7 @@ index d45b62a..d10f38f 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +23304,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +23317,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -31330,7 +32382,7 @@ index d45b62a..d10f38f 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +23335,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +23348,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -31360,7 +32412,7 @@ index d45b62a..d10f38f 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21111,7 +23374,7 @@ fn loading_app(
+@@ -21111,7 +23387,7 @@ fn loading_app(
      let loading = Loading {
          window: None,
          renderer: None,
@@ -31369,7 +32421,7 @@ index d45b62a..d10f38f 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21126,6 +23389,7 @@ fn loading_app(
+@@ -21126,6 +23402,7 @@ fn loading_app(
          loaded: None,
          renderer_job: None,
          prepared_renderer: None,
@@ -31377,7 +32429,7 @@ index d45b62a..d10f38f 100644
          delivered: false,
          handle: Some(loader),
          shown: false,
-@@ -21171,7 +23435,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,7 +23448,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -31389,7 +32441,7 @@ index d45b62a..d10f38f 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +23557,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +23570,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -31398,7 +32450,7 @@ index d45b62a..d10f38f 100644
      if !synchronous_startup(&options) {
          return run_loading(options, early_settings, vanilla_root, None, started);
      }
-@@ -22237,4 +24504,5 @@ fn write_level_for_role(
+@@ -22237,4 +24517,5 @@ fn write_level_for_role(
  #[cfg(target_os = "android")]
  pub(crate) fn android_reset_bundled_mods() {
      android_bundled::reset();
@@ -39263,10 +40315,23 @@ index f019d1c..10b9285 100644
              if announce {
                  horizon_protocol::mod_list::set_local(announced);
 diff --git a/crates/horizon-client/src/game/native_hooks.rs b/crates/horizon-client/src/game/native_hooks.rs
-index f9886ae..0dfabb2 100644
+index f9886ae..4d3de2e 100644
 --- a/crates/horizon-client/src/game/native_hooks.rs
 +++ b/crates/horizon-client/src/game/native_hooks.rs
-@@ -1955,6 +1955,7 @@ impl Game<'_> {
+@@ -1214,6 +1214,12 @@ fn shake_pose(shake: NativeShake) -> glam::Mat4 {
+ /// the server sent them.
+ pub(super) struct OpenNativeScreen {
+     key: Pos,
++    /// The clicked block's real position. `key` is the container key,
++    /// which for a mod menu is a sentinel no block has (the synthetic
++    /// container entity must not clobber the real block entity copy), so
++    /// screens that need the block's chunk (the chunk loader map) read
++    /// this instead.
++    pos: Pos,
+     window: i32,
+     block: String,
+     screen: NativeScreen,
+@@ -1955,6 +1961,7 @@ impl Game<'_> {
  
      /// Before an authoritative server level's tick pass. `dimension` is its ID.
      pub(super) fn native_level_tick_pre(&mut self, dimension: &str) {
@@ -39274,7 +40339,7 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_level_tick_pre(self, mod_api::mods(), dimension);
      }
  
-@@ -2005,6 +2006,7 @@ impl Game<'_> {
+@@ -2005,6 +2012,7 @@ impl Game<'_> {
      /// `native_fill` and `native_text`. Skip a corner `native_corner_shown`
      /// says is taken.
      pub(super) fn native_hud(&mut self, batch: &mut HudBatch, corners: &mut Corners) {
@@ -39282,7 +40347,7 @@ index f9886ae..0dfabb2 100644
          super::android_bundled::native_hud(self, batch, corners);
          mod_api::dispatch_hud(self, mod_api::mods(), batch, corners);
      }
-@@ -2220,12 +2222,15 @@ impl Game<'_> {
+@@ -2220,12 +2228,15 @@ impl Game<'_> {
          draws: &mut Option<Vec<horizon_client::hud_layout::GuiDraw>>,
      ) {
          mod_api::dispatch_health_hud(self, mod_api::mods(), inputs, wi, hi, draws);
@@ -39298,7 +40363,7 @@ index f9886ae..0dfabb2 100644
          super::android_bundled::native_key(self, key, pressed);
          mod_api::dispatch_key(self, mod_api::mods(), key, pressed);
      }
-@@ -2667,6 +2672,7 @@ impl Game<'_> {
+@@ -2667,6 +2678,7 @@ impl Game<'_> {
      /// are logged and that namespace's are left out. API
      /// 145.
      pub(super) fn native_blocks(blocks: &mut Vec<horizon_mods::content::Block>) {
@@ -39306,7 +40371,7 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_blocks(mod_api::mods(), blocks);
      }
  
-@@ -2710,6 +2716,10 @@ impl Game<'_> {
+@@ -2710,6 +2722,10 @@ impl Game<'_> {
      /// Options > Mods lists the native mods: push yours.
      pub(super) fn native_mods(&mut self, mods: &mut Vec<NativeMod>) {
          super::android_bundled::native_mods(self, mods);
@@ -39317,7 +40382,7 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_mods(self, mod_api::mods(), mods);
      }
  
-@@ -2718,12 +2728,16 @@ impl Game<'_> {
+@@ -2718,12 +2734,16 @@ impl Game<'_> {
      /// and after each click.
      pub(super) fn native_settings(&mut self, mod_id: &str, buttons: &mut Vec<String>) {
          super::android_bundled::native_settings(self, mod_id, buttons);
@@ -39334,7 +40399,7 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_settings_click(self, mod_api::mods(), mod_id, button);
      }
  
-@@ -2772,6 +2786,7 @@ impl Game<'_> {
+@@ -2772,6 +2792,7 @@ impl Game<'_> {
          block: &str,
          entity: &mut Option<(String, Compound)>,
      ) {
@@ -39342,7 +40407,7 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_block_entity(self, mod_api::mods(), block, entity);
      }
  
-@@ -2789,6 +2804,7 @@ impl Game<'_> {
+@@ -2789,6 +2810,7 @@ impl Game<'_> {
      /// when a world opens. API 15.
      /// Set `ticks` to true to make it tick, and never clear a value an earlier mod or mixin set.
      pub(super) fn native_block_entity_ticks(&self, block: &str, ticks: &mut bool) {
@@ -39350,7 +40415,7 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_block_entity_ticks(self, mod_api::mods(), block, ticks);
      }
  
-@@ -2834,6 +2850,7 @@ impl Game<'_> {
+@@ -2834,6 +2856,7 @@ impl Game<'_> {
          block: &str,
          container: &mut Option<ModContainer>,
      ) {
@@ -39358,7 +40423,7 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_block_entity_container(self, mod_api::mods(), block, container);
      }
  
-@@ -3019,6 +3036,7 @@ impl Game<'_> {
+@@ -3019,6 +3042,7 @@ impl Game<'_> {
      /// what `native_block_entity_update_tag` gives when its chunk is sent or
      /// its block changes. API 17.
      pub(super) fn native_block_entity_tick(&mut self, pos: [i32; 3], entity: &mut ModBlockEntity) {
@@ -39366,7 +40431,7 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_block_entity_tick(self, mod_api::mods(), pos, entity);
      }
  
-@@ -3047,6 +3065,7 @@ impl Game<'_> {
+@@ -3047,6 +3071,7 @@ impl Game<'_> {
          entity: &ModBlockEntity,
          tag: &mut Option<Compound>,
      ) {
@@ -39374,7 +40439,7 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_block_entity_update_tag(mod_api::mods(), pos, entity, tag);
      }
  
-@@ -3294,6 +3313,7 @@ impl Game<'_> {
+@@ -3294,6 +3319,7 @@ impl Game<'_> {
      /// draws it). The server asks it too: a slot it hides is not in the menu
      /// there either, so shift-clicks never fill it. API 19.
      pub(super) fn native_screen(&self, block: &str, screen: &mut Option<NativeScreen>) {
@@ -39382,15 +40447,15 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_screen(self, mod_api::mods(), block, screen);
      }
  
-@@ -3311,6 +3331,7 @@ impl Game<'_> {
+@@ -3311,6 +3337,7 @@ impl Game<'_> {
          batch: &mut HudBatch,
          origin: [f32; 2],
      ) {
-+        super::zarust_chunkloaders::screen_draw(self, block, data, batch, origin);
++        super::zarust_chunkloaders::screen_draw(self, block, data, batch, origin, self.mod_screen.as_ref().map(|s| s.pos));
          mod_api::dispatch_screen_draw(self, mod_api::mods(), block, data, batch, origin);
      }
  
-@@ -3681,6 +3702,7 @@ impl Game<'_> {
+@@ -3681,6 +3708,7 @@ impl Game<'_> {
          right: bool,
          button: &mut Option<i32>,
      ) {
@@ -39398,15 +40463,15 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_screen_click(self, mod_api::mods(), block, data, at, right, button);
      }
  
-@@ -3694,6 +3716,7 @@ impl Game<'_> {
+@@ -3694,6 +3722,7 @@ impl Game<'_> {
          at: [f32; 2],
          lines: &mut Vec<String>,
      ) {
-+        super::zarust_chunkloaders::screen_tooltip(self, block, data, at, lines);
++        super::zarust_chunkloaders::screen_tooltip(self, block, data, at, lines, self.mod_screen.as_ref().map(|s| s.pos));
          mod_api::dispatch_screen_tooltip(self, mod_api::mods(), block, data, at, lines);
      }
  
-@@ -3707,6 +3730,7 @@ impl Game<'_> {
+@@ -3707,6 +3736,7 @@ impl Game<'_> {
          entity: &mut ModBlockEntity,
          id: i32,
      ) {
@@ -39414,7 +40479,7 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_menu_button(self, mod_api::mods(), pos, entity, id);
      }
  
-@@ -3777,6 +3801,7 @@ impl Game<'_> {
+@@ -3777,6 +3807,7 @@ impl Game<'_> {
      /// name vanilla has is left out. Asked again after a mod calls
      /// `native_refresh_commands`. API 8.
      pub(super) fn native_register_commands(&mut self, commands: &mut Vec<NativeCommand>) {
@@ -39422,7 +40487,7 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_register_commands(self, mod_api::mods(), commands);
      }
  
-@@ -3793,6 +3818,10 @@ impl Game<'_> {
+@@ -3793,6 +3824,10 @@ impl Game<'_> {
          command: &str,
          ran: &mut bool,
      ) {
@@ -39433,7 +40498,7 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_perform_command(self, mod_api::mods(), player, command, ran);
      }
  
-@@ -7757,6 +7786,8 @@ impl Game<'_> {
+@@ -7757,6 +7792,8 @@ impl Game<'_> {
      /// vanilla bundle component. None keeps the vanilla tooltip unchanged.
      pub(super) fn native_tooltip_component(&self, stack: &ItemStack, size: &mut Option<[f32; 2]>) {
          mod_api::dispatch_tooltip_component(self, mod_api::mods(), stack, size);
@@ -39442,7 +40507,7 @@ index f9886ae..0dfabb2 100644
      }
  
      /// Render the measured component at origin, inside the tooltip background.
-@@ -7769,6 +7800,11 @@ impl Game<'_> {
+@@ -7769,6 +7806,11 @@ impl Game<'_> {
          origin: [f32; 2],
          size: [f32; 2],
      ) {
@@ -39454,7 +40519,7 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_tooltip_component_draw(self, mod_api::mods(), stack, batch, origin, size);
      }
  
-@@ -8121,6 +8157,10 @@ impl Game<'_> {
+@@ -8121,6 +8163,10 @@ impl Game<'_> {
          canceled: &mut bool,
      ) {
          super::android_bundled::native_destroy_block(self, pos, state, canceled);
@@ -39465,7 +40530,7 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_destroy_block(self, mod_api::mods(), pos, state, canceled);
      }
  
-@@ -8134,6 +8174,8 @@ impl Game<'_> {
+@@ -8134,6 +8180,8 @@ impl Game<'_> {
          pos: [i32; 3],
          state: BlockStateId,
      ) {
@@ -39474,7 +40539,7 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_place_block(self, mod_api::mods(), stack, pos, state);
      }
  
-@@ -8151,6 +8193,9 @@ impl Game<'_> {
+@@ -8151,6 +8199,9 @@ impl Game<'_> {
          canceled: &mut bool,
      ) {
          super::android_bundled::native_right_click_block(self, pos, face, canceled);
@@ -39484,7 +40549,7 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_right_click_block(self, mod_api::mods(), pos, face, canceled);
      }
  
-@@ -8250,12 +8295,18 @@ impl Game<'_> {
+@@ -8250,12 +8301,18 @@ impl Game<'_> {
      /// player's own bytes, checked by nothing. Runs in the tick after it
      /// arrives, with no player's state swapped in. Server-side. API 40.
      pub(super) fn native_net_from_client(&mut self, player: u128, channel: &str, data: &[u8]) {
@@ -39503,7 +40568,7 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_net_from_server(self, mod_api::mods(), channel, data);
      }
  
-@@ -8339,6 +8390,7 @@ impl Game<'_> {
+@@ -8339,6 +8396,7 @@ impl Game<'_> {
      /// `native_server_players`, so `native_net_send_to_player` reaches them.
      /// Once a join, with no player's state swapped in. Server-side. API 57.
      pub(super) fn native_player_logged_in(&mut self, player: u128, name: &str) {
@@ -39511,7 +40576,7 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_player_logged_in(self, mod_api::mods(), player, name);
      }
  
-@@ -8349,6 +8401,7 @@ impl Game<'_> {
+@@ -8349,6 +8407,7 @@ impl Game<'_> {
      /// before it saves, with them still listed and able to get a last message.
      /// Server-side. API 57.
      pub(super) fn native_player_logged_out(&mut self, player: u128, name: &str) {
@@ -39519,6 +40584,22 @@ index f9886ae..0dfabb2 100644
          mod_api::dispatch_player_logged_out(self, mod_api::mods(), player, name);
      }
  
+@@ -10878,6 +10937,7 @@ impl Game<'_> {
+         if let Some(screen) = screen {
+             self.mod_screen = Some(OpenNativeScreen {
+                 key,
++                pos: t,
+                 window,
+                 block,
+                 screen,
+@@ -11705,6 +11765,7 @@ mod tests {
+     fn mod_screen_data_is_its_windows_only() {
+         let mut s = super::OpenNativeScreen {
+             key: (0, 0, 0),
++            pos: (0, 0, 0),
+             window: 4,
+             block: "gtmod:machine".into(),
+             screen: super::NativeScreen::default(),
 diff --git a/crates/horizon-client/src/game/native_net.rs b/crates/horizon-client/src/game/native_net.rs
 index fa3bef8..bf0ef76 100644
 --- a/crates/horizon-client/src/game/native_net.rs
@@ -39627,10 +40708,23 @@ index a3e84d6..7772fce 100644
  /// option values (`None` when the pack is unreadable).
  fn fingerprint(path: &Path) -> Option<u64> {
 diff --git a/crates/horizon-client/src/game/options.rs b/crates/horizon-client/src/game/options.rs
-index 25f791d..d6048f9 100644
+index 25f791d..9520a4a 100644
 --- a/crates/horizon-client/src/game/options.rs
 +++ b/crates/horizon-client/src/game/options.rs
-@@ -493,6 +493,7 @@ impl Game<'_> {
+@@ -412,6 +412,12 @@ impl Game<'_> {
+                     let _ = std::fs::create_dir_all(&dir);
+                     super::packs::open_folder(&dir);
+                 }
++                Event::OpenConfigsFolder => {
++                    let dir = Self::options_path().with_file_name("config");
++                    let _ = std::fs::create_dir_all(&dir);
++                    super::packs::open_folder(&dir);
++                }
++                Event::OpenModLink(url) => super::packs::open_uri(&url),
+                 Event::ListShaderPacks => {
+                     self.settings.shader_packs =
+                         horizon_client::shader_pack_list::scan(&Self::shader_packs_dir());
+@@ -493,6 +499,7 @@ impl Game<'_> {
          if let Some(r) = self.renderer.as_mut() {
              r.gamma = s.gamma;
              r.fullbright = s.extras.fullbright;
@@ -39638,7 +40732,7 @@ index 25f791d..d6048f9 100644
              r.improved_transparency = s.improved_transparency;
              let effective_present = if !s.vsync
                  && s.horizon.present_mode == horizon_client::graphics::PresentMode::Fifo
-@@ -644,6 +645,27 @@ impl Game<'_> {
+@@ -644,6 +651,27 @@ impl Game<'_> {
          if (!self.settings.vsync || self.settings.max_fps >= 260)
              && !self.settings.horizon.battery
          {
@@ -45999,6 +47093,62 @@ index 3395b14..927c506 100644
          horizon_client::hud_layout::paint(batch, &self.gui.atlas, &draws);
      }
  }
+diff --git a/crates/horizon-client/src/game/screens.rs b/crates/horizon-client/src/game/screens.rs
+index 7277ac9..3dd6a04 100644
+--- a/crates/horizon-client/src/game/screens.rs
++++ b/crates/horizon-client/src/game/screens.rs
+@@ -130,7 +130,9 @@ fn feedback_link() -> &'static str {
+ /// `PauseScreen.createPauseMenu`'s icon tooltips (`SpriteIconButton.withTootip`).
+ const ICON_LABELS: [&str; 4] = [
+     "menu.reportBugs",
+-    "menu.sendFeedback",
++    // Mod Menu Icon style (original default): Mods replaces the
++    // Feedback slot in the pause icon row.
++    "Mods",
+     "gui.friends.open",
+     "menu.playerReporting",
+ ];
+@@ -290,7 +292,7 @@ impl Game<'_> {
+                 let t = |key: &str| Text::translate(key, &[]).plain();
+                 let key = [
+                     "menu.reportBugs",
+-                    "menu.sendFeedback",
++                    "Mods",
+                     "",
+                     "menu.playerReporting",
+                 ][i];
+@@ -305,10 +307,21 @@ impl Game<'_> {
+             // SpriteIconButton.CenteredIcon: the 15x15 sprite at
+             // x + width / 2 - 15 / 2 in integer pixels, untinted even
+             // when the button is inactive.
+-            batch.sprite_scaled(atlas, sprite, x + 3.0, y + 3.0, 15.0, 15.0, u32::MAX);
++            if i == 1 {
++                // Mod Menu list icon (own art): three rows with dots.
++                for row in 0..3 {
++                    let ly = y + 5.0 + row as f32 * 5.0;
++                    batch.fill(atlas, x + 4.0, ly, 2.0, 2.0, u32::MAX);
++                    batch.fill(atlas, x + 8.0, ly, 8.0, 2.0, u32::MAX);
++                }
++            } else {
++                batch.sprite_scaled(atlas, sprite, x + 3.0, y + 3.0, 15.0, 15.0, u32::MAX);
++            }
+             if hover {
+                 tooltip = Some(if i == FRIENDS_ICON {
+                     Text::literal(horizon_client::friends_screen::TITLE)
++                } else if i == 1 {
++                    Text::literal("Mods")
+                 } else {
+                     Text::translate(ICON_LABELS[i], &[])
+                 });
+@@ -344,7 +357,7 @@ impl Game<'_> {
+             }
+             // ConfirmLinkScreen.confirmLink(this, CommonLinks...) on the pause screen.
+             12 => self.confirm_trusted_link(BUGS_LINK, Screen::Paused),
+-            13 => self.confirm_trusted_link(feedback_link(), Screen::Paused),
++            13 => self.open_options_at(false, horizon_client::options_ui::Page::Mods),
+             // addCustomDialogButtons: DialogConnectionAccess.openDialog of the
+             // additions dialog, from the pause menu.
+             14 => {
 diff --git a/crates/horizon-client/src/game/server_packs.rs b/crates/horizon-client/src/game/server_packs.rs
 index 8fa16a4..404bfc7 100644
 --- a/crates/horizon-client/src/game/server_packs.rs
@@ -46043,7 +47193,7 @@ index 417fbc1..6b601c9 100644
              .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
              .and_then(|v| {
 diff --git a/crates/horizon-client/src/game/startup_menu.rs b/crates/horizon-client/src/game/startup_menu.rs
-index 79d4a50..bfe48b5 100644
+index 79d4a50..0681970 100644
 --- a/crates/horizon-client/src/game/startup_menu.rs
 +++ b/crates/horizon-client/src/game/startup_menu.rs
 @@ -105,6 +105,8 @@ impl StartupMenu {
@@ -46072,7 +47222,20 @@ index 79d4a50..bfe48b5 100644
              renderer.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
          }
          horizon_client::hud::GUI_SCALE.store(self.settings.gui_scale, Ordering::Relaxed);
-@@ -772,6 +777,18 @@ impl Loading {
+@@ -656,6 +661,12 @@ impl Loading {
+                     let _ = std::fs::create_dir_all(&dir);
+                     packs::open_folder(&dir);
+                 }
++                Event::OpenConfigsFolder => {
++                    let dir = Game::options_path().with_file_name("config");
++                    let _ = std::fs::create_dir_all(&dir);
++                    packs::open_folder(&dir);
++                }
++                Event::OpenModLink(url) => packs::open_uri(&url),
+                 Event::ListShaderPacks => {
+                     self.settings.shader_packs =
+                         horizon_client::shader_pack_list::scan(&Game::shader_packs_dir());
+@@ -772,6 +783,18 @@ impl Loading {
          self.menu_option_events(events);
      }
  
@@ -46091,7 +47254,7 @@ index 79d4a50..bfe48b5 100644
      fn menu_action(&mut self, event_loop: &dyn EventLoopCtl, action: Action) {
          #[cfg(target_os = "android")]
          if !matches!(action, Action::None) {
-@@ -811,7 +828,9 @@ impl Loading {
+@@ -811,7 +834,9 @@ impl Loading {
          if let Some(ed) = self.menu.controls.editor.as_mut()
              && std::mem::take(&mut ed.keyboard_request)
          {
@@ -46102,7 +47265,7 @@ index 79d4a50..bfe48b5 100644
                  ed.save_desc_input.clone()
              } else {
                  ed.save_name_input.clone()
-@@ -864,6 +883,13 @@ impl Loading {
+@@ -864,6 +889,13 @@ impl Loading {
                      continue;
                  }
              }
@@ -46116,7 +47279,7 @@ index 79d4a50..bfe48b5 100644
              if horizon_client::touch_ui::apply_editor_or_preset_output(
                  self.menu.controls.editor.as_mut(),
                  self.menu.touch.preset_dialog.as_mut(),
-@@ -2348,6 +2374,25 @@ impl Loading {
+@@ -2348,6 +2380,25 @@ impl Loading {
          let Some(gui) = &self.gui else {
              // The pack's screens do not exist yet: the boot screen holds the
              // window, the wordmark and the console's lines while they load.
@@ -46142,7 +47305,7 @@ index 79d4a50..bfe48b5 100644
              let logs = horizon_client::logging::recent_lines();
              horizon_client::ui_theme::draw_boot(&self.boot, batch, &logs);
              return;
-@@ -2382,6 +2427,22 @@ impl Loading {
+@@ -2382,6 +2433,22 @@ impl Loading {
              && self.menu.controls.editor.is_none();
          #[cfg(not(target_os = "android"))]
          let android_boot_loading = false;
@@ -46165,7 +47328,7 @@ index 79d4a50..bfe48b5 100644
          if self.menu.pending.is_some() || android_boot_loading {
              horizon_client::level_loading::draw_loading_overlay(
                  batch,
-@@ -2439,6 +2500,20 @@ impl Loading {
+@@ -2439,6 +2506,20 @@ impl Loading {
                  self.menu.cursor,
                  self.settings.file.bool("hideSplashTexts"),
              );
@@ -48083,10 +49246,10 @@ index a401f80..b49e0ff 100644
                  horizon_client::vanillagen::forget_shared_data();
 diff --git a/crates/horizon-client/src/game/zarust_chunkloaders.rs b/crates/horizon-client/src/game/zarust_chunkloaders.rs
 new file mode 100644
-index 0000000..d84c05c
+index 0000000..99a5cb1
 --- /dev/null
 +++ b/crates/horizon-client/src/game/zarust_chunkloaders.rs
-@@ -0,0 +1,1845 @@
+@@ -0,0 +1,1856 @@
 +//! ZaRust Chunk Loaders: a clean-room port of the public behaviour of the
 +//! Chunk Loaders mod (SuperMartijn642) — four loader blocks (1x1, 3x3, 5x5,
 +//! 7x7 chunks), a map GUI whose cells toggle chunks loaded and ticking, the
@@ -49419,8 +50582,11 @@ index 0000000..d84c05c
 +
 +/// Owner of the loader whose menu is open on this client, from the block
 +/// entity copy the server sent (`block_entity_update_tag`).
-+fn open_loader_owner(game: &Game<'_>) -> Option<u128> {
-+    let key = game.container?;
++fn open_loader_owner(game: &Game<'_>, pos: Option<(i32, i32, i32)>) -> Option<u128> {
++    // The real block position, not `game.container`: for a mod menu the
++    // container key is a sentinel (i32::MIN, 0, 0), which made every
++    // terrain tile "unknown chunk" and the owner unreadable.
++    let key = pos.or(game.container)?;
 +    match game.world.block_entities.get(&key) {
 +        Some(BlockEntity::Mod(entity)) if tier_of_block(&entity.id).is_some() => {
 +            Some(read_nbt(entity).0)
@@ -49445,22 +50611,28 @@ index 0000000..d84c05c
 +fn terrain_tiles(
 +    game: &Game<'_>,
 +    diameter: u8,
++    pos: Option<(i32, i32, i32)>,
 +) -> Vec<Option<[u32; 256]>> {
 +    use std::cell::RefCell;
 +    thread_local! {
 +        static CACHE: RefCell<Option<((i32, i32, i32), u8, u64, std::time::Instant, Vec<Option<[u32; 256]>>)>> =
 +            const { RefCell::new(None) };
 +    }
-+    let Some(key) = game.container else {
++    let Some(key) = pos.or(game.container) else {
 +        return Vec::new();
 +    };
 +    let revision = game.world.revision;
 +    CACHE.with(|cell| {
 +        let mut slot = cell.borrow_mut();
 +        if let Some((pos, d, rev, at, tiles)) = slot.as_ref() {
-+            if *pos == key && *d == diameter && *rev == revision
-+                || *pos == key && *d == diameter && at.elapsed() < std::time::Duration::from_secs(1)
++            // Fresh for a second; after that always rescan (the old
++            // condition returned the cache forever while the world
++            // revision stood still, so tiles first scanned before their
++            // chunks streamed in stayed dark grey).
++            if *pos == key && *d == diameter
++                && at.elapsed() < std::time::Duration::from_secs(1)
 +            {
++                let _ = rev;
 +                return tiles.clone();
 +            }
 +        }
@@ -49488,6 +50660,7 @@ index 0000000..d84c05c
 +    data: &[i32],
 +    batch: &mut HudBatch,
 +    origin: [f32; 2],
++    pos: Option<(i32, i32, i32)>,
 +) {
 +    if tier_of_block(block).is_none() {
 +        return;
@@ -49505,7 +50678,7 @@ index 0000000..d84c05c
 +    let tile = pitch - 2.0;
 +    let border = (tile * 2.0 / 20.0).max(1.0);
 +    let map_px = tile - border * 2.0;
-+    let tiles = terrain_tiles(game, diameter);
++    let tiles = terrain_tiles(game, diameter, pos);
 +    for cell in 0..d * d {
 +        let x = origin[0] + grid[0] + (cell % d) as f32 * pitch + 1.0;
 +        let y = origin[1] + grid[1] + (cell / d) as f32 * pitch + 1.0;
@@ -49619,6 +50792,7 @@ index 0000000..d84c05c
 +    data: &[i32],
 +    at: [f32; 2],
 +    lines: &mut Vec<String>,
++    pos: Option<(i32, i32, i32)>,
 +) {
 +    if tier_of_block(block).is_none() || !lines.is_empty() {
 +        return;
@@ -49629,7 +50803,7 @@ index 0000000..d84c05c
 +    };
 +    let gui = unpack_data(data);
 +    let loaded = gui.mask >> cell & 1 == 1;
-+    if let Some(key) = game.container {
++    if let Some(key) = pos.or(game.container) {
 +        if let Some((x, z)) = cell_chunk([key.0, key.1, key.2], diameter, cell) {
 +            lines.push(format!("Chunk {x}, {z}"));
 +        }
@@ -49645,7 +50819,7 @@ index 0000000..d84c05c
 +    if gui.other_mask >> cell & 1 == 1 {
 +        lines.push("§6Also loaded by another player".to_owned());
 +    }
-+    if let Some(owner) = open_loader_owner(game) {
++    if let Some(owner) = open_loader_owner(game, pos) {
 +        if owner != 0 && owner != client_uuid(game) {
 +            lines.push("§7Owned by another player".to_owned());
 +        }
@@ -54933,19 +56107,20 @@ index fa4540f..b126a61 100644
      for (name, d) in raw {
          let float = |key: &str| -> Result<f32> {
 diff --git a/crates/horizon-client/src/lib.rs b/crates/horizon-client/src/lib.rs
-index 0cccc7a..0ad2aa9 100644
+index 0cccc7a..1077245 100644
 --- a/crates/horizon-client/src/lib.rs
 +++ b/crates/horizon-client/src/lib.rs
-@@ -13,7 +13,7 @@ pub use horizon_client_render::{
+@@ -13,15 +13,15 @@ pub use horizon_client_render::{
      assets, atlas_sources, audio, auth, ban_notice, bidi, biome, block_entities, block_entity_anim,
      block_entity_render, border_render, breaking, brewing, camera, chat, chunk, chunk_map, clouds,
      collisions, command_block, containers, crash, datapack, dynamic_light, effects, environment,
 -    extras, fast_hash, fog, font, gfx, graphics, graphics_style, graphics_ui, hdr_calibration, hud,
 +    extras, far_rd, fast_hash, fog, font, gfx, graphics, graphics_style, graphics_ui, hdr_calibration, hud,
      hud_layout, hud_overlays, inventory_effects, java_text, jigsaw_block, level_loading, light,
-     lod, logging, menu_blur, mesher, minimap, mipmap, mod_browser, mod_list, model_library, models,
+-    lod, logging, menu_blur, mesher, minimap, mipmap, mod_browser, mod_list, model_library, models,
++    lod, logging, menu_blur, mesher, minimap, mipmap, mod_browser, mod_list, modmenu, model_library, models,
      multiline_edit, native_emissive, options_file, options_fixes, options_ui, overlay, pack_screen,
-@@ -21,7 +21,7 @@ pub use horizon_client_render::{
+     packs, par, particles, poi_sections, post_chain, potent_sulfur, preedit, providers,
      screen_draw, screen_effects, sculk, section_mask, settings, shader_options, shader_pack_list,
      signs, skins, sound_engine, sound_events, sound_preview, spans, split_layout, split_profiles,
      sprites, streaming, structure_block, tab_list, telemetry, test_block, test_instance_block,
@@ -62403,7 +63578,7 @@ index 83e7694..286a4e4 100644
                  view_distance: 10,
                  simulation_distance: 10,
 diff --git a/crates/horizon-client/src/title.rs b/crates/horizon-client/src/title.rs
-index 3e65c63..0564b02 100644
+index 3e65c63..2ba310d 100644
 --- a/crates/horizon-client/src/title.rs
 +++ b/crates/horizon-client/src/title.rs
 @@ -23,6 +23,7 @@ mod onboarding;
@@ -62423,7 +63598,15 @@ index 3e65c63..0564b02 100644
      /// SafetyScreen: the warning before the first Multiplayer click, with its
      /// "Do not show this screen again" box.
      MultiplayerWarning {
-@@ -426,6 +429,8 @@ pub struct Title {
+@@ -352,6 +355,7 @@ pub enum Action {
+     None,
+     Quit,
+     Options,
++    Mods,
+     Accessibility,
+     Language,
+     /// AccessibilityOnboardingScreen's Music & Sounds button.
+@@ -426,6 +430,8 @@ pub struct Title {
      erase_check: Cell<[f32; 4]>,
      /// The folder to open next, once that backup has finished.
      open_request: Option<String>,
@@ -62432,7 +63615,7 @@ index 3e65c63..0564b02 100644
      /// EditWorldScreen's and WorldOpenFlows' `SystemToast` and its slide.
      toast: Option<(crate::toasts::Slide, WorldToast)>,
      icons: RefCell<std::collections::HashMap<PathBuf, (std::time::SystemTime, Option<Vec<u8>>)>>,
-@@ -451,6 +456,15 @@ pub struct Title {
+@@ -451,6 +457,15 @@ pub struct Title {
      preparing: bool,
      /// The confirm screen's Back: the Data Packs screen reopens.
      reopen_data_packs: bool,
@@ -62448,7 +63631,7 @@ index 3e65c63..0564b02 100644
  }
  pub(crate) struct Button {
      x: f32,
-@@ -698,6 +712,7 @@ impl Title {
+@@ -698,6 +713,7 @@ impl Title {
              optimize: None,
              erase_check: Cell::new([0.0; 4]),
              open_request: None,
@@ -62456,7 +63639,7 @@ index 3e65c63..0564b02 100644
              toast: None,
              icons: RefCell::new(std::collections::HashMap::new()),
              uploaded_icon_slots: RefCell::new(std::collections::HashMap::new()),
-@@ -711,14 +726,139 @@ impl Title {
+@@ -711,14 +727,139 @@ impl Title {
              confirm_experiments: RefCell::new(None),
              preparing: false,
              reopen_data_packs: false,
@@ -62597,7 +63780,7 @@ index 3e65c63..0564b02 100644
          self.create_return_to_main = worlds.is_empty();
          self.mode = if worlds.is_empty() {
              Self::new_world()
-@@ -742,6 +882,7 @@ impl Title {
+@@ -742,6 +883,7 @@ impl Title {
      /// back empty (the last world deleted, say) opens a fresh Create New
      /// World, whose Cancel goes to the title screen.
      fn return_to_list(&mut self, folder: Option<&str>) {
@@ -62605,7 +63788,7 @@ index 3e65c63..0564b02 100644
          let worlds = list_worlds(&self.saves);
          *self.recent.borrow_mut() = None;
          if worlds.is_empty() {
-@@ -1070,6 +1211,7 @@ impl Title {
+@@ -1070,6 +1212,7 @@ impl Title {
      }
      /// Polling is done once per rendered frame so filesystem work never blocks drawing.
      pub fn poll_backup(&mut self) {
@@ -62613,7 +63796,7 @@ index 3e65c63..0564b02 100644
          self.poll_onboarding(std::time::Instant::now());
          self.poll_account();
          self.poll_optimize();
-@@ -1145,6 +1287,23 @@ impl Title {
+@@ -1145,6 +1288,23 @@ impl Title {
          self.toast.is_some()
      }
      /// The world a finished backup made before its upgrade opens next.
@@ -62637,7 +63820,7 @@ index 3e65c63..0564b02 100644
      pub fn take_open_request(&mut self) -> Option<String> {
          self.open_request.take()
      }
-@@ -1447,17 +1606,7 @@ impl Title {
+@@ -1447,17 +1607,7 @@ impl Title {
          let path = self.saves.join(&world.folder).join("icon.png");
          let mut icons = self.icons.borrow_mut();
          if !icons.contains_key(&path) {
@@ -62656,7 +63839,7 @@ index 3e65c63..0564b02 100644
              icons.insert(path.clone(), entry);
          }
          let entry_ref = icons.get(&path);
-@@ -1491,6 +1640,7 @@ impl Title {
+@@ -1491,6 +1641,7 @@ impl Title {
      /// Saves changed behind the screens' back (agent control renamed or deleted a world): the
      /// list shows them again.
      pub fn worlds_changed(&mut self) {
@@ -62664,7 +63847,7 @@ index 3e65c63..0564b02 100644
          if matches!(self.mode, Mode::Select { .. }) {
              self.return_to_list(None);
          }
-@@ -1595,8 +1745,10 @@ impl Title {
+@@ -1595,12 +1746,27 @@ impl Title {
                          y + 48.0,
                          200.0,
                          &lang::get_or("menu.online", "Minecraft Realms"),
@@ -62675,9 +63858,45 @@ index 3e65c63..0564b02 100644
 +                        self.allows_multiplayer,
 +                        8,
                      ),
++                    // Mod Menu Classic (original): full-width Mods button
++                    // below Realms, with the live mod count.
                      b(
                          cx - 100.0,
-@@ -2023,6 +2175,15 @@ impl Title {
+-                        y + 96.0,
++                        y + 72.0,
++                        200.0,
++                        &crate::modmenu::mods_button_text(
++                            &crate::modmenu::all(Vec::new()),
++                            &crate::modmenu::Config::default(),
++                        ),
++                        true,
++                        9,
++                    ),
++                    b(
++                        cx - 100.0,
++                        y + 120.0,
+                         98.0,
+                         &lang::get_or("menu.options", "Options..."),
+                         true,
+@@ -1608,7 +1774,7 @@ impl Title {
+                     ),
+                     b(
+                         cx + 2.0,
+-                        y + 96.0,
++                        y + 120.0,
+                         98.0,
+                         &lang::get_or("menu.quit", "Quit Game"),
+                         true,
+@@ -1632,7 +1798,7 @@ impl Title {
+                 {
+                     let mut button = b(
+                         cx - 34.0 + i as f32 * 24.0,
+-                        y + 72.0,
++                        y + 96.0,
+                         20.0,
+                         &lang::get_or(key, plain),
+                         true,
+@@ -2023,6 +2189,15 @@ impl Title {
                  .into_iter()
                  .map(|(x, y, bw, label, enabled, id)| b(x, y, bw, &label, enabled, id))
                  .collect(),
@@ -62693,7 +63912,7 @@ index 3e65c63..0564b02 100644
          }
      }
      /// The screen this mode is, as the narrator reads it: its id and
-@@ -2202,6 +2363,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -2202,6 +2377,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                  ),
              ),
              Mode::Multiplayer(_) => return None,
@@ -62701,7 +63920,7 @@ index 3e65c63..0564b02 100644
          };
          Some(info)
      }
-@@ -2329,10 +2491,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -2329,12 +2505,16 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                      }
                  }
                  #[cfg(target_os = "android")]
@@ -62712,8 +63931,17 @@ index 3e65c63..0564b02 100644
 +                let version = format!("{} Rust", horizon_core::VANILLA_VERSION);
                  #[cfg(not(target_os = "android"))]
                  let version = format!("Horizon {} (Rust)", horizon_core::VANILLA_VERSION);
++                let version = format!(
++                    "{version} ({} mods loaded)",
++                    crate::modmenu::mod_count(
++                        &crate::modmenu::all(Vec::new()),
++                        &crate::modmenu::Config::default(),
++                    )
++                );
                  batch.text(atlas, &version, 2.0, h - 10.0, u32::MAX, true);
-@@ -2960,6 +3119,15 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+                 // A nightly names its build in the top-left corner, the one spot no button reaches at any GUI
+                 // scale, so screenshots and reports say which build they come from.
+@@ -2960,6 +3140,15 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                  self.started,
                  cursor,
              ),
@@ -62729,7 +63957,7 @@ index 3e65c63..0564b02 100644
          }
          for b in self.buttons(w, h) {
              crate::widgets::record(&b.label, [b.x, b.y, b.w, 20.0], b.enabled);
-@@ -3216,6 +3384,22 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -3216,6 +3405,23 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                  self.mode = Mode::Multiplayer(crate::multiplayer::Screen::list(&self.saves));
                  Action::None
              }
@@ -62737,6 +63965,7 @@ index 3e65c63..0564b02 100644
 +                self.mode = Mode::Realms(crate::realms::Screen::new());
 +                Action::None
 +            }
++            (Mode::Main, Some(9)) => Action::Mods,
 +            (Mode::Realms(screen), hit) => match screen.click(hit, x, y, (w, h)) {
 +                crate::realms::Outcome::Back => {
 +                    self.mode = Mode::Main;
@@ -62752,7 +63981,7 @@ index 3e65c63..0564b02 100644
              (Mode::MultiplayerWarning { .. }, Some(71)) => {
                  self.mode = Mode::Main;
                  Action::None
-@@ -3546,6 +3730,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -3546,6 +3752,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
          }
          match &mut self.mode {
              Mode::Multiplayer(screen) => screen.focused_text(),
@@ -62760,7 +63989,7 @@ index 3e65c63..0564b02 100644
              mode => caret_field(mode, self.search_focused, &mut self.search),
          }
      }
-@@ -3615,6 +3800,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -3615,6 +3822,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                  .filter(|(id, _)| id == focus)
                  .map(|(_, rect)| rect),
              Mode::Multiplayer(screen) => screen.focused_box((w, h)),
@@ -62768,7 +63997,7 @@ index 3e65c63..0564b02 100644
              _ => None,
          }
      }
-@@ -3753,6 +3939,10 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -3753,6 +3961,10 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
      }
      /// Tab navigation through widgets and fields in either forward or reverse order.
      pub fn tab_dir(&mut self, reverse: bool, size: (f32, f32)) {
@@ -62779,7 +64008,7 @@ index 3e65c63..0564b02 100644
          if self.rules.get_mut().is_some() {
              return;
          }
-@@ -4226,6 +4416,11 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -4226,6 +4438,11 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
          {
              return;
          }
@@ -62791,7 +64020,7 @@ index 3e65c63..0564b02 100644
          match &self.mode {
              // OptimizeWorldScreen: `shouldCloseOnEsc` is false; the Backup wait takes no input.
              Mode::Backup { .. } | Mode::Optimize { .. } => {}
-@@ -4321,6 +4516,7 @@ fn caret_field<'a>(
+@@ -4321,6 +4538,7 @@ fn caret_field<'a>(
              _ => None,
          },
          Mode::Multiplayer(screen) => screen.focused_text(),
@@ -71270,10 +72499,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..1d160fb
+index 0000000..1a3fe03
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,28117 @@
+@@ -0,0 +1,28110 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +index 8d067e6..164a698 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
@@ -83150,7 +84379,7 @@ index 0000000..1d160fb
 +     @Serializable data object Favorites : NormalNavKey {
 +         @Contextual override val title: AndroidStringText = androidText(R.string.download_category_favorites)
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/AccountManageScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/AccountManageScreen.kt
-+index 8aeecbc..65a7860 100644
++index 8aeecbc..1370e5c 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/AccountManageScreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/AccountManageScreen.kt
 +@@ -69,6 +69,8 @@ import com.movtery.zalithlauncher.game.account.yggdrasil.PlayerProfile
@@ -83185,20 +84414,7 @@ index 0000000..1d160fb
 +                     ?.inputStream()?.use { it.readBytes() }
 +             }
 +         }
-+@@ -392,6 +405,12 @@ private fun MicrosoftLoginOperation(
-+                         )
-+                     )
-+                 },
-++                onApplyCustomCape = { made ->
-++                    // ZaRust R74: the custom cape replaces any gallery pick.
-++                    ZaRustCapes.choose(account.uniqueUUID, null)
-++                    ZaRustCustomCape.choose(account.uniqueUUID, made.hash)
-++                    AccountsManager.refreshWardrobe()
-++                },
-+                 openLink = actions.openLink
-+             )
-+         }
-+@@ -698,13 +717,12 @@ private fun AccountsLayout(
++@@ -698,13 +711,12 @@ private fun AccountsLayout(
 +                         account = account,
 +                         onSelected = { AccountsManager.setCurrentAccount(it) },
 +                         openChangeSkinDialog = {
@@ -83217,7 +84433,7 @@ index 0000000..1d160fb
 +                         },
 +                         onRefreshClick = {
 +                             actions.onIntent(
-+@@ -790,8 +808,23 @@ private fun AccountSkinOperation(
++@@ -790,8 +802,29 @@ private fun AccountSkinOperation(
 +                     actions.onIntent(AccountManageIntent.ApplySkin(account, file, model))
 +                 },
 +                 onApplyCape = { cape ->
@@ -83238,6 +84454,12 @@ index 0000000..1d160fb
 ++                            AccountsManager.refreshWardrobe()
 ++                        }
 ++                    }
+++                },
+++                onApplyCustomCape = { made ->
+++                    // ZaRust R74: the custom cape replaces any gallery pick.
+++                    ZaRustCapes.choose(account.uniqueUUID, null)
+++                    ZaRustCustomCape.choose(account.uniqueUUID, made.hash)
+++                    AccountsManager.refreshWardrobe()
 ++                },
 ++                openLink = actions.openLink
 +             )

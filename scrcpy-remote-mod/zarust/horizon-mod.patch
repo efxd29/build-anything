@@ -10670,10 +10670,10 @@ index b6d47b0..546cc92 100644
      fn tables() -> LightTables {
 diff --git a/crates/horizon-client-render/src/lightmap.rs b/crates/horizon-client-render/src/lightmap.rs
 new file mode 100644
-index 0000000..929d6e7
+index 0000000..bb5cd71
 --- /dev/null
 +++ b/crates/horizon-client-render/src/lightmap.rs
-@@ -0,0 +1,418 @@
+@@ -0,0 +1,462 @@
 +//! The 16x16 lightmap, as vanilla 26.3's `shaders/core/lightmap.fsh` computes it (the same file
 +//! in 26.4): one colour per (block light, sky light) pair. Kept free of the renderer so the
 +//! numbers can be tested against the vanilla formula.
@@ -10870,6 +10870,24 @@ index 0000000..929d6e7
 +    c
 +}
 +
++/// ZaRust Round 60: how much the Brightness option lifts the dark end of the lightmap, on top
++/// of vanilla's `notGamma` mix. Ben: the middle (default) is still dark and even Bright leaves
++/// caves barely visible. The lift is `DARK_LIFT * brightness * (1 - v)^2` per channel: at the
++/// default 50% a pitch-dark cave cell (block 0, sky 0) goes 24 -> 40 of 255, at Bright 38 -> 65,
++/// while daylight (sky 12-15) moves by at most 1 step, so the day does not wash out. Moody
++/// (brightness 0) is untouched.
++pub const DARK_LIFT: f32 = 0.15;
++
++/// ZaRust Round 60: `color`/`classic_color`/`white_color` stay vanilla; the table that is
++/// actually uploaded (`pixels`/`pixels_styled`) gets this dark-end lift, scaled by the same
++/// Brightness option (already less the Darkness effect), clamped so a fullbright mod's
++/// gamma above 1 cannot lift past the Bright amount.
++#[must_use]
++pub fn lift_dark(c: [f32; 3], brightness: f32) -> [f32; 3] {
++    let lift = DARK_LIFT * brightness.clamp(0.0, 1.0);
++    c.map(|v| v + lift * (1.0 - v).clamp(0.0, 1.0).powi(2))
++}
++
 +/// ZaRust Round 34: the whole texture in `style`.
 +pub fn pixels_styled(i: &Inputs, style: LightStyle) -> [u8; 16 * 16 * 4] {
 +    match style {
@@ -10878,11 +10896,14 @@ index 0000000..929d6e7
 +            let mut out = [255u8; 16 * 16 * 4];
 +            for s in 0..16u8 {
 +                for b in 0..16u8 {
-+                    let c = if style == LightStyle::White {
-+                        white_color(i, b, s)
-+                    } else {
-+                        classic_color(i, b, s)
-+                    };
++                    let c = lift_dark(
++                        if style == LightStyle::White {
++                            white_color(i, b, s)
++                        } else {
++                            classic_color(i, b, s)
++                        },
++                        i.brightness,
++                    );
 +                    let at = (usize::from(s) * 16 + usize::from(b)) * 4;
 +                    for k in 0..3 {
 +                        out[at + k] = (c[k] * 255.0 + 0.5) as u8;
@@ -10895,12 +10916,12 @@ index 0000000..929d6e7
 +}
 +
 +/// The whole texture, RGBA8, row `sky`, column `block`. Rounded to the nearest of 256 steps, as
-+/// the GPU stores vanilla's render target.
++/// the GPU stores vanilla's render target. ZaRust Round 60: with the dark-end lift (`lift_dark`).
 +pub fn pixels(i: &Inputs) -> [u8; 16 * 16 * 4] {
 +    let mut out = [255u8; 16 * 16 * 4];
 +    for s in 0..16u8 {
 +        for b in 0..16u8 {
-+            let c = color(i, b, s);
++            let c = lift_dark(color(i, b, s), i.brightness);
 +            let at = (usize::from(s) * 16 + usize::from(b)) * 4;
 +            for k in 0..3 {
 +                out[at + k] = (c[k] * 255.0 + 0.5) as u8;
@@ -10929,9 +10950,8 @@ index 0000000..929d6e7
 +        }
 +    }
 +    fn rgb(i: &Inputs, block: u8, sky: u8) -> [u8; 3] {
-+        let p = pixels(i);
-+        let at = (usize::from(sky) * 16 + usize::from(block)) * 4;
-+        [p[at], p[at + 1], p[at + 2]]
++        // The vanilla formula itself; the uploaded table adds Round 60's dark lift on top.
++        color(i, block, sky).map(|v| (v * 255.0 + 0.5) as u8)
 +    }
 +    fn near(got: [u8; 3], want: [u8; 3]) {
 +        for k in 0..3 {
@@ -10997,9 +11017,7 @@ index 0000000..929d6e7
 +
 +    // ZaRust Round 34: the Classic Java style against Java 1.21.11's formula.
 +    fn classic_rgb(i: &Inputs, block: u8, sky: u8) -> [u8; 3] {
-+        let p = pixels_styled(i, LightStyle::ClassicJava);
-+        let at = (usize::from(sky) * 16 + usize::from(block)) * 4;
-+        [p[at], p[at + 1], p[at + 2]]
++        classic_color(i, block, sky).map(|v| (v * 255.0 + 0.5) as u8)
 +    }
 +    /// 1.21.x's Overworld: no ambient light.
 +    fn classic_overworld(sky_factor: f32, brightness: f32) -> Inputs {
@@ -11086,6 +11104,32 @@ index 0000000..929d6e7
 +            for s in 0..16usize {
 +                assert_eq!(white[s * 64..s * 64 + 4], java[s * 64..s * 64 + 4]);
 +            }
++        }
++    }
++
++    /// Round 60: the uploaded table lifts the dark end with the Brightness option (a pitch-dark
++    /// cave cell: Moody 10, default 40, Bright 65 of 255, against vanilla's 10/24/38) and
++    /// leaves daylight alone (sky 15 stays 255, sky 12 at Bright moves 244 -> 244).
++    #[test]
++    fn dark_lift_brightens_caves_not_daylight() {
++        let cell = |brightness: f32, block: u8, sky: u8| {
++            let mut i = overworld(1.0);
++            i.brightness = brightness;
++            let p = pixels(&i);
++            let at = (usize::from(sky) * 16 + usize::from(block)) * 4;
++            [p[at], p[at + 1], p[at + 2]]
++        };
++        assert_eq!(cell(0.0, 0, 0), [10, 10, 10]);
++        assert_eq!(cell(0.5, 0, 0), [40, 40, 40]);
++        assert_eq!(cell(1.0, 0, 0), [65, 65, 65]);
++        assert_eq!(cell(1.0, 0, 15), [255, 255, 255]);
++        assert_eq!(cell(1.0, 0, 12), [244, 244, 244]);
++        // Every style gets the same lift: White and Classic cave cells brighten too.
++        for style in [LightStyle::White, LightStyle::ClassicJava] {
++            let mut i = overworld(1.0);
++            i.brightness = 1.0;
++            let p = pixels_styled(&i, style);
++            assert!(p[0] >= 60, "{style:?} cave cell {}", p[0]);
 +        }
 +    }
 +

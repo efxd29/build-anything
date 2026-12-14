@@ -14147,10 +14147,10 @@ index 5468d97..8f8ab77 100644
      /// A profile's `texture` names a pack texture, never a file outside the
 diff --git a/crates/horizon-client-render/src/skins/custom_cape.rs b/crates/horizon-client-render/src/skins/custom_cape.rs
 new file mode 100644
-index 0000000..7c5d322
+index 0000000..4e41678
 --- /dev/null
 +++ b/crates/horizon-client-render/src/skins/custom_cape.rs
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,479 @@
 +//! ZaRust R74: custom cape, static image or animated, seen by other ZaRust players.
 +//!
 +//! The launcher's "Custom jubah" row (below "Ganti jubah" in Lemari Pakaian) takes any
@@ -14175,9 +14175,14 @@ index 0000000..7c5d322
 +/// Container magic + version.
 +const MAGIC: &[u8; 4] = b"ZCAP";
 +const VERSION: u8 = 1;
-+/// Frames at most. Animated cape packs run 8-24 frames; 32 keeps every real pack whole
-+/// while bounding decode memory (32 x 256x128 RGBA = 4 MiB worst case, once).
-+pub const MAX_FRAMES: usize = 32;
++/// Frames at most. Animated cape packs run 8-24 frames; a video cape at 120 fps needs
++/// 120 frames per second of loop, so the cap is 240 (two seconds at 120 fps). Decode
++/// memory stays bounded by MAX_FRAME_PIXELS below, not by this count alone.
++pub const MAX_FRAMES: usize = 240;
++/// Decoded frame pixels at most, all frames together (the old 32 x 256x128 worst case,
++/// 4 MiB of RGBA once). A 120-frame video fits at 128x64, a 240-frame one at 64x32;
++/// the launcher shrinks frame size / count until both this and MAX_CONTAINER hold.
++pub const MAX_FRAME_PIXELS: usize = 32 * 256 * 128;
 +/// Frame layout size bounds: the 64x32 cape layout at 1x..4x. Input images of any
 +/// resolution are accepted by the launcher and fitted into this; only the sync/render
 +/// copy is bounded, the player's original file is untouched.
@@ -14188,9 +14193,9 @@ index 0000000..7c5d322
 +pub const MAX_CONTAINER: usize = 512 * 1024;
 +/// Bytes of container per chunk message (payload cap is 32767 in all).
 +pub const CHUNK_DATA: usize = 24_000;
-+/// Frame delay bounds, milliseconds (GIF delays below 20ms are read as 100ms by browsers;
-+/// the launcher already clamps, this is the receiving side's guard).
-+pub const MIN_DELAY_MS: u16 = 20;
++/// Frame delay bounds, milliseconds. The floor is 8 ms so a 120 fps video cape keeps
++/// its timing (1000/120 = 8.33 ms); GIF delays below that are the launcher's to clamp.
++pub const MIN_DELAY_MS: u16 = 8;
 +pub const MAX_DELAY_MS: u16 = 10_000;
 +
 +/// A decoded custom cape: cape-layout frames ready for the atlas, and their delays.
@@ -14256,6 +14261,9 @@ index 0000000..7c5d322
 +    if frames == 0 || frames > MAX_FRAMES {
 +        return None;
 +    }
++    if frames * (frame_w as usize) * (frame_h as usize) > MAX_FRAME_PIXELS {
++        return None;
++    }
 +    if !(MIN_FRAME_W..=MAX_FRAME_W).contains(&frame_w)
 +        || frame_w % 64 != 0
 +        || frame_h * 2 != frame_w
@@ -14303,6 +14311,9 @@ index 0000000..7c5d322
 +pub fn build(frame_w: u32, delays_ms: &[u16], png: &[u8]) -> Option<Vec<u8>> {
 +    let frames = delays_ms.len();
 +    if frames == 0 || frames > MAX_FRAMES || !(MIN_FRAME_W..=MAX_FRAME_W).contains(&frame_w) {
++        return None;
++    }
++    if frames * (frame_w as usize) * ((frame_w / 2) as usize) > MAX_FRAME_PIXELS {
 +        return None;
 +    }
 +    let mut out = Vec::with_capacity(15 + frames * 2 + png.len());
@@ -14581,7 +14592,15 @@ index 0000000..7c5d322
 +        let wrong_sheet = build(256, &[100, 100], &fake_png(256, 128)).unwrap();
 +        assert!(parse(&wrong_sheet, fake_decode).is_none(), "sheet height");
 +        assert!(build(512, &[100], &fake_png(512, 256)).is_none(), "frame too wide");
-+        assert!(build(256, &vec![100; 33], &fake_png(256, 128)).is_none(), "too many frames");
++        assert!(build(256, &vec![100; 241], &fake_png(256, 128)).is_none(), "too many frames");
++        assert!(build(256, &vec![8; 33], &fake_png(256, 128)).is_none(), "pixel budget");
++        // A two-second 120 fps video cape: 240 frames at 64x32, 8 ms delays kept.
++        let video = build(64, &vec![8; 240], &fake_png(64, 32 * 240)).unwrap();
++        let cape = parse(&video, fake_decode).unwrap();
++        assert_eq!(cape.frames.len(), 240);
++        assert_eq!(cape.delays_ms[0], 8);
++        assert_eq!(cape.frame_at(8 * 239), 239);
++        assert_eq!(cape.frame_at(8 * 240), 0, "loops");
 +    }
 +
 +    #[test]
@@ -28347,7 +28366,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..1c47a30 100644
+index d45b62a..4203224 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -55,6 +55,7 @@ mod agent;
@@ -29497,7 +29516,17 @@ index d45b62a..1c47a30 100644
          self.save_maps();
          self.save_random_sequences();
          self.save_fight();
-@@ -14813,6 +15359,20 @@ impl Game<'_> {
+@@ -14697,6 +15243,9 @@ impl Game<'_> {
+         });
+     }
+     fn render(&mut self) -> Result<bool> {
++        // ZaRust R79: custom cape animation patches on the render frame, so a
++        // 120 fps video cape is smooth instead of stepping at the 20 Hz tick.
++        self.custom_cape_animate();
+         #[cfg(target_os = "android")]
+         let device_preferences = crate::device_runtime::preferences();
+         #[cfg(target_os = "android")]
+@@ -14813,6 +15362,20 @@ impl Game<'_> {
                  );
                  return renderer.render(&loading_frame(&hud));
              }
@@ -29518,7 +29547,7 @@ index d45b62a..1c47a30 100644
              return Ok(false);
          }
          // A pack reload covers the frame with its progress
-@@ -14838,20 +15398,24 @@ impl Game<'_> {
+@@ -14838,20 +15401,24 @@ impl Game<'_> {
          else {
              return Ok(false);
          };
@@ -29549,7 +29578,7 @@ index d45b62a..1c47a30 100644
          #[cfg(not(target_os = "android"))]
          let in_world_stationary_overlay = false;
          let menu_blur = if in_world_stationary_overlay {
-@@ -14859,7 +15423,10 @@ impl Game<'_> {
+@@ -14859,7 +15426,10 @@ impl Game<'_> {
          } else {
              raw_menu_blur
          };
@@ -29561,7 +29590,7 @@ index d45b62a..1c47a30 100644
              && !self.shows_panorama()
              && menu_blur.is_some())
              || in_world_stationary_overlay;
-@@ -14958,7 +15525,9 @@ impl Game<'_> {
+@@ -14958,7 +15528,9 @@ impl Game<'_> {
          );
          // visual/water_fog_color: no dimension sets it, its default is #050533.
          let water_fog = blend(|b| Some(b.water_fog), [0.0; 3]);
@@ -29572,7 +29601,7 @@ index d45b62a..1c47a30 100644
          let (rain, thunder) = if self.dim == Dim::Overworld {
              self.world.weather.levels(alpha as f32)
          } else {
-@@ -15091,8 +15660,34 @@ impl Game<'_> {
+@@ -15091,8 +15663,34 @@ impl Game<'_> {
          } else {
              Vec::new()
          };
@@ -29607,7 +29636,7 @@ index d45b62a..1c47a30 100644
          {
              self.pad.touch.auxiliary_only =
                  self.settings.keypad.enabled && self.pad.touch.editor.is_none();
-@@ -15131,10 +15726,53 @@ impl Game<'_> {
+@@ -15131,10 +15729,53 @@ impl Game<'_> {
              self.pad.touch.in_menu = hud_in_menu;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -29661,7 +29690,7 @@ index d45b62a..1c47a30 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -15147,10 +15785,32 @@ impl Game<'_> {
+@@ -15147,10 +15788,32 @@ impl Game<'_> {
                      self.pad.touch.settings.contextual_interact && self.touch_context_use();
                  self.pad.touch.vertical_movement = self.player.as_ref().is_some_and(|p| p.flying);
                  self.pad.touch.swimming = self.player.as_ref().is_some_and(|p| p.swimming);
@@ -29694,7 +29723,7 @@ index d45b62a..1c47a30 100644
                  self.pad.touch.draw(&mut hud, &self.gui.atlas);
              }
              if !self.settings.keypad.enabled && (in_menu || !self.ui.hide_gui) {
-@@ -15245,6 +15905,13 @@ impl Game<'_> {
+@@ -15245,6 +15908,13 @@ impl Game<'_> {
          self.see_through_vertices.clear();
          self.glowing_vertices.get_mut().clear();
          self.shadow_only_vertices.get_mut().clear();
@@ -29708,7 +29737,7 @@ index d45b62a..1c47a30 100644
          let skip_world = title || skip_world_for_blur;
          if !skip_world {
              entities = horizon_client::spans::time("entity_geometry", || {
-@@ -15303,10 +15970,19 @@ impl Game<'_> {
+@@ -15303,10 +15973,19 @@ impl Game<'_> {
          }
          let weather = if !skip_world && self.dim == Dim::Overworld && self.settings.horizon.weather
          {
@@ -29729,7 +29758,7 @@ index d45b62a..1c47a30 100644
          let border = (!skip_world)
              .then(|| self.border_draw(camera.to_array(), alpha as f32))
              .flatten();
-@@ -15330,6 +16006,7 @@ impl Game<'_> {
+@@ -15330,6 +16009,7 @@ impl Game<'_> {
          let shadow_only = std::mem::take(self.shadow_only_vertices.get_mut());
          let frame = Frame {
              weather: &weather,
@@ -29737,7 +29766,7 @@ index d45b62a..1c47a30 100644
              weather_time: horizon_client::weather::Time::new(self.world.game_time, alpha as f32),
              nether_lighting: self.dim == Dim::Nether,
              camera,
-@@ -15483,6 +16160,13 @@ impl Game<'_> {
+@@ -15483,6 +16163,13 @@ impl Game<'_> {
                  self.settings.chunk_fade
              },
          };
@@ -29751,7 +29780,7 @@ index d45b62a..1c47a30 100644
          let result = match self.renderer.as_mut() {
              Some(renderer) => {
                  renderer.set_pass_timing(self.debug);
-@@ -15490,6 +16174,8 @@ impl Game<'_> {
+@@ -15490,6 +16177,8 @@ impl Game<'_> {
              }
              None => Err("renderer".into()),
          };
@@ -29760,7 +29789,7 @@ index d45b62a..1c47a30 100644
          // Restore storage even when rendering fails (for example, a lost surface).
          self.entity_vertices = entities;
          *self.entity_spans.get_mut() = entity_spans;
-@@ -15587,6 +16273,97 @@ impl Game<'_> {
+@@ -15587,6 +16276,97 @@ impl Game<'_> {
              .chain(self.spectated_post_effect.map(str::to_owned))
              .collect()
      }
@@ -29858,7 +29887,7 @@ index d45b62a..1c47a30 100644
      /// `Screen.extractBlurredBackground` over the panorama or the world and
      /// HUD, when `menuBackgroundBlurriness` is at least 1.
      fn menu_blur(&self) -> Option<f32> {
-@@ -16029,8 +16806,20 @@ impl Game<'_> {
+@@ -16029,8 +16809,20 @@ impl Game<'_> {
          self.streaming
              .extra
              .extend(waiting.into_iter().map(|chunk| (chunk, 0)));
@@ -29879,7 +29908,7 @@ index d45b62a..1c47a30 100644
          self.streaming.extra.truncate(areas);
          self.spawn_fresh_chunks();
          // Before the unloaded chunks' block entities are written and dropped.
-@@ -16206,6 +16995,10 @@ impl Game<'_> {
+@@ -16206,6 +16998,10 @@ impl Game<'_> {
  impl ApplicationHandler for Game<'_> {
      #[cfg(target_os = "android")]
      fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
@@ -29890,7 +29919,7 @@ index d45b62a..1c47a30 100644
          // Android may recreate the surface while the IME changes window size.
          // Preserve the text session; Android hides its window on real backgrounding.
          self.android_release_touch_keys(true);
-@@ -16313,6 +17106,10 @@ impl ApplicationHandler for Game<'_> {
+@@ -16313,6 +17109,10 @@ impl ApplicationHandler for Game<'_> {
          {
              // MouseHandler.onMove with the pointer grabbed; applied once per frame.
              #[cfg(target_os = "android")]
@@ -29901,7 +29930,7 @@ index d45b62a..1c47a30 100644
              let (x, y) = {
                  if !horizon_client::android_runtime::note_input(
                      horizon_client::android_gamepad::InputMode::KeyboardMouse,
-@@ -16371,6 +17168,13 @@ impl Game<'_> {
+@@ -16371,6 +17171,13 @@ impl Game<'_> {
          if !ours {
              return;
          }
@@ -29915,7 +29944,7 @@ index d45b62a..1c47a30 100644
          #[cfg(target_os = "android")]
          if let WindowEvent::KeyboardInput { event, .. } = &mut event
              && !matches!(event.physical_key, PhysicalKey::Code(_))
-@@ -16494,6 +17298,19 @@ impl Game<'_> {
+@@ -16494,6 +17301,19 @@ impl Game<'_> {
          {
              return;
          }
@@ -29935,7 +29964,7 @@ index d45b62a..1c47a30 100644
          #[cfg(target_os = "android")]
          if matches!(&event,WindowEvent::KeyboardInput {event,..} if event.state==ElementState::Pressed && event.logical_key==winit::keyboard::Key::Named(winit::keyboard::NamedKey::BrowserBack))
          {
-@@ -16608,22 +17425,21 @@ impl Game<'_> {
+@@ -16608,22 +17428,21 @@ impl Game<'_> {
          #[cfg(target_os = "android")]
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
@@ -29963,7 +29992,7 @@ index d45b62a..1c47a30 100644
                      if horizon_client::touch_ui::output_dismisses(&out) {
                          crate::platform::hide();
                      }
-@@ -16634,30 +17450,89 @@ impl Game<'_> {
+@@ -16634,30 +17453,89 @@ impl Game<'_> {
                  && !txt.is_empty()
              {
                  let out = horizon_client::osk::Output::Text(txt.to_owned());
@@ -30065,7 +30094,7 @@ index d45b62a..1c47a30 100644
              if self.pad.touch.editor.is_some() {
                  let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
                  let mut b = HudBatch::new([size.width, size.height]);
-@@ -16691,7 +17566,18 @@ impl Game<'_> {
+@@ -16691,7 +17569,18 @@ impl Game<'_> {
                  }
              }
              if touch.phase == TouchPhase::Cancelled {
@@ -30085,7 +30114,7 @@ index d45b62a..1c47a30 100644
                  return;
              }
              let overlay_point = [
-@@ -16703,6 +17589,9 @@ impl Game<'_> {
+@@ -16703,6 +17592,9 @@ impl Game<'_> {
              self.pad.touch.in_menu = in_menu && !waiting_for_key;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -30095,7 +30124,7 @@ index d45b62a..1c47a30 100644
              let touch_controls_hidden = !crate::touch_visible()
                  && self.pad.touch.hud_opacity_scale <= 0.01
                  && self.pad.touch.editor.is_none();
-@@ -16779,6 +17668,25 @@ impl Game<'_> {
+@@ -16779,6 +17671,25 @@ impl Game<'_> {
                  {
                      return;
                  }
@@ -30121,7 +30150,7 @@ index d45b62a..1c47a30 100644
                  self.pad.in_use = true;
                  if !self.pad_in_menu() && !self.captured && self.focused {
                      self.capture(true);
-@@ -16791,7 +17699,9 @@ impl Game<'_> {
+@@ -16791,7 +17702,9 @@ impl Game<'_> {
                      ];
                      if let Some(slot) =
                          horizon_client::touch::hotbar_slot(batch.width, batch.height, point)
@@ -30132,7 +30161,7 @@ index d45b62a..1c47a30 100644
                              touch.location.x as f32 / size.width.max(1) as f32,
                              touch.location.y as f32 / size.height.max(1) as f32,
                          ])
-@@ -16849,8 +17759,18 @@ impl Game<'_> {
+@@ -16849,8 +17762,18 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -30152,7 +30181,7 @@ index d45b62a..1c47a30 100644
                      self.pad.touch.clear();
                      if let Err(error) = self.key_pressed(KeyCode::KeyT) {
                          log::warn!("Touch chat: {error}");
-@@ -16861,19 +17781,34 @@ impl Game<'_> {
+@@ -16861,19 +17784,34 @@ impl Game<'_> {
                      self.audio.play_button_click();
                      self.open_options(false);
                  } else if std::mem::take(&mut self.pad.touch.debug_requested) {
@@ -30189,7 +30218,7 @@ index d45b62a..1c47a30 100644
                  if !self.android_inventory_controls() {
                      self.pad.touch.clear_world_gesture();
                  }
-@@ -16886,6 +17821,22 @@ impl Game<'_> {
+@@ -16886,6 +17824,22 @@ impl Game<'_> {
                      self.android_virtual_touch(touch, event_loop, id);
                      return;
                  }
@@ -30212,7 +30241,7 @@ index d45b62a..1c47a30 100644
                  self.handle_window_event(
                      event_loop,
                      id,
-@@ -16894,7 +17845,19 @@ impl Game<'_> {
+@@ -16894,7 +17848,19 @@ impl Game<'_> {
                          position: touch.location,
                      },
                  );
@@ -30233,7 +30262,7 @@ index d45b62a..1c47a30 100644
                      self.handle_window_event(
                          event_loop,
                          id,
-@@ -16954,6 +17917,10 @@ impl Game<'_> {
+@@ -16954,6 +17920,10 @@ impl Game<'_> {
              }
          }
          if let WindowEvent::Focused(false) = &event {
@@ -30244,7 +30273,7 @@ index d45b62a..1c47a30 100644
              #[cfg(target_os = "android")]
              {
                  self.os_mouse_captured = false;
-@@ -16972,7 +17939,10 @@ impl Game<'_> {
+@@ -16972,7 +17942,10 @@ impl Game<'_> {
                  &mut self.physical_keys,
                  &self.settings.keys,
                  &mut self.toggles,
@@ -30256,7 +30285,7 @@ index d45b62a..1c47a30 100644
                  [
                      self.pad
                          .holds_action(&self.settings.controller, "key.sneak"),
-@@ -17124,6 +18094,45 @@ impl Game<'_> {
+@@ -17124,6 +18097,45 @@ impl Game<'_> {
          {
              return;
          }
@@ -30302,7 +30331,7 @@ index d45b62a..1c47a30 100644
          if self.pending_save.is_some() {
              match event {
                  WindowEvent::CloseRequested => {
-@@ -17322,7 +18331,7 @@ impl Game<'_> {
+@@ -17322,7 +18334,7 @@ impl Game<'_> {
                          // player sneaking or sprinting until the key is tapped.
                          for (slot, needs_toggle) in [
                              self.settings.toggle_crouch,
@@ -30311,7 +30340,7 @@ index d45b62a..1c47a30 100644
                              self.settings.toggle_attack,
                              self.settings.toggle_use,
                          ]
-@@ -17481,7 +18490,11 @@ impl Game<'_> {
+@@ -17481,7 +18493,11 @@ impl Game<'_> {
                      let bundle = bundles::takes_bundle_wheel(self.screen)
                          && d != 0.0
                          && self.bundle_scroll(scaled(raw_x), scaled(raw_y));
@@ -30324,7 +30353,7 @@ index d45b62a..1c47a30 100644
                          self.creative_screen.wheel(f64::from(d), &self.pack.names);
                      }
                      if self.screen == Screen::Inventory
-@@ -17572,26 +18585,7 @@ impl Game<'_> {
+@@ -17572,26 +18588,7 @@ impl Game<'_> {
                      button: MouseButton::Left,
                      ..
                  } if self.title.is_some() && state == ElementState::Pressed => {
@@ -30352,7 +30381,7 @@ index d45b62a..1c47a30 100644
                  }
                  WindowEvent::MouseInput { .. } if self.title.is_some() => {}
                  WindowEvent::MouseInput { state, button, .. } if self.book.is_some() => {
-@@ -18028,6 +19022,16 @@ impl Game<'_> {
+@@ -18028,6 +19025,16 @@ impl Game<'_> {
                      {
                          return Ok(());
                      }
@@ -30369,7 +30398,7 @@ index d45b62a..1c47a30 100644
                      // key.smoothCamera toggles the cinematic camera.
                      if self.screen == Screen::Playing
                          && event.state == ElementState::Pressed
-@@ -18166,12 +19170,34 @@ impl Game<'_> {
+@@ -18166,12 +19173,34 @@ impl Game<'_> {
                      self.mods_frame(elapsed);
                      self.poll_moved_extras();
                      self.extras_retry()?;
@@ -30404,7 +30433,7 @@ index d45b62a..1c47a30 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18196,6 +19222,10 @@ impl Game<'_> {
+@@ -18196,6 +19225,10 @@ impl Game<'_> {
                      }
                      #[cfg(target_os = "android")]
                      let mut performance_sample = None;
@@ -30415,7 +30444,7 @@ index d45b62a..1c47a30 100644
                      if let Some(r) = self.renderer.as_mut() {
                          let cpu = now.elapsed().saturating_sub(r.last_wait);
                          if rendered {
-@@ -18218,8 +19248,78 @@ impl Game<'_> {
+@@ -18218,8 +19251,78 @@ impl Game<'_> {
                                  ms(render),
                              ];
                              self.frame_stats.record_phases(phases);
@@ -30494,7 +30523,7 @@ index d45b62a..1c47a30 100644
                                  performance_sample = crate::performance::record(
                                      ms(elapsed),
                                      ms(cpu),
-@@ -18235,6 +19335,11 @@ impl Game<'_> {
+@@ -18235,6 +19338,11 @@ impl Game<'_> {
                      if let Some(sample) = performance_sample {
                          crate::performance::submit(sample, self.android_performance_context());
                      }
@@ -30506,7 +30535,7 @@ index d45b62a..1c47a30 100644
                      self.limit_frame();
                      self.pause = self.pauses_game();
                      if let Some(server) = &self.integrated {
-@@ -18277,12 +19382,63 @@ impl Game<'_> {
+@@ -18277,12 +19385,63 @@ impl Game<'_> {
                      if !consumed && let Some(Err(error)) = finished {
                          log::warn!("Horizon: couldn't save the world icon: {error}");
                      }
@@ -30570,7 +30599,7 @@ index d45b62a..1c47a30 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18360,6 +19516,16 @@ impl Game<'_> {
+@@ -18360,6 +19519,16 @@ impl Game<'_> {
                  return;
              }
          }
@@ -30587,7 +30616,7 @@ index d45b62a..1c47a30 100644
          if self.pending_save.is_some() {
              match self.poll_closing_save() {
                  Ok(true) => crate::game::exit_app(event_loop),
-@@ -18379,7 +19545,12 @@ impl Game<'_> {
+@@ -18379,7 +19548,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -30601,7 +30630,7 @@ index d45b62a..1c47a30 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18392,12 +19563,23 @@ impl Game<'_> {
+@@ -18392,12 +19566,23 @@ impl Game<'_> {
              event_loop.exit();
              return;
          }
@@ -30626,7 +30655,7 @@ index d45b62a..1c47a30 100644
          self.pause_if_inactive();
          if self.options.frames.is_some() && self.started.elapsed() > self.options.timeout {
              self.error = Some("frame-limited run timed out".into());
-@@ -18433,6 +19615,17 @@ impl Game<'_> {
+@@ -18433,6 +19618,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -30644,7 +30673,7 @@ index d45b62a..1c47a30 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +19694,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +19697,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -30652,7 +30681,7 @@ index d45b62a..1c47a30 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +19739,10 @@ impl<'a> Game<'a> {
+@@ -18545,6 +19742,10 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -30663,7 +30692,7 @@ index d45b62a..1c47a30 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -18558,6 +19756,8 @@ impl<'a> Game<'a> {
+@@ -18558,6 +19759,8 @@ impl<'a> Game<'a> {
              destroying: HashMap::new(),
              destroy_delay: 0,
              use_delay: 0,
@@ -30672,7 +30701,7 @@ index d45b62a..1c47a30 100644
              creative,
              mode: if creative {
                  horizon_client::command::args::GameMode::Creative
-@@ -18719,6 +19919,8 @@ impl<'a> Game<'a> {
+@@ -18719,6 +19922,8 @@ impl<'a> Game<'a> {
              avatar: Default::default(),
              flash: 0,
              rain_sound_time: 0,
@@ -30681,7 +30710,7 @@ index d45b62a..1c47a30 100644
              lightning_seen: [0; 2],
              sleeping: None,
              sleep_timer: 0,
-@@ -18795,7 +19997,13 @@ impl<'a> Game<'a> {
+@@ -18795,7 +20000,13 @@ impl<'a> Game<'a> {
                  downloads
              }),
              skin_profiles: RefCell::new(horizon_client::skins::Resolver::new()),
@@ -30695,7 +30724,7 @@ index d45b62a..1c47a30 100644
              trim_slots: Vec::new(),
              cart_models: prepared.cart_models,
              riding: None,
-@@ -18885,6 +20093,8 @@ impl<'a> Game<'a> {
+@@ -18885,6 +20096,8 @@ impl<'a> Game<'a> {
              text_selection: Default::default(),
              saved_for_exit: false,
              pending_save: None,
@@ -30704,7 +30733,7 @@ index d45b62a..1c47a30 100644
              world_icon: None,
              forced_hit: None,
              tick_hit: None,
-@@ -18936,6 +20146,10 @@ impl<'a> Game<'a> {
+@@ -18936,6 +20149,10 @@ impl<'a> Game<'a> {
              border_renderer: Default::default(),
              border_state: Default::default(),
              tab_list: Default::default(),
@@ -30715,7 +30744,7 @@ index d45b62a..1c47a30 100644
              subtitles: Default::default(),
              adv: Default::default(),
              restore_player_state: true,
-@@ -19054,66 +20268,319 @@ impl WorldRestLoader {
+@@ -19054,66 +20271,319 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -31089,7 +31118,7 @@ index d45b62a..1c47a30 100644
                  name,
                  seed,
                  creative,
-@@ -19160,14 +20627,31 @@ impl Game<'_> {
+@@ -19160,14 +20630,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -31124,7 +31153,7 @@ index d45b62a..1c47a30 100644
              return;
          }
          if !self
-@@ -19403,6 +20887,24 @@ impl Progress {
+@@ -19403,6 +20890,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -31149,7 +31178,7 @@ index d45b62a..1c47a30 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19467,7 +20969,8 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
+@@ -19467,7 +20972,8 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
  /// `load_resources` binds them into the pack tables and `WorldCore`.
  struct CoreTables {
      assets: Assets,
@@ -31159,7 +31188,7 @@ index d45b62a..1c47a30 100644
      item_renderer: horizon_client::item_render::ItemRenderer,
      visibility: horizon_world::block_render::FaceVisibility,
      gameplay: GameplayTables,
-@@ -19487,6 +20990,302 @@ struct GameplayTables {
+@@ -19487,6 +20993,302 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -31462,7 +31491,7 @@ index d45b62a..1c47a30 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19495,8 +21294,32 @@ fn load_core(
+@@ -19495,8 +21297,32 @@ fn load_core(
      headless: bool,
      parallel: bool,
      progress: &Progress,
@@ -31496,7 +31525,7 @@ index d45b62a..1c47a30 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,17 +21331,45 @@ fn load_core(
+@@ -19508,17 +21334,45 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -31552,7 +31581,7 @@ index d45b62a..1c47a30 100644
                  Ok((render, item_renderer))
              });
              // Nor the face visibility the mesher and the block entity
-@@ -19527,18 +21378,22 @@ fn load_core(
+@@ -19527,18 +21381,22 @@ fn load_core(
                  if headless {
                      return Ok(horizon_world::block_render::FaceVisibility::empty());
                  }
@@ -31580,7 +31609,7 @@ index d45b62a..1c47a30 100644
              (
                  render.join(),
                  gameplay,
-@@ -19566,21 +21421,76 @@ fn load_core(
+@@ -19566,21 +21424,76 @@ fn load_core(
          render,
      }))
  }
@@ -31664,7 +31693,7 @@ index d45b62a..1c47a30 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19589,15 +21499,23 @@ fn gameplay_tables(
+@@ -19589,15 +21502,23 @@ fn gameplay_tables(
      );
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
@@ -31693,7 +31722,7 @@ index d45b62a..1c47a30 100644
          motion: motion?,
          behaviour_json,
          facts,
-@@ -19621,6 +21539,35 @@ fn load_resources(
+@@ -19621,6 +21542,35 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -31729,7 +31758,7 @@ index d45b62a..1c47a30 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19632,6 +21579,12 @@ fn load_resources(
+@@ -19632,6 +21582,12 @@ fn load_resources(
      let load_ui = |root: &std::path::Path| {
          if headless {
              UiResources::server(root)
@@ -31742,7 +31771,7 @@ index d45b62a..1c47a30 100644
          } else {
              UiResources::load(root, vanilla_root)
          }
-@@ -19660,17 +21613,35 @@ fn load_resources(
+@@ -19660,17 +21616,35 @@ fn load_resources(
              Some(ui)
          }
      };
@@ -31783,7 +31812,7 @@ index d45b62a..1c47a30 100644
              (Err(e), _) if packs => e.to_string(),
              (_, Ok(Err(e))) if packs => e,
              (_, Ok(Err(e))) => {
-@@ -19707,7 +21678,6 @@ fn load_resources(
+@@ -19707,7 +21681,6 @@ fn load_resources(
          collision,
      } = core;
      let assets = Arc::new(assets);
@@ -31791,7 +31820,7 @@ index d45b62a..1c47a30 100644
      let biomes = Arc::new(biomes);
      if let Some(folder) = launch_world {
          world_loading::preload_launch_world(folder, &root, assets.registry, biomes.clone());
-@@ -19746,16 +21716,73 @@ fn load_resources(
+@@ -19746,16 +21719,73 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -31869,7 +31898,7 @@ index d45b62a..1c47a30 100644
      if menu {
          log::info!(
              "Horizon: handoff CPU resources prepared on worker in {} ms",
-@@ -19767,7 +21794,14 @@ fn load_resources(
+@@ -19767,7 +21797,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -31885,7 +31914,7 @@ index d45b62a..1c47a30 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19793,10 +21827,11 @@ fn load_resources(
+@@ -19793,10 +21830,11 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -31899,7 +31928,7 @@ index d45b62a..1c47a30 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +21858,11 @@ fn load_resources(
+@@ -19823,10 +21861,11 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -31913,7 +31942,7 @@ index d45b62a..1c47a30 100644
          }
          None
      };
-@@ -19864,49 +21900,62 @@ fn load_world_rest(
+@@ -19864,49 +21903,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -31992,7 +32021,7 @@ index d45b62a..1c47a30 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +21995,21 @@ fn load_world_rest(
+@@ -19946,14 +21998,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -32016,7 +32045,7 @@ index d45b62a..1c47a30 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -19980,13 +22036,19 @@ fn load_world_rest(
+@@ -19980,13 +22039,19 @@ fn load_world_rest(
  
  /// CPU mip chains for the block sprites and world border.
  fn prepare_renderer_textures(pack: &PackResources) -> horizon_client::gfx::PreparedTextures {
@@ -32038,7 +32067,7 @@ index d45b62a..1c47a30 100644
      )
      .with_pbr(
          &assets.pbr_normals,
-@@ -20144,6 +22206,7 @@ fn hwnd(window: &Window) -> Option<isize> {
+@@ -20144,6 +22209,7 @@ fn hwnd(window: &Window) -> Option<isize> {
  pub(crate) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
      Frame {
          weather: &[],
@@ -32046,7 +32075,7 @@ index d45b62a..1c47a30 100644
          weather_time: horizon_client::weather::Time::new(0, 0.0),
          camera: glam::DVec3::new(0.5, 100.0, 0.5),
          yaw: 0.0,
-@@ -20450,6 +22513,9 @@ struct Loading {
+@@ -20450,6 +22516,9 @@ struct Loading {
      loaded: Option<std::result::Result<Loaded, String>>,
      renderer_job: Option<JoinHandle<std::result::Result<Renderer, String>>>,
      prepared_renderer: Option<Renderer>,
@@ -32056,7 +32085,7 @@ index d45b62a..1c47a30 100644
      /// The loader's `Done` arrived: its channel closing afterwards is expected.
      delivered: bool,
      handle: Option<JoinHandle<()>>,
-@@ -20458,6 +22524,75 @@ struct Loading {
+@@ -20458,6 +22527,75 @@ struct Loading {
      error: Option<Box<dyn std::error::Error>>,
  }
  impl Loading {
@@ -32132,7 +32161,7 @@ index d45b62a..1c47a30 100644
      /// Keep window/input/lifecycle events flowing while Vulkan creates the
      /// full game's textures and pipelines. The worker never owns a surface.
      fn prepare_renderer(&mut self) -> Result<()> {
-@@ -20527,10 +22662,10 @@ impl Loading {
+@@ -20527,10 +22665,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -32145,7 +32174,7 @@ index d45b62a..1c47a30 100644
                      result
                  })?,
          );
-@@ -20583,6 +22718,8 @@ impl Loading {
+@@ -20583,6 +22721,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -32154,7 +32183,7 @@ index d45b62a..1c47a30 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20606,6 +22743,12 @@ impl Loading {
+@@ -20606,6 +22746,12 @@ impl Loading {
              stop
          });
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
@@ -32167,7 +32196,7 @@ index d45b62a..1c47a30 100644
          match loading_renderer(
              window.clone(),
              offscreen,
-@@ -20616,7 +22759,34 @@ impl Loading {
+@@ -20616,7 +22762,34 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -32202,7 +32231,7 @@ index d45b62a..1c47a30 100644
              }
              Err(e) => {
                  #[cfg(target_os = "windows")]
-@@ -20663,11 +22833,25 @@ impl Loading {
+@@ -20663,11 +22836,25 @@ impl Loading {
          };
          let bundle = self.gui.as_ref().expect("the menu bundle was just set");
          if let Some(renderer) = &mut self.renderer {
@@ -32228,7 +32257,7 @@ index d45b62a..1c47a30 100644
              return;
          }
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-@@ -20683,6 +22867,7 @@ impl Loading {
+@@ -20683,6 +22870,7 @@ impl Loading {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
                  horizon_client::hud::GUI_SCALE.store(self.settings.gui_scale, Ordering::Relaxed);
                  self.renderer = Some(r);
@@ -32236,7 +32265,7 @@ index d45b62a..1c47a30 100644
              }
              Err(e) => self.error = Some(e),
          }
-@@ -20716,6 +22901,8 @@ impl Loading {
+@@ -20716,6 +22904,8 @@ impl Loading {
              crate::game::exit_app(event_loop);
              return;
          }
@@ -32245,7 +32274,7 @@ index d45b62a..1c47a30 100644
          #[cfg(target_os = "android")]
          if self.shown
              && self
-@@ -20734,6 +22921,25 @@ impl Loading {
+@@ -20734,6 +22924,25 @@ impl Loading {
              ));
              return;
          }
@@ -32271,7 +32300,7 @@ index d45b62a..1c47a30 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,6 +22993,13 @@ impl Loading {
+@@ -20787,6 +22996,13 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -32285,7 +32314,7 @@ index d45b62a..1c47a30 100644
                      self.menu.entry_presented = self.menu.needs_world_renderer();
                      if self.gui.is_some() && !self.menu.needs_world_renderer() {
                          self.menu.perf.title_shown();
-@@ -20818,6 +23031,14 @@ impl Loading {
+@@ -20818,6 +23034,14 @@ impl Loading {
      }
      fn finish(&mut self, loaded: Loaded) -> Result<Option<split::Split<'static>>> {
          let handoff_at = Instant::now();
@@ -32300,7 +32329,7 @@ index d45b62a..1c47a30 100644
          let mut options = self.options.take().ok_or("loading already finished")?;
          options.resources = loaded.root.clone();
          // StartupMenu owns world selection until it can hand it to Game.
-@@ -20848,16 +23069,35 @@ impl Loading {
+@@ -20848,16 +23072,35 @@ impl Loading {
              .filter(|r| r.matches_sprite_layout(loaded.pack.render.texture_layers))
          {
              let assets = &loaded.pack.render;
@@ -32346,7 +32375,7 @@ index d45b62a..1c47a30 100644
              renderer.hud.sprite_animations = gui
                  .atlas
                  .sprite_animations
-@@ -20937,6 +23177,11 @@ impl Loading {
+@@ -20937,6 +23180,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -32358,7 +32387,7 @@ index d45b62a..1c47a30 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +23281,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +23284,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -32371,7 +32400,7 @@ index d45b62a..1c47a30 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +23317,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +23320,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -32382,7 +32411,7 @@ index d45b62a..1c47a30 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +23348,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +23351,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -32412,7 +32441,7 @@ index d45b62a..1c47a30 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21111,7 +23387,7 @@ fn loading_app(
+@@ -21111,7 +23390,7 @@ fn loading_app(
      let loading = Loading {
          window: None,
          renderer: None,
@@ -32421,7 +32450,7 @@ index d45b62a..1c47a30 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21126,6 +23402,7 @@ fn loading_app(
+@@ -21126,6 +23405,7 @@ fn loading_app(
          loaded: None,
          renderer_job: None,
          prepared_renderer: None,
@@ -32429,7 +32458,7 @@ index d45b62a..1c47a30 100644
          delivered: false,
          handle: Some(loader),
          shown: false,
-@@ -21171,7 +23448,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,7 +23451,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -32441,7 +32470,7 @@ index d45b62a..1c47a30 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +23570,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +23573,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -32450,7 +32479,7 @@ index d45b62a..1c47a30 100644
      if !synchronous_startup(&options) {
          return run_loading(options, early_settings, vanilla_root, None, started);
      }
-@@ -22237,4 +24517,5 @@ fn write_level_for_role(
+@@ -22237,4 +24520,5 @@ fn write_level_for_role(
  #[cfg(target_os = "android")]
  pub(crate) fn android_reset_bundled_mods() {
      android_bundled::reset();
@@ -44070,7 +44099,7 @@ index 470799b..76be1b6 100644
      pub(super) fn recipe_search_value(&mut self) -> String {
          if let Some(edit) = self.recipe_ui.search.as_mut() {
 diff --git a/crates/horizon-client/src/game/remote.rs b/crates/horizon-client/src/game/remote.rs
-index ade68e8..2f06274 100644
+index ade68e8..b60c998 100644
 --- a/crates/horizon-client/src/game/remote.rs
 +++ b/crates/horizon-client/src/game/remote.rs
 @@ -6,6 +6,9 @@
@@ -44698,7 +44727,7 @@ index ade68e8..2f06274 100644
              let skin = skins::head_skin(
                  profile,
                  &mut self.skin_profiles.borrow_mut(),
-@@ -4805,6 +5110,253 @@ impl Game<'_> {
+@@ -4805,6 +5110,260 @@ impl Game<'_> {
              }
          }
      }
@@ -44861,7 +44890,14 @@ index ade68e8..2f06274 100644
 +                },
 +            ));
 +        }
-+        // Animation: patch the next frame into each shown cape's slot when it changes.
++        self.custom_cape_animate();
++    }
++    /// ZaRust R79: advance custom cape animation. Called every rendered frame
++    /// (game.rs render) as well as on the tick: at the 20 Hz tick a 120 fps
++    /// video cape stepped in 50 ms jumps. The frame is a pure function of
++    /// elapsed time, and the atlas patch uploads only when the frame changes,
++    /// so a static cape costs one comparison per frame and nothing else.
++    pub(super) fn custom_cape_animate(&mut self) {
 +        let mut patches: Vec<(String, Vec<u8>, u32, u32)> = Vec::new();
 +        if let Some(r) = self.remote.as_mut() {
 +            let own = r.profile;
@@ -44952,7 +44988,7 @@ index ade68e8..2f06274 100644
      fn poll_own_profile(&mut self) {
          let Some(r) = self.remote.as_mut() else {
              return;
-@@ -4842,6 +5394,36 @@ impl Game<'_> {
+@@ -4842,6 +5401,36 @@ impl Game<'_> {
              return;
          };
          let local = local.unwrap_or(r.profile);
@@ -44989,7 +45025,7 @@ index ade68e8..2f06274 100644
          let mut entries = skin_entries(
              &r.level_players,
              &r.skin_textures,
-@@ -4944,6 +5526,71 @@ impl Game<'_> {
+@@ -4944,6 +5533,71 @@ impl Game<'_> {
              }
              capes.insert(local, OFFLINE.into());
          }
@@ -45061,7 +45097,7 @@ index ade68e8..2f06274 100644
          // PlayerInfo.getSkin: the downloaded skin and its model, else the
          // profile's default skin (DefaultPlayerSkin.get), slim or wide.
          let skin_of = |skins: &HashMap<u128, String>, uuid: u128| match skins.get(&uuid) {
-@@ -5104,6 +5751,23 @@ impl Game<'_> {
+@@ -5104,6 +5758,23 @@ impl Game<'_> {
      /// drawn; if not (new, or its slot taken), its image is queued for upload
      /// again and it is drawn from the next frame.
      fn again_skin(&mut self, location: &str) -> bool {
@@ -45085,7 +45121,7 @@ index ade68e8..2f06274 100644
          let mut downloads = self.skin_downloads.borrow_mut();
          // A slot without its sprite (the atlas was rebuilt, or the upload
          // never happened) counts as missing, so the skin is stored again.
-@@ -5134,6 +5798,31 @@ impl Game<'_> {
+@@ -5134,6 +5805,31 @@ impl Game<'_> {
      pub(super) fn face_skin(&mut self, uuid: u128, skin: &str) -> String {
          self.drawn_skin(uuid, (skin.to_owned(), false)).0
      }
@@ -45117,7 +45153,7 @@ index ade68e8..2f06274 100644
      /// ChatType.Bound.decorate (`Decoration::Chat`) and `decorateNarration`
      /// (`Decoration::Narration`): the chat type's decoration from the
      /// server's registry, applied to `content`.
-@@ -5226,6 +5915,16 @@ impl Game<'_> {
+@@ -5226,6 +5922,16 @@ impl Game<'_> {
              self.end.remote_eye_motion(id as u32, velocity);
          }
      }
@@ -45134,7 +45170,7 @@ index ade68e8..2f06274 100644
      fn apply_remote_health(&mut self) {
          let Some((health, food, saturation)) = self.remote.as_ref().map(|r| r.health) else {
              return;
-@@ -5430,6 +6129,8 @@ impl Game<'_> {
+@@ -5430,6 +6136,8 @@ impl Game<'_> {
              return;
          }
          r.level_load.finish();
@@ -45143,7 +45179,7 @@ index ade68e8..2f06274 100644
          if !r.loaded_sent {
              r.loaded_sent = true;
              self.send(S::PlayerLoaded(Empty));
-@@ -5448,8 +6149,12 @@ impl Game<'_> {
+@@ -5448,8 +6156,12 @@ impl Game<'_> {
          // Client mods tick on any server, single player's own included.
          self.tick_mods();
          self.native_net.to_server = 0;
@@ -45156,7 +45192,7 @@ index ade68e8..2f06274 100644
          // Minecraft.tick sends this even when the player cannot tick yet,
          // including while waiting for chunks. Keep it outside early returns.
          if self.remote.as_ref().is_some_and(|r| r.joined) {
-@@ -5541,13 +6246,14 @@ impl Game<'_> {
+@@ -5541,13 +6253,14 @@ impl Game<'_> {
          self.tick_client_effects();
          // Player.tick's sleep counter (the darkening and the wake-up fade).
          self.sleep_timer = super::tick_sleep_timer(self.sleep_timer, self.sleeping.is_some());
@@ -45172,7 +45208,7 @@ index ade68e8..2f06274 100644
          let Some(player) = self.player.as_mut() else {
              return Ok(());
          };
-@@ -5616,6 +6322,7 @@ impl Game<'_> {
+@@ -5616,6 +6329,7 @@ impl Game<'_> {
          // The server sends no passenger's position: they sit where their
          // vehicles are now.
          self.position_riders();
@@ -45180,7 +45216,7 @@ index ade68e8..2f06274 100644
          // Entity.getFluidInteractionBox asks the vehicle: a boat afloat shelters
          // its passenger's eyes (AbstractBoat.modifyPassengerFluidInteractionBox).
          let boat = self
-@@ -5978,6 +6685,7 @@ impl Game<'_> {
+@@ -5978,6 +6692,7 @@ impl Game<'_> {
          }
      }
      fn tick_remote_entities(&mut self, running: bool) {
@@ -45188,7 +45224,7 @@ index ade68e8..2f06274 100644
          if running {
              self.tick_text_displays();
              self.tick_remote_ominous_item_spawners();
-@@ -6524,7 +7232,17 @@ impl Game<'_> {
+@@ -6524,7 +7239,17 @@ impl Game<'_> {
          }
      }
      /// LocalPlayer.sendPosition plus input, sprint and held-slot updates.
@@ -45207,7 +45243,7 @@ index ade68e8..2f06274 100644
          let Some(p) = self.player.as_ref() else {
              return;
          };
-@@ -6917,10 +7635,65 @@ impl Game<'_> {
+@@ -6917,10 +7642,65 @@ impl Game<'_> {
          if self.hands_busy() {
              return;
          }
@@ -45273,7 +45309,7 @@ index ade68e8..2f06274 100644
      }
  
      /// `Minecraft.startUseItem`'s entity turn for `hand`: Interact goes to
-@@ -6973,7 +7746,20 @@ impl Game<'_> {
+@@ -6973,7 +7753,20 @@ impl Game<'_> {
              }) {
                  self.open_cart_command_block(hit.id as u32);
              }
@@ -45295,7 +45331,7 @@ index ade68e8..2f06274 100644
                  self.swing_arm();
              }
              return true;
-@@ -6996,7 +7782,11 @@ impl Game<'_> {
+@@ -6996,7 +7789,11 @@ impl Game<'_> {
                  .is_some_and(|r| r.level_players.contains_key(&id));
              if !player && self.remote_mob_takes(i, hand) {
                  self.remote_feed_particles(i, hand);
@@ -45308,7 +45344,7 @@ index ade68e8..2f06274 100644
                  return true;
              }
          }
-@@ -7006,7 +7796,7 @@ impl Game<'_> {
+@@ -7006,7 +7803,7 @@ impl Game<'_> {
      /// `Minecraft.startUseItem`'s block turn for `hand`: a use that swung drops
      /// the hand (`LocalPlayer.itemUsed`) when it spent the held item or the
      /// player has infinite materials.
@@ -45317,7 +45353,7 @@ index ade68e8..2f06274 100644
          let before = self.with_hand(hand, |g| g.held().map(|s| s.count));
          let swings = self.swings_started;
          let done = self.remote_use_item_on(hand);
-@@ -7040,22 +7830,13 @@ impl Game<'_> {
+@@ -7040,22 +7837,13 @@ impl Game<'_> {
                      && (self.stack_in(self.selected).is_some() || self.offhand.is_some()))
                  && self.shelf_hit(&hit).is_some();
              let spectator = self.spectator();
@@ -45346,7 +45382,7 @@ index ade68e8..2f06274 100644
              };
              // DebugStickItem.useOn once the block passed: SUCCESS on the client
              // too (the hand swings below); only the server changes the block.
-@@ -7097,6 +7878,91 @@ impl Game<'_> {
+@@ -7097,6 +7885,91 @@ impl Game<'_> {
                  && held
                      .as_ref()
                      .is_some_and(|s| self.armor_stand_spawn(&hit, s).is_some());
@@ -45438,7 +45474,7 @@ index ade68e8..2f06274 100644
              let seq = self.next_sequence();
              let cursor = [
                  (hit.point[0] - f64::from(hit.pos[0])) as f32,
-@@ -7166,6 +8032,17 @@ impl Game<'_> {
+@@ -7166,6 +8039,17 @@ impl Game<'_> {
                  // and the click ends.
                  self.with_hand(hand, Game::swing_arm);
                  return true;
@@ -45456,7 +45492,7 @@ index ade68e8..2f06274 100644
              } else if let Some(stack) = held.as_ref()
                  && (self.predict_item_on_block(stack, &hit)
                      || self.predict_map_on_banner(stack, &hit))
-@@ -7338,19 +8215,39 @@ impl Game<'_> {
+@@ -7338,19 +8222,39 @@ impl Game<'_> {
          &mut self,
          hit: &super::Hit,
          held: Option<&ItemStack>,
@@ -45497,7 +45533,7 @@ index ade68e8..2f06274 100644
              return (InteractionResult::Pass, DryUse::default());
          }
          // BeehiveBlock.useItemOn: shears or a glass bottle on a full hive
-@@ -7381,15 +8278,16 @@ impl Game<'_> {
+@@ -7381,15 +8285,16 @@ impl Game<'_> {
          let player = self.use_context();
          self.with_level(|b, level, _| {
              let mut level = DryLevel::new(level);
@@ -45523,7 +45559,7 @@ index ade68e8..2f06274 100644
              (result, (level.changed.into_iter().collect(), level.sounds))
          })
      }
-@@ -7523,6 +8421,23 @@ impl Game<'_> {
+@@ -7523,6 +8428,23 @@ impl Game<'_> {
          let Some(held) = self.with_hand(hand, |g| g.held().cloned()) else {
              return false;
          };
@@ -45547,7 +45583,7 @@ index ade68e8..2f06274 100644
          let seq = self.next_sequence();
          self.send(S::UseItem(play::UseItem {
              hand: hand_id(hand),
-@@ -7543,6 +8458,13 @@ impl Game<'_> {
+@@ -7543,6 +8465,13 @@ impl Game<'_> {
          if self.with_hand(hand, |g| g.start_mod_use(&held)) {
              return true;
          }
@@ -45561,7 +45597,7 @@ index ade68e8..2f06274 100644
          // Item.use: Equippable.swapWithEquipmentSlot runs on this client too, so
          // the armor slot and the hand change at once (the server confirms).
          if info.equip_slot.is_some() && self.with_hand(hand, |g| g.equip_from_hand(&held)) {
-@@ -7692,9 +8614,15 @@ impl Game<'_> {
+@@ -7692,9 +8621,15 @@ impl Game<'_> {
                  self.creative || self.projectile_slot("minecraft:crossbow").is_some()
              }
              // TridentItem.use: not about to break, Riptide only in water or rain.
@@ -45578,7 +45614,7 @@ index ade68e8..2f06274 100644
              }
              // SpyglassItem.use (its sound is the server's).
              "minecraft:spyglass" => true,
-@@ -7718,7 +8646,12 @@ impl Game<'_> {
+@@ -7718,7 +8653,12 @@ impl Game<'_> {
          if start {
              self.start_using_item();
          }
@@ -45592,7 +45628,7 @@ index ade68e8..2f06274 100644
      }
      /// `InstrumentItem.use` on this client: unless the horn is on cooldown,
      /// it is held up, plays its sound at the player and starts its cooldown.
-@@ -7777,25 +8710,35 @@ impl Game<'_> {
+@@ -7777,25 +8717,35 @@ impl Game<'_> {
              };
              if self.remote_use_item(hand) {
                  self.heights.item_used(hand);
@@ -45629,7 +45665,7 @@ index ade68e8..2f06274 100644
          }
      }
      /// `LivingEntity.updatingUsingItem` on a server client: an item held in
-@@ -7949,6 +8892,9 @@ impl Game<'_> {
+@@ -7949,6 +8899,9 @@ impl Game<'_> {
                  self.toggles
                      .button(3, pressed, false, self.settings.toggle_use);
                  self.right = self.toggles.is_down(3);
@@ -45639,7 +45675,7 @@ index ade68e8..2f06274 100644
                  Some(Button::Use)
              }
              MouseButton::Middle => Some(Button::Pick),
-@@ -8305,6 +9251,16 @@ impl Game<'_> {
+@@ -8305,6 +9258,16 @@ impl Game<'_> {
      /// runs the client half of `Item.releaseUsing` (a Riptide launch moves the
      /// player itself). Vanilla reaches it both when the use key is let go and,
      /// in the same tick, when a keybind opens a screen.
@@ -45656,7 +45692,7 @@ index ade68e8..2f06274 100644
      fn release_remote_use(&mut self) {
          self.send(S::PlayerAction(play::PlayerAction {
              action: 6,
-@@ -9542,6 +10498,428 @@ fn synced_local_use(
+@@ -9542,6 +10505,428 @@ fn synced_local_use(
  
  struct RemoteInputWorld<'g, 'a>(&'g mut Game<'a>);
  
@@ -46085,7 +46121,7 @@ index ade68e8..2f06274 100644
  struct RemoteUseWorld<'g, 'a>(&'g mut Game<'a>);
  
  impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_> {
-@@ -9550,7 +10928,18 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
+@@ -9550,7 +10935,18 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
          if self.0.pad.touch_shield {
              return false;
          }
@@ -46105,7 +46141,7 @@ index ade68e8..2f06274 100644
      }
      fn use_block(&mut self) -> bool {
          #[cfg(target_os = "android")]
-@@ -9570,7 +10959,11 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
+@@ -9570,7 +10966,11 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
                  return false;
              }
          }
@@ -46118,7 +46154,7 @@ index ade68e8..2f06274 100644
      }
      fn use_item(&mut self) {
          self.0.remote_use_hands();
-@@ -10422,3 +11815,40 @@ mod tests {
+@@ -10422,3 +11822,40 @@ mod tests {
          }
      }
  }
@@ -72499,10 +72535,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..1a3fe03
+index 0000000..b71ab0b
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,28110 @@
+@@ -0,0 +1,28967 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +index 8d067e6..164a698 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
@@ -77260,6 +77296,69 @@ index 0000000..1a3fe03
 + 
 +         val value = decodeBase64(rawValue)
 + 
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCapeTiming.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCapeTiming.kt
++new file mode 100644
++index 0000000..548c418
++--- /dev/null
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCapeTiming.kt
++@@ -0,0 +1,57 @@
+++/*
+++ * ZaRust R79: pure timing/trim decisions for custom cape animation, kept free of
+++ * Android types so they are unit-testable. The engine's frame_at mirrors frameAt.
+++ *
+++ * This program is free software: you can redistribute it and/or modify it under the terms
+++ * of the GNU General Public License as published by the Free Software Foundation, either
+++ * version 3 of the License, or (at your option) any later version.
+++ */
+++
+++package com.movtery.zalithlauncher.game.account.wardrobe
+++
+++object ZaRustCapeTiming {
+++    /** Which frame shows [elapsedMs] after the loop started. No drift: the frame is
+++     *  a pure function of elapsed time, never an accumulated delay counter. */
+++    fun frameAt(delaysMs: List<Int>, elapsedMs: Long): Int {
+++        if (delaysMs.size <= 1) return 0
+++        val total = delaysMs.sumOf { it.toLong() }
+++        if (total <= 0) return 0
+++        var at = elapsedMs % total
+++        for ((i, delay) in delaysMs.withIndex()) {
+++            if (at < delay) return i
+++            at -= delay
+++        }
+++        return delaysMs.lastIndex
+++    }
+++
+++    /**
+++     * The range to keep after trimming black frames off both ends of a loop (some
+++     * GIFs fade to black or park on a black frame at the end, which then sits on
+++     * the cape for seconds every loop). Interior black frames stay: a blink in
+++     * the middle can be the animation. An all-black source keeps everything.
+++     */
+++    fun trimBlackEnds(black: List<Boolean>): IntRange {
+++        if (black.isEmpty() || black.all { it }) return black.indices
+++        var first = 0
+++        var last = black.lastIndex
+++        while (first < last && black[first]) first++
+++        while (last > first && black[last]) last--
+++        return first..last
+++    }
+++
+++    /**
+++     * Crossfade interpolation factor for a low-fps source: enough inserted blend
+++     * frames to bring the step to at most [targetStepMs], at most 4x, and never
+++     * past [maxFrames] total. A 120 fps video (8 ms) and a 20 fps GIF (50 ms)
+++     * both get factor 1; a 10 fps GIF gets 2 (a blend every 50 ms).
+++     */
+++    fun smoothFactor(delaysMs: List<Int>, maxFrames: Int, targetStepMs: Int = 50): Int {
+++        if (delaysMs.size <= 1) return 1
+++        val sorted = delaysMs.sorted()
+++        val median = sorted[sorted.size / 2].coerceAtLeast(1)
+++        var factor = (median + targetStepMs - 1) / targetStepMs
+++        factor = factor.coerceIn(1, 4)
+++        while (factor > 1 && delaysMs.size * factor > maxFrames) factor--
+++        return factor
+++    }
+++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCapes.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCapes.kt
 +new file mode 100644
 +index 0000000..2cb0e0a
@@ -77536,20 +77635,27 @@ index 0000000..1a3fe03
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCustomCape.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCustomCape.kt
 +new file mode 100644
-+index 0000000..945d6d7
++index 0000000..b83cb24
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCustomCape.kt
-+@@ -0,0 +1,292 @@
++@@ -0,0 +1,639 @@
 ++/*
-++ * ZaRust R74: custom cape ("Custom jubah", below "Ganti jubah" in Lemari Pakaian).
+++ * ZaRust R74/R79: custom cape ("Custom jubah", below "Ganti jubah" in Lemari Pakaian).
 ++ *
-++ * Any image or animation at any resolution (PNG/JPG/WebP/GIF, a cape-layout texture,
-++ * or a vertical spritesheet) becomes one container file the engine reads through
-++ * ZARUST_CAPE_CUSTOM and relays to other ZaRust players through the mods engine:
-++ * magic "ZCAP", version, frame count, frame size, a delay per frame, then a PNG
-++ * spritesheet of cape-layout frames (64x32 layout at up to 4x = 256x128). Only the
-++ * sync/render copy is bounded (frames/size shrink until it fits 512 KiB); the player's
-++ * original file is never touched and no input resolution is refused for being big.
+++ * Any image, animation or video at any resolution (PNG/JPG/WebP/GIF, a cape-layout
+++ * texture, a vertical spritesheet, or an MP4/WebM video up to 120 fps) becomes one
+++ * container file the engine reads through ZARUST_CAPE_CUSTOM and relays to other ZaRust
+++ * players through the mods engine: magic "ZCAP", version, frame count, frame size, a
+++ * delay per frame, then a PNG spritesheet of cape-layout frames (64x32 layout at up
+++ * to 4x = 256x128). Only the sync/render copy is bounded (frames/size shrink until it
+++ * fits 512 KiB and the engine's decoded-pixel budget); the player's original file is
+++ * never touched and no input resolution is refused for being big.
+++ *
+++ * R79 limits, plainly: at most 240 frames in the loop, so a video keeps 120 fps for
+++ * loops up to two seconds and steps down evenly for longer ones; the sync copy still
+++ * fits 512 KiB, so a busy video's frames shrink (256 -> 128 -> 64 wide) and then
+++ * halve in count (fps halves) until it fits. APNG and animated WebP still land as
+++ * their first frame; GIF and MP4/WebM are the animated routes.
 ++ *
 ++ * This program is free software: you can redistribute it and/or modify it under the terms
 ++ * of the GNU General Public License as published by the Free Software Foundation, either
@@ -77562,20 +77668,44 @@ index 0000000..1a3fe03
 ++import android.graphics.Bitmap
 ++import android.graphics.BitmapFactory
 ++import android.graphics.Canvas
+++import android.graphics.Matrix
 ++import android.graphics.Movie
 ++import android.graphics.Paint
 ++import android.graphics.Rect
+++import android.media.MediaMetadataRetriever
 ++import android.net.Uri
+++import android.os.Build
 ++import com.movtery.zalithlauncher.path.PathManager
 ++import java.io.ByteArrayOutputStream
 ++import java.io.File
 ++import java.security.MessageDigest
+++import kotlin.math.roundToInt
 ++
 ++object ZaRustCustomCape {
-++    const val MAX_FRAMES = 32
+++    const val MAX_FRAMES = 240
 ++    const val MAX_CONTAINER = 512 * 1024
+++    /** Decoded frame pixels at most, all frames together (matches the engine). */
+++    private const val MAX_FRAME_PIXELS = 32 * 256 * 128
 ++    private const val FRAME_W = 256
 ++    private const val FRAME_H = 128
+++    private const val MIN_DELAY_MS = 8
+++    /** Preview frames at most; a 240-frame cape previews by stride, delays summed. */
+++    private const val MAX_PREVIEW_FRAMES = 60
+++
+++    /**
+++     * The manual crop: which part of the source fills the cape face (10:16).
+++     * [centerX]/[centerY] are the crop centre as a fraction of the source size,
+++     * [zoom] 1 is the old centre-crop fit and higher zooms into the source.
+++     */
+++    data class Crop(val centerX: Float = 0.5f, val centerY: Float = 0.5f, val zoom: Float = 1f) {
+++        companion object {
+++            val CENTER = Crop()
+++        }
+++    }
+++
+++    /** What the crop screen needs before anything is made: a first frame to pan/zoom
+++     *  over, and whether the source already is a cape-layout texture (no crop then). */
+++    data class Prepared(val preview: Bitmap, val isLayout: Boolean, val animated: Boolean)
 ++
 ++    /** A made custom cape: its container file, hash, and preview frames (PNG per frame). */
 ++    data class Made(
@@ -77583,7 +77713,8 @@ index 0000000..1a3fe03
 ++        val hash: String,
 ++        val frames: Int,
 ++        val delaysMs: List<Int>,
-++        val previewPngs: List<ByteArray>
+++        val previewPngs: List<ByteArray>,
+++        val previewDelaysMs: List<Int> = delaysMs
 ++    )
 ++
 ++    private fun dir(): File = File(PathManager.DIR_ACCOUNT_CAPE, "zarust/custom")
@@ -77601,60 +77732,164 @@ index 0000000..1a3fe03
 ++
 ++    /** Stores the custom choice; null takes it back. Choosing custom clears the gallery
 ++     *  pick and the other way round (the apply handlers do the clearing). */
-++    fun choose(accountUUID: String, hash: String?) {
-++        try {
+++    fun choose(accountUUID: String, hash: String?): Boolean {
+++        return try {
 ++            val file = choiceFile(accountUUID)
 ++            if (hash == null) {
 ++                file.delete()
+++                !file.exists()
 ++            } else {
 ++                file.parentFile?.mkdirs()
-++                file.writeText(hash)
+++                val temp = File(file.parentFile, file.name + ".tmp")
+++                temp.writeText(hash)
+++                if (!temp.renameTo(file)) {
+++                    file.delete()
+++                    temp.renameTo(file)
+++                }
+++                // Verified: the choice reads back and its container is on disk.
+++                file.readText().trim() == hash && chosenFile(accountUUID) != null
 ++            }
 ++        } catch (_: Throwable) {
+++            false
 ++        }
 ++    }
 ++
 ++    /**
-++     * Makes a custom cape from the picked image/animation. Call off the main thread.
-++     * Returns null only when the file is not a readable image at all.
+++     * The chosen custom cape as a [Made] for previews, or null. The wardrobe, the
+++     * account screen and the home preview all read this, so a confirmed cape is
+++     * what every preview shows (before R79 they only read the gallery/profile
+++     * cape, and a confirmed custom cape looked unapplied everywhere).
+++     * Call off the main thread.
 ++     */
-++    fun make(context: Context, uri: Uri): Made? {
-++        val bytes = try {
-++            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+++    fun chosenPreview(accountUUID: String): Made? {
+++        val file = chosenFile(accountUUID) ?: return null
+++        return try {
+++            val bytes = file.readBytes()
+++            if (bytes.size < 15 || String(bytes, 0, 4, Charsets.US_ASCII) != "ZCAP") {
+++                return null
+++            }
+++            fun u16(at: Int) = (bytes[at].toInt() and 0xff) or
+++                ((bytes[at + 1].toInt() and 0xff) shl 8)
+++            val frames = u16(5)
+++            val frameW = u16(7)
+++            val frameH = u16(9)
+++            if (frames !in 1..MAX_FRAMES || frameW !in 64..FRAME_W || frameH * 2 != frameW) {
+++                return null
+++            }
+++            val delays = (0 until frames).map { u16(11 + it * 2).coerceIn(MIN_DELAY_MS, 10_000) }
+++            val pngAt = 11 + frames * 2 + 4
+++            if (pngAt >= bytes.size) return null
+++            val sheet = BitmapFactory.decodeByteArray(bytes, pngAt, bytes.size - pngAt)
+++                ?: return null
+++            if (sheet.width != frameW || sheet.height != frameH * frames) return null
+++            val sources = (0 until frames).map { i ->
+++                Bitmap.createBitmap(sheet, 0, i * frameH, frameW, frameH)
+++            }
+++            val (previews, previewDelays) = previewPngs(sources, delays, Crop.CENTER, layout = true)
+++            Made(
+++                file,
+++                file.name.removeSuffix(".zcape"),
+++                frames,
+++                delays,
+++                previews,
+++                previewDelays
+++            )
 ++        } catch (_: Throwable) {
 ++            null
-++        } ?: return null
-++        if (bytes.isEmpty()) return null
+++        }
+++    }
 ++
-++        val (sources, delays) = decodeFrames(bytes) ?: return null
-++        if (sources.isEmpty()) return null
+++    private fun isVideo(context: Context, uri: Uri): Boolean =
+++        context.contentResolver.getType(uri)?.startsWith("video/") == true
+++
+++    private fun isLayout(bitmap: Bitmap): Boolean =
+++        bitmap.height * 2 == bitmap.width && bitmap.width % 64 == 0
+++
+++    /**
+++     * First frame of the picked file for the crop screen. Call off the main thread.
+++     * Returns null only when the file is not a readable image/video at all.
+++     */
+++    fun prepare(context: Context, uri: Uri): Prepared? {
+++        if (isVideo(context, uri)) {
+++            val frame = decodeVideo(context, uri, firstOnly = true)?.first?.firstOrNull()
+++                ?: return null
+++            return Prepared(frame, isLayout = false, animated = true)
+++        }
+++        val bytes = readBytes(context, uri) ?: return null
+++        if (isGif(bytes)) {
+++            decodeGif(bytes, firstOnly = true)?.first?.firstOrNull()?.let {
+++                return Prepared(it, isLayout = false, animated = true)
+++            }
+++        }
+++        val bitmap = decodeStill(bytes) ?: return null
+++        // A vertical spritesheet's frames already are cape layouts: no crop.
+++        val frameH = bitmap.width / 2
+++        if (frameH > 0 && bitmap.width % 2 == 0 && bitmap.height % frameH == 0 &&
+++            bitmap.height / frameH in 2..MAX_FRAMES && bitmap.width <= 1024
+++        ) {
+++            val first = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, frameH)
+++            return Prepared(first, isLayout = true, animated = true)
+++        }
+++        return Prepared(bitmap, isLayout(bitmap), animated = false)
+++    }
+++
+++    /** One cape-layout preview PNG of [source] under [crop], for the crop screen's
+++     *  model preview. Call off the main thread. */
+++    fun previewPng(source: Bitmap, crop: Crop): ByteArray {
+++        val frame = composeFrame(source, FRAME_W, crop)
+++        val png = ByteArrayOutputStream().also {
+++            frame.compress(Bitmap.CompressFormat.PNG, 100, it)
+++        }.toByteArray()
+++        frame.recycle()
+++        return png
+++    }
+++
+++    /**
+++     * Makes a custom cape from the picked image/animation/video under [crop].
+++     * Call off the main thread. Returns null only when the file is not readable.
+++     */
+++    fun make(context: Context, uri: Uri, crop: Crop = Crop.CENTER): Made? {
+++        val decoded = if (isVideo(context, uri)) {
+++            decodeVideo(context, uri, firstOnly = false)
+++        } else {
+++            readBytes(context, uri)?.let { decodeFrames(it) }
+++        } ?: return null
+++        if (decoded.first.isEmpty()) return null
+++        // Seamless loop: black frames parked at either end are trimmed, then a
+++        // low-fps source gets crossfade blends so the cape moves smoothly.
+++        val (sources, delays) = smooth(trimBlackEnds(decoded))
 ++
 ++        // Fit the sync copy: full 256x128 frames first, then smaller frames, then
-++        // fewer frames, until the container fits. Input resolution never refuses.
+++        // fewer frames, until the container and the decoded-pixel budget both fit.
+++        // Input resolution never refuses; frame count (fps) is given up last.
 ++        var frameW = FRAME_W
 ++        var frames = sources
 ++        var frameDelays = delays
 ++        while (true) {
-++            val sheet = composeSheet(frames, frameW)
-++            val png = ByteArrayOutputStream().also {
-++                sheet.compress(Bitmap.CompressFormat.PNG, 100, it)
-++            }.toByteArray()
-++            sheet.recycle()
-++            val container = container(frameW, frameDelays, png)
-++            if (container.size <= MAX_CONTAINER) {
-++                val hash = sha256Hex(container)
-++                val directory = dir()
-++                directory.mkdirs()
-++                val file = File(directory, "$hash.zcape")
-++                if (!file.isFile) {
-++                    val temp = File(directory, "$hash.zcape.tmp")
-++                    temp.writeBytes(container)
-++                    if (!temp.renameTo(file)) {
-++                        file.delete()
-++                        temp.renameTo(file)
+++            val pixels = frames.size.toLong() * frameW * (frameW / 2)
+++            if (pixels <= MAX_FRAME_PIXELS) {
+++                val sheet = composeSheet(frames, frameW, crop)
+++                val png = ByteArrayOutputStream().also {
+++                    sheet.compress(Bitmap.CompressFormat.PNG, 100, it)
+++                }.toByteArray()
+++                sheet.recycle()
+++                val container = container(frameW, frameDelays, png)
+++                if (container.size <= MAX_CONTAINER) {
+++                    val hash = sha256Hex(container)
+++                    val directory = dir()
+++                    directory.mkdirs()
+++                    val file = File(directory, "$hash.zcape")
+++                    if (!file.isFile) {
+++                        val temp = File(directory, "$hash.zcape.tmp")
+++                        temp.writeBytes(container)
+++                        if (!temp.renameTo(file)) {
+++                            file.delete()
+++                            temp.renameTo(file)
+++                        }
 ++                    }
+++                    val (previews, previewDelays) = previewPngs(frames, frameDelays, crop)
+++                    return Made(file, hash, frames.size, frameDelays, previews, previewDelays)
 ++                }
-++                return Made(file, hash, frames.size, frameDelays, previewPngs(frames))
 ++            }
 ++            when {
 ++                frameW > 64 -> frameW /= 2
@@ -77669,16 +77904,42 @@ index 0000000..1a3fe03
 ++        }
 ++    }
 ++
-++    /** Preview PNGs (cape layout, one per frame) for the wardrobe's model preview. */
-++    private fun previewPngs(sources: List<Bitmap>): List<ByteArray> =
-++        sources.map { source ->
-++            val frame = composeFrame(source, FRAME_W)
-++            val png = ByteArrayOutputStream().also {
-++                frame.compress(Bitmap.CompressFormat.PNG, 100, it)
-++            }.toByteArray()
-++            frame.recycle()
-++            png
+++    private fun readBytes(context: Context, uri: Uri): ByteArray? = try {
+++        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+++            ?.takeIf { it.isNotEmpty() }
+++    } catch (_: Throwable) {
+++        null
+++    }
+++
+++    /** Preview PNGs (cape layout) for the wardrobe's model preview, strided to at most
+++     *  [MAX_PREVIEW_FRAMES] with the skipped frames' delays summed into the kept ones. */
+++    private fun previewPngs(
+++        sources: List<Bitmap>,
+++        delays: List<Int>,
+++        crop: Crop,
+++        layout: Boolean = false
+++    ): Pair<List<ByteArray>, List<Int>> {
+++        val stride = (sources.size + MAX_PREVIEW_FRAMES - 1) / MAX_PREVIEW_FRAMES
+++        val pngs = mutableListOf<ByteArray>()
+++        val previewDelays = mutableListOf<Int>()
+++        var i = 0
+++        while (i < sources.size) {
+++            pngs += if (layout) {
+++                ByteArrayOutputStream().also {
+++                    sources[i].compress(Bitmap.CompressFormat.PNG, 100, it)
+++                }.toByteArray()
+++            } else {
+++                previewPng(sources[i], crop)
+++            }
+++            var delay = 0
+++            for (j in i until minOf(i + stride, sources.size)) {
+++                delay += delays.getOrElse(j) { 100 }
+++            }
+++            previewDelays += delay.coerceIn(MIN_DELAY_MS, 10_000)
+++            i += stride
 ++        }
+++        return pngs to previewDelays
+++    }
 ++
 ++    /**
 ++     * The source frames and their delays: a GIF's frames, a vertical spritesheet's
@@ -77687,18 +77948,14 @@ index 0000000..1a3fe03
 ++     */
 ++    private fun decodeFrames(bytes: ByteArray): Pair<List<Bitmap>, List<Int>>? {
 ++        if (isGif(bytes)) {
-++            decodeGif(bytes)?.let { return it }
+++            decodeGif(bytes, firstOnly = false)?.let { return it }
 ++        }
-++        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-++        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-++        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-++        val options = BitmapFactory.Options().apply {
-++            inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight)
-++        }
-++        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
+++        val bitmap = decodeStill(bytes) ?: return null
 ++        // A vertical spritesheet (cape packs): width is twice one frame's height.
 ++        val frameH = bitmap.width / 2
-++        if (frameH > 0 && bitmap.width % 2 == 0 && bitmap.height % frameH == 0) {
+++        if (frameH > 0 && bitmap.width % 2 == 0 && bitmap.height % frameH == 0 &&
+++            bitmap.width.toLong() * bitmap.height <= 8_388_608L
+++        ) {
 ++            val count = bitmap.height / frameH
 ++            if (count in 2..MAX_FRAMES && bitmap.width <= 1024) {
 ++                val frames = (0 until count).map { i ->
@@ -77707,17 +77964,28 @@ index 0000000..1a3fe03
 ++                return frames to List(count) { 100 }
 ++            }
 ++        }
-++        return listOf(bitmap) to listOf(100)
+++        return listOf(bitmap) to List(1) { 100 }
+++    }
+++
+++    private fun decodeStill(bytes: ByteArray): Bitmap? {
+++        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+++        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+++        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+++        val options = BitmapFactory.Options().apply {
+++            inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight)
+++        }
+++        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
 ++    }
 ++
 ++    private fun isGif(bytes: ByteArray): Boolean =
 ++        bytes.size > 6 && bytes[0] == 'G'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
 ++            bytes[2] == 'F'.code.toByte()
 ++
-++    /** GIF frames through Android's Movie: sampled every 50 ms, at most [MAX_FRAMES]
-++     *  frames over the whole loop, delays scaled to the loop's real duration. */
+++    /** GIF frames through Android's Movie: sampled over the whole loop at up to
+++     *  [MAX_FRAMES] frames (a short GIF keeps its real timing, down to 8 ms a frame),
+++     *  delays scaled to the loop's real duration. */
 ++    @Suppress("DEPRECATION")
-++    private fun decodeGif(bytes: ByteArray): Pair<List<Bitmap>, List<Int>>? {
+++    private fun decodeGif(bytes: ByteArray, firstOnly: Boolean): Pair<List<Bitmap>, List<Int>>? {
 ++        val movie = try {
 ++            Movie.decodeByteArray(bytes, 0, bytes.size)
 ++        } catch (_: Throwable) {
@@ -77726,23 +77994,188 @@ index 0000000..1a3fe03
 ++        val duration = movie.duration().takeIf { it > 0 } ?: return null
 ++        val width = movie.width().takeIf { it > 0 } ?: return null
 ++        val height = movie.height().takeIf { it > 0 } ?: return null
-++        val count = (duration / 50).coerceIn(1, MAX_FRAMES)
-++        val delay = (duration / count).coerceIn(20, 10_000)
+++        val count = if (firstOnly) 1 else (duration / MIN_DELAY_MS).coerceIn(1, MAX_FRAMES)
+++        val delay = (duration / count).coerceIn(MIN_DELAY_MS, 10_000)
 ++        // Draw at most 512 wide; the cape face needs far less.
 ++        val scale = (512f / width).coerceAtMost(1f)
+++        // Cumulative canvas: many GIFs store partial frames (only what changed),
+++        // so drawing each sampled frame onto a fresh transparent bitmap left the
+++        // rest black/transparent for seconds of the loop. Drawing sequentially
+++        // onto one canvas composites each frame over the previous, as a GIF
+++        // player does; each snapshot is a copy.
+++        val canvasBitmap = Bitmap.createBitmap(
+++            (width * scale).toInt().coerceAtLeast(1),
+++            (height * scale).toInt().coerceAtLeast(1),
+++            Bitmap.Config.ARGB_8888
+++        )
+++        val canvas = Canvas(canvasBitmap)
+++        canvas.scale(scale, scale)
 ++        val frames = (0 until count).map { i ->
-++            val bitmap = Bitmap.createBitmap(
-++                (width * scale).toInt().coerceAtLeast(1),
-++                (height * scale).toInt().coerceAtLeast(1),
-++                Bitmap.Config.ARGB_8888
-++            )
-++            val canvas = Canvas(bitmap)
-++            canvas.scale(scale, scale)
 ++            movie.setTime(i * duration / count)
 ++            movie.draw(canvas, 0f, 0f)
-++            bitmap
+++            canvasBitmap.copy(Bitmap.Config.ARGB_8888, false)
 ++        }
 ++        return frames to List(count) { delay }
+++    }
+++
+++    /**
+++     * Video frames (MP4/WebM, whatever Android's extractor reads) through
+++     * MediaMetadataRetriever: sampled evenly over the whole clip at up to
+++     * [MAX_FRAMES] frames, so a loop of two seconds or less keeps 120 fps timing
+++     * (8 ms a frame) and a longer clip steps down evenly instead of truncating.
+++     * Consecutive identical frames (a 30 fps clip sampled at 120) merge into one
+++     * frame with summed delay, so no container space is spent on duplicates.
+++     * Frames are scaled to at most 256 wide as they land; rotation is applied.
+++     */
+++    private fun decodeVideo(
+++        context: Context,
+++        uri: Uri,
+++        firstOnly: Boolean
+++    ): Pair<List<Bitmap>, List<Int>>? {
+++        val retriever = MediaMetadataRetriever()
+++        try {
+++            retriever.setDataSource(context, uri)
+++            val durationMs = retriever
+++                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+++                ?.toLongOrNull()?.takeIf { it > 0 } ?: return null
+++            val rotation = retriever
+++                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+++                ?.toIntOrNull() ?: 0
+++            val srcW = retriever
+++                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+++                ?.toIntOrNull()?.takeIf { it > 0 } ?: return null
+++            val srcH = retriever
+++                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+++                ?.toIntOrNull()?.takeIf { it > 0 } ?: return null
+++            val count = if (firstOnly) {
+++                1
+++            } else {
+++                (durationMs / MIN_DELAY_MS).toInt().coerceIn(1, MAX_FRAMES)
+++            }
+++            val delay = (durationMs / count).toInt().coerceIn(MIN_DELAY_MS, 10_000)
+++            // 256 wide is the cape's full detail; taller-than-wide clips cap by height.
+++            val scale = minOf(256f / srcW, 512f / srcH, 1f)
+++            val dstW = (srcW * scale).roundToInt().coerceAtLeast(1)
+++            val dstH = (srcH * scale).roundToInt().coerceAtLeast(1)
+++            val frames = mutableListOf<Bitmap>()
+++            val delays = mutableListOf<Int>()
+++            var lastSignature: IntArray? = null
+++            for (i in 0 until count) {
+++                val timeUs = i * durationMs * 1000 / count
+++                var frame = try {
+++                    if (Build.VERSION.SDK_INT >= 27) {
+++                        retriever.getScaledFrameAtTime(
+++                            timeUs,
+++                            MediaMetadataRetriever.OPTION_CLOSEST,
+++                            dstW,
+++                            dstH
+++                        )
+++                    } else {
+++                        retriever.getFrameAtTime(
+++                            timeUs,
+++                            MediaMetadataRetriever.OPTION_CLOSEST
+++                        )?.let { Bitmap.createScaledBitmap(it, dstW, dstH, true) }
+++                    }
+++                } catch (_: Throwable) {
+++                    null
+++                } ?: continue
+++                if (rotation != 0) {
+++                    val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+++                    frame = Bitmap.createBitmap(frame, 0, 0, frame.width, frame.height, matrix, true)
+++                }
+++                if (firstOnly) return listOf(frame) to listOf(delay)
+++                val signature = signature(frame)
+++                if (signature.contentEquals(lastSignature)) {
+++                    delays[delays.lastIndex] =
+++                        (delays.last() + delay).coerceAtMost(10_000)
+++                    frame.recycle()
+++                } else {
+++                    frames += frame
+++                    delays += delay
+++                    lastSignature = signature
+++                }
+++            }
+++            if (frames.isEmpty()) return null
+++            return frames to delays
+++        } catch (_: Throwable) {
+++            return null
+++        } finally {
+++            try {
+++                retriever.release()
+++            } catch (_: Throwable) {
+++            }
+++        }
+++    }
+++
+++    /** A 16x16 pixel signature, for merging duplicate video frames. */
+++    private fun signature(bitmap: Bitmap): IntArray {
+++        val small = Bitmap.createScaledBitmap(bitmap, 16, 16, true)
+++        val pixels = IntArray(16 * 16)
+++        small.getPixels(pixels, 0, 16, 0, 0, 16, 16)
+++        if (small !== bitmap) small.recycle()
+++        return pixels
+++    }
+++
+++    /** Near-black frame: almost every sampled pixel dark. A fade-to-black end
+++     *  frame and a parked black frame both read as this; a dark scene with a
+++     *  subject does not (its bright pixels lift the dark fraction). */
+++    private fun isBlack(bitmap: Bitmap): Boolean {
+++        val small = Bitmap.createScaledBitmap(bitmap, 32, 32, true)
+++        val pixels = IntArray(32 * 32)
+++        small.getPixels(pixels, 0, 32, 0, 0, 32, 32)
+++        if (small !== bitmap) small.recycle()
+++        var dark = 0
+++        for (pixel in pixels) {
+++            val r = (pixel shr 16) and 0xff
+++            val g = (pixel shr 8) and 0xff
+++            val b = pixel and 0xff
+++            val a = (pixel ushr 24) and 0xff
+++            if (a < 16 || (r + g + b) / 3 < 14) dark++
+++        }
+++        return dark > pixels.size * 92 / 100
+++    }
+++
+++    private fun trimBlackEnds(
+++        decoded: Pair<List<Bitmap>, List<Int>>
+++    ): Pair<List<Bitmap>, List<Int>> {
+++        val (frames, delays) = decoded
+++        if (frames.size <= 1) return decoded
+++        val keep = ZaRustCapeTiming.trimBlackEnds(frames.map { isBlack(it) })
+++        if (keep == frames.indices) return decoded
+++        return frames.slice(keep) to delays.slice(keep)
+++    }
+++
+++    /** Crossfade blends between consecutive frames (wrapping last -> first) so a
+++     *  low-fps GIF/video moves smoothly instead of stepping. Frame count and the
+++     *  loop's total duration are preserved; only the step shrinks. */
+++    private fun smooth(
+++        decoded: Pair<List<Bitmap>, List<Int>>
+++    ): Pair<List<Bitmap>, List<Int>> {
+++        val (frames, delays) = decoded
+++        val factor = ZaRustCapeTiming.smoothFactor(delays, MAX_FRAMES)
+++        if (factor <= 1) return decoded
+++        val outFrames = mutableListOf<Bitmap>()
+++        val outDelays = mutableListOf<Int>()
+++        for (i in frames.indices) {
+++            val next = frames[(i + 1) % frames.size]
+++            val step = (delays[i] / factor).coerceAtLeast(MIN_DELAY_MS)
+++            outFrames += frames[i]
+++            outDelays += step
+++            for (k in 1 until factor) {
+++                outFrames += blend(frames[i], next, k.toFloat() / factor)
+++                outDelays += step
+++            }
+++        }
+++        return outFrames to outDelays
+++    }
+++
+++    private fun blend(a: Bitmap, b: Bitmap, t: Float): Bitmap {
+++        val out = Bitmap.createBitmap(a.width, a.height, Bitmap.Config.ARGB_8888)
+++        val canvas = Canvas(out)
+++        canvas.drawBitmap(a, 0f, 0f, null)
+++        val paint = Paint().apply { alpha = (255 * t).toInt().coerceIn(0, 255) }
+++        canvas.drawBitmap(b, null, Rect(0, 0, a.width, a.height), paint)
+++        return out
 ++    }
 ++
 ++    private fun sampleSize(width: Int, height: Int): Int {
@@ -77751,16 +78184,42 @@ index 0000000..1a3fe03
 ++        return sample
 ++    }
 ++
-++    /** One cape-layout frame from a source image: the image fills the back and front
-++     *  faces (centre-cropped to the face's 10:16), stretched behind everything else so
-++     *  the sides, top and elytra region carry its colours too. A source that already
-++     *  is a cape layout (2:1) is used as the layout itself. */
-++    private fun composeFrame(source: Bitmap, frameW: Int): Bitmap {
+++    /** The source rectangle [crop] picks for a cape face (10:16), clamped inside. */
+++    fun cropRect(source: Bitmap, crop: Crop): Rect {
+++        val target = 10f / 16f
+++        val aspect = source.width.toFloat() / source.height
+++        val baseW: Float
+++        val baseH: Float
+++        if (aspect > target) {
+++            baseH = source.height.toFloat()
+++            baseW = baseH * target
+++        } else {
+++            baseW = source.width.toFloat()
+++            baseH = baseW / target
+++        }
+++        val zoom = crop.zoom.coerceIn(1f, 16f)
+++        val w = (baseW / zoom).coerceAtLeast(1f)
+++        val h = (baseH / zoom).coerceAtLeast(1f)
+++        val cx = (crop.centerX * source.width).coerceIn(w / 2, source.width - w / 2)
+++        val cy = (crop.centerY * source.height).coerceIn(h / 2, source.height - h / 2)
+++        return Rect(
+++            (cx - w / 2).roundToInt().coerceIn(0, source.width - 1),
+++            (cy - h / 2).roundToInt().coerceIn(0, source.height - 1),
+++            (cx + w / 2).roundToInt().coerceIn(1, source.width),
+++            (cy + h / 2).roundToInt().coerceIn(1, source.height)
+++        )
+++    }
+++
+++    /** One cape-layout frame from a source image: the cropped region fills the back
+++     *  and front faces (10:16), stretched behind everything else so the sides, top
+++     *  and elytra region carry its colours too. A source that already is a cape
+++     *  layout (2:1) is used as the layout itself and ignores the crop. */
+++    private fun composeFrame(source: Bitmap, frameW: Int, crop: Crop): Bitmap {
 ++        val frameH = frameW / 2
 ++        val out = Bitmap.createBitmap(frameW, frameH, Bitmap.Config.ARGB_8888)
 ++        val canvas = Canvas(out)
 ++        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-++        if (source.height * 2 == source.width && source.width % 64 == 0) {
+++        if (isLayout(source)) {
 ++            // Already a cape layout texture.
 ++            canvas.drawBitmap(source, null, Rect(0, 0, frameW, frameH), paint)
 ++            return out
@@ -77769,38 +78228,25 @@ index 0000000..1a3fe03
 ++        canvas.drawBitmap(source, null, Rect(0, 0, frameW, frameH), paint)
 ++        // Faces at 4x layout coordinates, scaled to this frame size.
 ++        val s = frameW / 64f
+++        val src = cropRect(source, crop)
 ++        fun face(x: Int, y: Int, w: Int, h: Int) {
 ++            val dst = Rect(
 ++                (x * s).toInt(), (y * s).toInt(),
 ++                ((x + w) * s).toInt(), ((y + h) * s).toInt()
 ++            )
-++            canvas.drawBitmap(source, centreCrop(source, w, h), dst, paint)
+++            canvas.drawBitmap(source, src, dst, paint)
 ++        }
 ++        face(1, 1, 10, 16) // front
 ++        face(12, 1, 10, 16) // back: the poster side other players see
 ++        return out
 ++    }
 ++
-++    private fun centreCrop(source: Bitmap, faceW: Int, faceH: Int): Rect {
-++        val target = faceW.toFloat() / faceH
-++        val aspect = source.width.toFloat() / source.height
-++        return if (aspect > target) {
-++            val w = (source.height * target).toInt().coerceAtLeast(1)
-++            val x = (source.width - w) / 2
-++            Rect(x, 0, x + w, source.height)
-++        } else {
-++            val h = (source.width / target).toInt().coerceAtLeast(1)
-++            val y = (source.height - h) / 2
-++            Rect(0, y, source.width, y + h)
-++        }
-++    }
-++
-++    private fun composeSheet(sources: List<Bitmap>, frameW: Int): Bitmap {
+++    private fun composeSheet(sources: List<Bitmap>, frameW: Int, crop: Crop): Bitmap {
 ++        val frameH = frameW / 2
 ++        val sheet = Bitmap.createBitmap(frameW, frameH * sources.size, Bitmap.Config.ARGB_8888)
 ++        val canvas = Canvas(sheet)
 ++        sources.forEachIndexed { i, source ->
-++            val frame = composeFrame(source, frameW)
+++            val frame = composeFrame(source, frameW, crop)
 ++            canvas.drawBitmap(frame, 0f, (i * frameH).toFloat(), null)
 ++            frame.recycle()
 ++        }
@@ -77818,7 +78264,7 @@ index 0000000..1a3fe03
 ++        u16(delaysMs.size)
 ++        u16(frameW)
 ++        u16(frameW / 2)
-++        delaysMs.forEach { u16(it.coerceIn(20, 10_000)) }
+++        delaysMs.forEach { u16(it.coerceIn(MIN_DELAY_MS, 10_000)) }
 ++        val len = png.size
 ++        out.write(len and 0xff)
 ++        out.write((len shr 8) and 0xff)
@@ -84379,7 +84825,7 @@ index 0000000..1a3fe03
 +     @Serializable data object Favorites : NormalNavKey {
 +         @Contextual override val title: AndroidStringText = androidText(R.string.download_category_favorites)
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/AccountManageScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/AccountManageScreen.kt
-+index 8aeecbc..1370e5c 100644
++index 8aeecbc..5d8a19f 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/AccountManageScreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/AccountManageScreen.kt
 +@@ -69,6 +69,8 @@ import com.movtery.zalithlauncher.game.account.yggdrasil.PlayerProfile
@@ -84391,7 +84837,15 @@ index 0000000..1a3fe03
 + import com.movtery.zalithlauncher.ui.components.AnimatedDirection
 + import com.movtery.zalithlauncher.ui.components.BackgroundCard
 + import com.movtery.zalithlauncher.ui.components.MarqueeText
-+@@ -287,9 +289,20 @@ private fun ActionsLayout(
++@@ -86,6 +88,7 @@ import com.movtery.zalithlauncher.ui.screens.content.elements.AccountItem
++ import com.movtery.zalithlauncher.ui.screens.content.elements.AccountOperation
++ import com.movtery.zalithlauncher.ui.screens.content.elements.AccountSkinOperation
++ import com.movtery.zalithlauncher.ui.screens.content.elements.ChangeSkinDialog
+++import com.movtery.zalithlauncher.ui.screens.content.elements.rememberCustomCapePreviewPng
++ import com.movtery.zalithlauncher.ui.screens.content.elements.LocalLoginDialog
++ import com.movtery.zalithlauncher.ui.screens.content.elements.LocalLoginOperation
++ import com.movtery.zalithlauncher.ui.screens.content.elements.LoginMenuDialog
++@@ -287,18 +290,33 @@ private fun ActionsLayout(
 +                     ?.inputStream()?.use { it.readBytes() }
 +             }
 +         }
@@ -84414,7 +84868,21 @@ index 0000000..1a3fe03
 +                     ?.inputStream()?.use { it.readBytes() }
 +             }
 +         }
-+@@ -698,13 +711,12 @@ private fun AccountsLayout(
+++        // ZaRust R79: a chosen custom cape wins over the gallery/profile cape here too.
+++        val customCapePng = rememberCustomCapePreviewPng(
+++            currentAccount?.uniqueUUID, refreshWardrobe
+++        )
++         PetModelView(
++             modifier = Modifier
++                 .weight(1f)
++                 .fillMaxWidth(),
++             skin = skinBytes,
++-            cape = capeBytes,
+++            cape = customCapePng ?: capeBytes,
++             arm = armModel,
++             yaw = Math.toRadians(35.0).toFloat()
++         )
++@@ -698,13 +716,12 @@ private fun AccountsLayout(
 +                         account = account,
 +                         onSelected = { AccountsManager.setCurrentAccount(it) },
 +                         openChangeSkinDialog = {
@@ -84433,7 +84901,7 @@ index 0000000..1a3fe03
 +                         },
 +                         onRefreshClick = {
 +                             actions.onIntent(
-+@@ -790,8 +802,29 @@ private fun AccountSkinOperation(
++@@ -790,8 +807,29 @@ private fun AccountSkinOperation(
 +                     actions.onIntent(AccountManageIntent.ApplySkin(account, file, model))
 +                 },
 +                 onApplyCape = { cape ->
@@ -84518,7 +84986,7 @@ index 0000000..1a3fe03
 +                     SearchIdScreen(
 +                         mainScreenKey = backScreenViewModel.mainScreen.currentKey,
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/LauncherScreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/LauncherScreen.kt
-+index f1d3e03..de640ef 100644
++index f1d3e03..beaf2be 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/LauncherScreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/LauncherScreen.kt
 +@@ -83,6 +83,7 @@ import com.movtery.petlib.PetTapReaction
@@ -84539,7 +85007,15 @@ index 0000000..1a3fe03
 + import com.movtery.zalithlauncher.ui.screens.content.home.actionMenuDragAnchor
 + import com.movtery.zalithlauncher.ui.screens.content.home.actionMenuDragExclusion
 + import com.movtery.zalithlauncher.ui.screens.content.home.rememberActionMenuDragState
-+@@ -140,9 +143,18 @@ fun LauncherScreen(
++@@ -117,6 +120,7 @@ import com.movtery.zalithlauncher.viewmodel.ScreenBackStackViewModel
++ import kotlinx.coroutines.Dispatchers
++ import kotlinx.coroutines.withContext
++ import kotlin.math.roundToInt
+++import com.movtery.zalithlauncher.ui.screens.content.elements.rememberCustomCapePreviewPng
++ 
++ private const val ContentWeight = 7f
++ private const val ActionMenuWeight = 3f
++@@ -140,9 +144,18 @@ fun LauncherScreen(
 +         startGuideOnce(GuideKeys.Main)
 +     }
 + 
@@ -84559,7 +85035,7 @@ index 0000000..1a3fe03
 +     ) { isVisible ->
 +         val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
 +         val dockedSide = LauncherSettings.launcherActionMenuSide.state
-+@@ -193,6 +205,20 @@ fun LauncherScreen(
++@@ -193,6 +206,20 @@ fun LauncherScreen(
 +                 }
 +             }
 + 
@@ -84580,7 +85056,7 @@ index 0000000..1a3fe03
 +             // 内容区域
 +             Row(modifier = Modifier.fillMaxSize()) {
 +                 // ActionMenu 对接到了 Start，留出空位
-+@@ -208,6 +234,7 @@ fun LauncherScreen(
++@@ -208,6 +235,7 @@ fun LauncherScreen(
 +                     }
 +                 ) {
 +                     ContentMenu(
@@ -84588,7 +85064,7 @@ index 0000000..1a3fe03
 +                         modifier = Modifier
 +                             .guideNode(
 +                                 key = GuideKeys.Main.Step.CardTip,
-+@@ -264,6 +291,7 @@ fun LauncherScreen(
++@@ -264,6 +292,7 @@ fun LauncherScreen(
 + @Composable
 + private fun ContentMenu(
 +     isVisible: Boolean,
@@ -84596,7 +85072,7 @@ index 0000000..1a3fe03
 +     onLaunchGame: (Version) -> Unit,
 +     onQuickPlayServer: (Version?, String) -> Unit,
 +     onOpenVersionSettings: (Version) -> Unit,
-+@@ -275,15 +303,20 @@ private fun ContentMenu(
++@@ -275,15 +304,20 @@ private fun ContentMenu(
 +     CompositionLocalProvider(
 +         LocalHomeCardLauncher provides onLaunchGame,
 +         LocalHomeCardVersionSettings provides onOpenVersionSettings,
@@ -84622,7 +85098,7 @@ index 0000000..1a3fe03
 +     }
 + }
 + 
-+@@ -531,9 +564,20 @@ private fun PetModelContent(
++@@ -531,23 +565,38 @@ private fun PetModelContent(
 +                 ?.inputStream()?.use { it.readBytes() }
 +         }
 +     }
@@ -84644,7 +85120,16 @@ index 0000000..1a3fe03
 +                 ?.inputStream()?.use { it.readBytes() }
 +         }
 +     }
-+@@ -547,7 +591,9 @@ private fun PetModelContent(
++ 
+++    // ZaRust R79: a chosen custom cape wins over the gallery/profile cape here too.
+++    val customCapePng = rememberCustomCapePreviewPng(account?.uniqueUUID, refreshWardrobe)
++     PetModelView(
++         modifier = modifier,
++         skin = skinBytes,
++-        cape = capeBytes,
+++        cape = customCapePng ?: capeBytes,
++         arm = armModel,
++         yaw = yaw,
 +         lightAzimuth = lightAzimuth,
 +         animation = PetAnimation.Idle,
 +         tapReaction = PetTapReaction.Interact,
@@ -85565,7 +86050,7 @@ index 0000000..1a3fe03
 + private fun SelectGameVersionContent(
 +     isVisible: Boolean,
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt
-+index 2e6a1e2..2aede2f 100644
++index 2e6a1e2..98e3a32 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt
 +@@ -118,15 +118,23 @@ import com.movtery.zalithlauncher.game.account.AccountType
@@ -85757,43 +86242,77 @@ index 0000000..1a3fe03
 +                 // 列表就绪前若本地有缓存披风则优先显示，列表加载完或切换时更新 ↑
 +                 runCatching {
 +                     account.getCapeFile()
-+@@ -1469,6 +1553,43 @@ fun ChangeSkinDialog(
++@@ -1469,6 +1553,77 @@ fun ChangeSkinDialog(
 +             uri?.let(onSkinPicked)
 +         }
 + 
-++    // ZaRust R74: "Custom jubah" — any image/animation at any resolution becomes the
-++    // cape (animated capes preview animated here and in game, other ZaRust players
-++    // see it through the server). Made off the main thread.
+++    // ZaRust R74/R79: "Custom jubah" — any image/animation/video at any resolution
+++    // becomes the cape (animated capes preview animated here and in game, other
+++    // ZaRust players see it through the server). Picking opens the manual crop
+++    // first (pan/pinch inside the cape face guide); a source that already is a
+++    // cape layout skips the crop. Made off the main thread.
 ++    var customCapeMaking by remember { mutableStateOf(false) }
+++    var customCapeCrop by remember {
+++        mutableStateOf<Pair<Uri, ZaRustCustomCape.Prepared>?>(null)
+++    }
 ++    val customCapeScope = rememberCoroutineScope()
+++    fun makeCustomCape(uri: Uri, crop: ZaRustCustomCape.Crop) {
+++        customCapeMaking = true
+++        customCapeScope.launch {
+++            val made = withContext(Dispatchers.IO) {
+++                runCatching { ZaRustCustomCape.make(zarustContext, uri, crop) }.getOrNull()
+++            }
+++            customCapeMaking = false
+++            if (made != null) {
+++                onCapeStateChange(ChangeCape.CustomCapeData(made))
+++            }
+++        }
+++    }
 ++    val customCapePicker =
 ++        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
 ++            if (uri != null) {
 ++                customCapeMaking = true
 ++                customCapeScope.launch {
-++                    val made = withContext(Dispatchers.IO) {
-++                        runCatching { ZaRustCustomCape.make(zarustContext, uri) }.getOrNull()
+++                    val prepared = withContext(Dispatchers.IO) {
+++                        runCatching { ZaRustCustomCape.prepare(zarustContext, uri) }.getOrNull()
 ++                    }
 ++                    customCapeMaking = false
-++                    if (made != null) {
-++                        onCapeStateChange(ChangeCape.CustomCapeData(made))
+++                    when {
+++                        prepared == null -> {}
+++                        prepared.isLayout -> makeCustomCape(uri, ZaRustCustomCape.Crop.CENTER)
+++                        else -> customCapeCrop = uri to prepared
 ++                    }
 ++                }
 ++            }
 ++        }
-++    // The picked custom cape's preview frame, cycling at its own delays.
-++    var customPreviewFrame by remember { mutableStateOf(0) }
-++    val customMade = (capeState as? ChangeCape.CustomCapeData)?.made
-++    LaunchedEffect(customMade) {
-++        customPreviewFrame = 0
-++        if (customMade != null && customMade.frames > 1) {
-++            var frame = 0
-++            while (true) {
-++                kotlinx.coroutines.delay(
-++                    customMade.delaysMs.getOrElse(frame) { 100 }.toLong()
-++                )
-++                frame = (frame + 1) % customMade.frames
-++                customPreviewFrame = frame
+++    // The custom cape preview: the one just picked, else the one already chosen
+++    // for this account (a confirmed cape must still show here on reopen; before
+++    // R79 this preview only read the gallery/profile cape, so confirm looked
+++    // like it applied nothing). A gallery pick in progress wins over both.
+++    val pickedCustomMade = (capeState as? ChangeCape.CustomCapeData)?.made
+++    val chosenCustomMade by produceState<ZaRustCustomCape.Made?>(null, account) {
+++        value = withContext(Dispatchers.IO) {
+++            runCatching { ZaRustCustomCape.chosenPreview(account.uniqueUUID) }.getOrNull()
+++        }
+++    }
+++    val customMade = pickedCustomMade
+++        ?: chosenCustomMade.takeIf { capeState == ChangeCape.None }
+++    // Frame clock, keyed by hash: switching GIF -> JPG resets to frame 0 at once
+++    // and a one-frame cape never cycles stale indices (the old accumulated-delay
+++    // timer flickered into the gallery cape on format switch).
+++    var customPreviewFrame by remember(customMade?.hash) { mutableStateOf(0) }
+++    LaunchedEffect(customMade?.hash) {
+++        val made = customMade ?: return@LaunchedEffect
+++        if (made.previewPngs.size <= 1) {
+++            customPreviewFrame = 0
+++            return@LaunchedEffect
+++        }
+++        var start = -1L
+++        while (true) {
+++            androidx.compose.runtime.withFrameMillis { now ->
+++                if (start < 0) start = now
+++                customPreviewFrame = com.movtery.zalithlauncher.game.account.wardrobe
+++                    .ZaRustCapeTiming.frameAt(made.previewDelaysMs, now - start)
 ++            }
 ++        }
 ++    }
@@ -85801,13 +86320,20 @@ index 0000000..1a3fe03
 +     // 皮肤状态变化时重载预览皮肤
 +     val previewSkin by produceState<ByteArray?>(null, skinState) {
 +         value = withContext(Dispatchers.IO) {
-+@@ -1536,11 +1657,13 @@ fun ChangeSkinDialog(
++@@ -1536,11 +1691,20 @@ fun ChangeSkinDialog(
 +                             PetModelView(
 +                                 modifier = Modifier.fillMaxSize(),
 +                                 skin = previewSkin,
 +-                                cape = previewCape,
-++                                cape = customMade?.previewPngs
-++                                    ?.getOrNull(customPreviewFrame) ?: previewCape,
+++                                cape = if (customMade != null) {
+++                                    customMade.previewPngs.getOrNull(
+++                                        customPreviewFrame.coerceIn(
+++                                            0, customMade.previewPngs.lastIndex
+++                                        )
+++                                    )
+++                                } else {
+++                                    previewCape
+++                                },
 +                                 arm = previewArm,
 +                                 animation = PetAnimation.Walking,
 +                                 animationSpeed = 0.8f,
@@ -85817,7 +86343,7 @@ index 0000000..1a3fe03
 +                             )
 +                         }
 + 
-+@@ -1572,9 +1695,17 @@ fun ChangeSkinDialog(
++@@ -1572,9 +1736,17 @@ fun ChangeSkinDialog(
 +                                             }
 +                                         },
 +                                         onClick = {
@@ -85837,7 +86363,7 @@ index 0000000..1a3fe03
 +                                     )
 +                                 }
 + 
-+@@ -1625,8 +1756,8 @@ fun ChangeSkinDialog(
++@@ -1625,8 +1797,8 @@ fun ChangeSkinDialog(
 +                                 }
 +                             }
 + 
@@ -85848,7 +86374,7 @@ index 0000000..1a3fe03
 +                                 InfoLayoutTextItem(
 +                                     modifier = Modifier.fillMaxWidth(),
 +                                     title = if (isFetchingCapes) {
-+@@ -1655,6 +1786,30 @@ fun ChangeSkinDialog(
++@@ -1655,6 +1827,32 @@ fun ChangeSkinDialog(
 +                                 )
 +                             }
 + 
@@ -85871,7 +86397,9 @@ index 0000000..1a3fe03
 ++                                    }
 ++                                },
 ++                                onClick = {
-++                                    customCapePicker.launch(arrayOf("image/*"))
+++                                    customCapePicker.launch(
+++                                        arrayOf("image/*", "video/mp4", "video/webm")
+++                                    )
 ++                                },
 ++                                enabled = !customCapeMaking
 ++                            )
@@ -85879,7 +86407,7 @@ index 0000000..1a3fe03
 +                             //离线账号重置皮肤
 +                             if (account.isLocalAccount() && account.hasSkinFile && skinState != ChangeSkin.ResetSkin) {
 +                                 InfoLayoutTextItem(
-+@@ -1705,6 +1860,9 @@ fun ChangeSkinDialog(
++@@ -1705,6 +1903,9 @@ fun ChangeSkinDialog(
 +                                 if (capeState is ChangeCape.ChangeCapeData) {
 +                                     onApplyCape(capeState.cape)
 +                                 }
@@ -85889,7 +86417,26 @@ index 0000000..1a3fe03
 + 
 +                                 onDismissRequest()
 +                             }
-+@@ -1728,7 +1886,7 @@ fun ChangeSkinDialog(
++@@ -1717,6 +1918,18 @@ fun ChangeSkinDialog(
++         }
++     }
++ 
+++    customCapeCrop?.let { (uri, prepared) ->
+++        ZaRustCustomCapeCropDialog(
+++            prepared = prepared,
+++            skin = previewSkin,
+++            onApply = { crop ->
+++                customCapeCrop = null
+++                makeCustomCape(uri, crop)
+++            },
+++            onCancel = { customCapeCrop = null }
+++        )
+++    }
+++
++     if (showCapeSelector) {
++         //若当前未更改披风，则使用使用中的披风
++         val cape = if (capeState is ChangeCape.ChangeCapeData) {
++@@ -1728,7 +1941,7 @@ fun ChangeSkinDialog(
 +         SelectCapeDialog(
 +             capes = buildList {
 +                 add(EmptyCape)
@@ -85898,7 +86445,7 @@ index 0000000..1a3fe03
 +             },
 +             selectedCape = cape,
 +             onSelected = { cape ->
-+@@ -1862,6 +2020,21 @@ private fun getCapeAvatar(
++@@ -1862,6 +2075,21 @@ private fun getCapeAvatar(
 +     size: Dp,
 +     density: Density
 + ): Bitmap? {
@@ -85920,6 +86467,283 @@ index 0000000..1a3fe03
 +     val capeFile = cape.getFile(PathManager.DIR_ACCOUNT_CAPE)
 +     if (capeFile.exists()) {
 +         runCatching {
++diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/ZaRustCustomCapeCrop.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/ZaRustCustomCapeCrop.kt
++new file mode 100644
++index 0000000..9fb4e79
++--- /dev/null
+++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/ZaRustCustomCapeCrop.kt
++@@ -0,0 +1,271 @@
+++/*
+++ * ZaRust R79: manual crop for "Custom jubah". After picking an image, GIF or
+++ * MP4/WebM video, the player pans and pinch-zooms the source inside the cape
+++ * face's 10:16 guide; the model preview beside it shows the cropped cape.
+++ * Apply hands the crop to ZaRustCustomCape.make, Cancel makes nothing.
+++ *
+++ * This program is free software: you can redistribute it and/or modify it under the terms
+++ * of the GNU General Public License as published by the Free Software Foundation, either
+++ * version 3 of the License, or (at your option) any later version.
+++ */
+++
+++package com.movtery.zalithlauncher.ui.screens.content.elements
+++
+++import androidx.compose.foundation.Image
+++import androidx.compose.foundation.background
+++import androidx.compose.foundation.border
+++import androidx.compose.foundation.gestures.detectTransformGestures
+++import androidx.compose.foundation.layout.Arrangement
+++import androidx.compose.foundation.layout.Box
+++import androidx.compose.foundation.layout.Column
+++import androidx.compose.foundation.layout.Row
+++import androidx.compose.foundation.layout.aspectRatio
+++import androidx.compose.foundation.layout.fillMaxHeight
+++import androidx.compose.foundation.layout.fillMaxSize
+++import androidx.compose.foundation.layout.fillMaxWidth
+++import androidx.compose.foundation.layout.heightIn
+++import androidx.compose.foundation.layout.padding
+++import androidx.compose.material3.Button
+++import androidx.compose.material3.FilledTonalButton
+++import androidx.compose.material3.MaterialTheme
+++import androidx.compose.material3.Surface
+++import androidx.compose.material3.Text
+++import androidx.compose.runtime.Composable
+++import androidx.compose.runtime.LaunchedEffect
+++import androidx.compose.runtime.produceState
+++import androidx.compose.runtime.withFrameMillis
+++import androidx.compose.runtime.getValue
+++import androidx.compose.runtime.mutableFloatStateOf
+++import androidx.compose.runtime.mutableStateOf
+++import androidx.compose.runtime.remember
+++import androidx.compose.runtime.setValue
+++import androidx.compose.ui.Alignment
+++import androidx.compose.ui.Modifier
+++import androidx.compose.ui.draw.clip
+++import androidx.compose.ui.graphics.Color
+++import androidx.compose.ui.graphics.asImageBitmap
+++import androidx.compose.ui.graphics.graphicsLayer
+++import androidx.compose.ui.input.pointer.pointerInput
+++import androidx.compose.ui.layout.ContentScale
+++import androidx.compose.ui.layout.onSizeChanged
+++import androidx.compose.ui.res.stringResource
+++import androidx.compose.ui.unit.IntSize
+++import androidx.compose.ui.unit.dp
+++import androidx.compose.ui.window.DialogProperties
+++import com.movtery.petlib.PetAnimation
+++import com.movtery.zalithlauncher.R
+++import com.movtery.zalithlauncher.game.account.wardrobe.ZaRustCapeTiming
+++import com.movtery.zalithlauncher.game.account.wardrobe.ZaRustCustomCape
+++import com.movtery.zalithlauncher.ui.components.AppDialog
+++import com.movtery.zalithlauncher.ui.components.PetModelView
+++import com.movtery.zalithlauncher.ui.components.rememberDialogMaxHeight
+++import com.movtery.zalithlauncher.ui.theme.cardColor
+++import com.movtery.zalithlauncher.ui.theme.itemColor
+++import com.movtery.zalithlauncher.ui.theme.onCardColor
+++import kotlinx.coroutines.Dispatchers
+++import kotlinx.coroutines.delay
+++import kotlinx.coroutines.withContext
+++
+++/**
+++ * The crop screen for one picked custom-cape source. [prepared] carries the first
+++ * frame; animated sources crop by that frame and every frame follows the same crop.
+++ */
+++@Composable
+++fun ZaRustCustomCapeCropDialog(
+++    prepared: ZaRustCustomCape.Prepared,
+++    skin: ByteArray?,
+++    onApply: (ZaRustCustomCape.Crop) -> Unit,
+++    onCancel: () -> Unit
+++) {
+++    val source = prepared.preview
+++    var centerX by remember { mutableFloatStateOf(0.5f) }
+++    var centerY by remember { mutableFloatStateOf(0.5f) }
+++    var zoom by remember { mutableFloatStateOf(1f) }
+++    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+++
+++    // Crop fractions at zoom 1 (the centre-crop fit), for clamping the centre.
+++    val target = 10f / 16f
+++    val aspect = source.width.toFloat() / source.height
+++    val fracW = if (aspect > target) target / aspect else 1f
+++    val fracH = if (aspect > target) 1f else aspect / target
+++
+++    fun clampCenter() {
+++        val halfW = fracW / zoom / 2f
+++        val halfH = fracH / zoom / 2f
+++        centerX = centerX.coerceIn(halfW, 1f - halfW)
+++        centerY = centerY.coerceIn(halfH, 1f - halfH)
+++    }
+++
+++    val crop = ZaRustCustomCape.Crop(centerX, centerY, zoom)
+++
+++    // The cropped cape on the model, refreshed after the gesture settles.
+++    var previewCape by remember { mutableStateOf<ByteArray?>(null) }
+++    LaunchedEffect(crop) {
+++        delay(200)
+++        previewCape = withContext(Dispatchers.IO) {
+++            runCatching { ZaRustCustomCape.previewPng(source, crop) }.getOrNull()
+++        }
+++    }
+++
+++    AppDialog(
+++        onDismissRequest = onCancel,
+++        properties = DialogProperties(usePlatformDefaultWidth = false)
+++    ) {
+++        Surface(
+++            modifier = Modifier
+++                .padding(all = 16.dp)
+++                .heightIn(max = rememberDialogMaxHeight())
+++                .fillMaxHeight()
+++                .fillMaxWidth(0.8f),
+++            shape = MaterialTheme.shapes.extraLarge,
+++            color = cardColor(false),
+++            contentColor = onCardColor(),
+++            shadowElevation = 6.dp
+++        ) {
+++            Column(
+++                modifier = Modifier.padding(16.dp),
+++                horizontalAlignment = Alignment.CenterHorizontally,
+++                verticalArrangement = Arrangement.spacedBy(12.dp)
+++            ) {
+++                Text(
+++                    text = stringResource(R.string.account_custom_cape_crop),
+++                    style = MaterialTheme.typography.titleMedium
+++                )
+++                Text(
+++                    text = stringResource(R.string.account_custom_cape_crop_hint),
+++                    style = MaterialTheme.typography.bodyMedium
+++                )
+++
+++                Row(
+++                    modifier = Modifier.weight(1f),
+++                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+++                ) {
+++                    // The cape face guide: pan to move, pinch to zoom.
+++                    Box(
+++                        modifier = Modifier
+++                            .fillMaxHeight()
+++                            .aspectRatio(10f / 16f)
+++                            .clip(MaterialTheme.shapes.large)
+++                            .background(Color.Black)
+++                            .border(2.dp, MaterialTheme.colorScheme.primary, MaterialTheme.shapes.large)
+++                            .onSizeChanged { boxSize = it }
+++                            .pointerInput(source) {
+++                                detectTransformGestures { _, pan, gestureZoom, _ ->
+++                                    if (boxSize.width > 0 && boxSize.height > 0) {
+++                                        val cover = maxOf(
+++                                            boxSize.width.toFloat() / source.width,
+++                                            boxSize.height.toFloat() / source.height
+++                                        )
+++                                        zoom = (zoom * gestureZoom).coerceIn(1f, 16f)
+++                                        centerX -= pan.x / (source.width * cover * zoom)
+++                                        centerY -= pan.y / (source.height * cover * zoom)
+++                                        clampCenter()
+++                                    }
+++                                }
+++                            },
+++                        contentAlignment = Alignment.Center
+++                    ) {
+++                        val cover = if (boxSize.width > 0) {
+++                            maxOf(
+++                                boxSize.width.toFloat() / source.width,
+++                                boxSize.height.toFloat() / source.height
+++                            )
+++                        } else {
+++                            1f
+++                        }
+++                        Image(
+++                            bitmap = remember(source) { source.asImageBitmap() },
+++                            contentDescription = null,
+++                            contentScale = ContentScale.Crop,
+++                            modifier = Modifier
+++                                .fillMaxSize()
+++                                .graphicsLayer {
+++                                    scaleX = zoom
+++                                    scaleY = zoom
+++                                    translationX =
+++                                        -(centerX - 0.5f) * source.width * cover * zoom
+++                                    translationY =
+++                                        -(centerY - 0.5f) * source.height * cover * zoom
+++                                }
+++                        )
+++                    }
+++
+++                    // Preview on the cape itself.
+++                    Box(
+++                        modifier = Modifier
+++                            .fillMaxHeight()
+++                            .weight(1f)
+++                            .clip(MaterialTheme.shapes.large)
+++                            .background(itemColor(false)),
+++                        contentAlignment = Alignment.Center
+++                    ) {
+++                        PetModelView(
+++                            modifier = Modifier.fillMaxSize(),
+++                            skin = skin,
+++                            cape = previewCape,
+++                            animation = PetAnimation.Walking,
+++                            animationSpeed = 0.8f,
+++                            gazeEnabled = false,
+++                            inFront = true
+++                        )
+++                    }
+++                }
+++
+++                Row(
+++                    modifier = Modifier.fillMaxWidth(),
+++                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+++                ) {
+++                    FilledTonalButton(
+++                        modifier = Modifier.weight(1f),
+++                        onClick = onCancel
+++                    ) {
+++                        Text(text = stringResource(R.string.generic_cancel))
+++                    }
+++                    Button(
+++                        modifier = Modifier.weight(1f),
+++                        onClick = { onApply(crop) }
+++                    ) {
+++                        Text(text = stringResource(R.string.generic_confirm))
+++                    }
+++                }
+++            }
+++        }
+++    }
+++}
+++
+++/**
+++ * The chosen custom cape's current preview frame PNG, animated on the frame
+++ * clock (frame is a pure function of elapsed time: no accumulated-delay drift,
+++ * and switching GIF -> static resets to frame 0 with the new hash instead of
+++ * cycling stale indices into a one-frame cape). Null when none is chosen.
+++ * [refreshKey] reloads after a confirm (AccountsManager.refreshWardrobe).
+++ */
+++@Composable
+++fun rememberCustomCapePreviewPng(accountUUID: String?, refreshKey: Any?): ByteArray? {
+++    val made by produceState<ZaRustCustomCape.Made?>(null, accountUUID, refreshKey) {
+++        value = if (accountUUID == null) {
+++            null
+++        } else {
+++            withContext(Dispatchers.IO) {
+++                runCatching { ZaRustCustomCape.chosenPreview(accountUUID) }.getOrNull()
+++            }
+++        }
+++    }
+++    var frame by remember(made?.hash) { mutableStateOf(0) }
+++    LaunchedEffect(made?.hash) {
+++        val current = made ?: return@LaunchedEffect
+++        if (current.previewPngs.size <= 1) {
+++            frame = 0
+++            return@LaunchedEffect
+++        }
+++        var start = -1L
+++        while (true) {
+++            withFrameMillis { now ->
+++                if (start < 0) start = now
+++                frame = ZaRustCapeTiming.frameAt(current.previewDelaysMs, now - start)
+++            }
+++        }
+++    }
+++    val current = made ?: return null
+++    return current.previewPngs.getOrNull(frame.coerceIn(0, current.previewPngs.lastIndex))
+++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/home/HomeCards.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/home/HomeCards.kt
 +index 0a375a0..e9dc70c 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/home/HomeCards.kt
@@ -100210,7 +101034,7 @@ index 0000000..1a3fe03
 +     <string name="settings_game_auto_pick_java_runtime_summary">Cuando se requiera Java, el launcher seleccionará automáticamente el entorno apropiado. Si no puede determinarlo, utilizará el entorno Java predeterminado</string>
 +     <string name="settings_game_java_runtime_title">Java Runtime</string>
 +diff --git a/ZalithLauncher/src/main/res/values-in/strings.xml b/ZalithLauncher/src/main/res/values-in/strings.xml
-+index 62258a0..cb9206b 100644
++index 62258a0..f77307b 100644
 +--- a/ZalithLauncher/src/main/res/values-in/strings.xml
 ++++ b/ZalithLauncher/src/main/res/values-in/strings.xml
 +@@ -317,6 +317,7 @@
@@ -100230,15 +101054,17 @@ index 0000000..1a3fe03
 +     <string name="settings_game_auto_pick_java_runtime_title">Pilih Otomatis Java</string>
 +     <string name="settings_game_auto_pick_java_runtime_summary">Saat Java dibutuhkan, launcher bakal otomatis memilih lingkungan yang sesuai. Jika tidak bisa ditentukan, launcher bakal menggunakan lingkungan Java bawaan</string>
 +     <string name="settings_game_java_runtime_title">Runtime Java</string>
-+@@ -765,6 +766,7 @@
++@@ -765,6 +766,9 @@
 +     <string name="account_change_skin_update_local">Perbarui skin lokal</string>
 +     <string name="account_change_skin_update_toast">Skin berhasil diunggah. Jika tidak ada perubahan, silakan refresh akun Anda setelah beberapa waktu</string>
 +     <string name="account_change_cape">Ganti jubah</string>
 ++    <string name="account_custom_cape">Custom jubah</string>
+++    <string name="account_custom_cape_crop">Potong Jubah</string>
+++    <string name="account_custom_cape_crop_hint">Geser buat mindahin, cubit buat zoom. Kotaknya itu yang tampil di jubah.</string>
 +     <string name="account_change_cape_fetch_all">Ambil semua jubah</string>
 +     <string name="account_change_cape_fetch_all_failed">Tidak dapat mengambil jubah</string>
 +     <string name="account_change_cape_select_cape">Pilih jubah</string>
-+@@ -1409,9 +1411,9 @@
++@@ -1409,9 +1413,9 @@
 +     <string name="guide_editor_styles_title">Ingin mengubah tampilan kontrolmu?</string>
 +     <string name="guide_editor_styles_text">Kamu bisa membuat tampilan untuk kontrol agar cepat digunakan kembali dan ditukar</string>
 +     <!--  样式收藏柜  -->
@@ -100251,7 +101077,7 @@ index 0000000..1a3fe03
 +     <string name="control_editor_style_cabinet_favorited">Gaya telah ditambahkan ke koleksi</string>
 +     <string name="control_editor_style_cabinet_add_to_layout">Tambahkan ke Layout Kontrol Saat Ini</string>
 +     <string name="control_editor_style_cabinet_added_to_layout">Telah ditambahkan ke layout kontrol saat ini</string>
-+@@ -1419,7 +1421,7 @@
++@@ -1419,7 +1423,7 @@
 +     <string name="control_editor_style_cabinet_add_conflict_message">Gaya dengan ID yang sama sudah ada di layout kontrol saat ini.</string>
 +     <string name="control_editor_style_cabinet_add_conflict_independent">Tambahkan sebagai Salinan</string>
 +     <string name="control_editor_style_cabinet_conflict_title">Gaya Sudah Ada di Koleksi</string>
@@ -100260,7 +101086,7 @@ index 0000000..1a3fe03
 +     <string name="control_editor_style_cabinet_conflict_overwrite">Timpa yang Ada</string>
 +     <string name="control_editor_style_cabinet_conflict_independent">Simpan sebagai Salinan Terpisah</string>
 +     <string name="control_editor_style_cabinet_delete">Yakin ingin menghapus gaya yang dikoleksi %s?</string>
-+@@ -1632,4 +1634,67 @@
++@@ -1632,4 +1636,67 @@
 +     <string name="sponsors_empty">Tidak ada data yang tersedia</string>
 +     <string name="sponsors_last_month_title">Sponsor Bulan Lalu</string>
 +     <string name="sponsors_last_month_summary">Berikut adalah para sponsor yang mendukung %s bulan lalu. Terima kasih atas semua dukungannya!</string>
@@ -100464,7 +101290,7 @@ index 0000000..1a3fe03
 +     <string name="settings_game_auto_pick_java_runtime_summary">在需要使用 Java 時，啟動器將自動選擇合適的環境。若無法判斷，將使用預設 Java 環境</string>
 +     <string name="settings_game_java_runtime_title">遊戲 Java 環境</string>
 +diff --git a/ZalithLauncher/src/main/res/values/strings.xml b/ZalithLauncher/src/main/res/values/strings.xml
-+index c8e9537..0300608 100644
++index c8e9537..cb8c9a6 100644
 +--- a/ZalithLauncher/src/main/res/values/strings.xml
 ++++ b/ZalithLauncher/src/main/res/values/strings.xml
 +@@ -1000,6 +1000,9 @@
@@ -100477,15 +101303,17 @@ index 0000000..1a3fe03
 +     <!-- Title of the dialog for adding a new authentication server -->
 +     <string name="account_add_new_server">Add Auth Server</string>
 +     <!-- Item in the add account menu that opens the add auth server dialog -->
-+@@ -1038,6 +1041,7 @@
++@@ -1038,6 +1041,9 @@
 +     <string name="account_change_skin_update_toast">Skin uploaded successfully. If there are no changes, please refresh your account after some time</string>
 +     <!-- Item in the wardrobe dialog that opens the cape selection, Microsoft accounts only -->
 +     <string name="account_change_cape">Change Cape</string>
 ++    <string name="account_custom_cape">Custom Cape</string>
+++    <string name="account_custom_cape_crop">Crop Cape</string>
+++    <string name="account_custom_cape_crop_hint">Drag to move, pinch to zoom. The frame is what shows on the cape.</string>
 +     <!-- Title of the wardrobe item while the cape list is being fetched -->
 +     <string name="account_change_cape_fetch_all">Fetching all capes</string>
 +     <!-- Title of the error shown when fetching the cape list fails -->
-+@@ -1960,8 +1964,8 @@
++@@ -1960,8 +1966,8 @@
 +     <string name="settings_game_skip_game_integrity_check_summary">When launching the game, mismatched game files will not be re-downloaded</string>
 +     <!-- Text field title in the Game tab and version settings for custom text shown inside the game -->
 +     <string name="settings_game_version_custom_info_title">Custom Version Info</string>
@@ -100496,7 +101324,7 @@ index 0000000..1a3fe03
 +     <!-- Switch title in the Game settings tab to let the launcher pick a matching Java runtime -->
 +     <string name="settings_game_auto_pick_java_runtime_title">Auto-Select Java</string>
 +     <!-- Summary of the auto-select Java switch in the Game settings tab -->
-+@@ -3242,4 +3246,74 @@
++@@ -3242,4 +3248,74 @@
 +     <string name="note_weaver_room_size">Room size</string>
 +     <!-- Parameter slider in the NoteWeaver reverb effect -->
 +     <string name="note_weaver_damping">Damping</string>
@@ -100613,6 +101441,71 @@ index 0000000..1a3fe03
 ++    <!-- LoadingOverlay.LOGO_BACKGROUND_COLOR (239, 50, 61) -->
 ++    <color name="zarust_mojang_loading">#FFEF323D</color>
 ++</resources>
++diff --git a/ZalithLauncher/src/test/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCapeTimingTest.kt b/ZalithLauncher/src/test/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCapeTimingTest.kt
++new file mode 100644
++index 0000000..51aeb3b
++--- /dev/null
+++++ b/ZalithLauncher/src/test/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCapeTimingTest.kt
++@@ -0,0 +1,59 @@
+++package com.movtery.zalithlauncher.game.account.wardrobe
+++
+++import org.junit.Assert.assertEquals
+++import org.junit.Test
+++
+++class ZaRustCapeTimingTest {
+++    @Test
+++    fun loopTimingHasNoDriftAndWraps() {
+++        val delays = listOf(100, 200, 100)
+++        assertEquals(0, ZaRustCapeTiming.frameAt(delays, 0))
+++        assertEquals(0, ZaRustCapeTiming.frameAt(delays, 99))
+++        assertEquals(1, ZaRustCapeTiming.frameAt(delays, 100))
+++        assertEquals(2, ZaRustCapeTiming.frameAt(delays, 300))
+++        assertEquals(0, ZaRustCapeTiming.frameAt(delays, 400))
+++        assertEquals(1, ZaRustCapeTiming.frameAt(delays, 400L * 1000 + 100))
+++    }
+++
+++    @Test
+++    fun video120FpsTiming() {
+++        val delays = List(240) { 8 }
+++        assertEquals(239, ZaRustCapeTiming.frameAt(delays, 8L * 239))
+++        assertEquals(0, ZaRustCapeTiming.frameAt(delays, 8L * 240))
+++    }
+++
+++    @Test
+++    fun staticAfterAnimatedIsFrameZero() {
+++        // GIF -> JPG switch: the static cape has one frame, always frame 0,
+++        // whatever the animated preview's clock had reached.
+++        assertEquals(0, ZaRustCapeTiming.frameAt(listOf(100), 123_456))
+++        assertEquals(0, ZaRustCapeTiming.frameAt(emptyList(), 123_456))
+++    }
+++
+++    @Test
+++    fun blackEndFramesTrimmedInteriorKept() {
+++        assertEquals(
+++            1..3,
+++            ZaRustCapeTiming.trimBlackEnds(listOf(true, false, true, false, true, true))
+++        )
+++        assertEquals(
+++            0..2,
+++            ZaRustCapeTiming.trimBlackEnds(listOf(false, false, false))
+++        )
+++        assertEquals(
+++            0..1,
+++            ZaRustCapeTiming.trimBlackEnds(listOf(true, true))
+++        )
+++    }
+++
+++    @Test
+++    fun smoothFactorBySourceFps() {
+++        assertEquals(1, ZaRustCapeTiming.smoothFactor(List(240) { 8 }, 240))
+++        assertEquals(1, ZaRustCapeTiming.smoothFactor(List(20) { 50 }, 240))
+++        assertEquals(2, ZaRustCapeTiming.smoothFactor(List(20) { 100 }, 240))
+++        assertEquals(4, ZaRustCapeTiming.smoothFactor(List(10) { 200 }, 240))
+++        // Frame cap wins over smoothness.
+++        assertEquals(1, ZaRustCapeTiming.smoothFactor(List(200) { 100 }, 240))
+++        assertEquals(1, ZaRustCapeTiming.smoothFactor(listOf(100), 240))
+++    }
+++}
 diff --git a/third_party/wgpu-hal/src/vulkan/mod.rs b/third_party/wgpu-hal/src/vulkan/mod.rs
 index 51e7414..287d27f 100644
 --- a/third_party/wgpu-hal/src/vulkan/mod.rs

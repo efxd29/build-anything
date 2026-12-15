@@ -8171,10 +8171,56 @@ index 6008689..0eb7905 100644
          (layout, pipeline)
      });
 diff --git a/crates/horizon-client-render/src/gfx/panorama.rs b/crates/horizon-client-render/src/gfx/panorama.rs
-index 95454f0..9ea7410 100644
+index 95454f0..e4e7395 100644
 --- a/crates/horizon-client-render/src/gfx/panorama.rs
 +++ b/crates/horizon-client-render/src/gfx/panorama.rs
-@@ -270,7 +270,7 @@ impl Panorama {
+@@ -66,11 +66,43 @@ impl Faces {
+ 
+     fn try_load(root: &Path) -> Result<Self> {
+         let background = root.join("assets/minecraft/textures/gui/title/background");
++        // r88 loading: the six 1024x1024 faces decode beside each other
++        // (was one after another on the menu path, 251 ms ran in the
++        // r87 profile). Order and the first error are as before.
++        // Three workers, not six: the atlas fingerprint/decode and the
++        // event thread share the same throttled cores (r88).
++        let decoded: Vec<std::result::Result<(u32, u32, Vec<u8>), String>> =
++            std::thread::scope(|scope| {
++                let handles: Vec<_> = FACE_ORDER
++                    .chunks(2)
++                    .map(|faces| {
++                        let background = &background;
++                        scope.spawn(move || {
++                            faces
++                                .iter()
++                                .map(|face| {
++                                    let path =
++                                        background.join(format!("panorama_{face}.png"));
++                                    decode(&path).map_err(|e| e.to_string())
++                                })
++                                .collect::<Vec<_>>()
++                        })
++                    })
++                    .collect();
++                handles
++                    .into_iter()
++                    .flat_map(|h| {
++                        h.join().unwrap_or_else(|_| {
++                            vec![Err("panorama decode thread stopped".to_owned()); 2]
++                        })
++                    })
++                    .collect()
++            });
+         let mut size = 0;
+         let mut pixels = Vec::new();
+-        for face in FACE_ORDER {
++        for (face, decoded) in FACE_ORDER.iter().zip(decoded) {
+             let path = background.join(format!("panorama_{face}.png"));
+-            let (w, h, data) = decode(&path)?;
++            let (w, h, data) = decoded.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+             if w != h || (size != 0 && w != size) {
+                 return Err(format!(
+                     "{}: panorama faces must be equally sized squares",
+@@ -270,7 +302,7 @@ impl Panorama {
                  })],
              }),
              multiview_mask: None,
@@ -10318,10 +10364,37 @@ index 61d5ef2..1c08daa 100644
                      | H::Pacing
                      | H::PresentMode
 diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
-index 49c8a4d..26a2a76 100644
+index 49c8a4d..8df668b 100644
 --- a/crates/horizon-client-render/src/hud.rs
 +++ b/crates/horizon-client-render/src/hud.rs
-@@ -101,6 +101,14 @@ pub const MINIMAP_SPRITE: &str = "horizon/minimap";
+@@ -10,6 +10,7 @@ use std::{
+ };
+ use wgpu::util::DeviceExt;
+ 
++mod atlas_cache;
+ mod pack_text;
+ 
+ /// A sprite's atlas region, and its size in GUI pixels: the size of the
+@@ -60,6 +61,8 @@ pub struct HudAtlas {
+     pub pixels: Vec<u8>,
+     pub width: u32,
+     pub height: u32,
++    /// First row reserved for run-time glyphs (r88 atlas cache).
++    pub glyph_region: u32,
+     pub sprites: HashMap<String, Rect>,
+     /// Resolved player-profile names and UUIDs for inline head components.
+     pub object_skins: HashMap<String, String>,
+@@ -73,6 +76,9 @@ pub struct HudAtlas {
+     /// and the mcmeta-driven frame list, re-uploaded into the rect as the
+     /// frames turn (vanilla's stitched atlas animates all of these).
+     pub sprite_animations: Vec<(Rect, crate::sprites::SpriteAnimation)>,
++    /// Names of the animated sprites, in `sprite_animations` order
++    /// (r88 atlas cache rebuilds the animations from these).
++    pub animated_sprites: Vec<String>,
+     /// The default font (bitmap sheets in this atlas, unifont rasterized on demand).
+     pub font: crate::font::Font,
+     /// `misc/enchanted_glint_item` as its own image: vanilla's `GlintSampler`
+@@ -101,6 +107,19 @@ pub const MINIMAP_SPRITE: &str = "horizon/minimap";
  /// (`skins::SkinSlots`): skins drawn in the last frame keep theirs, and a
  /// skin past them shows the default skin until a slot frees up.
  pub const SKIN_SLOTS: usize = 128;
@@ -10333,10 +10406,15 @@ index 49c8a4d..26a2a76 100644
 +pub const CAPE_HD_SLOTS: usize = 12;
 +pub const CAPE_HD_W: u32 = 1024;
 +pub const CAPE_HD_H: u32 = 512;
++/// r88 atlas cache: bump when slot counts/sizes above or other
++/// procedural atlas content (missing sprite, title edition, Mod Menu
++/// icon resampling) change in code, so a cached atlas from an older
++/// build is not reused. Bundled sprite bytes are hashed automatically.
++pub const SLOT_REVISION: u64 = 1;
  /// Reused by the visible rows of the classic world selector.
  pub const WORLD_ICON_SLOTS: usize = 32;
  /// Atlas slots for the pack icons on the pack screen, one per icon drawn
-@@ -113,7 +121,7 @@ pub const PACK_ICON_SIZE: u32 = 128;
+@@ -113,7 +132,7 @@ pub const PACK_ICON_SIZE: u32 = 128;
  /// size of the largest trim texture.
  pub const TRIM_SLOTS: usize = 32;
  pub fn decode(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
@@ -10345,7 +10423,7 @@ index 49c8a4d..26a2a76 100644
  }
  /// A PNG in memory as RGBA pixels.
  pub fn decode_bytes(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
-@@ -136,20 +144,21 @@ pub fn decode_bytes(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+@@ -136,20 +155,21 @@ pub fn decode_bytes(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
  }
  /// A PNG's width and height, from its header alone.
  fn png_size(path: &Path) -> Option<(u32, u32)> {
@@ -10372,7 +10450,7 @@ index 49c8a4d..26a2a76 100644
              walk(&path, out);
          } else if path.extension().is_some_and(|e| e == "png") {
              out.push(path);
-@@ -271,7 +280,10 @@ fn atlas_sprites(root: &Path, packed: &[PackedImage]) -> (Vec<PackedImage>, Vec<
+@@ -271,7 +291,10 @@ fn atlas_sprites(root: &Path, packed: &[PackedImage]) -> (Vec<PackedImage>, Vec<
                          // Animated strips keep their first frame and animate,
                          // like the packed files.
                          if path.starts_with("block/") || path.starts_with("item/") {
@@ -10384,7 +10462,214 @@ index 49c8a4d..26a2a76 100644
                              let animation = animation_of(mcmeta.as_deref());
                              animated = animation.is_some();
                              first_frame(image, animation.as_ref())
-@@ -384,6 +396,15 @@ impl HudAtlas {
+@@ -303,6 +326,173 @@ fn atlas_sprites(root: &Path, packed: &[PackedImage]) -> (Vec<PackedImage>, Vec<
+ /// `MissingTextureAtlasSprite`: what a sprite the atlas lacks draws as.
+ pub const MISSING_SPRITE: &str = "horizon/missing";
+ 
++/// Bundled slot sprites at native texels (r88: a const so the atlas
++/// cache can hash their bytes into its key).
++// Simple Voice Chat original GUI sheets + icons (Ben private
++// use; upstream henkelmax/simple-voice-chat 26.3 @ bb80a566,
++// All Rights Reserved - not redistributable), byte-identical
++// PNGs at native texels as `voicechat:gui/<name>` /
++// `voicechat:icons/<name>` for the voice screens/HUD.
++pub const BUNDLED_SLOT_SPRITES: &[(&str, &[u8])] = &[
++    (
++        "voicechat:gui/gui_voicechat",
++        include_bytes!("voicechat_assets/gui/gui_voicechat.png").as_slice(),
++    ),
++    (
++        "voicechat:gui/gui_voicechat_settings",
++        include_bytes!("voicechat_assets/gui/gui_voicechat_settings.png").as_slice(),
++    ),
++    (
++        "voicechat:gui/gui_volumes",
++        include_bytes!("voicechat_assets/gui/gui_volumes.png").as_slice(),
++    ),
++    (
++        "voicechat:gui/gui_audio_devices",
++        include_bytes!("voicechat_assets/gui/gui_audio_devices.png").as_slice(),
++    ),
++    (
++        "voicechat:gui/gui_group",
++        include_bytes!("voicechat_assets/gui/gui_group.png").as_slice(),
++    ),
++    (
++        "voicechat:gui/gui_join_group",
++        include_bytes!("voicechat_assets/gui/gui_join_group.png").as_slice(),
++    ),
++    (
++        "voicechat:gui/gui_create_group",
++        include_bytes!("voicechat_assets/gui/gui_create_group.png").as_slice(),
++    ),
++    (
++        "voicechat:gui/gui_enter_password",
++        include_bytes!("voicechat_assets/gui/gui_enter_password.png").as_slice(),
++    ),
++    (
++        "voicechat:gui/voice_activation_slider",
++        include_bytes!("voicechat_assets/gui/voice_activation_slider.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/adjust_volumes",
++        include_bytes!("voicechat_assets/icons/adjust_volumes.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/device_selected",
++        include_bytes!("voicechat_assets/icons/device_selected.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/disconnected",
++        include_bytes!("voicechat_assets/icons/disconnected.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/group",
++        include_bytes!("voicechat_assets/icons/group.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/group_hud_button",
++        include_bytes!("voicechat_assets/icons/group_hud_button.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/hide_button",
++        include_bytes!("voicechat_assets/icons/hide_button.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/invite_button",
++        include_bytes!("voicechat_assets/icons/invite_button.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/leave",
++        include_bytes!("voicechat_assets/icons/leave.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/lock",
++        include_bytes!("voicechat_assets/icons/lock.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/microphone",
++        include_bytes!("voicechat_assets/icons/microphone.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/microphone_button",
++        include_bytes!("voicechat_assets/icons/microphone_button.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/microphone_forced_off",
++        include_bytes!("voicechat_assets/icons/microphone_forced_off.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/microphone_off",
++        include_bytes!("voicechat_assets/icons/microphone_off.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/microphone_whisper",
++        include_bytes!("voicechat_assets/icons/microphone_whisper.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/other_volume",
++        include_bytes!("voicechat_assets/icons/other_volume.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/record_button",
++        include_bytes!("voicechat_assets/icons/record_button.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/speaker",
++        include_bytes!("voicechat_assets/icons/speaker.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/speaker_button",
++        include_bytes!("voicechat_assets/icons/speaker_button.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/speaker_forced_off",
++        include_bytes!("voicechat_assets/icons/speaker_forced_off.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/speaker_off",
++        include_bytes!("voicechat_assets/icons/speaker_off.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/speaker_small_off",
++        include_bytes!("voicechat_assets/icons/speaker_small_off.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/speaker_whisper",
++        include_bytes!("voicechat_assets/icons/speaker_whisper.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/talk_outline",
++        include_bytes!("voicechat_assets/icons/talk_outline.png").as_slice(),
++    ),
++    (
++        "voicechat:icons/test_speaker",
++        include_bytes!("voicechat_assets/icons/test_speaker.png").as_slice(),
++    ),
++    // Cloth Config's original glyph sheet (LGPL-3.0-or-later,
++    // shedaniel/cloth-config v26.3 @ bbefbaa8), byte-identical.
++    (
++        "cloth-config2:gui/cloth_config",
++        include_bytes!("cloth_config.png").as_slice(),
++    ),
++    // Zoomify demo images (isXander/Zoomify, LGPL-3.0-or-later,
++    // Ben private use): upstream WebP bundled byte-identical
++    // beside these half-size PNG transcodes (the atlas decoder
++    // is PNG-only; 958x455 still covers the <=400px pane).
++    (
++        "zoomify:demo/zoom-world",
++        include_bytes!("zoomify_assets/demo/zoom-world.png").as_slice(),
++    ),
++    (
++        "zoomify:demo/zoom-hand",
++        include_bytes!("zoomify_assets/demo/zoom-hand.png").as_slice(),
++    ),
++    (
++        "zoomify:demo/third-person-view",
++        include_bytes!("zoomify_assets/demo/third-person-view.png").as_slice(),
++    ),
++    (
++        "zoomify:demo/third-person-hud",
++        include_bytes!("zoomify_assets/demo/third-person-hud.png").as_slice(),
++    ),
++];
+ impl HudAtlas {
+     /// A sprite, or the missing one when the atlas has no such sprite (an
+     /// effect without its icon), as a stitched atlas answers.
+@@ -346,6 +536,14 @@ impl HudAtlas {
+     /// The atlas of a resource root that layers packs over `defaults` (the
+     /// game's own resources), whose textures give the sprites' GUI sizes.
+     pub fn build_over(root: &Path, defaults: &Path) -> Result<Self> {
++        // r88 loading: the packed atlas from disk when every input is
++        // unchanged (see atlas_cache); any doubt builds as before.
++        let cache = atlas_cache::open(root, defaults);
++        if let Some(atlas) = cache.as_ref().and_then(|cache| cache.load(root)) {
++            let mut atlas = atlas;
++            atlas.text_shader = pack_text::load(root, defaults);
++            return Ok(atlas);
++        }
+         let mut atlas = Self::pack(
+             root,
+             defaults,
+@@ -364,9 +562,17 @@ impl HudAtlas {
+             ],
+             true,
+         )?;
++        if let Some(cache) = &cache {
++            cache.save(&atlas);
++        }
+         atlas.text_shader = pack_text::load(root, defaults);
+         Ok(atlas)
+     }
++    /// r88 atlas cache: the title reached the screen, so a cached
++    /// atlas used by this start is kept for the next one.
++    pub fn atlas_cache_title_reached() {
++        atlas_cache::title_reached();
++    }
+     /// Empty slots written at run time: map textures (game/maps.rs), the
+     /// minimap, downloaded skins, world and pack icons and the on-screen keyboard's text.
+     fn slots(images: &mut Vec<PackedImage>, trim: (u32, u32)) {
+@@ -384,6 +590,15 @@ impl HudAtlas {
          for i in 0..SKIN_SLOTS {
              images.push((format!("horizon/skin{i}"), 64, 64, vec![0; 64 * 64 * 4]));
          }
@@ -10400,7 +10685,7 @@ index 49c8a4d..26a2a76 100644
          for i in 0..TRIM_SLOTS {
              images.push((
                  format!("horizon/trim{i}"),
-@@ -409,6 +430,232 @@ impl HudAtlas {
+@@ -409,6 +624,68 @@ impl HudAtlas {
                  vec![0; side * side * 4],
              ));
          }
@@ -10458,171 +10743,7 @@ index 49c8a4d..26a2a76 100644
 +            }
 +            images.push((format!("modmenu/icon/{id}"), SIDE, SIDE, out));
 +        }
-+        // Simple Voice Chat original GUI sheets + icons (Ben private
-+        // use; upstream henkelmax/simple-voice-chat 26.3 @ bb80a566,
-+        // All Rights Reserved - not redistributable), byte-identical
-+        // PNGs at native texels as `voicechat:gui/<name>` /
-+        // `voicechat:icons/<name>` for the voice screens/HUD.
-+        for (name, png) in [
-+            (
-+                "voicechat:gui/gui_voicechat",
-+                include_bytes!("voicechat_assets/gui/gui_voicechat.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:gui/gui_voicechat_settings",
-+                include_bytes!("voicechat_assets/gui/gui_voicechat_settings.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:gui/gui_volumes",
-+                include_bytes!("voicechat_assets/gui/gui_volumes.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:gui/gui_audio_devices",
-+                include_bytes!("voicechat_assets/gui/gui_audio_devices.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:gui/gui_group",
-+                include_bytes!("voicechat_assets/gui/gui_group.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:gui/gui_join_group",
-+                include_bytes!("voicechat_assets/gui/gui_join_group.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:gui/gui_create_group",
-+                include_bytes!("voicechat_assets/gui/gui_create_group.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:gui/gui_enter_password",
-+                include_bytes!("voicechat_assets/gui/gui_enter_password.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:gui/voice_activation_slider",
-+                include_bytes!("voicechat_assets/gui/voice_activation_slider.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/adjust_volumes",
-+                include_bytes!("voicechat_assets/icons/adjust_volumes.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/device_selected",
-+                include_bytes!("voicechat_assets/icons/device_selected.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/disconnected",
-+                include_bytes!("voicechat_assets/icons/disconnected.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/group",
-+                include_bytes!("voicechat_assets/icons/group.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/group_hud_button",
-+                include_bytes!("voicechat_assets/icons/group_hud_button.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/hide_button",
-+                include_bytes!("voicechat_assets/icons/hide_button.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/invite_button",
-+                include_bytes!("voicechat_assets/icons/invite_button.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/leave",
-+                include_bytes!("voicechat_assets/icons/leave.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/lock",
-+                include_bytes!("voicechat_assets/icons/lock.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/microphone",
-+                include_bytes!("voicechat_assets/icons/microphone.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/microphone_button",
-+                include_bytes!("voicechat_assets/icons/microphone_button.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/microphone_forced_off",
-+                include_bytes!("voicechat_assets/icons/microphone_forced_off.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/microphone_off",
-+                include_bytes!("voicechat_assets/icons/microphone_off.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/microphone_whisper",
-+                include_bytes!("voicechat_assets/icons/microphone_whisper.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/other_volume",
-+                include_bytes!("voicechat_assets/icons/other_volume.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/record_button",
-+                include_bytes!("voicechat_assets/icons/record_button.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/speaker",
-+                include_bytes!("voicechat_assets/icons/speaker.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/speaker_button",
-+                include_bytes!("voicechat_assets/icons/speaker_button.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/speaker_forced_off",
-+                include_bytes!("voicechat_assets/icons/speaker_forced_off.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/speaker_off",
-+                include_bytes!("voicechat_assets/icons/speaker_off.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/speaker_small_off",
-+                include_bytes!("voicechat_assets/icons/speaker_small_off.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/speaker_whisper",
-+                include_bytes!("voicechat_assets/icons/speaker_whisper.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/talk_outline",
-+                include_bytes!("voicechat_assets/icons/talk_outline.png").as_slice(),
-+            ),
-+            (
-+                "voicechat:icons/test_speaker",
-+                include_bytes!("voicechat_assets/icons/test_speaker.png").as_slice(),
-+            ),
-+            // Cloth Config's original glyph sheet (LGPL-3.0-or-later,
-+            // shedaniel/cloth-config v26.3 @ bbefbaa8), byte-identical.
-+            (
-+                "cloth-config2:gui/cloth_config",
-+                include_bytes!("cloth_config.png").as_slice(),
-+            ),
-+            // Zoomify demo images (isXander/Zoomify, LGPL-3.0-or-later,
-+            // Ben private use): upstream WebP bundled byte-identical
-+            // beside these half-size PNG transcodes (the atlas decoder
-+            // is PNG-only; 958x455 still covers the <=400px pane).
-+            (
-+                "zoomify:demo/zoom-world",
-+                include_bytes!("zoomify_assets/demo/zoom-world.png").as_slice(),
-+            ),
-+            (
-+                "zoomify:demo/zoom-hand",
-+                include_bytes!("zoomify_assets/demo/zoom-hand.png").as_slice(),
-+            ),
-+            (
-+                "zoomify:demo/third-person-view",
-+                include_bytes!("zoomify_assets/demo/third-person-view.png").as_slice(),
-+            ),
-+            (
-+                "zoomify:demo/third-person-hud",
-+                include_bytes!("zoomify_assets/demo/third-person-hud.png").as_slice(),
-+            ),
-+        ] {
++        for (name, png) in BUNDLED_SLOT_SPRITES.iter().copied() {
 +            if let Ok((w, h, rgba)) = decode_bytes(png)
 +                && w > 0
 +                && h > 0
@@ -10633,7 +10754,7 @@ index 49c8a4d..26a2a76 100644
          // The on-screen keyboard's text and corner masks (ui_theme), rasterized at run time.
          images.push((
              "horizon/ui-text".into(),
-@@ -431,10 +678,30 @@ impl HudAtlas {
+@@ -431,10 +708,30 @@ impl HudAtlas {
      /// transparent black. Nothing from a pack: the boot screen draws with
      /// the theme's bundled faces, so the font here has no sheets to read.
      pub fn boot() -> Self {
@@ -10665,7 +10786,7 @@ index 49c8a4d..26a2a76 100644
          // The white sprite the fills and the font's underline pass sample.
          for row in 0..4 {
              let at = ((text_rows + row) * width * 4) as usize;
-@@ -457,6 +724,12 @@ impl HudAtlas {
+@@ -457,6 +754,12 @@ impl HudAtlas {
              "horizon/ui-text".into(),
              rect(0, 0, width, text_rows, width, text_rows),
          );
@@ -10678,7 +10799,7 @@ index 49c8a4d..26a2a76 100644
          let white = sprites["horizon/white"];
          Self {
              font: crate::font::Font::load(
-@@ -464,7 +737,7 @@ impl HudAtlas {
+@@ -464,7 +767,7 @@ impl HudAtlas {
                  &sprites,
                  &pixels,
                  (width, height),
@@ -10687,7 +10808,16 @@ index 49c8a4d..26a2a76 100644
                  white,
              ),
              pixels,
-@@ -614,6 +887,7 @@ impl HudAtlas {
+@@ -475,6 +778,8 @@ impl HudAtlas {
+             flags: HashMap::new(),
+             object_skins: HashMap::new(),
+             sprite_animations: Vec::new(),
++            animated_sprites: Vec::new(),
++            glyph_region: glyph_top,
+             glint: (vec![0; 4], 1, 1),
+             glint_armor: (vec![0; 4], 1, 1),
+             white,
+@@ -614,6 +919,7 @@ impl HudAtlas {
                      let mut changed = false;
                      for (name, w, h, rgba) in images.iter_mut() {
                          if name.starts_with("font/")
@@ -10695,7 +10825,7 @@ index 49c8a4d..26a2a76 100644
                              || name.starts_with("gui/")
                              || name.starts_with("ui/")
                              || name.starts_with("horizon/")
-@@ -676,7 +950,7 @@ impl HudAtlas {
+@@ -676,7 +982,7 @@ impl HudAtlas {
          // A native mod's particle type names its textures `<ns>:particle/<path>`
          // and needn't ship content, so every namespace's folder is packed.
          if folders.contains(&"particle")
@@ -10704,7 +10834,7 @@ index 49c8a4d..26a2a76 100644
          {
              for ns in namespaces.flatten() {
                  if ns.file_name() != "minecraft" {
-@@ -685,7 +959,7 @@ impl HudAtlas {
+@@ -685,7 +991,7 @@ impl HudAtlas {
              }
          }
          // Content mods' GUI textures, for their screens: `<namespace>:gui/...`.
@@ -10713,7 +10843,7 @@ index 49c8a4d..26a2a76 100644
              for ns in namespaces.flatten() {
                  if ns.file_name() != "minecraft" {
                      walk(&ns.path().join("textures/gui"), &mut files);
-@@ -709,14 +983,15 @@ impl HudAtlas {
+@@ -709,14 +1015,15 @@ impl HudAtlas {
              };
              // LabPBR's maps beside a texture are the world's (sprites.rs), not images to draw.
              if let Some(base) = name.strip_suffix("_n").or_else(|| name.strip_suffix("_s"))
@@ -10731,22 +10861,24 @@ index 49c8a4d..26a2a76 100644
              let animation = animation_of(mcmeta.as_deref());
              // An animated strip keeps its first frame.
              let frames = name.starts_with("block/") || name.starts_with("item/");
-@@ -744,7 +1019,13 @@ impl HudAtlas {
+@@ -744,7 +1051,15 @@ impl HudAtlas {
                  animated,
              ))
          };
 -        let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
-+        // r87 thread budget: atlas decode used every core, starving the
-+        // menu bundle's own panorama/sound threads and the event thread
-+        // on an 8-core throttled phone. Four decode workers saturate the
-+        // PNG work without the oversubscription (PROFILE r87).
++        // r87/r88 thread budget: atlas decode used every core, starving
++        // the menu bundle's own panorama/sound threads and the event
++        // thread on an 8-core throttled phone. Since r88 the core load
++        // waits for the menu bundle, so six decode workers plus the
++        // panorama and event threads fill the phone without the old
++        // oversubscription (PROFILE r87).
 +        let threads = std::thread::available_parallelism()
 +            .map_or(2, |n| n.get())
-+            .min(if cfg!(target_os = "android") { 4 } else { usize::MAX });
++            .min(if cfg!(target_os = "android") { 6 } else { usize::MAX });
          let chunk = files.len().div_ceil(threads).max(1);
          let decoded: Vec<_> = std::thread::scope(|scope| {
              let handles: Vec<_> = files
-@@ -790,6 +1071,7 @@ impl HudAtlas {
+@@ -790,6 +1105,7 @@ impl HudAtlas {
          }
          images.push(("horizon/white".into(), 4, 4, vec![255; 64]));
          if full {
@@ -10754,7 +10886,37 @@ index 49c8a4d..26a2a76 100644
              Self::slots(&mut images, crate::trims::slot_size(root));
              // MissingTextureAtlasSprite.generateMissingImage: 16x16, magenta
              // and black quarters.
-@@ -1472,6 +1754,12 @@ impl HudBatch {
+@@ -861,6 +1177,7 @@ impl HudAtlas {
+         // animation's frame(0) overwrites its atlas rect before drawing.
+         let mut loaded = crate::sprites::Sprites::default();
+         let mut sprite_animations = Vec::new();
++        let mut animated_sprites = Vec::new();
+         animated.sort();
+         for name in animated {
+             let Some(rect) = sprites.get(&name).copied() else {
+@@ -890,6 +1207,7 @@ impl HudAtlas {
+                 pixels[dst..dst + row_bytes].copy_from_slice(&image[src..src + row_bytes]);
+             }
+             sprite_animations.push((rect, animation));
++            animated_sprites.push(name);
+         }
+         let white = sprites["horizon/white"];
+         let glint = Self::glint_texture(root, defaults, "enchanted_glint_item");
+@@ -906,11 +1224,13 @@ impl HudAtlas {
+             pixels,
+             width,
+             height,
++            glyph_region,
+             sprites,
+             object_skins: HashMap::new(),
+             translucent,
+             flags,
+             sprite_animations,
++            animated_sprites,
+             glint,
+             glint_armor,
+             text_shader: None,
+@@ -1472,6 +1792,12 @@ impl HudBatch {
          let mut glyphs = Vec::new();
          let mut cursor = x;
          let mut previous = None;
@@ -10767,7 +10929,7 @@ index 49c8a4d..26a2a76 100644
          for (i, (ch, style)) in text.chars().enumerate() {
              let object = (ch == '\u{fffc}')
                  .then_some(style.inline_object.as_ref())
-@@ -1488,14 +1776,19 @@ impl HudBatch {
+@@ -1488,14 +1814,19 @@ impl HudBatch {
              let first = i == 0 || world && previous != Some(style);
              previous = Some(style);
              // The style's font (`Style.getFont`), the default one unless set.
@@ -10789,7 +10951,7 @@ index 49c8a4d..26a2a76 100644
                      offset: 0.0,
                  }
              } else {
-@@ -1559,7 +1852,26 @@ impl HudBatch {
+@@ -1559,7 +1890,26 @@ impl HudBatch {
              ) in &glyphs
              {
                  if let Some(object) = object {
@@ -10817,7 +10979,7 @@ index 49c8a4d..26a2a76 100644
                          self.draw_inline_object(atlas, object, *gx, y, alpha);
                      }
                      continue;
-@@ -1662,9 +1974,22 @@ impl HudBatch {
+@@ -1662,9 +2012,22 @@ impl HudBatch {
          x: f32,
          y: f32,
          alpha: u8,
@@ -10841,7 +11003,7 @@ index 49c8a4d..26a2a76 100644
          match object {
              InlineObject::Player { profile, hat, .. } => {
                  let id = crate::skins::parse_profile(profile).id;
-@@ -1675,11 +2000,19 @@ impl HudBatch {
+@@ -1675,11 +2038,19 @@ impl HudBatch {
                          .object_skins
                          .get(&format!("name:{}", name.to_ascii_lowercase()))
                  });
@@ -10862,7 +11024,7 @@ index 49c8a4d..26a2a76 100644
                  let default = crate::tab_list::default_skin(id);
                  let skin = resolved
                      .filter(|path| atlas.sprites.contains_key(*path))
-@@ -1690,11 +2023,17 @@ impl HudBatch {
+@@ -1690,11 +2061,17 @@ impl HudBatch {
                  for u in [8.0, 40.0].into_iter().take(if *hat { 2 } else { 1 }) {
                      let du = (rect.u1 - rect.u0) / 64.0;
                      let dv = (rect.v1 - rect.v0) / 64.0;
@@ -10882,7 +11044,7 @@ index 49c8a4d..26a2a76 100644
                          Rect {
                              u0: rect.u0 + du * u,
                              v0: rect.v0 + dv * 8.0,
-@@ -1781,6 +2120,18 @@ pub struct HudRenderer {
+@@ -1781,6 +2158,18 @@ pub struct HudRenderer {
      depth_pipeline: wgpu::RenderPipeline,
      vignette_pipeline: wgpu::RenderPipeline,
      end_portal_pipeline: wgpu::RenderPipeline,
@@ -10901,7 +11063,7 @@ index 49c8a4d..26a2a76 100644
      group: wgpu::BindGroup,
      uniform: wgpu::Buffer,
      buffer: wgpu::Buffer,
-@@ -1929,7 +2280,7 @@ impl HudRenderer {
+@@ -1929,7 +2318,7 @@ impl HudRenderer {
                      })],
                  }),
                  multiview_mask: None,
@@ -10910,7 +11072,7 @@ index 49c8a4d..26a2a76 100644
              })
          };
          let pipeline = create("HUD", wgpu::BlendState::ALPHA_BLENDING, "fs_main", false);
-@@ -2014,6 +2365,11 @@ impl HudRenderer {
+@@ -2014,6 +2403,11 @@ impl HudRenderer {
              depth_pipeline,
              vignette_pipeline,
              end_portal_pipeline,
@@ -10922,7 +11084,7 @@ index 49c8a4d..26a2a76 100644
              group,
              uniform,
              buffer,
-@@ -2133,6 +2489,7 @@ impl HudRenderer {
+@@ -2133,6 +2527,7 @@ impl HudRenderer {
          if batch.vertices.is_empty() || size.contains(&0) {
              return;
          }
@@ -10930,7 +11092,7 @@ index 49c8a4d..26a2a76 100644
          let count = batch.vertices.len() as u64;
          if count > self.capacity {
              self.capacity = count.next_power_of_two();
-@@ -2167,6 +2524,193 @@ impl HudRenderer {
+@@ -2167,6 +2562,193 @@ impl HudRenderer {
              pack_text.prepare(uploads, encoder, batch, size, batch.scale * self.zoom);
          }
      }
@@ -11124,7 +11286,7 @@ index 49c8a4d..26a2a76 100644
      /// Draw the batch `prepare` staged.
      pub fn draw(
          &self,
-@@ -2195,9 +2739,33 @@ impl HudRenderer {
+@@ -2195,9 +2777,33 @@ impl HudRenderer {
          size: [u32; 2],
          vertices: std::ops::Range<u32>,
      ) {
@@ -11159,7 +11321,7 @@ index 49c8a4d..26a2a76 100644
          let attachments = [Some(wgpu::RenderPassColorAttachment {
              view: target,
              resolve_target: None,
-@@ -2208,6 +2776,10 @@ impl HudRenderer {
+@@ -2208,6 +2814,10 @@ impl HudRenderer {
              },
          })];
          let runs = batch.runs_in(vertices);
@@ -11170,7 +11332,7 @@ index 49c8a4d..26a2a76 100644
          let mut at = 0;
          while at < runs.len() {
              let clip = match runs[at].1 {
-@@ -2238,13 +2810,10 @@ impl HudRenderer {
+@@ -2238,13 +2848,10 @@ impl HudRenderer {
              pass.set_bind_group(0, &self.group, &[]);
              pass.set_vertex_buffer(0, self.buffer.slice(..));
              if let Some(clip) = clip {
@@ -11186,7 +11348,7 @@ index 49c8a4d..26a2a76 100644
                  pass.set_scissor_rect(x, y, w, h);
              }
              for (range, blend) in &runs[at..end] {
-@@ -2274,14 +2843,390 @@ impl HudRenderer {
+@@ -2274,14 +2881,390 @@ impl HudRenderer {
                      }
                  }
              }
@@ -11202,9 +11364,9 @@ index 49c8a4d..26a2a76 100644
              at = end;
          }
 +        tail_drawn
-+    }
-+}
-+
+     }
+ }
+ 
 +/// A depth run's pixel scissor inside a target of `size`; `None` when
 +/// nothing of it is on the target.
 +fn depth_scissor(clip: [u32; 4], zoom: f32, size: [u32; 2]) -> Option<[u32; 4]> {
@@ -11299,10 +11461,10 @@ index 49c8a4d..26a2a76 100644
 +            passes += 1;
 +            open = true;
 +        }
-     }
++    }
 +    passes
- }
- 
++}
++
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -11594,6 +11756,633 @@ index 435f7f0..ca12347 100644
 +}
 +@fragment fn fs_depth_clear() -> @location(0) vec4<f32> {
 +    return vec4(0.0);
++}
+diff --git a/crates/horizon-client-render/src/hud/atlas_cache.rs b/crates/horizon-client-render/src/hud/atlas_cache.rs
+new file mode 100644
+index 0000000..be54550
+--- /dev/null
++++ b/crates/horizon-client-render/src/hud/atlas_cache.rs
+@@ -0,0 +1,621 @@
++//! ZaRust r88 loading: the packed GUI atlas kept on disk between starts.
++//!
++//! Building the atlas (decode ~thousands of PNGs, pack a 4096x8192 image)
++//! was the menu gate on Ben's phone: 3539 ms wall in the r87 profile log,
++//! rebuilt from scratch every start. Here the finished atlas is stored
++//! sparsely (most texels are empty run-time slots) in the app cache and
++//! read back when every input is unchanged.
++//!
++//! Safety, fail-open everywhere (any doubt = build exactly as before):
++//! - the key is a CONTENT hash of every file the atlas derives from
++//!   (all `assets/*/textures`, `atlases` and `font` files of the root,
++//!   the mod-content marker, the defaults' texture headers that give
++//!   GUI sizes), plus the bundled slot sprites' bytes (voice chat /
++//!   cloth / zoomify sheets, Mod Menu icons, MCPE touch sprites), the
++//!   adapter's atlas limit and host mode. No build identity, root path
++//!   or mtime: the first Play after an app update hits when the game
++//!   data and bundled sprites are unchanged, and a changed pack/mod
++//!   hashes differently and rebuilds at once;
++//! - `SLOT_REVISION` (hud.rs) must be bumped when slot counts/sizes or
++//!   other procedural atlas content change in code;
++//! - the file carries a checksum (`table_file`), a start that used it
++//!   and never reached the title drops it, and any parse error is a
++//!   miss with the file dropped;
++//! - only on Android, where the app cache dir is configured; elsewhere
++//!   the atlas is built as before.
++use super::{HudAtlas, Rect, TextureFlags};
++use horizon_core::table_file::{self, Dec, Enc};
++use std::{
++    collections::{HashMap, HashSet},
++    path::{Path, PathBuf},
++    sync::atomic::{AtomicBool, Ordering},
++};
++
++/// Changes whenever the payload layout or its meaning changes.
++const FORMAT: u64 = 1;
++
++static TITLE_REACHED: AtomicBool = AtomicBool::new(false);
++static IN_USE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
++
++/// The title is on screen: a start that used the file got this far.
++pub(super) fn title_reached() {
++    TITLE_REACHED.store(true, Ordering::Release);
++    if let Some(path) = IN_USE
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .as_ref()
++    {
++        table_file::finish(path);
++    }
++}
++
++/// One opened cache: where the file is and the key it must carry.
++pub(super) struct Session {
++    path: PathBuf,
++    key: u64,
++}
++
++/// The cache for the atlas of `root` over `defaults`, or `None` when it
++/// is not used (no app cache dir, or the inputs cannot be fingerprinted).
++#[cfg(not(target_os = "android"))]
++pub(super) fn open(_root: &Path, _defaults: &Path) -> Option<Session> {
++    None
++}
++
++#[cfg(target_os = "android")]
++pub(super) fn open(root: &Path, defaults: &Path) -> Option<Session> {
++    let dir = crate::android_runtime::cache_dir()?.join("atlas");
++    let started = std::time::Instant::now();
++    let key = key_of(root, defaults)?;
++    log::info!(
++        "atlas cache: inputs fingerprinted in {} ms",
++        started.elapsed().as_millis()
++    );
++    Some(Session {
++        path: dir.join("gui-atlas.bin"),
++        key,
++    })
++}
++
++fn key_of(root: &Path, defaults: &Path) -> Option<u64> {
++    let inputs = fingerprint(root, defaults)?;
++    #[cfg(target_os = "android")]
++    let limit = crate::android_runtime::atlas_limit();
++    #[cfg(not(target_os = "android"))]
++    let limit = super::MAX_ATLAS_SIZE;
++    let mut text = format!(
++        "format {FORMAT}|slot-rev {}|limit {limit}|host {}|inputs {inputs:016x}",
++        super::SLOT_REVISION,
++        crate::android_runtime::host_mode()
++    );
++    // Bundled slot sprites: their bytes, so an app update that changes
++    // one misses and rebuilds instead of showing the old sheet.
++    for (name, png) in super::BUNDLED_SLOT_SPRITES {
++        text.push_str(&format!("|{name}:{:016x}", table_file::sum64(png)));
++    }
++    for id in crate::modmenu::ICON_IDS {
++        if let Some(png) = crate::modmenu::icon_png(id) {
++            text.push_str(&format!("|modmenu/{id}:{:016x}", table_file::sum64(png)));
++        }
++    }
++    text.push_str(&format!(
++        "|touch:{:016x}",
++        crate::touch::host_mcpe_sprite_fingerprint()
++    ));
++    Some(table_file::sum64(text.as_bytes()))
++}
++
++/// One input file: a tag for which tree it came from, its path from that
++/// tree's root, where to read it, and whether only its header matters
++/// (the defaults' PNG sizes).
++struct Input {
++    tag: &'static str,
++    rel: String,
++    path: PathBuf,
++    head_only: bool,
++}
++
++fn walk(dir: &Path, base: &Path, tag: &'static str, head_only: bool, out: &mut Vec<Input>) {
++    let Ok(entries) = horizon_core::prepared_files::read_dir(dir) else {
++        return;
++    };
++    for entry in entries.flatten() {
++        let path = entry.path();
++        let is_dir = match entry.file_type() {
++            Ok(kind) if kind.is_symlink() => horizon_core::prepared_files::is_dir(&path),
++            Ok(kind) => kind.is_dir(),
++            Err(_) => horizon_core::prepared_files::is_dir(&path),
++        };
++        if is_dir {
++            walk(&path, base, tag, head_only, out);
++        } else if let Ok(rel) = path.strip_prefix(base) {
++            out.push(Input {
++                tag,
++                rel: rel.to_string_lossy().replace('\\', "/"),
++                path,
++                head_only,
++            });
++        }
++    }
++}
++
++/// Content hash of every file the atlas derives from. `None` when a
++/// file cannot be read (no caching then; the build reports its own
++/// errors as before).
++fn fingerprint(root: &Path, defaults: &Path) -> Option<u64> {
++    let mut inputs = Vec::new();
++    // Every namespace's textures/atlases/font: a superset of what pack()
++    // opens (it walks some texture folders, the atlas definitions read
++    // the rest), so a change anywhere in them rebuilds.
++    let assets = root.join("assets");
++    if let Ok(namespaces) = horizon_core::prepared_files::read_dir(&assets) {
++        for ns in namespaces.flatten() {
++            for folder in ["textures", "atlases", "font"] {
++                walk(&ns.path().join(folder), root, "root", false, &mut inputs);
++            }
++        }
++    }
++    if inputs.is_empty() {
++        return None;
++    }
++    for marker in ["horizon-mod-content.json", "horizon-resources.json"] {
++        let path = root.join(marker);
++        if horizon_core::prepared_files::is_file(&path) {
++            inputs.push(Input {
++                tag: "root",
++                rel: marker.to_owned(),
++                path,
++                head_only: false,
++            });
++        }
++    }
++    if defaults != root {
++        // The defaults give the sprites' GUI sizes (PNG headers only).
++        walk(
++            &defaults.join("assets/minecraft/textures"),
++            defaults,
++            "defaults",
++            true,
++            &mut inputs,
++        );
++    }
++    inputs.sort_by(|a, b| (a.tag, &a.rel).cmp(&(b.tag, &b.rel)));
++    // Hash in parallel: thousands of small files, mostly served from
++    // horizon-data.bin; one thread would sit on the menu path.
++    let threads = std::thread::available_parallelism()
++        .map_or(2, |n| n.get())
++        .min(4);
++    let chunk = inputs.len().div_ceil(threads).max(1);
++    let hashes: Vec<Option<u64>> = std::thread::scope(|scope| {
++        let handles: Vec<_> = inputs
++            .chunks(chunk)
++            .map(|part| {
++                scope.spawn(move || {
++                    part.iter()
++                        .map(|input| {
++                            let bytes = if input.head_only {
++                                horizon_core::prepared_files::read_head(&input.path, 24).ok()?
++                            } else {
++                                horizon_core::prepared_files::read_file(&input.path).ok()?
++                            };
++                            let mut text =
++                                format!("{}|{}|{}|", input.tag, input.rel, bytes.len());
++                            text.push_str(&format!("{:016x}", table_file::sum64(&bytes)));
++                            Some(table_file::sum64(text.as_bytes()))
++                        })
++                        .collect::<Vec<_>>()
++                })
++            })
++            .collect();
++        handles
++            .into_iter()
++            .flat_map(|h| h.join().unwrap_or_default())
++            .collect()
++    });
++    if hashes.len() != inputs.len() || hashes.iter().any(Option::is_none) {
++        return None;
++    }
++    let mut text = format!("{} files", hashes.len());
++    for hash in hashes.into_iter().flatten() {
++        text.push_str(&format!("|{hash:016x}"));
++    }
++    Some(table_file::sum64(text.as_bytes()))
++}
++
++/// The atlas parts the file holds; the font, sprite animations and text
++/// shader are rebuilt from them exactly as `pack` builds them.
++struct Parts {
++    width: u32,
++    height: u32,
++    glyph_region: u32,
++    sprites: Vec<(String, Rect)>,
++    translucent: Vec<String>,
++    flags: Vec<(String, TextureFlags)>,
++    animated: Vec<String>,
++    glint: (Vec<u8>, u32, u32),
++    glint_armor: (Vec<u8>, u32, u32),
++    pixels: Vec<u8>,
++}
++
++/// Sparse pixels: runs of zero texels and literal texels, alternating.
++/// Most of the atlas is empty slots, so this is a fraction of 128 MiB
++/// and decodes as plain copies (no inflate on the menu path).
++fn sparse_encode(pixels: &[u8]) -> Vec<u8> {
++    let texels = pixels.as_chunks::<4>().0;
++    let mut out = Vec::new();
++    let mut at = 0;
++    while at < texels.len() {
++        let zeros = texels[at..].iter().take_while(|t| **t == [0; 4]).count();
++        at += zeros;
++        let literal = texels[at..].iter().take_while(|t| **t != [0; 4]).count();
++        out.extend_from_slice(&(zeros as u32).to_le_bytes());
++        out.extend_from_slice(&(literal as u32).to_le_bytes());
++        out.extend_from_slice(&pixels[at * 4..(at + literal) * 4]);
++        at += literal;
++    }
++    out
++}
++
++fn sparse_decode(data: &[u8], texels: usize) -> Option<Vec<u8>> {
++    let mut pixels = vec![0u8; texels.checked_mul(4)?];
++    let (mut at, mut read) = (0usize, 0usize);
++    while read < data.len() {
++        let word = |read: usize| -> Option<u32> {
++            Some(u32::from_le_bytes(data.get(read..read + 4)?.try_into().ok()?))
++        };
++        let zeros = word(read)? as usize;
++        let literal = word(read + 4)? as usize;
++        read += 8;
++        at = at.checked_add(zeros)?;
++        let end = at.checked_add(literal)?;
++        if end > texels {
++            return None;
++        }
++        let bytes = data.get(read..read.checked_add(literal.checked_mul(4)?)?)?;
++        pixels[at * 4..end * 4].copy_from_slice(bytes);
++        read += literal * 4;
++        at = end;
++    }
++    (at <= texels).then_some(pixels)
++}
++
++fn encode(parts: &Parts, pixels: &[u8]) -> Vec<u8> {
++    let mut e = Enc::default();
++    e.u32(parts.width);
++    e.u32(parts.height);
++    e.u32(parts.glyph_region);
++    e.u64(parts.sprites.len() as u64);
++    for (name, rect) in &parts.sprites {
++        e.str(name);
++        e.f32(rect.u0);
++        e.f32(rect.v0);
++        e.f32(rect.u1);
++        e.f32(rect.v1);
++        e.u32(rect.w);
++        e.u32(rect.h);
++    }
++    e.u64(parts.translucent.len() as u64);
++    for name in &parts.translucent {
++        e.str(name);
++    }
++    e.u64(parts.flags.len() as u64);
++    for (name, flags) in &parts.flags {
++        e.str(name);
++        e.bool(flags.blur);
++        e.bool(flags.clamp);
++    }
++    e.u64(parts.animated.len() as u64);
++    for name in &parts.animated {
++        e.str(name);
++    }
++    for (pixels, w, h) in [&parts.glint, &parts.glint_armor] {
++        e.u32(*w);
++        e.u32(*h);
++        e.raw(pixels);
++    }
++    e.raw(&sparse_encode(pixels));
++    e.bytes
++}
++
++fn decode(payload: &[u8]) -> Option<Parts> {
++    let mut d = Dec::new(payload);
++    let (width, height, glyph_region) = (d.u32().ok()?, d.u32().ok()?, d.u32().ok()?);
++    if width == 0
++        || height == 0
++        || width > super::MAX_ATLAS_SIZE
++        || height > super::MAX_ATLAS_SIZE
++        || glyph_region >= height
++    {
++        return None;
++    }
++    let mut sprites = Vec::new();
++    for _ in 0..d.count(16).ok()? {
++        let name = d.str().ok()?.to_owned();
++        let rect = Rect {
++            u0: d.f32().ok()?,
++            v0: d.f32().ok()?,
++            u1: d.f32().ok()?,
++            v1: d.f32().ok()?,
++            w: d.u32().ok()?,
++            h: d.u32().ok()?,
++        };
++        let inside = [rect.u0, rect.v0, rect.u1, rect.v1]
++            .iter()
++            .all(|v| v.is_finite() && (0.0..=1.0).contains(v));
++        if !inside || rect.u1 < rect.u0 || rect.v1 < rect.v0 {
++            return None;
++        }
++        sprites.push((name, rect));
++    }
++    if !sprites.iter().any(|(name, _)| name == "horizon/white") {
++        return None;
++    }
++    let names = |d: &mut Dec| -> Option<Vec<String>> {
++        let mut out = Vec::new();
++        for _ in 0..d.count(8).ok()? {
++            out.push(d.str().ok()?.to_owned());
++        }
++        Some(out)
++    };
++    let translucent = names(&mut d)?;
++    let mut flags = Vec::new();
++    for _ in 0..d.count(10).ok()? {
++        flags.push((
++            d.str().ok()?.to_owned(),
++            TextureFlags {
++                blur: d.bool().ok()?,
++                clamp: d.bool().ok()?,
++            },
++        ));
++    }
++    let animated = names(&mut d)?;
++    let read_glint = |d: &mut Dec| -> Option<(Vec<u8>, u32, u32)> {
++        let (w, h) = (d.u32().ok()?, d.u32().ok()?);
++        let pixels = d.raw().ok()?.to_vec();
++        (pixels.len() == (w as usize).checked_mul(h as usize)?.checked_mul(4)?)
++            .then_some((pixels, w, h))
++    };
++    let glint = read_glint(&mut d)?;
++    let glint_armor = read_glint(&mut d)?;
++    let sparse = d.raw().ok()?;
++    d.end().ok()?;
++    let pixels = sparse_decode(sparse, (width as usize).checked_mul(height as usize)?)?;
++    Some(Parts {
++        width,
++        height,
++        glyph_region,
++        sprites,
++        translucent,
++        flags,
++        animated,
++        glint,
++        glint_armor,
++        pixels,
++    })
++}
++
++impl Session {
++    /// The atlas from the file, or `None` (reason logged) to build it.
++    pub(super) fn load(&self, root: &Path) -> Option<HudAtlas> {
++        let started = std::time::Instant::now();
++        let file = match table_file::take(&self.path, FORMAT, self.key) {
++            Ok(file) => file,
++            Err(miss) => {
++                log::info!("atlas cache: miss ({}); the atlas is built now", miss.reason());
++                return None;
++            }
++        };
++        let Some(parts) = decode(table_file::payload(&file)) else {
++            table_file::drop_file(&self.path);
++            log::info!("atlas cache: miss (damaged payload), file dropped; the atlas is built now");
++            return None;
++        };
++        *IN_USE.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.path.clone());
++        if TITLE_REACHED.load(Ordering::Acquire) {
++            table_file::finish(&self.path);
++        }
++        let Parts {
++            width,
++            height,
++            glyph_region,
++            sprites,
++            translucent,
++            flags,
++            animated,
++            glint,
++            glint_armor,
++            pixels,
++        } = parts;
++        let sprites: HashMap<String, Rect> = sprites.into_iter().collect();
++        let white = sprites["horizon/white"];
++        let mut pixels = pixels;
++        // Animated sprites exactly as pack() builds them: the cached
++        // pixels already hold frame 0, this re-derives the animation.
++        let mut loaded = crate::sprites::Sprites::default();
++        let mut sprite_animations = Vec::new();
++        let mut animated_sprites = Vec::new();
++        for name in &animated {
++            let Some(rect) = sprites.get(name).copied() else {
++                continue;
++            };
++            let id = if name.contains(':') {
++                name.clone()
++            } else {
++                format!("minecraft:{name}")
++            };
++            let Ok(layer) = loaded.insert(root, &id) else {
++                continue;
++            };
++            let Some(animation) = loaded.animations.iter().find(|a| a.layer == layer).cloned()
++            else {
++                continue;
++            };
++            let (tw, th) = rect.texels((width, height));
++            let image = animation.resized_pixels(animation.frame(0), tw, th);
++            let x = (rect.u0 * width as f32).round() as usize;
++            let y = (rect.v0 * height as f32).round() as usize;
++            let row_bytes = tw as usize * 4;
++            if x + tw as usize > width as usize || y + th as usize > height as usize {
++                continue;
++            }
++            for row in 0..th as usize {
++                let dst = ((y + row) * width as usize + x) * 4;
++                let src = row * row_bytes;
++                pixels[dst..dst + row_bytes].copy_from_slice(&image[src..src + row_bytes]);
++            }
++            sprite_animations.push((rect, animation));
++            animated_sprites.push(name.clone());
++        }
++        let font = crate::font::Font::load(
++            root,
++            &sprites,
++            &pixels,
++            (width, height),
++            (glyph_region, height - glyph_region),
++            white,
++        );
++        log::info!(
++            "atlas cache: hit, {}x{} atlas read in {} ms",
++            width,
++            height,
++            started.elapsed().as_millis()
++        );
++        Some(HudAtlas {
++            pixels,
++            width,
++            height,
++            glyph_region,
++            sprites,
++            object_skins: HashMap::new(),
++            translucent: translucent.into_iter().collect::<HashSet<_>>(),
++            flags: flags.into_iter().collect(),
++            sprite_animations,
++            animated_sprites,
++            glint,
++            glint_armor,
++            text_shader: None,
++            font,
++            white,
++        })
++    }
++
++    /// Keeps a freshly built atlas for the next start. Encoding runs
++    /// here (a scan of the pixels); the write runs on its own thread so
++    /// the menu does not wait for the disk.
++    pub(super) fn save(&self, atlas: &HudAtlas) {
++        let mut sprites: Vec<(String, Rect)> =
++            atlas.sprites.iter().map(|(n, r)| (n.clone(), *r)).collect();
++        sprites.sort_by(|a, b| a.0.cmp(&b.0));
++        let mut translucent: Vec<String> = atlas.translucent.iter().cloned().collect();
++        translucent.sort();
++        let mut flags: Vec<(String, TextureFlags)> =
++            atlas.flags.iter().map(|(n, f)| (n.clone(), *f)).collect();
++        flags.sort_by(|a, b| a.0.cmp(&b.0));
++        let parts = Parts {
++            width: atlas.width,
++            height: atlas.height,
++            glyph_region: atlas.glyph_region,
++            sprites,
++            translucent,
++            flags,
++            animated: atlas.animated_sprites.clone(),
++            glint: atlas.glint.clone(),
++            glint_armor: atlas.glint_armor.clone(),
++            pixels: Vec::new(),
++        };
++        let payload = encode(&parts, &atlas.pixels);
++        if payload.len() > table_file::MAX_BYTES {
++            log::info!(
++                "atlas cache: not saved ({} bytes, over the cache limit)",
++                payload.len()
++            );
++            return;
++        }
++        let (path, key) = (self.path.clone(), self.key);
++        let spawned = std::thread::Builder::new()
++            .name("atlas-cache-save".into())
++            .spawn(move || match table_file::write(&path, FORMAT, key, &payload) {
++                Ok(()) => log::info!("atlas cache: saved {} bytes for the next start", payload.len()),
++                Err(e) => log::info!("atlas cache: not saved ({e})"),
++            });
++        if spawned.is_err() {
++            log::info!("atlas cache: not saved (no thread)");
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn parts() -> Parts {
++        let mut pixels = vec![0u8; 8 * 4 * 4];
++        pixels[4..8].copy_from_slice(&[255, 0, 0, 255]);
++        pixels[100..104].copy_from_slice(&[0, 255, 0, 128]);
++        Parts {
++            width: 8,
++            height: 4,
++            glyph_region: 3,
++            sprites: vec![
++                (
++                    "horizon/white".into(),
++                    Rect { u0: 0.0, v0: 0.0, u1: 0.125, v1: 0.25, w: 1, h: 1 },
++                ),
++                (
++                    "gui/title".into(),
++                    Rect { u0: 0.5, v0: 0.5, u1: 1.0, v1: 1.0, w: 4, h: 2 },
++                ),
++            ],
++            translucent: vec!["gui/title".into()],
++            flags: vec![("gui/title".into(), TextureFlags { blur: true, clamp: false })],
++            animated: vec!["block/fire".into()],
++            glint: (vec![1, 2, 3, 4], 1, 1),
++            glint_armor: (vec![0; 4], 1, 1),
++            pixels,
++        }
++    }
++
++    #[test]
++    fn r88_atlas_cache_payload_round_trips() {
++        let parts = parts();
++        let back = decode(&encode(&parts, &parts.pixels)).expect("round trip");
++        assert_eq!((back.width, back.height, back.glyph_region), (8, 4, 3));
++        assert_eq!(back.pixels, parts.pixels);
++        assert_eq!(back.sprites.len(), 2);
++        assert_eq!(back.sprites[1].1.w, 4);
++        assert_eq!(back.translucent, parts.translucent);
++        assert_eq!(back.flags[0].1, parts.flags[0].1);
++        assert_eq!(back.animated, parts.animated);
++        assert_eq!(back.glint, parts.glint);
++        // Sparse: mostly-empty pixels encode far below their raw size.
++        assert!(sparse_encode(&parts.pixels).len() < parts.pixels.len());
++    }
++
++    #[test]
++    fn r88_atlas_cache_rejects_damage() {
++        let parts = parts();
++        let payload = encode(&parts, &parts.pixels);
++        for cut in [0, 4, payload.len() / 2, payload.len() - 1] {
++            assert!(decode(&payload[..cut]).is_none(), "cut {cut}");
++        }
++        assert!(sparse_decode(&[255; 16], 4).is_none());
++        assert_eq!(sparse_decode(&[], 4).map(|p| p.len()), Some(16));
++    }
++
++    #[test]
++    fn r88_atlas_fingerprint_follows_content() {
++        let dir = std::env::temp_dir().join(format!("zr-atlas-cache-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        let textures = dir.join("assets/minecraft/textures/gui");
++        std::fs::create_dir_all(&textures).unwrap();
++        std::fs::write(textures.join("a.png"), b"one").unwrap();
++        let one = fingerprint(&dir, &dir).expect("fingerprint");
++        // Rewriting identical bytes (an app update) keeps the key.
++        std::fs::write(textures.join("a.png"), b"one").unwrap();
++        assert_eq!(fingerprint(&dir, &dir), Some(one));
++        // Same size, different bytes: a changed pack must miss.
++        std::fs::write(textures.join("a.png"), b"two").unwrap();
++        assert_ne!(fingerprint(&dir, &dir), Some(one));
++        let _ = std::fs::remove_dir_all(dir);
++    }
 +}
 diff --git a/crates/horizon-client-render/src/hud/pack_text.rs b/crates/horizon-client-render/src/hud/pack_text.rs
 index 8f5ea2c..a7b720a 100644
@@ -20677,7 +21466,7 @@ index 2ed843e..75fd101 100644
          }
      }
 diff --git a/crates/horizon-client-render/src/options_ui.rs b/crates/horizon-client-render/src/options_ui.rs
-index 1b409ff..8841d34 100644
+index 1b409ff..ec30329 100644
 --- a/crates/horizon-client-render/src/options_ui.rs
 +++ b/crates/horizon-client-render/src/options_ui.rs
 @@ -144,8 +144,8 @@ impl Opt {
@@ -22075,7 +22864,7 @@ index 1b409ff..8841d34 100644
          let Some(page) = &m.native else {
              return rows;
          };
-@@ -2511,271 +3639,3532 @@ impl OptionsUi {
+@@ -2511,271 +3639,3533 @@ impl OptionsUi {
              let change = button(0.0, 0.0, 150.0, message, Act::NativeKey(i, k));
              rows.push(Row::Buttons(inactive(caption), Some(change)));
          }
@@ -22912,6 +23701,7 @@ index 1b409ff..8841d34 100644
 +            let meta = native_meta(row);
 +            let prefix = meta.commit_prefix.clone().unwrap_or_default();
 +            let clicks = self.native_staged.clicks.get(&index).copied().unwrap_or(0);
++            if index == 5 { }
 +            if !self.row_edited(i, row) && clicks == 0 {
 +                continue;
 +            }
@@ -25849,7 +26639,7 @@ index 1b409ff..8841d34 100644
                      Opt::TouchSensitivityHorizontal,
                      Opt::TouchSensitivityVertical,
                  ]));
-@@ -2880,15 +7269,64 @@ impl OptionsUi {
+@@ -2880,15 +7270,64 @@ impl OptionsUi {
              }
              Page::Font => pairs(&[Opt::ForceUnicode, Opt::JapaneseGlyphs]),
              Page::Mods => {
@@ -25918,7 +26708,7 @@ index 1b409ff..8841d34 100644
                              .append(on_off(s.mods.is_on(i)));
                          if installed.problem.as_deref() == Some(crate::mod_list::NOT_BUILT) {
                              label = label.append(tr("horizon.mods.not_built"));
-@@ -2900,16 +7338,17 @@ impl OptionsUi {
+@@ -2900,16 +7339,17 @@ impl OptionsUi {
                          let dead = installed.dev || installed.id.is_empty();
                          // Only native mods with actual settings need a second button.
                          if installed.has_settings
@@ -25941,7 +26731,7 @@ index 1b409ff..8841d34 100644
                                  Act::ModSettings(i),
                              );
                              Row::Buttons(
-@@ -2917,13 +7356,34 @@ impl OptionsUi {
+@@ -2917,13 +7357,34 @@ impl OptionsUi {
                                  Some(settings),
                              )
                          } else {
@@ -25978,7 +26768,7 @@ index 1b409ff..8841d34 100644
              Page::ShaderPacks => {
                  if s.shader_packs.is_empty() {
                      return vec![Row::Header("horizon.shader_packs.empty")];
-@@ -2965,12 +7425,437 @@ impl OptionsUi {
+@@ -2965,12 +7426,437 @@ impl OptionsUi {
              }
          }
      }
@@ -26416,7 +27206,7 @@ index 1b409ff..8841d34 100644
          if matches!(page, Page::Video | Page::Controls | Page::KeyBinds) {
              self.settings_search.x = cx - 100.0;
              self.settings_search.y = 17.0;
-@@ -2992,6 +7877,8 @@ impl OptionsUi {
+@@ -2992,6 +7878,8 @@ impl OptionsUi {
                      },
                      list: false,
                      row: 0,
@@ -26425,7 +27215,7 @@ index 1b409ff..8841d34 100644
                  });
                  out.push(option_widget(s, Opt::Fov, cx - 154.0, 29.0, 150.0));
                  out.push(button(
-@@ -3031,6 +7918,22 @@ impl OptionsUi {
+@@ -3031,6 +7919,22 @@ impl OptionsUi {
                      let b = button(x, y, 150.0, tr(key), page.map_or(Act::None, Act::Push));
                      out.push(if page.is_some() { b } else { inactive(b) });
                  }
@@ -26448,7 +27238,7 @@ index 1b409ff..8841d34 100644
                  out.push(done(h - 27.0));
                  top = 0.0;
                  bottom = 0.0;
-@@ -3051,6 +7954,8 @@ impl OptionsUi {
+@@ -3051,6 +7955,8 @@ impl OptionsUi {
                      },
                      list: false,
                      row: 0,
@@ -26457,7 +27247,7 @@ index 1b409ff..8841d34 100644
                  });
                  let y = (33.0 + 30.0f32).min(h - 33.0 - 76.0);
                  let x = cx - 105.0;
-@@ -3090,6 +7995,8 @@ impl OptionsUi {
+@@ -3090,6 +7996,8 @@ impl OptionsUi {
                      },
                      list: false,
                      row: 0,
@@ -26466,7 +27256,7 @@ index 1b409ff..8841d34 100644
                  });
                  let keypad = s.keypad.enabled;
                  if cfg!(target_os = "android") || keypad {
-@@ -3145,6 +8052,8 @@ impl OptionsUi {
+@@ -3145,6 +8053,8 @@ impl OptionsUi {
                          },
                          list: false,
                          row: 0,
@@ -26475,7 +27265,7 @@ index 1b409ff..8841d34 100644
                      });
                  }
                  let list_start = out.len();
-@@ -3173,6 +8082,8 @@ impl OptionsUi {
+@@ -3173,6 +8083,8 @@ impl OptionsUi {
                              },
                              list: false,
                              row: 0,
@@ -26484,7 +27274,7 @@ index 1b409ff..8841d34 100644
                          });
                          y += 20.0;
                          rows.end(&mut out, y);
-@@ -3194,6 +8105,8 @@ impl OptionsUi {
+@@ -3194,6 +8106,8 @@ impl OptionsUi {
                          },
                          list: false,
                          row: 0,
@@ -26493,7 +27283,7 @@ index 1b409ff..8841d34 100644
                      });
                      let key = if keypad {
                          s.keypad
-@@ -3258,6 +8171,8 @@ impl OptionsUi {
+@@ -3258,6 +8172,8 @@ impl OptionsUi {
                              },
                              list: false,
                              row: 0,
@@ -26502,7 +27292,7 @@ index 1b409ff..8841d34 100644
                          });
                      }
                      let reset = button(
-@@ -3279,6 +8194,102 @@ impl OptionsUi {
+@@ -3279,6 +8195,102 @@ impl OptionsUi {
                      y += 20.0;
                      rows.end(&mut out, y);
                  }
@@ -26605,7 +27395,7 @@ index 1b409ff..8841d34 100644
                  content = y + self.scroll - top + 2.0;
                  out[list_start..].iter_mut().for_each(|w| w.list = true);
                  out.push(button(
-@@ -3303,6 +8314,8 @@ impl OptionsUi {
+@@ -3303,6 +8315,8 @@ impl OptionsUi {
                      },
                      list: false,
                      row: 0,
@@ -26614,7 +27404,7 @@ index 1b409ff..8841d34 100644
                  });
                  let row_left = cx - 170.0;
                  let scrollbar_x = row_left + 340.0 + 6.0 + 2.0;
-@@ -3323,6 +8336,8 @@ impl OptionsUi {
+@@ -3323,6 +8337,8 @@ impl OptionsUi {
                          },
                          list: false,
                          row: 0,
@@ -26623,7 +27413,7 @@ index 1b409ff..8841d34 100644
                      });
                      let mut message = match pad.binding(action) {
                          Some(b) => {
-@@ -3391,6 +8406,8 @@ impl OptionsUi {
+@@ -3391,6 +8407,8 @@ impl OptionsUi {
                      },
                      list: false,
                      row: 0,
@@ -26632,7 +27422,7 @@ index 1b409ff..8841d34 100644
                  });
                  self.language_search.x = cx - 100.0;
                  self.language_search.y = 17.0;
-@@ -3427,6 +8444,8 @@ impl OptionsUi {
+@@ -3427,6 +8445,8 @@ impl OptionsUi {
                          },
                          list: false,
                          row: 0,
@@ -26641,7 +27431,7 @@ index 1b409ff..8841d34 100644
                      });
                      y += 18.0;
                      rows.end(&mut out, y);
-@@ -3445,6 +8464,8 @@ impl OptionsUi {
+@@ -3445,6 +8465,8 @@ impl OptionsUi {
                      },
                      list: false,
                      row: 0,
@@ -26650,7 +27440,7 @@ index 1b409ff..8841d34 100644
                  });
                  out.push(button(
                      cx - 154.0,
-@@ -3478,6 +8499,8 @@ impl OptionsUi {
+@@ -3478,6 +8500,8 @@ impl OptionsUi {
                      },
                      list: false,
                      row: 0,
@@ -26659,7 +27449,7 @@ index 1b409ff..8841d34 100644
                  });
                  let list_start = out.len();
                  let mut y = top + 2.0 - self.scroll;
-@@ -3507,6 +8530,8 @@ impl OptionsUi {
+@@ -3507,6 +8531,8 @@ impl OptionsUi {
                                  },
                                  list: false,
                                  row: 0,
@@ -26668,7 +27458,7 @@ index 1b409ff..8841d34 100644
                              });
                              y += padding + 18.0;
                          }
-@@ -3523,6 +8548,8 @@ impl OptionsUi {
+@@ -3523,6 +8549,8 @@ impl OptionsUi {
                                  },
                                  list: false,
                                  row: 0,
@@ -26677,7 +27467,7 @@ index 1b409ff..8841d34 100644
                              });
                              y += 16.0;
                          }
-@@ -3553,6 +8580,94 @@ impl OptionsUi {
+@@ -3553,6 +8581,94 @@ impl OptionsUi {
                  }
                  content = y + self.scroll - top + 2.0;
                  out[list_start..].iter_mut().for_each(|w| w.list = true);
@@ -26772,7 +27562,7 @@ index 1b409ff..8841d34 100644
                  let folder = match page {
                      Page::Mods => Some(("horizon.mods.open_folder", Act::OpenModFolder)),
                      Page::ShaderPacks => Some(("pack.openFolder", Act::OpenShaderPackFolder)),
-@@ -3562,7 +8677,30 @@ impl OptionsUi {
+@@ -3562,7 +8678,30 @@ impl OptionsUi {
                      }
                      _ => None,
                  };
@@ -26804,7 +27594,7 @@ index 1b409ff..8841d34 100644
                      out.push(button(cx - 154.0, h - 27.0, 150.0, tr(label), act));
                      out.push(button(cx + 4.0, h - 27.0, 150.0, tr("gui.done"), Act::Done));
                  } else {
-@@ -3662,6 +8800,7 @@ impl OptionsUi {
+@@ -3662,6 +8801,7 @@ impl OptionsUi {
          cursor: (f32, f32),
      ) {
          let (w, h) = (batch.width, batch.height);
@@ -26812,7 +27602,7 @@ index 1b409ff..8841d34 100644
          if let Some(error) = &self.resource_error {
              ui::menu_background(batch, atlas, 0.0, 0.0, w, h, self.in_world);
              let title = tr("resourcePack.load_fail");
-@@ -3742,12 +8881,52 @@ impl OptionsUi {
+@@ -3742,12 +8882,52 @@ impl OptionsUi {
              crate::screen_draw::paint(batch, atlas, &draws);
              return;
          }
@@ -26866,7 +27656,7 @@ index 1b409ff..8841d34 100644
              ui::list_background(batch, atlas, top, bottom, in_world);
          }
          let visible = |wd: &Widget| !wd.list || (wd.y < bottom && wd.y + wd.h > top);
-@@ -3830,7 +9009,76 @@ impl OptionsUi {
+@@ -3830,7 +9010,76 @@ impl OptionsUi {
                      _ => atlas.font.split(&tip, 170.0),
                  });
              }
@@ -26943,7 +27733,7 @@ index 1b409ff..8841d34 100644
                  WKind::Button { label, active, .. } => {
                      let label = fitted.as_ref().map_or(label, |f| &f.0);
                      ui::button(batch, atlas, wd.x, wd.y, wd.w, wd.h, label, *active, hover);
-@@ -3844,71 +9092,579 @@ impl OptionsUi {
+@@ -3844,71 +9093,579 @@ impl OptionsUi {
                      ui::slider_ext(
                          batch,
                          atlas,
@@ -27574,7 +28364,7 @@ index 1b409ff..8841d34 100644
                      }
                  }
                  WKind::LanguageRow {
-@@ -3947,9 +9703,21 @@ impl OptionsUi {
+@@ -3947,9 +9704,21 @@ impl OptionsUi {
              if wd.list && (wd.y < top || wd.y + wd.h > bottom) {
                  batch.clip_since(start, 0.0, top, w, bottom);
              }
@@ -27597,7 +28387,7 @@ index 1b409ff..8841d34 100644
              let sx = self.scrollbar_x(w);
              ui::scrollbar(batch, atlas, sx, top, bottom, content, self.scroll);
          }
-@@ -3974,7 +9742,10 @@ impl OptionsUi {
+@@ -3974,7 +9743,10 @@ impl OptionsUi {
              }
              self.language_search = search;
          }
@@ -27609,7 +28399,7 @@ index 1b409ff..8841d34 100644
              let mut search = self.settings_search.clone();
              if self.focus == Some(FocusId::Search) {
                  search.focused = true;
-@@ -3988,9 +9759,16 @@ impl OptionsUi {
+@@ -3988,9 +9760,16 @@ impl OptionsUi {
                  }
              });
              if search.value.is_empty() && !search.focused {
@@ -27627,7 +28417,7 @@ index 1b409ff..8841d34 100644
                      search.text_x(),
                      search.text_y(),
                      u32::MAX,
-@@ -4015,6 +9793,7 @@ impl OptionsUi {
+@@ -4015,6 +9794,7 @@ impl OptionsUi {
          drag: bool,
          right: bool,
      ) -> Vec<Event> {
@@ -27635,7 +28425,7 @@ index 1b409ff..8841d34 100644
          if self.resource_error.is_some() {
              if !drag
                  && !right
-@@ -4124,7 +9903,12 @@ impl OptionsUi {
+@@ -4124,7 +9904,12 @@ impl OptionsUi {
          self.size = size;
          self.framebuffer = framebuffer;
          let mut events = Vec::new();
@@ -27649,7 +28439,7 @@ index 1b409ff..8841d34 100644
              let search = &mut self.settings_search;
              search.focused = ui::hovered((x, y), search.x, search.y, search.width, search.height);
              if search.focused {
-@@ -4183,6 +9967,45 @@ impl OptionsUi {
+@@ -4183,6 +9968,45 @@ impl OptionsUi {
                  self.slider_value = Some((opt, v, Instant::now()));
                  drag_slider(opt, s, v, &mut events);
              }
@@ -27695,7 +28485,7 @@ index 1b409ff..8841d34 100644
              return events;
          }
          // Controller Binds: a click cancels the wait.
-@@ -4202,6 +10025,29 @@ impl OptionsUi {
+@@ -4202,6 +10026,29 @@ impl OptionsUi {
          // accepts other mouse buttons, but is not a widget activation. A pack's option steps
          // back with the other one.
          if right {
@@ -27725,7 +28515,7 @@ index 1b409ff..8841d34 100644
              let name = widgets.iter().find_map(|wd| match &wd.kind {
                  WKind::Button {
                      active: true,
-@@ -4239,6 +10085,25 @@ impl OptionsUi {
+@@ -4239,6 +10086,25 @@ impl OptionsUi {
                  events.push(Event::ButtonClick);
                  events.push(Event::NativePackOptions(pack));
              }
@@ -27751,7 +28541,7 @@ index 1b409ff..8841d34 100644
              return events;
          }
          if ui::scrollbar_thumb(top, bottom, content, self.scroll).is_some()
-@@ -4247,6 +10112,31 @@ impl OptionsUi {
+@@ -4247,6 +10113,31 @@ impl OptionsUi {
              self.scrollbar_drag_y = Some(y);
              return events;
          }
@@ -27783,7 +28573,7 @@ index 1b409ff..8841d34 100644
          for (wd_idx, wd) in widgets.into_iter().enumerate() {
              if !ui::hovered((x, y), wd.x, wd.y, wd.w, wd.h) {
                  continue;
-@@ -4254,146 +10144,241 @@ impl OptionsUi {
+@@ -4254,146 +10145,241 @@ impl OptionsUi {
              if wd.list && (y < top || y >= bottom) {
                  continue;
              }
@@ -28149,7 +28939,7 @@ index 1b409ff..8841d34 100644
                      }
                  }
                  WKind::ShaderSlider { name, .. } => {
-@@ -4416,6 +10401,166 @@ impl OptionsUi {
+@@ -4416,6 +10402,166 @@ impl OptionsUi {
                      self.slider_value = Some((opt, v, Instant::now()));
                      drag_slider(opt, s, v, &mut events);
                  }
@@ -28316,7 +29106,7 @@ index 1b409ff..8841d34 100644
                  WKind::LanguageRow { code, .. } => {
                      self.can_change_value = false;
                      if self.language_choice.as_deref() == Some(code.as_str()) {
-@@ -4424,10 +10569,15 @@ impl OptionsUi {
+@@ -4424,10 +10570,15 @@ impl OptionsUi {
                          self.language_choice = Some(code);
                      }
                  }
@@ -28333,7 +29123,7 @@ index 1b409ff..8841d34 100644
          events
      }
      /// Where a slider's handle sits: its own position while held (or until
-@@ -4445,7 +10595,9 @@ impl OptionsUi {
+@@ -4445,7 +10596,9 @@ impl OptionsUi {
          }
          // AbstractSliderButton suppresses the press sound and plays once on
          // release, even if the pointer has left the widget or its value stayed.
@@ -28344,7 +29134,7 @@ index 1b409ff..8841d34 100644
          let graphics_slider = self.graphics.release();
          let calibration_slider = self.calibration.as_mut().is_some_and(|c| c.release());
          if slider || graphics_slider || calibration_slider {
-@@ -4546,6 +10698,50 @@ impl OptionsUi {
+@@ -4546,6 +10699,50 @@ impl OptionsUi {
              }
              return events;
          }
@@ -28395,7 +29185,7 @@ index 1b409ff..8841d34 100644
          let plain = self.resource_error.is_none()
              && !(self.pack_screen.is_some() && self.stack.last() == Some(&Page::Packs));
          if !plain {
-@@ -4642,6 +10838,21 @@ impl OptionsUi {
+@@ -4642,6 +10839,21 @@ impl OptionsUi {
              self.graphics.scroll(level, s, size.1, amount);
              return;
          }
@@ -28417,7 +29207,7 @@ index 1b409ff..8841d34 100644
          match &mut self.pack_screen {
              Some(p) if self.stack.last() == Some(&Page::Packs) => {
                  p.scroll(cursor.0 as f64, cursor.1 as f64, amount as f64)
-@@ -4741,7 +10952,43 @@ impl OptionsUi {
+@@ -4741,7 +10953,43 @@ impl OptionsUi {
              .map(|c| c.picture(h))
      }
      pub fn back(&mut self, s: &mut Settings) -> Vec<Event> {
@@ -28462,7 +29252,7 @@ index 1b409ff..8841d34 100644
          // A pack's screen goes back to the one that opened it.
          if self.page() == Page::ShaderOptions
              && let Some(options) = &mut s.shader_options
-@@ -4815,7 +11062,12 @@ impl OptionsUi {
+@@ -4815,7 +11063,12 @@ impl OptionsUi {
              p.type_text(&crate::screen_draw::Measure(&atlas.font), text);
              return;
          }
@@ -28476,7 +29266,7 @@ index 1b409ff..8841d34 100644
              self.language_search.insert_text(text);
              self.scroll = 0.0;
          } else if self.page() == Page::SplitProfiles {
-@@ -4842,6 +11094,15 @@ impl OptionsUi {
+@@ -4842,6 +11095,15 @@ impl OptionsUi {
              let m = crate::screen_draw::Measure(&atlas.font);
              return p.shortcut(&m, shortcut, clipboard);
          }
@@ -28492,7 +29282,7 @@ index 1b409ff..8841d34 100644
          if self.page() == Page::Language {
              if self.language_search.shortcut(shortcut, clipboard) {
                  self.scroll = 0.0;
-@@ -5005,10 +11266,134 @@ impl OptionsUi {
+@@ -5005,10 +11267,134 @@ impl OptionsUi {
              return events;
          }
  
@@ -28627,7 +29417,7 @@ index 1b409ff..8841d34 100644
          // Search field text entry when search box is focused
          if self.focus == Some(FocusId::Search) {
              if key != K::Tab && key != K::ArrowDown {
-@@ -5069,7 +11454,16 @@ impl OptionsUi {
+@@ -5069,7 +11455,16 @@ impl OptionsUi {
          for (i, wd) in widgets.iter().enumerate() {
              match wd.kind {
                  WKind::Button { active: true, .. }
@@ -28644,7 +29434,7 @@ index 1b409ff..8841d34 100644
                  | WKind::LanguageRow { .. } => {
                      focusables.push((focus_id(i, wd), [wd.x, wd.y, wd.w, wd.h], wd.list));
                  }
-@@ -5104,7 +11498,7 @@ impl OptionsUi {
+@@ -5104,7 +11499,7 @@ impl OptionsUi {
              };
              let (next_id, rect, in_list) = &focusables[next_idx];
              self.focus = Some(next_id.clone());
@@ -28653,7 +29443,7 @@ index 1b409ff..8841d34 100644
              if *in_list {
                  if rect[1] < top {
                      self.scroll -= (top - rect[1]) + 4.0;
-@@ -5129,6 +11523,45 @@ impl OptionsUi {
+@@ -5129,6 +11524,45 @@ impl OptionsUi {
                      .map_or(150.0, |wd| wd.w);
                  return self.step_slider_option(s, opt, forward, width);
              }
@@ -28699,7 +29489,7 @@ index 1b409ff..8841d34 100644
              // Otherwise, navigate horizontally using 2D focus stepping
              if let Some(fid) = &self.focus {
                  if let Some(cur_pos) = focusables.iter().position(|(id, ..)| id == fid) {
-@@ -5211,9 +11644,39 @@ impl OptionsUi {
+@@ -5211,9 +11645,39 @@ impl OptionsUi {
                      events.extend(self.cycle_option(s, *opt, shift, self.framebuffer));
                      return events;
                  }
@@ -28739,7 +29529,7 @@ index 1b409ff..8841d34 100644
                      match act {
                          Act::Push(p) => {
                              self.focus = None;
-@@ -5265,15 +11728,45 @@ impl OptionsUi {
+@@ -5265,15 +11729,45 @@ impl OptionsUi {
                          Act::ModSettings(i) => {
                              self.focus = None;
                              self.can_change_value = false;
@@ -28787,7 +29577,7 @@ index 1b409ff..8841d34 100644
                          Act::PickShaderPack(i) => {
                              if let Some(pack) = s.shader_packs.get(i) {
                                  s.horizon.shader_pack = if s.horizon.shader_pack == pack.file {
-@@ -5345,7 +11838,23 @@ impl OptionsUi {
+@@ -5345,7 +11839,23 @@ impl OptionsUi {
                          Act::TouchControls => events.push(Event::TouchControls),
                          Act::Credits => events.push(Event::Credits),
                          Act::CopyAgentDetails => events.push(Event::CopyAgentDetails),
@@ -28812,7 +29602,7 @@ index 1b409ff..8841d34 100644
                      }
                      return events;
                  }
-@@ -5822,18 +12331,14 @@ mod tests {
+@@ -5822,18 +12332,14 @@ mod tests {
          let (widgets, ..) = ui.layout(&s, size.0, size.1);
          let rows: Vec<_> = widgets
              .iter()
@@ -28837,7 +29627,7 @@ index 1b409ff..8841d34 100644
              let events = ui.click(
                  &mut s,
                  &atlas,
-@@ -5844,29 +12349,37 @@ mod tests {
+@@ -5844,29 +12350,37 @@ mod tests {
                  false,
                  false,
              );
@@ -28892,7 +29682,7 @@ index 1b409ff..8841d34 100644
          assert!(!ui.back(&mut s).contains(&Event::Close));
          assert_eq!(ui.page(), Page::Main);
      }
-@@ -5919,7 +12432,7 @@ mod tests {
+@@ -5919,7 +12433,7 @@ mod tests {
      }
  
      #[test]
@@ -28901,7 +29691,7 @@ index 1b409ff..8841d34 100644
          let atlas = atlas();
          let mut s = Settings::default();
          let mut ui = OptionsUi::default();
-@@ -5941,51 +12454,246 @@ mod tests {
+@@ -5941,51 +12455,246 @@ mod tests {
                  ..
              }
          )));
@@ -29161,7 +29951,7 @@ index 1b409ff..8841d34 100644
              }),
          });
          ui.show(Page::NativeMod(0));
-@@ -6001,7 +12709,7 @@ mod tests {
+@@ -6001,7 +12710,7 @@ mod tests {
              })
          };
          let (label, x, y) = key_label(&mut ui, &s).expect("the key's row");
@@ -29170,7 +29960,7 @@ index 1b409ff..8841d34 100644
          ui.click(
              &mut s,
              &atlas,
-@@ -6018,7 +12726,7 @@ mod tests {
+@@ -6018,7 +12727,7 @@ mod tests {
          );
          assert_eq!(key_label(&mut ui, &s).unwrap().0, "R");
          let saved = crate::mod_list::ModList::parse(&s.mods.serialize());
@@ -29179,7 +29969,7 @@ index 1b409ff..8841d34 100644
      }
  
      fn mode(width: i32, rate: f32) -> crate::window::VideoMode {
-@@ -6943,741 +13651,1738 @@ mod tests {
+@@ -6943,741 +13652,1739 @@ mod tests {
                  ui.click(
                      &mut s,
                      &atlas,
@@ -30799,7 +31589,8 @@ index 1b409ff..8841d34 100644
 +        let (widgets, ..) = ui.layout(&s, size.0, size.1);
 +        let (x, y) = button_at(&widgets, &Act::YaclCancelReset);
 +        let events = ui.click(&mut s, &atlas, x, y, size, [854, 480], false, false);
-+        assert!(events.contains(&Event::Close), "{events:?}");
++        // Cancel closes back to the parent page (no app Close).
++        assert_eq!(ui.page(), Page::Main, "{events:?}");
 +        assert!(!events.iter().any(|e| matches!(e, Event::NativeButton(..))));
  
 -        // 5. With can_change_value false, Left/Right arrow keys navigate focus instead of changing value!
@@ -33779,10 +34570,10 @@ index 666d935..8d6bea6 100644
      return level * 16.0;
  }
 diff --git a/crates/horizon-client-render/src/touch.rs b/crates/horizon-client-render/src/touch.rs
-index 9a49d22..3ed2283 100644
+index 9a49d22..3bac8d4 100644
 --- a/crates/horizon-client-render/src/touch.rs
 +++ b/crates/horizon-client-render/src/touch.rs
-@@ -32,7 +32,91 @@ pub mod custom;
+@@ -32,7 +32,103 @@ pub mod custom;
  pub mod editor;
  pub use custom::CustomButton;
  pub use editor::{Editor, EditorDragKind, PickerStep};
@@ -33871,10 +34662,22 @@ index 9a49d22..3ed2283 100644
 +        images.push(((*name).to_owned(), width, height, pixels));
 +    }
 +}
++/// r88 atlas cache: hash of the bundled MCPE sprite bytes, so an app
++/// update that changes one does not reuse a cached atlas with the old.
++pub(crate) fn host_mcpe_sprite_fingerprint() -> u64 {
++    let mut text = String::new();
++    for (name, png) in host_mcpe::SPRITES.iter().chain(host_mcpe::HUD) {
++        text.push_str(&format!(
++            "|{name}:{:016x}",
++            horizon_core::table_file::sum64(png)
++        ));
++    }
++    horizon_core::table_file::sum64(text.as_bytes())
++}
  pub use layout::{
      Control, ControlStyle, JoystickMoveArea, JoystickStyle, Mode, Placement, PresetMeta, Settings,
  };
-@@ -162,8 +246,14 @@ pub fn screen_direction(
+@@ -162,8 +258,14 @@ pub fn screen_direction(
      ray.map(|v| v / length)
  }
  
@@ -33890,7 +34693,7 @@ index 9a49d22..3ed2283 100644
      (point[1] >= height - 22.0 && point[1] < height && (0.0..180.0).contains(&x))
          .then(|| (x / 20.0) as usize)
  }
-@@ -178,8 +268,20 @@ enum Role {
+@@ -178,8 +280,20 @@ enum Role {
          committed: bool,
      },
      Ignore,
@@ -33911,7 +34714,7 @@ index 9a49d22..3ed2283 100644
  }
  
  pub struct TouchControls {
-@@ -196,6 +298,10 @@ pub struct TouchControls {
+@@ -196,6 +310,10 @@ pub struct TouchControls {
      pub in_menu: bool,
      /// True when an inventory or container screen (`Screen::Inventory | Screen::Creative`) is open.
      pub in_inventory: bool,
@@ -33922,7 +34725,7 @@ index 9a49d22..3ed2283 100644
      /// True when `touch_ui::draw_goy_hud` renders GoyControl with `Ui::mobile` so `TouchControls::draw` skips duplicate boxy drawing.
      pub goy_rendered_by_ui: bool,
      pub inventory_shift: bool,
-@@ -205,6 +311,25 @@ pub struct TouchControls {
+@@ -205,6 +323,25 @@ pub struct TouchControls {
      custom_fingers: BTreeMap<u64, Vec<String>>,
      custom_last_pos: BTreeMap<u64, [f32; 2]>,
      custom_swipe_btn: BTreeMap<u64, usize>,
@@ -33948,7 +34751,7 @@ index 9a49d22..3ed2283 100644
      builtin_swipe_ctrl: BTreeMap<u64, Control>,
      latched_custom: BTreeSet<String>,
      latched_controls: u16,
-@@ -222,7 +347,17 @@ pub struct TouchControls {
+@@ -222,7 +359,17 @@ pub struct TouchControls {
      pub context_use: bool,
      pub vertical_movement: bool,
      pub swimming: bool,
@@ -33966,7 +34769,7 @@ index 9a49d22..3ed2283 100644
      pub sneaking: bool,
      /// Snapshotted by a world gesture; drift cannot turn eating into mining.
      pub hold_uses_item: bool,
-@@ -232,6 +367,20 @@ pub struct TouchControls {
+@@ -232,6 +379,20 @@ pub struct TouchControls {
      last_marker: Option<([f32; 2], Instant)>,
      last_sneak_tap: Option<Instant>,
      sprint_latched: bool,
@@ -33987,7 +34790,7 @@ index 9a49d22..3ed2283 100644
  }
  
  impl Default for TouchControls {
-@@ -247,6 +396,8 @@ impl Default for TouchControls {
+@@ -247,6 +408,8 @@ impl Default for TouchControls {
              inventory_shift: false,
              in_menu: false,
              in_inventory: false,
@@ -33996,7 +34799,7 @@ index 9a49d22..3ed2283 100644
              goy_rendered_by_ui: false,
              editor: None,
              fingers: BTreeMap::new(),
-@@ -254,6 +405,16 @@ impl Default for TouchControls {
+@@ -254,6 +417,16 @@ impl Default for TouchControls {
              custom_fingers: BTreeMap::new(),
              custom_last_pos: BTreeMap::new(),
              custom_swipe_btn: BTreeMap::new(),
@@ -34013,7 +34816,7 @@ index 9a49d22..3ed2283 100644
              builtin_swipe_ctrl: BTreeMap::new(),
              latched_custom: BTreeSet::new(),
              latched_controls: 0,
-@@ -272,6 +433,9 @@ impl Default for TouchControls {
+@@ -272,6 +445,9 @@ impl Default for TouchControls {
              vertical_movement: false,
              swimming: false,
              mounted: false,
@@ -34023,7 +34826,7 @@ index 9a49d22..3ed2283 100644
              sneaking: false,
              hold_uses_item: false,
              holding_use: false,
-@@ -279,6 +443,11 @@ impl Default for TouchControls {
+@@ -279,6 +455,11 @@ impl Default for TouchControls {
              break_progress: 0.0,
              last_marker: None,
              last_sneak_tap: None,
@@ -34035,7 +34838,7 @@ index 9a49d22..3ed2283 100644
              sprint_latched: false,
          }
      }
-@@ -317,6 +486,11 @@ impl TouchControls {
+@@ -317,6 +498,11 @@ impl TouchControls {
          }
      }
  
@@ -34047,7 +34850,7 @@ index 9a49d22..3ed2283 100644
      pub fn move_anchor(&self) -> Option<[f32; 2]> {
          self.fingers.values().find_map(|(role, _)| match role {
              Role::Move(anchor) => Some(*anchor),
-@@ -341,6 +515,9 @@ impl TouchControls {
+@@ -341,6 +527,9 @@ impl TouchControls {
      /// height centred on the movement control. Touches outside it stay camera
      /// gestures.
      pub fn dynamic_area(&self) -> [f32; 4] {
@@ -34057,7 +34860,7 @@ index 9a49d22..3ed2283 100644
          let move_control = self.placement(Control::Move);
          let left = move_control.center[0] < 0.5;
          let width = self.settings.dynamic_area_x.clamp(0.0, 1.0);
-@@ -368,7 +545,15 @@ impl TouchControls {
+@@ -368,7 +557,15 @@ impl TouchControls {
      }
      pub fn control_at(&self, point: [f32; 2]) -> Option<Control> {
          Control::ALL.into_iter().rev().find(|c| {
@@ -34074,7 +34877,7 @@ index 9a49d22..3ed2283 100644
                  self.visible(*c)
              } else {
                  self.visible_for_state(*c, self.in_menu)
-@@ -387,28 +572,201 @@ impl TouchControls {
+@@ -387,28 +584,201 @@ impl TouchControls {
                          .any(|(role, _)| matches!(role, Role::Move(_)))
                      && layout::contains(area, point);
              }
@@ -34279,7 +35082,7 @@ index 9a49d22..3ed2283 100644
          self.holding = false;
          self.holding_use = false;
      }
-@@ -452,13 +810,177 @@ impl TouchControls {
+@@ -452,13 +822,177 @@ impl TouchControls {
              .any(|c| self.visible_for_state(c, false))
      }
  
@@ -34458,7 +35261,7 @@ index 9a49d22..3ed2283 100644
          let p = self.placement(c);
          if in_menu {
              if self.in_inventory
-@@ -510,7 +1032,56 @@ impl TouchControls {
+@@ -510,7 +1044,56 @@ impl TouchControls {
          if self.editor.is_some() {
              p.opacity.max(0.25)
          } else {
@@ -34516,7 +35319,7 @@ index 9a49d22..3ed2283 100644
          }
      }
      pub fn placement(&self, c: Control) -> layout::Placement {
-@@ -546,6 +1117,32 @@ impl TouchControls {
+@@ -546,6 +1129,32 @@ impl TouchControls {
              }
          }
          let mut p = self.fit_placement(p);
@@ -34549,7 +35352,7 @@ index 9a49d22..3ed2283 100644
          if factory_swap {
              // Keep the factory Swap beside Inventory in physical button units,
              // including portrait displays and the left-handed layout.
-@@ -571,6 +1168,14 @@ impl TouchControls {
+@@ -571,6 +1180,14 @@ impl TouchControls {
          })
      }
      pub fn draw(&self, b: &mut HudBatch, a: &HudAtlas) {
@@ -34564,7 +35367,7 @@ index 9a49d22..3ed2283 100644
          set_current_hud_opacity_scale(if self.editor.is_some() {
              1.0
          } else {
-@@ -583,6 +1188,11 @@ impl TouchControls {
+@@ -583,6 +1200,11 @@ impl TouchControls {
          if self.editor.is_some() {
              self.draw_editor_toolbar(b, a);
          }
@@ -34576,7 +35379,7 @@ index 9a49d22..3ed2283 100644
          let state = self.state();
          for control in Control::ALL {
              if !self.visible_for_state(control, self.in_menu) {
-@@ -629,7 +1239,8 @@ impl TouchControls {
+@@ -629,7 +1251,8 @@ impl TouchControls {
              let size = p.size * h;
              let (x, y) = (p.center[0] * w - size / 2.0, p.center[1] * h - size / 2.0);
              let color = rgba(255, 255, 255, (opacity * 255.0).round() as u8);
@@ -34586,7 +35389,7 @@ index 9a49d22..3ed2283 100644
                  && Self::inventory_token(control)
                      .is_some_and(|token| self.held_custom_tokens().any(|held| held == token)))
                  || (control == Control::Sneak
-@@ -641,11 +1252,82 @@ impl TouchControls {
+@@ -641,11 +1264,82 @@ impl TouchControls {
                      } else {
                          self.sneaking
                      })
@@ -34670,7 +35473,7 @@ index 9a49d22..3ed2283 100644
              if control == Control::Move {
                  // When in analog/joystick mode, center the base at the active touch-origin anchor
                  // and return to p.center when released.
-@@ -657,29 +1339,30 @@ impl TouchControls {
+@@ -657,29 +1351,30 @@ impl TouchControls {
                      _ => (p.center[0] * w - size / 2.0, p.center[1] * h - size / 2.0),
                  };
                  if self.settings.mode == Mode::Dpad {
@@ -34714,7 +35517,7 @@ index 9a49d22..3ed2283 100644
                              color,
                          );
                      }
-@@ -690,12 +1373,20 @@ impl TouchControls {
+@@ -690,12 +1385,20 @@ impl TouchControls {
                          } else {
                              (2, "down")
                          };
@@ -34735,7 +35538,7 @@ index 9a49d22..3ed2283 100644
                              sprite(
                                  b,
                                  a,
-@@ -703,7 +1394,30 @@ impl TouchControls {
+@@ -703,7 +1406,30 @@ impl TouchControls {
                                      "controls/{prefix}_{suffix}{}",
                                      if pressed { "_pressed" } else { "" }
                                  ),
@@ -34767,7 +35570,7 @@ index 9a49d22..3ed2283 100644
                                  color,
                              );
                          }
-@@ -714,12 +1428,16 @@ impl TouchControls {
+@@ -714,12 +1440,16 @@ impl TouchControls {
                          b,
                          a,
                          "ui/joystick_knob",
@@ -34790,7 +35593,7 @@ index 9a49d22..3ed2283 100644
                          color,
                      );
                  }
-@@ -729,6 +1447,16 @@ impl TouchControls {
+@@ -729,6 +1459,16 @@ impl TouchControls {
                          .fingers
                          .values()
                          .any(|(_, point)| layout::contains(p.rect(self.aspect()), *point));
@@ -34807,7 +35610,7 @@ index 9a49d22..3ed2283 100644
                  let themed = match control {
                      Control::Chat => Some("chat"),
                      Control::Pause => Some("pause"),
-@@ -742,14 +1470,30 @@ impl TouchControls {
+@@ -742,14 +1482,30 @@ impl TouchControls {
                  }) {
                      continue;
                  }
@@ -34840,7 +35643,7 @@ index 9a49d22..3ed2283 100644
                      Control::Sneak if self.mounted => "controls/dismount",
                      Control::Jump if self.settings.mode == Mode::Dpad => "controls/jump_dpad",
                      Control::Sneak if self.settings.mode == Mode::Dpad => "controls/sneak_dpad",
-@@ -798,7 +1542,11 @@ impl TouchControls {
+@@ -798,7 +1554,11 @@ impl TouchControls {
                              color,
                          );
                      }
@@ -34853,7 +35656,7 @@ index 9a49d22..3ed2283 100644
                          b,
                          a,
                          &format!("{name}{}", if held { "_pressed" } else { "" }),
-@@ -821,6 +1569,68 @@ impl TouchControls {
+@@ -821,6 +1581,68 @@ impl TouchControls {
                  }
              }
          }
@@ -34922,7 +35725,7 @@ index 9a49d22..3ed2283 100644
          self.draw_custom(b, a);
          if self.editor.is_some() {
              self.draw_editor(b, a);
-@@ -831,7 +1641,14 @@ impl TouchControls {
+@@ -831,7 +1653,14 @@ impl TouchControls {
              ring(b, a, center, radius, rgba(255, 255, 255, 210));
              // A complete inner circle expands towards the stationary outer rim.
              // Progress changes its radius, never its angular coverage.
@@ -34938,7 +35741,7 @@ index 9a49d22..3ed2283 100644
              if inner > 0.0
                  && let Some(white) = a.sprites.get("horizon/white")
              {
-@@ -876,10 +1693,46 @@ impl TouchControls {
+@@ -876,10 +1705,46 @@ impl TouchControls {
              })
      }
      /// Coordinates are fractions of the drawable surface. Returns a look delta.
@@ -34986,7 +35789,7 @@ index 9a49d22..3ed2283 100644
          if ended {
              self.passthrough_fingers.remove(&id);
              self.builtin_swipe_ctrl.remove(&id);
-@@ -907,6 +1760,25 @@ impl TouchControls {
+@@ -907,6 +1772,25 @@ impl TouchControls {
              }
              return [0.0; 2];
          }
@@ -35012,7 +35815,7 @@ index 9a49d22..3ed2283 100644
          if started {
              let mut control = self.control_at(point);
              let has_move = self
-@@ -920,7 +1792,20 @@ impl TouchControls {
+@@ -920,7 +1804,20 @@ impl TouchControls {
                  && joy_zone_supported
                  && self.visible_for_state(Control::Move, self.in_menu)
              {
@@ -35034,7 +35837,7 @@ index 9a49d22..3ed2283 100644
                      JoystickMoveArea::MidBottomLeft if point[0] < 0.45 && point[1] > 0.35 => {
                          control = Some(Control::Move);
                      }
-@@ -948,8 +1833,7 @@ impl TouchControls {
+@@ -948,8 +1845,7 @@ impl TouchControls {
                      let anchor = if self.settings.mode != Mode::Dpad
                          && (self.dynamic_joystick()
                              || (joy_zone_supported
@@ -35044,7 +35847,7 @@ index 9a49d22..3ed2283 100644
                      {
                          [point[0].clamp(0.02, 0.98), point[1].clamp(0.02, 0.98)]
                      } else {
-@@ -977,22 +1861,37 @@ impl TouchControls {
+@@ -977,22 +1873,37 @@ impl TouchControls {
                      self.chat_requested = true;
                      Role::Ignore
                  }
@@ -35084,7 +35887,7 @@ index 9a49d22..3ed2283 100644
                          && !self.mounted =>
                  {
                      // The classic D-pad toggles crouching on a double tap.
-@@ -1013,8 +1912,11 @@ impl TouchControls {
+@@ -1013,8 +1924,11 @@ impl TouchControls {
                          || self.placement(Control::Sprint).toggleable =>
                  {
                      self.sprint_latched = !self.sprint_latched;
@@ -35097,7 +35900,7 @@ index 9a49d22..3ed2283 100644
                  Some(c) if self.placement(c).toggleable => {
                      self.latched_controls ^= 1 << (c as u16);
                      Role::Ignore
-@@ -1023,8 +1925,12 @@ impl TouchControls {
+@@ -1023,8 +1937,12 @@ impl TouchControls {
                      if self.placement(c).passthrough {
                          self.passthrough_fingers.insert(id);
                      }
@@ -35111,7 +35914,7 @@ index 9a49d22..3ed2283 100644
                  None => Role::Look {
                      start: point,
                      since: Instant::now(),
-@@ -1049,6 +1955,33 @@ impl TouchControls {
+@@ -1049,6 +1967,33 @@ impl TouchControls {
              }
              return [0.0; 2];
          }
@@ -35145,7 +35948,7 @@ index 9a49d22..3ed2283 100644
          // Built-in Swipe-Through: release a swipeable control when sliding off it,
          // and activate any swipeable built-in control when a moving finger slides over it.
          if !self.in_menu {
-@@ -1121,10 +2054,12 @@ impl TouchControls {
+@@ -1121,10 +2066,12 @@ impl TouchControls {
              }
          }
          let aspect = self.aspect();
@@ -35162,7 +35965,7 @@ index 9a49d22..3ed2283 100644
          let attack_look =
              self.settings.attack_button_look && self.crosshair() && !self.inventory_mode;
          let is_custom_passthrough = self.custom_fingers.contains_key(&id);
-@@ -1176,20 +2111,43 @@ impl TouchControls {
+@@ -1176,20 +2123,43 @@ impl TouchControls {
          }
          [0.0; 2]
      }
@@ -35207,7 +36010,7 @@ index 9a49d22..3ed2283 100644
          self.holding_use = false;
          self.holding = false;
          self.chat_requested = false;
-@@ -1202,8 +2160,30 @@ impl TouchControls {
+@@ -1202,8 +2172,30 @@ impl TouchControls {
      pub fn take_tap(&mut self) -> Option<bool> {
          self.pending_tap.take()
      }
@@ -35238,7 +36041,7 @@ index 9a49d22..3ed2283 100644
          self.aim = self.tap_aim.take();
          self.holding_use = false;
          self.holding = false;
-@@ -1262,6 +2242,13 @@ impl TouchControls {
+@@ -1262,6 +2254,13 @@ impl TouchControls {
          if (self.settings.sprint_toggle || self.placement(Control::Sprint).toggleable)
              && self.settings.sprint_button
              && self.sprint_latched
@@ -35252,7 +36055,7 @@ index 9a49d22..3ed2283 100644
          {
              state.set(Button::LeftStick, true);
          }
-@@ -1309,6 +2296,33 @@ impl TouchControls {
+@@ -1309,6 +2308,33 @@ impl TouchControls {
                  _ => {}
              }
          }
@@ -35286,7 +36089,7 @@ index 9a49d22..3ed2283 100644
          if !self.inventory_mode && !self.in_menu {
              for token in self.held_custom_tokens() {
                  match token {
-@@ -1592,6 +2606,38 @@ fn nine(
+@@ -1592,6 +2618,38 @@ fn nine(
  fn sprite(b: &mut HudBatch, a: &HudAtlas, name: &str, [x, y, w, h]: [f32; 4], color: u32) {
      fitted_sprite(b, a, name, [x, y, w, h], color);
  }
@@ -35325,7 +36128,7 @@ index 9a49d22..3ed2283 100644
  fn mining_radius(radius: f32, progress: f32) -> f32 {
      if progress.is_finite() {
          (radius - 1.5).max(0.0) * progress.clamp(0.0, 1.0)
-@@ -1672,7 +2718,11 @@ pub fn draw_single_mcpe_control(
+@@ -1672,7 +2730,11 @@ pub fn draw_single_mcpe_control(
                  b,
                  a,
                  "ui/joystick_knob",
@@ -35338,7 +36141,7 @@ index 9a49d22..3ed2283 100644
                  color,
              );
          } else {
-@@ -1722,10 +2772,16 @@ pub fn draw_single_mcpe_control(
+@@ -1722,10 +2784,16 @@ pub fn draw_single_mcpe_control(
          Control::Sprint => "ui/sprint",
          Control::Attack => "ui/attack",
          Control::Use => "ui/interact",
@@ -35357,7 +36160,7 @@ index 9a49d22..3ed2283 100644
          Control::Sneak if tc.mounted => "controls/dismount",
          Control::Jump if tc.settings.mode == Mode::Dpad => "controls/jump_dpad",
          Control::Sneak if tc.settings.mode == Mode::Dpad => "controls/sneak_dpad",
-@@ -2196,6 +3252,90 @@ mod tests {
+@@ -2196,6 +3264,90 @@ mod tests {
              }
          }
      }
@@ -35448,7 +36251,7 @@ index 9a49d22..3ed2283 100644
      #[test]
      fn dynamic_area_follows_the_configured_width_and_height() {
          let mut t = TouchControls::default();
-@@ -3018,4 +4158,61 @@ mod tests {
+@@ -3018,4 +4170,61 @@ mod tests {
          touch.poll_state(); // consume the queued tap
          assert!(!touch.poll_state().held(Button::LeftStick));
      }
@@ -45207,10 +46010,10 @@ index 0000000..fa1de36
 +}
 diff --git a/crates/horizon-client-render/src/zoomify.rs b/crates/horizon-client-render/src/zoomify.rs
 new file mode 100644
-index 0000000..3427022
+index 0000000..c0f3dfd
 --- /dev/null
 +++ b/crates/horizon-client-render/src/zoomify.rs
-@@ -0,0 +1,2311 @@
+@@ -0,0 +1,2325 @@
 +//! Zoomify (isXander, LGPL-3.0-or-later) embedded client mod, ported
 +//! from the upstream feature/config surface (github.com/isXander/Zoomify
 +//! 2.17.0, commit 9254ed2): hold/toggle `C` to zoom, discrete scroll
@@ -46831,6 +47634,10 @@ index 0000000..3427022
 +        if pressed && !playing {
 +            return None;
 +        }
++        // Anchor the transition clock at the key event: the first
++        // frame after it must advance from here, not from a stale
++        // (or missing) previous frame.
++        self.last_tick = Some(now);
 +        if self.config.zoom_key_behaviour == 1 {
 +            if pressed {
 +                self.toggled = !self.toggled;
@@ -46897,10 +47704,13 @@ index 0000000..3427022
 +    /// Advance both helpers to `now` and read the frame's zoom.
 +    /// `None` at rest (factor 1, nothing zooming).
 +    pub fn view_at(&mut self, now: Instant, ctx: SpyglassCtx) -> Option<View> {
++        // Wall time, unclamped above: a hitch (or a slow frame) must
++        // not stretch the configured zoom seconds. Helpers clamp
++        // their own progress at the target.
 +        let dt = self
 +            .last_tick
 +            .map_or(0.05, |last| now.duration_since(last).as_secs_f32())
-+            .clamp(0.0, 0.25);
++            .max(0.0);
 +        self.last_tick = Some(now);
 +        self.prev_zooming = self.zooming;
 +        self.zooming = self.effective_zooming(ctx);
@@ -47327,10 +48137,17 @@ index 0000000..3427022
 +        assert_eq!(s.config.min_scroll_tiers(), -4); // ceil(log_1.5 4)
 +        let out = s.view_at(at(base, 5.0), ctx()).unwrap().factor;
 +        assert!((out - 1.0).abs() < 0.05, "{out}");
-+        // Release eases back (0.5s) and rests; tiers reset (retain off).
-+        s.key_primary(false, true, ctx(), at(base, 5.0));
-+        assert!(s.view_at(at(base, 5.2), ctx()).is_some());
-+        assert_eq!(s.view_at(at(base, 6.0), ctx()), None);
++        // Back to the initial tier, then release eases back (0.5s)
++        // and rests; tiers reset (retain off).
++        for _ in 0..4 {
++            s.wheel(1.0);
++        }
++        assert_eq!(s.scroll_steps(), 0);
++        let settled = s.view_at(at(base, 5.5), ctx()).unwrap().factor;
++        assert!((settled - 4.0).abs() < 0.05, "{settled}");
++        s.key_primary(false, true, ctx(), at(base, 5.5));
++        assert!(s.view_at(at(base, 5.7), ctx()).is_some());
++        assert_eq!(s.view_at(at(base, 6.5), ctx()), None);
 +        assert_eq!(s.scroll_steps(), 0);
 +        assert!(!s.wheel(1.0));
 +    }
@@ -75259,7 +76076,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..c1277bd 100644
+index d45b62a..29ee375 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -55,6 +55,7 @@ mod agent;
@@ -78244,18 +79061,20 @@ index d45b62a..c1277bd 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19463,11 +21069,54 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
+@@ -19463,11 +21069,56 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
      }
  }
  
-+/// r87 menu-first thread budget: secondary core steps (visibility,
-+/// biomes, environment, collision) wait until the menu bundle is
-+/// published, so the atlas/panorama/sound threads and the event thread
-+/// are not starved by six core threads on a throttled phone. The
-+/// critical path (assets, block models/sprites, gameplay tables) runs
-+/// immediately as before. The gate always opens: on UI publish, on UI
++/// r87/r88 menu-first thread budget: the whole core load waits until
++/// the menu bundle is published, so the atlas/panorama/sound threads
++/// and the event thread (renderer creation) are not starved by the
++/// core threads on a throttled phone (r87 profile: 6.3 s aggregate
++/// core-wait, atlas 3539 ms wall for 884 ms ran). r87 gated only the
++/// secondary steps; r88 gates assets/block-models/gameplay too —
++/// Play-to-menu is the priority, and the core then runs uncontended
++/// behind the shown menu. The gate always opens: on UI publish, on UI
 +/// failure (pack rollback), and after a 10 s failsafe, so it can never
-+/// deadlock a start.
++/// deadlock a start. Without a menu it starts open.
 +static UI_GATE: (std::sync::Mutex<bool>, std::sync::Condvar) =
 +    (std::sync::Mutex::new(false), std::sync::Condvar::new());
 +
@@ -78300,7 +79119,7 @@ index d45b62a..c1277bd 100644
      item_renderer: horizon_client::item_render::ItemRenderer,
      visibility: horizon_world::block_render::FaceVisibility,
      gameplay: GameplayTables,
-@@ -19487,6 +21136,303 @@ struct GameplayTables {
+@@ -19487,6 +21138,304 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -78372,6 +79191,7 @@ index d45b62a..c1277bd 100644
 +        // ZaRust R43 (consistency): what the phone has to give now the title is up.
 +        system_state_line("at the title");
 +        table_cache::title_reached();
++        horizon_client::hud::HudAtlas::atlas_cache_title_reached();
 +        // ZaRust R29 (consistency): the event thread's own share of this start.
 +        if let Some((run, wait)) = thread_schedstat() {
 +            stage_line(format!(
@@ -78604,7 +79424,7 @@ index d45b62a..c1277bd 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19495,8 +21441,32 @@ fn load_core(
+@@ -19495,8 +21444,32 @@ fn load_core(
      headless: bool,
      parallel: bool,
      progress: &Progress,
@@ -78638,7 +79458,7 @@ index d45b62a..c1277bd 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,37 +21478,73 @@ fn load_core(
+@@ -19508,37 +21481,73 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -78727,7 +79547,7 @@ index d45b62a..c1277bd 100644
              (
                  render.join(),
                  gameplay,
-@@ -19566,21 +21572,76 @@ fn load_core(
+@@ -19566,21 +21575,76 @@ fn load_core(
          render,
      }))
  }
@@ -78811,7 +79631,7 @@ index d45b62a..c1277bd 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19589,15 +21650,23 @@ fn gameplay_tables(
+@@ -19589,15 +21653,23 @@ fn gameplay_tables(
      );
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
@@ -78840,11 +79660,11 @@ index d45b62a..c1277bd 100644
          motion: motion?,
          behaviour_json,
          facts,
-@@ -19621,6 +21690,42 @@ fn load_resources(
+@@ -19621,6 +21693,42 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
-+    // r87: secondary core steps wait for the menu bundle (see UI_GATE);
++    // r87/r88: the core load waits for the menu bundle (see UI_GATE);
 +    // without a menu there is nothing to prioritise, gate starts open.
 +    if menu {
 +        ui_gate_reset();
@@ -78883,7 +79703,7 @@ index d45b62a..c1277bd 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19632,6 +21737,12 @@ fn load_resources(
+@@ -19632,6 +21740,12 @@ fn load_resources(
      let load_ui = |root: &std::path::Path| {
          if headless {
              UiResources::server(root)
@@ -78896,7 +79716,7 @@ index d45b62a..c1277bd 100644
          } else {
              UiResources::load(root, vanilla_root)
          }
-@@ -19655,22 +21766,44 @@ fn load_resources(
+@@ -19655,22 +21769,49 @@ fn load_resources(
                  started.elapsed().as_millis()
              );
              publish(ui, root);
@@ -78912,6 +79732,11 @@ index d45b62a..c1277bd 100644
 +        let (ui, core, early_game_cpu) = std::thread::scope(|scope| {
              let core = Step::spawn(scope, parallel, || {
 -                load_core(&root, headless, parallel, progress)
++                // r88: menu first (see UI_GATE). A no-op when the gate
++                // started open (no menu / pack rollback).
++                if menu {
++                    ui_gate_wait();
++                }
 +                load_core(
 +                    &root,
 +                    headless,
@@ -78946,7 +79771,7 @@ index d45b62a..c1277bd 100644
              (Err(e), _) if packs => e.to_string(),
              (_, Ok(Err(e))) if packs => e,
              (_, Ok(Err(e))) => {
-@@ -19707,7 +21840,6 @@ fn load_resources(
+@@ -19707,7 +21848,6 @@ fn load_resources(
          collision,
      } = core;
      let assets = Arc::new(assets);
@@ -78954,7 +79779,7 @@ index d45b62a..c1277bd 100644
      let biomes = Arc::new(biomes);
      if let Some(folder) = launch_world {
          world_loading::preload_launch_world(folder, &root, assets.registry, biomes.clone());
-@@ -19746,16 +21878,73 @@ fn load_resources(
+@@ -19746,16 +21886,73 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -79032,7 +79857,7 @@ index d45b62a..c1277bd 100644
      if menu {
          log::info!(
              "Horizon: handoff CPU resources prepared on worker in {} ms",
-@@ -19767,7 +21956,14 @@ fn load_resources(
+@@ -19767,7 +21964,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -79048,7 +79873,7 @@ index d45b62a..c1277bd 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19775,6 +21971,15 @@ fn load_resources(
+@@ -19775,6 +21979,15 @@ fn load_resources(
          let handle = std::thread::Builder::new()
              .name("world-rest-loader".into())
              .spawn(move || {
@@ -79064,7 +79889,7 @@ index d45b62a..c1277bd 100644
                  let rest = load_world_rest(
                      &root,
                      &resources,
-@@ -19793,10 +21998,11 @@ fn load_resources(
+@@ -19793,10 +22006,11 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -79078,7 +79903,7 @@ index d45b62a..c1277bd 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +22029,11 @@ fn load_resources(
+@@ -19823,10 +22037,11 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -79092,7 +79917,7 @@ index d45b62a..c1277bd 100644
          }
          None
      };
-@@ -19864,49 +22071,62 @@ fn load_world_rest(
+@@ -19864,49 +22079,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -79171,7 +79996,7 @@ index d45b62a..c1277bd 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +22166,21 @@ fn load_world_rest(
+@@ -19946,14 +22174,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -79195,7 +80020,7 @@ index d45b62a..c1277bd 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -19980,13 +22207,19 @@ fn load_world_rest(
+@@ -19980,13 +22215,19 @@ fn load_world_rest(
  
  /// CPU mip chains for the block sprites and world border.
  fn prepare_renderer_textures(pack: &PackResources) -> horizon_client::gfx::PreparedTextures {
@@ -79217,7 +80042,7 @@ index d45b62a..c1277bd 100644
      )
      .with_pbr(
          &assets.pbr_normals,
-@@ -20144,6 +22377,7 @@ fn hwnd(window: &Window) -> Option<isize> {
+@@ -20144,6 +22385,7 @@ fn hwnd(window: &Window) -> Option<isize> {
  pub(crate) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
      Frame {
          weather: &[],
@@ -79225,7 +80050,7 @@ index d45b62a..c1277bd 100644
          weather_time: horizon_client::weather::Time::new(0, 0.0),
          camera: glam::DVec3::new(0.5, 100.0, 0.5),
          yaw: 0.0,
-@@ -20450,6 +22684,9 @@ struct Loading {
+@@ -20450,6 +22692,9 @@ struct Loading {
      loaded: Option<std::result::Result<Loaded, String>>,
      renderer_job: Option<JoinHandle<std::result::Result<Renderer, String>>>,
      prepared_renderer: Option<Renderer>,
@@ -79235,7 +80060,7 @@ index d45b62a..c1277bd 100644
      /// The loader's `Done` arrived: its channel closing afterwards is expected.
      delivered: bool,
      handle: Option<JoinHandle<()>>,
-@@ -20458,6 +22695,79 @@ struct Loading {
+@@ -20458,6 +22703,79 @@ struct Loading {
      error: Option<Box<dyn std::error::Error>>,
  }
  impl Loading {
@@ -79315,7 +80140,7 @@ index d45b62a..c1277bd 100644
      /// Keep window/input/lifecycle events flowing while Vulkan creates the
      /// full game's textures and pipelines. The worker never owns a surface.
      fn prepare_renderer(&mut self) -> Result<()> {
-@@ -20527,10 +22837,10 @@ impl Loading {
+@@ -20527,10 +22845,10 @@ impl Loading {
                      if let Ok(r) = &result {
                          let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
                      }
@@ -79328,7 +80153,7 @@ index d45b62a..c1277bd 100644
                      result
                  })?,
          );
-@@ -20583,6 +22893,8 @@ impl Loading {
+@@ -20583,6 +22901,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -79337,7 +80162,7 @@ index d45b62a..c1277bd 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20606,6 +22918,12 @@ impl Loading {
+@@ -20606,6 +22926,12 @@ impl Loading {
              stop
          });
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
@@ -79350,7 +80175,7 @@ index d45b62a..c1277bd 100644
          match loading_renderer(
              window.clone(),
              offscreen,
-@@ -20616,7 +22934,34 @@ impl Loading {
+@@ -20616,7 +22942,34 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -79385,7 +80210,7 @@ index d45b62a..c1277bd 100644
              }
              Err(e) => {
                  #[cfg(target_os = "windows")]
-@@ -20663,11 +23008,25 @@ impl Loading {
+@@ -20663,11 +23016,25 @@ impl Loading {
          };
          let bundle = self.gui.as_ref().expect("the menu bundle was just set");
          if let Some(renderer) = &mut self.renderer {
@@ -79411,7 +80236,7 @@ index d45b62a..c1277bd 100644
              return;
          }
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-@@ -20683,6 +23042,7 @@ impl Loading {
+@@ -20683,6 +23050,7 @@ impl Loading {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
                  horizon_client::hud::GUI_SCALE.store(self.settings.gui_scale, Ordering::Relaxed);
                  self.renderer = Some(r);
@@ -79419,7 +80244,7 @@ index d45b62a..c1277bd 100644
              }
              Err(e) => self.error = Some(e),
          }
-@@ -20716,6 +23076,8 @@ impl Loading {
+@@ -20716,6 +23084,8 @@ impl Loading {
              crate::game::exit_app(event_loop);
              return;
          }
@@ -79428,7 +80253,7 @@ index d45b62a..c1277bd 100644
          #[cfg(target_os = "android")]
          if self.shown
              && self
-@@ -20734,6 +23096,31 @@ impl Loading {
+@@ -20734,6 +23104,31 @@ impl Loading {
              ));
              return;
          }
@@ -79460,7 +80285,7 @@ index d45b62a..c1277bd 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,8 +23174,23 @@ impl Loading {
+@@ -20787,8 +23182,23 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -79484,7 +80309,7 @@ index d45b62a..c1277bd 100644
                          self.menu.perf.title_shown();
                      }
                  }
-@@ -20818,6 +23220,14 @@ impl Loading {
+@@ -20818,6 +23228,14 @@ impl Loading {
      }
      fn finish(&mut self, loaded: Loaded) -> Result<Option<split::Split<'static>>> {
          let handoff_at = Instant::now();
@@ -79499,7 +80324,7 @@ index d45b62a..c1277bd 100644
          let mut options = self.options.take().ok_or("loading already finished")?;
          options.resources = loaded.root.clone();
          // StartupMenu owns world selection until it can hand it to Game.
-@@ -20848,16 +23258,35 @@ impl Loading {
+@@ -20848,16 +23266,35 @@ impl Loading {
              .filter(|r| r.matches_sprite_layout(loaded.pack.render.texture_layers))
          {
              let assets = &loaded.pack.render;
@@ -79545,7 +80370,7 @@ index d45b62a..c1277bd 100644
              renderer.hud.sprite_animations = gui
                  .atlas
                  .sprite_animations
-@@ -20937,6 +23366,11 @@ impl Loading {
+@@ -20937,6 +23374,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -79557,7 +80382,7 @@ index d45b62a..c1277bd 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +23470,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +23478,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -79570,7 +80395,7 @@ index d45b62a..c1277bd 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +23506,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +23514,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -79581,7 +80406,7 @@ index d45b62a..c1277bd 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +23537,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +23545,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -79611,7 +80436,7 @@ index d45b62a..c1277bd 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21111,7 +23576,7 @@ fn loading_app(
+@@ -21111,7 +23584,7 @@ fn loading_app(
      let loading = Loading {
          window: None,
          renderer: None,
@@ -79620,7 +80445,7 @@ index d45b62a..c1277bd 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21126,6 +23591,7 @@ fn loading_app(
+@@ -21126,6 +23599,7 @@ fn loading_app(
          loaded: None,
          renderer_job: None,
          prepared_renderer: None,
@@ -79628,7 +80453,7 @@ index d45b62a..c1277bd 100644
          delivered: false,
          handle: Some(loader),
          shown: false,
-@@ -21171,7 +23637,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21171,7 +23645,10 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
      let settings = Settings::load(&std::env::current_dir()?.join("options.txt"));
      let root = options.resources.clone();
      horizon_threads::put_helpers_behind();
@@ -79640,7 +80465,7 @@ index d45b62a..c1277bd 100644
      Ok(Box::new(loading_app(
          options,
          settings,
-@@ -21290,7 +23759,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +23767,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -79649,7 +80474,7 @@ index d45b62a..c1277bd 100644
      if !synchronous_startup(&options) {
          return run_loading(options, early_settings, vanilla_root, None, started);
      }
-@@ -22237,4 +24706,5 @@ fn write_level_for_role(
+@@ -22237,4 +24714,5 @@ fn write_level_for_role(
  #[cfg(target_os = "android")]
  pub(crate) fn android_reset_bundled_mods() {
      android_bundled::reset();
@@ -132087,10 +132912,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..285c40d
+index 0000000..797bf8b
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,37369 @@
+@@ -0,0 +1,37792 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +index 8d067e6..164a698 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
@@ -132537,7 +133362,7 @@ index 0000000..285c40d
 +  * 自动处理按钮样式 - 优化版本
 +  * @param isPressed 按钮是否处于按下的状态
 +diff --git a/PetLib/rust/src/api.rs b/PetLib/rust/src/api.rs
-+index fcddfa9..d0e423a 100644
++index fcddfa9..b27a403 100644
 +--- a/PetLib/rust/src/api.rs
 ++++ b/PetLib/rust/src/api.rs
 +@@ -36,6 +36,7 @@ pub struct PetModel {
@@ -132590,19 +133415,25 @@ index 0000000..285c40d
 +         if let Some(skin) = &self.skin_texture {
 +             self.textures = player_textures(&self.data, skin, self.cape.as_ref());
 +         }
-+@@ -480,6 +484,36 @@ impl Animation<'_> {
++@@ -480,6 +484,45 @@ impl Animation<'_> {
 + }
 + 
 + /// 玩家语义材质表：cape 名材质 → 披风（无则不绘），其余 → 皮肤。
 ++
 ++/// ZaRust r87: decoded cape frames, keyed by content. An animated custom
-++/// cape preview asks for a new 1024x512 PNG at the video's own rate;
-++/// decoding it on the render thread every frame made the preview choppy
-++/// and dropped frames behind its own clock. Each distinct frame decodes
-++/// once; later loops reuse the texture (Arc clone only). Bounded: a
-++/// 240-frame cape fits whole, past that the cache resets rather than
-++/// growing without limit.
+++/// cape preview asks for a new frame at the video's own rate; decoding
+++/// it on the render thread every frame made the preview choppy and
+++/// dropped frames behind its own clock. Each distinct frame decodes
+++/// once; later loops reuse the texture (Arc clone only).
+++/// ZaRust r88: frames are face-only 160x256 JPEGs now, so a whole
+++/// 240-frame loop caches ~39 MB. The cache is byte-bounded (48 MiB of
+++/// texels) as well as count-bounded: the old 240-entry cache of
+++/// 1024x512 layouts could pin ~480 MB, and that memory pressure alone
+++/// made the preview stutter. Past the bound the cache resets rather
+++/// than growing without limit.
 ++type CapeCache = std::collections::HashMap<(u64, usize), Arc<Texture>>;
+++
+++const CAPE_CACHE_MAX_TEXEL_BYTES: usize = 48 * 1024 * 1024;
 ++
 ++fn cape_texture(
 ++    cache: &mut CapeCache,
@@ -132617,7 +133448,10 @@ index 0000000..285c40d
 ++        return Ok(Some(Arc::clone(texture)));
 ++    }
 ++    let texture = Arc::new(skin::load_cape(bytes)?);
-++    if cache.len() >= 240 {
+++    let cached_bytes: usize = cache.values().map(|t| t.pixels.len() * 4).sum();
+++    if cache.len() >= 240
+++        || cached_bytes + texture.pixels.len() * 4 > CAPE_CACHE_MAX_TEXEL_BYTES
+++    {
 ++        cache.clear();
 ++    }
 ++    cache.insert(key, Arc::clone(&texture));
@@ -132627,7 +133461,7 @@ index 0000000..285c40d
 + fn player_textures(
 +     data: &ModelData,
 +     skin: &Arc<Texture>,
-+@@ -974,6 +1008,25 @@ mod tests {
++@@ -974,6 +1017,25 @@ mod tests {
 +         assert!(blueish > 500, "cape pixels insufficient: {blueish}");
 +     }
 + 
@@ -132654,7 +133488,7 @@ index 0000000..285c40d
 +     fn gaze_input_affects_head_over_frames() {
 +         let (w, h) = (225usize, 262usize);
 +diff --git a/PetLib/rust/src/render.rs b/PetLib/rust/src/render.rs
-+index 7692a7e..f9a3ef5 100644
++index 7692a7e..5621d0e 100644
 +--- a/PetLib/rust/src/render.rs
 ++++ b/PetLib/rust/src/render.rs
 +@@ -188,6 +188,7 @@ pub(crate) struct CollectScratch {
@@ -132665,7 +133499,58 @@ index 0000000..285c40d
 + pub(crate) struct Tri {
 +     pub(crate) p: [Vec3; 3],
 +     /// 每顶点视深 w；全零 = 正交（仿射插值路径），非零 = 透视校正路径
-+@@ -551,6 +552,74 @@ pub struct Frame {
++@@ -377,6 +378,33 @@ pub(crate) fn collect_tris_view(
++ /// 透视近平面（顶点像素单位）：越过相机平面的三角形按此裁剪。
++ const NEAR_EPS: f32 = 0.05;
++ 
+++/// ZaRust r88: layout UV (64x32 cape layout, normalised) onto a face-only
+++/// cape texture's texel space. Front face (1,1,10,16) and back face
+++/// (12,1,10,16) map exact; the 1-unit side/top/bottom strips clamp to the
+++/// face border (edge colours, like the composed layout's stretched
+++/// background); the elytra region past x=22 stretches the face. Per-vertex
+++/// piecewise-linear is exact here: every cape triangle lies inside one
+++/// layout region.
+++fn cape_face_uv(u: f32, v: f32, tw: f32, th: f32) -> Vec2 {
+++    let lx = u * 64.;
+++    let ly = v * 32.;
+++    let fx = if lx < 11. {
+++        (lx - 1.).clamp(0., 10.)
+++    } else if lx < 12. {
+++        10.
+++    } else if lx <= 22. {
+++        lx - 12.
+++    } else {
+++        ((lx - 22.) / 42. * 10.).clamp(0., 10.)
+++    };
+++    let fy = if ly <= 17. {
+++        (ly - 1.).clamp(0., 16.)
+++    } else {
+++        ((ly - 17.) / 15. * 16.).clamp(0., 16.)
+++    };
+++    Vec2::new(fx / 10. * tw, fy / 16. * th)
+++}
+++
++ /// 把一个绘制项的三角形写入输出（顶点变换、投影、近平面裁剪、剔除、明暗）。
++ fn emit_item(
++     data: &ModelData,
++@@ -399,8 +427,14 @@ fn emit_item(
++         let i = [idx[0] as usize, idx[1] as usize, idx[2] as usize];
++         let positions: [Vec3; 3] =
++             i.map(|k| world.transform_point3(Vec3::from(primitive.positions[k])));
++-        let uvs: [Vec2; 3] =
++-            i.map(|k| Vec2::new(primitive.uvs[k][0] * tw, primitive.uvs[k][1] * th));
+++        // ZaRust r88: a face-only cape texture (160x256) receives layout
+++        // UVs remapped onto the face, so animated preview frames stay
+++        // face-sized in the decode cache instead of 1024x512 layouts.
+++        let uvs: [Vec2; 3] = if texture.cape_face {
+++            i.map(|k| cape_face_uv(primitive.uvs[k][0], primitive.uvs[k][1], tw, th))
+++        } else {
+++            i.map(|k| Vec2::new(primitive.uvs[k][0] * tw, primitive.uvs[k][1] * th))
+++        };
++         // 法线随世界旋转（压扁为轴向对齐缩放，归一化后方向不变）
++         let normal = world
++             .transform_vector3(Vec3::from(primitive.normals[i[0]]))
++@@ -551,6 +585,74 @@ pub struct Frame {
 +     tris: Vec<Tri>,
 +     scratch: CollectScratch,
 +     table: Vec<Arc<Texture>>,
@@ -132740,7 +133625,7 @@ index 0000000..285c40d
 + }
 + 
 + impl Frame {
-+@@ -566,6 +635,9 @@ impl Frame {
++@@ -566,6 +668,9 @@ impl Frame {
 +             tris: Vec::new(),
 +             scratch: CollectScratch::default(),
 +             table: Vec::new(),
@@ -132750,7 +133635,7 @@ index 0000000..285c40d
 +         }
 +     }
 + 
-+@@ -629,9 +701,25 @@ impl Frame {
++@@ -629,9 +734,25 @@ impl Frame {
 +                 let row = y * self.width;
 +                 self.pixels[(row + left) * 4..(row + right) * 4].fill(0);
 +                 self.depth[row + left..row + right].fill(f32::INFINITY);
@@ -132777,7 +133662,7 @@ index 0000000..285c40d
 +         let empty = [self.width as i32, self.height as i32, 0, 0];
 +         self.bounds = empty;
 + 
-+@@ -653,6 +741,8 @@ impl Frame {
++@@ -653,6 +774,8 @@ impl Frame {
 +                 height: self.height,
 +                 start_row: 0,
 +                 end_row: self.height,
@@ -132786,7 +133671,7 @@ index 0000000..285c40d
 +                 bounds: empty,
 +             };
 +             for tri in tris {
-+@@ -680,24 +770,36 @@ impl Frame {
++@@ -680,24 +803,36 @@ impl Frame {
 +         } else {
 +             std::ptr::null_mut()
 +         };
@@ -132838,7 +133723,7 @@ index 0000000..285c40d
 +             start_row = end_row;
 +         }
 +         let jobs: Vec<pool::Job> = raster_jobs
-+@@ -707,7 +809,7 @@ impl Frame {
++@@ -707,7 +842,7 @@ impl Frame {
 +                 arg: (job as *mut RasterJob).cast(),
 +             })
 +             .collect();
@@ -132847,7 +133732,7 @@ index 0000000..285c40d
 +         self.bounds = raster_jobs
 +             .iter()
 +             .map(|job| job.bounds)
-+@@ -731,29 +833,31 @@ struct RasterJob<'a> {
++@@ -731,29 +866,31 @@ struct RasterJob<'a> {
 +     height: usize,
 +     start_row: usize,
 +     end_row: usize,
@@ -132883,7 +133768,7 @@ index 0000000..285c40d
 +             rows * job.width,
 +         ),
 +         instances,
-+@@ -761,6 +865,8 @@ unsafe fn run_raster_job(arg: *mut ()) {
++@@ -761,6 +898,8 @@ unsafe fn run_raster_job(arg: *mut ()) {
 +         height: job.height,
 +         start_row: job.start_row,
 +         end_row: job.end_row,
@@ -132892,7 +133777,7 @@ index 0000000..285c40d
 +         bounds: [job.width as i32, job.height as i32, 0, 0],
 +     };
 +     // SAFETY: tris/textures/light 来自提交方调用栈，任务期间有效；
-+@@ -792,6 +898,11 @@ struct Band<'a> {
++@@ -792,6 +931,11 @@ struct Band<'a> {
 +     height: usize,
 +     start_row: usize,
 +     end_row: usize,
@@ -132904,7 +133789,7 @@ index 0000000..285c40d
 +     /// 区间内的写入包围盒
 +     bounds: [i32; 4],
 + }
-+@@ -831,6 +942,38 @@ fn raster_threads(width: usize, height: usize) -> usize {
++@@ -831,6 +975,38 @@ fn raster_threads(width: usize, height: usize) -> usize {
 +     }
 + }
 + 
@@ -132943,7 +133828,7 @@ index 0000000..285c40d
 + /// 大核探测：优先读内核归一化算力 cpu_capacity，缺失时按核心最高
 + /// 频率之比估计（≥ 最快核心 75% 视为大核）；都读不到返回 None，
 + /// 按全部核心处理。
-+@@ -871,6 +1014,48 @@ fn read_sysfs_f32(path: String) -> Option<f32> {
++@@ -871,6 +1047,48 @@ fn read_sysfs_f32(path: String) -> Option<f32> {
 +     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 + }
 + 
@@ -132992,7 +133877,7 @@ index 0000000..285c40d
 + /// 光栅化三角形。`uv` 为纹理像素坐标（新路径由网格归一化 UV 直接换算）；
 + /// `w` 全零走仿射插值（正交），非零走透视校正插值。
 + fn triangle(
-+@@ -963,80 +1148,137 @@ fn triangle(
++@@ -963,80 +1181,137 @@ fn triangle(
 +     // 逐像素 x 步进的覆盖增量（dy·256 为移位常量乘），纯整数增量免乘法
 +     let steps = edges.map(|(_, dy, _)| dy * 256);
 +     let tex_w = tex.width as usize;
@@ -133192,7 +134077,7 @@ index 0000000..285c40d
 +         }
 +         if wrote {
 +             band.bounds[0] = band.bounds[0].min((minx + row_lo) as i32);
-+@@ -1063,8 +1305,15 @@ impl Frame {
++@@ -1063,8 +1338,15 @@ impl Frame {
 +                 // 精确 2×2 降采样：每个源像素权重恰为 256/256，与通用权重路径
 +                 // 等价，直接四像素求和免去逐权重乘加。
 +                 let src = self.pixels.as_slice();
@@ -133209,7 +134094,7 @@ index 0000000..285c40d
 +                 });
 +             } else {
 +                 if self.resample.as_ref().map(|r| r.source) != Some((self.width, self.height)) {
-+@@ -1135,7 +1384,7 @@ fn parallel_downsample(
++@@ -1135,7 +1417,7 @@ fn parallel_downsample(
 +             arg: (job as *mut PresentJob).cast(),
 +         })
 +         .collect();
@@ -133218,7 +134103,7 @@ index 0000000..285c40d
 + }
 + 
 + /// 并行降采样任务。
-+@@ -1158,20 +1407,45 @@ unsafe fn run_present_job(arg: *mut ()) {
++@@ -1158,20 +1440,45 @@ unsafe fn run_present_job(arg: *mut ()) {
 + }
 + 
 + /// 目标第 [y0, y0 + 行数) 行的精确 2×2 盒式平均。
@@ -133273,7 +134158,7 @@ index 0000000..285c40d
 +             }
 +         }
 +     }
-+@@ -1387,4 +1661,503 @@ mod tests {
++@@ -1387,4 +1694,522 @@ mod tests {
 +         TEST_THREADS.store(0, Ordering::Relaxed);
 +         assert_eq!(serial, parallel);
 +     }
@@ -133516,6 +134401,7 @@ index 0000000..285c40d
 ++            height: h,
 ++            pixels,
 ++            smooth: false,
+++            cape_face: false,
 ++        }
 ++    }
 ++
@@ -133748,6 +134634,22 @@ index 0000000..285c40d
 ++        }
 ++    }
 ++    #[test]
+++    fn cape_face_uv_maps_front_and_back_exactly() {
+++        // Front face corners (1,1)-(11,17) of the 64x32 layout land on
+++        // the face texture corners; back face (12,1)-(22,17) likewise.
+++        let f = |x: f32, y: f32| cape_face_uv(x / 64., y / 32., 160., 256.);
+++        assert_eq!(f(1., 1.), Vec2::new(0., 0.));
+++        assert_eq!(f(11., 17.), Vec2::new(160., 256.));
+++        assert_eq!(f(12., 1.), Vec2::new(0., 0.));
+++        assert_eq!(f(22., 17.), Vec2::new(160., 256.));
+++        assert_eq!(f(6., 9.), Vec2::new(80., 128.));
+++        assert_eq!(f(17., 9.), Vec2::new(80., 128.));
+++        // Side strips clamp to the border, never outside the face.
+++        assert_eq!(f(0., 9.).x, 0.);
+++        assert_eq!(f(11.5, 9.).x, 160.);
+++    }
+++
+++    #[test]
 ++    fn bilinear_cape_sample_interpolates_and_clamps() {
 ++        // ZaRust R85: 2x1 black|white. Texel centres at x=0.5 and 1.5 in
 ++        // texel-edge space; the midpoint x=1.0 is the exact average (the
@@ -133757,6 +134659,7 @@ index 0000000..285c40d
 ++            height: 1,
 ++            pixels: vec![[0, 0, 0, 255], [255, 255, 255, 255]],
 ++            smooth: true,
+++            cape_face: false,
 ++        };
 ++        assert_eq!(sample_bilinear(&tex, 0.5, 0.5), [0, 0, 0, 255]);
 ++        assert_eq!(sample_bilinear(&tex, 1.5, 0.5), [255, 255, 255, 255]);
@@ -133772,16 +134675,17 @@ index 0000000..285c40d
 ++            height: 1,
 ++            pixels: vec![[255, 255, 255, 255], [0, 0, 0, 0]],
 ++            smooth: true,
+++            cape_face: false,
 ++        };
 ++        assert_eq!(sample_bilinear(&fading, 1.0, 0.5), [255, 255, 255, 128]);
 ++        assert_eq!(sample_bilinear(&fading, 1.5, 0.5), [0, 0, 0, 0]);
 ++    }
 + }
 +diff --git a/PetLib/rust/src/skin.rs b/PetLib/rust/src/skin.rs
-+index 419a663..3367dd1 100644
++index 419a663..5ee5ba4 100644
 +--- a/PetLib/rust/src/skin.rs
 ++++ b/PetLib/rust/src/skin.rs
-+@@ -18,6 +18,13 @@ pub struct Texture {
++@@ -18,6 +18,22 @@ pub struct Texture {
 +     pub width: u32,
 +     pub height: u32,
 +     pub pixels: Vec<[u8; 4]>,
@@ -133792,18 +134696,72 @@ index 0000000..285c40d
 ++    /// home) while minification aliased. Skins and classic 64-wide capes
 ++    /// are pixel art and keep exact nearest texels.
 ++    pub smooth: bool,
+++    /// ZaRust r88: this texture is only the cape's 10:16 face (160x256),
+++    /// not a whole 64x32 layout. The renderer remaps layout UVs onto the
+++    /// face (front/back exact, edges clamp to the face border), so an
+++    /// animated preview frame caches 160x256 texels instead of a
+++    /// 1024x512 layout — 240 cached frames are ~39 MB, not ~480 MB, and
+++    /// each frame decodes from a small face JPEG instead of a full-layout
+++    /// PNG on the render thread. That decode + memory pressure was the
+++    /// choppy MP4/GIF/WebP cape preview.
+++    pub cape_face: bool,
 + }
 + 
 + impl std::fmt::Debug for Texture {
-+@@ -58,6 +65,7 @@ impl Texture {
++@@ -58,6 +74,8 @@ impl Texture {
 +             width,
 +             height,
 +             pixels,
 ++            smooth: false,
+++            cape_face: false,
 +         }
 +     }
 + }
-+@@ -194,7 +202,12 @@ pub fn load_cape(bytes: &[u8]) -> Result<Texture, String> {
++@@ -178,23 +196,55 @@ fn modernize_legacy(image: &RgbaImage) -> RgbaImage {
++ }
++ 
++ /// 披风纹理：64×32 或等比例高清，上限与皮肤一致。
+++/// ZaRust r88: also a face-only 10:16 JPEG/PNG (the animated custom-cape
+++/// preview frame, up to the full-res 160x256 face). It stays face-sized
+++/// in memory; the renderer remaps layout UVs onto it (see
+++/// `Texture::cape_face`), so preview frames neither decode nor cache a
+++/// whole 1024x512 layout each.
++ pub fn load_cape(bytes: &[u8]) -> Result<Texture, String> {
++     if bytes.len() > 8 * 1024 * 1024 {
++         return Err("Cape file must not exceed 8 MB.".into());
++     }
++-    if !bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+++    let is_png = bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]);
+++    let is_jpeg = bytes.starts_with(&[0xff, 0xd8, 0xff]);
+++    if !is_png && !is_jpeg {
++         return Err("Please select a PNG cape.".into());
++     }
+++    if is_jpeg {
+++        // Face-only preview frame. Dimensions come from the decoder, but
+++        // the byte cap above bounds the work; reject anything that is not
+++        // a 10:16 face at or under the full-res face size.
+++        let mut texture = Texture::decode_any(bytes)?;
+++        let (w, h) = (texture.width, texture.height);
+++        if !(20..=160).contains(&w) || w % 10 != 0 || h != w * 8 / 5 {
+++            return Err("Cape face must be 10:16, up to 160×256.".into());
+++        }
+++        texture.smooth = true;
+++        texture.cape_face = true;
+++        return Ok(texture);
+++    }
++     if bytes.len() < 24 {
++         return Err("PNG file is incomplete.".into());
++     }
++     let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
++     let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+++    // Face-only PNG (transparent animated preview keeps alpha this way).
+++    if (20..=160).contains(&w) && w % 10 == 0 && h == w * 8 / 5 {
+++        let mut texture = Texture::decode(bytes)?;
+++        texture.smooth = true;
+++        texture.cape_face = true;
+++        return Ok(texture);
+++    }
++     // 在解压任意输入前校验尺寸声明，拒绝解码炸弹。
 +     if w < 64 || w > 1024 || w % 64 != 0 || h * 2 != w {
 +         return Err("Cape must be a 64×32 or proportional HD PNG, up to 1024×512.".into());
 +     }
@@ -133817,10 +134775,40 @@ index 0000000..285c40d
 + }
 + 
 + /// slim 臂型自动检测
-+@@ -353,4 +366,16 @@ mod tests {
++@@ -353,4 +403,46 @@ mod tests {
 +         png[20..24].copy_from_slice(&1024u32.to_be_bytes());
 +         assert!(load_cape(&png).is_err());
 +     }
+++    #[test]
+++    fn face_only_cape_jpeg_and_png_load_as_face_texture() {
+++        // ZaRust r88: animated preview frames are 160x256 face JPEGs.
+++        let mut img = image::RgbaImage::new(160, 256);
+++        for p in img.pixels_mut() {
+++            *p = image::Rgba([200, 30, 30, 255]);
+++        }
+++        let mut jpeg = Vec::new();
+++        image::DynamicImage::ImageRgba8(img)
+++            .write_to(
+++                &mut std::io::Cursor::new(&mut jpeg),
+++                image::ImageFormat::Jpeg,
+++            )
+++            .unwrap();
+++        let tex = load_cape(&jpeg).unwrap();
+++        assert!(tex.cape_face && tex.smooth);
+++        assert_eq!((tex.width, tex.height), (160, 256));
+++        let png_tex = load_cape(&solid_png(160, 256, [1, 2, 3, 255])).unwrap();
+++        assert!(png_tex.cape_face);
+++        // A non-face JPEG is still refused.
+++        let mut bad = Vec::new();
+++        image::DynamicImage::ImageRgba8(image::RgbaImage::new(64, 64))
+++            .write_to(
+++                &mut std::io::Cursor::new(&mut bad),
+++                image::ImageFormat::Jpeg,
+++            )
+++            .unwrap();
+++        assert!(load_cape(&bad).is_err());
+++    }
+++
 ++    #[test]
 ++    fn hd_cape_is_smooth_classic_cape_and_skin_are_nearest() {
 ++        // ZaRust R85: only an HD cape gets linear filtering; pixel-art
@@ -138092,10 +139080,10 @@ index 0000000..285c40d
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCustomCape.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCustomCape.kt
 +new file mode 100644
-+index 0000000..c43da48
++index 0000000..846d27a
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCustomCape.kt
-+@@ -0,0 +1,2177 @@
++@@ -0,0 +1,2327 @@
 ++/*
 ++ * ZaRust R74/R79: custom cape ("Custom jubah", below "Ganti jubah" in Lemari Pakaian).
 ++ *
@@ -138205,11 +139193,21 @@ index 0000000..285c40d
 ++    private const val MIN_DELAY_MS = 8
 ++    /** Preview frames at most (r87: every container frame, so a 120 fps
 ++     *  video cape previews at its own rate following the display, not a
-++     *  60-frame stride that read as choppy). The stored sidecar still
-++     *  strides past its byte cap; in-memory previews keep all frames. */
+++     *  60-frame stride that read as choppy).
+++     *  R88: preview frames are face-only 160x256 JPEGs, not 1024x512
+++     *  layout PNGs. The layout PNGs were the choppy preview three times
+++     *  over: the stored sidecar strided them past its byte cap (a
+++     *  240-frame video kept every 4th-8th frame = 7-15 fps), each frame
+++     *  decoded a 1024x512 PNG on PetLib's render thread, and the decoded
+++     *  cache pinned up to ~480 MB. A face JPEG is ~15-30 KB, so all 240
+++     *  frames store in ~7 MB with NO stride, decode in a fraction of
+++     *  the time, and cache in ~39 MB. PetLib remaps layout UVs onto the
+++     *  face. Layout/transparent sources keep layout PNG previews. */
 ++    private const val MAX_PREVIEW_FRAMES = 240
-++    /** Stored full-res preview sidecar cap; past it preview frames stride
-++     *  further (see ZaRustCapeTiming.previewKeepIndices), never shrink. */
+++    /** Full-res preview face width (160x256 face). */
+++    private const val PREVIEW_FACE_W = 160
+++    /** Stored preview sidecar cap; face JPEGs fit whole far under it,
+++     *  stride is only a backstop for layout PNG previews. */
 ++    private const val MAX_PREVIEW_BYTES = 24L * 1024 * 1024
 ++
 ++    /**
@@ -138331,8 +139329,16 @@ index 0000000..285c40d
 ++            // the sidecar existed falls back to that slice (PetLib's linear
 ++            // filtering at least smooths it) until it is re-applied.
 ++            val stored = readPreviewSidecar(sidecar)
-++            val (previews, previewDelays) = if (stored != null) {
-++                stored
+++            // R88 migration: a v1 sidecar that strided its 1024-wide PNGs
+++            // past the byte cap previews at a fraction of the source FPS
+++            // (the choppy preview). Rebuild every frame from the
+++            // container as face JPEGs and persist a v2 sidecar, so an
+++            // already-chosen cape smooths out without re-applying. A v1
+++            // sidecar holding every frame stays (full-res, unstrided).
+++            val stridedV1 = stored != null && stored.version == 1 &&
+++                stored.frames.size < frames
+++            val (previews, previewDelays) = if (stored != null && !stridedV1) {
+++                stored.frames to stored.delays
 ++            } else {
 ++                val pngAt = 11 + frames * 2 + 4
 ++                if (pngAt >= bytes.size) return null
@@ -138345,6 +139351,9 @@ index 0000000..285c40d
 ++                    previewPngs(sheet, frames, frameW, delays)
 ++                }
 ++                sheet.recycle()
+++                if (stridedV1) {
+++                    writePreviewSidecar(hash, sliced.first, sliced.second)
+++                }
 ++                sliced
 ++            }
 ++            Made(
@@ -138362,14 +139371,24 @@ index 0000000..285c40d
 ++
 ++    private fun previewSidecarFile(hash: String): File = File(dir(), "$hash.zprev")
 ++
+++    /** A stored preview sidecar: frames, delays, format version. */
+++    private class StoredPreview(
+++        val frames: List<ByteArray>,
+++        val delays: List<Int>,
+++        val version: Int
+++    )
+++
 ++    /**
-++     * The stored full-res preview: magic "ZPRV", version, frame count,
-++     * frame width (always [FRAME_W]), a delay per frame, then per frame a
-++     * length and its PNG. Local only — never synced, never read by the
-++     * engine; the container stays the one synced copy. Null when absent or
-++     * anything disagrees (caller falls back to the container slice).
+++     * The stored preview: magic "ZPRV", version, frame count, frame
+++     * width, a delay per frame, then per frame a length and its image.
+++     * Version 2 (r88) frames are face-only JPEGs at most
+++     * [PREVIEW_FACE_W] wide — every frame of the loop, never strided,
+++     * delays summing to the full source duration. Version 1 frames are
+++     * 1024-wide layout PNGs (possibly strided; the caller migrates
+++     * those). Local only — never synced, never read by the engine.
+++     * Null when absent or anything disagrees.
 ++     */
-++    private fun readPreviewSidecar(file: File): Pair<List<ByteArray>, List<Int>>? {
+++    private fun readPreviewSidecar(file: File): StoredPreview? {
 ++        return try {
 ++            if (!file.isFile || file.length() !in 16..MAX_PREVIEW_BYTES + 65_536) {
 ++                return null
@@ -138384,80 +139403,107 @@ index 0000000..285c40d
 ++                ((bytes[at + 1].toInt() and 0xff) shl 8) or
 ++                ((bytes[at + 2].toInt() and 0xff) shl 16) or
 ++                ((bytes[at + 3].toInt() and 0xff) shl 24)
+++            val version = bytes[4].toInt() and 0xff
 ++            val count = u16(5)
-++            if (count !in 1..MAX_PREVIEW_FRAMES || u16(7) != FRAME_W) return null
+++            val frameW = u16(7)
+++            val shapeOk = when (version) {
+++                1 -> frameW == FRAME_W
+++                2 -> frameW in 20..PREVIEW_FACE_W && frameW % 10 == 0
+++                else -> false
+++            }
+++            if (count !in 1..MAX_PREVIEW_FRAMES || !shapeOk) return null
 ++            val delays = (0 until count).map {
 ++                u16(9 + it * 2).coerceIn(MIN_DELAY_MS, 60_000)
 ++            }
 ++            var at = 9 + count * 2
-++            val pngs = ArrayList<ByteArray>(count)
+++            val frames = ArrayList<ByteArray>(count)
 ++            repeat(count) {
 ++                if (at + 4 > bytes.size) return null
 ++                val length = u32(at)
 ++                at += 4
 ++                if (length <= 24 || at + length > bytes.size) return null
-++                val png = bytes.copyOfRange(at, at + length)
-++                // PNG signature + IHDR must say full frame size, so a torn
-++                // or foreign sidecar can never feed the model a wrong-size
-++                // or non-PNG cape.
-++                if (!isPng(png)) return null
-++                fun be32(offset: Int) = ((png[offset].toInt() and 0xff) shl 24) or
-++                    ((png[offset + 1].toInt() and 0xff) shl 16) or
-++                    ((png[offset + 2].toInt() and 0xff) shl 8) or
-++                    (png[offset + 3].toInt() and 0xff)
-++                if (be32(16) != FRAME_W || be32(20) != FRAME_W / 2) return null
-++                pngs += png
+++                val frame = bytes.copyOfRange(at, at + length)
+++                // Signature must match the version, so a torn or foreign
+++                // sidecar can never feed the model a wrong-size cape.
+++                val ok = if (version == 2) {
+++                    frame.size > 3 && frame[0] == 0xff.toByte() &&
+++                        frame[1] == 0xd8.toByte() && frame[2] == 0xff.toByte()
+++                } else {
+++                    isPng(frame) && frame.size > 24 && pngWidth(frame) == FRAME_W
+++                }
+++                if (!ok) return null
+++                frames += frame
 ++                at += length
 ++            }
 ++            if (at != bytes.size) return null
-++            pngs to delays
+++            StoredPreview(frames, delays, version)
 ++        } catch (_: Throwable) {
 ++            null
 ++        }
 ++    }
 ++
-++    /** Persists the full-res preview next to its container (best effort: a
-++     *  failed write only means the next reopen falls back to the container
-++     *  slice). Past [MAX_PREVIEW_BYTES] frames stride, width never does.
-++     *  Older sidecars prune to the newest two, so re-applying capes cannot
-++     *  pile up tens of MB each forever. */
+++    /** Persists the preview next to its container (best effort: a failed
+++     *  write only means the next reopen falls back to the container
+++     *  slice). Face JPEGs (r88) store whole — every frame, full
+++     *  duration, no stride. Layout PNG previews keep the old v1 store
+++     *  with its byte-cap stride as backstop. Older sidecars prune to
+++     *  the newest two. */
 ++    private fun writePreviewSidecar(
 ++        hash: String,
-++        pngs: List<ByteArray>,
+++        frames: List<ByteArray>,
 ++        delays: List<Int>
 ++    ) {
 ++        try {
-++            // Only a genuinely full-res preview is stored: the deadline
-++            // fallback slice is container-width and readPreviewSidecar
-++            // would reject it anyway — don't let it prune a good sidecar.
-++            val first = pngs.firstOrNull() ?: return
-++            if (!isPng(first) || first.size <= 24) return
-++            val width = ((first[16].toInt() and 0xff) shl 24) or
-++                ((first[17].toInt() and 0xff) shl 16) or
-++                ((first[18].toInt() and 0xff) shl 8) or
-++                (first[19].toInt() and 0xff)
-++            if (width != FRAME_W) return
-++            val kept = ZaRustCapeTiming.previewKeepIndices(
-++                pngs.map { it.size }, MAX_PREVIEW_BYTES
-++            )
+++            val first = frames.firstOrNull() ?: return
+++            val isFaceJpeg = first.size > 3 && first[0] == 0xff.toByte() &&
+++                first[1] == 0xd8.toByte() && first[2] == 0xff.toByte()
+++            val version: Int
+++            val frameW: Int
+++            val kept: List<Int>
+++            if (isFaceJpeg) {
+++                // Face width from the JPEG SOF marker is overkill: the
+++                // preview face is composed at PREVIEW_FACE_W, and a
+++                // container-slice migration at a smaller face width
+++                // still decodes by content in PetLib. Store the cap.
+++                version = 2
+++                frameW = PREVIEW_FACE_W
+++                kept = ZaRustCapeTiming.previewKeepIndices(
+++                    frames.map { it.size }, MAX_PREVIEW_BYTES
+++                )
+++            } else {
+++                // Only a genuinely full-res layout preview is stored:
+++                // the deadline fallback slice is container-width and
+++                // readPreviewSidecar would reject it anyway.
+++                if (!isPng(first) || first.size <= 24) return
+++                val width = ((first[16].toInt() and 0xff) shl 24) or
+++                    ((first[17].toInt() and 0xff) shl 16) or
+++                    ((first[18].toInt() and 0xff) shl 8) or
+++                    (first[19].toInt() and 0xff)
+++                if (width != FRAME_W) return
+++                version = 1
+++                frameW = FRAME_W
+++                kept = ZaRustCapeTiming.previewKeepIndices(
+++                    frames.map { it.size }, MAX_PREVIEW_BYTES
+++                )
+++            }
 ++            val keptDelays = ZaRustCapeTiming.previewDelays(delays, kept, MIN_DELAY_MS)
 ++            val out = ByteArrayOutputStream()
 ++            out.write("ZPRV".toByteArray(Charsets.US_ASCII))
-++            out.write(1)
+++            out.write(version)
 ++            fun u16(v: Int) {
 ++                out.write(v and 0xff)
 ++                out.write((v shr 8) and 0xff)
 ++            }
 ++            u16(kept.size)
-++            u16(FRAME_W)
+++            u16(frameW)
 ++            keptDelays.forEach { u16(it) }
 ++            kept.forEach { index ->
-++                val png = pngs[index]
-++                out.write(png.size and 0xff)
-++                out.write((png.size shr 8) and 0xff)
-++                out.write((png.size shr 16) and 0xff)
-++                out.write((png.size shr 24) and 0xff)
-++                out.write(png)
+++                val frame = frames[index]
+++                out.write(frame.size and 0xff)
+++                out.write((frame.size shr 8) and 0xff)
+++                out.write((frame.size shr 16) and 0xff)
+++                out.write((frame.size shr 24) and 0xff)
+++                out.write(frame)
 ++            }
 ++            val directory = dir()
 ++            directory.mkdirs()
@@ -138484,6 +139530,14 @@ index 0000000..285c40d
 ++    /** Only a PNG can be a cape-layout texture or a vertical spritesheet. A JPG/WebP
 ++     *  poster is always one still frame, even when its dimensions happen to divide
 ++     *  like a sheet (a 640x960 poster sliced into three "frames" and moved). */
+++    /** IHDR width of a PNG, or -1. */
+++    private fun pngWidth(bytes: ByteArray): Int =
+++        if (bytes.size <= 24) -1 else
+++            ((bytes[16].toInt() and 0xff) shl 24) or
+++                ((bytes[17].toInt() and 0xff) shl 16) or
+++                ((bytes[18].toInt() and 0xff) shl 8) or
+++                (bytes[19].toInt() and 0xff)
+++
 ++    private fun isPng(bytes: ByteArray): Boolean =
 ++        bytes.size > 8 && bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte() &&
 ++            bytes[2] == 'N'.code.toByte() && bytes[3] == 'G'.code.toByte()
@@ -138518,6 +139572,10 @@ index 0000000..285c40d
 ++        @Volatile var done = false
 ++        @Volatile var result: Decoded? = null
 ++        @Volatile var progress = 0f
+++        /** Frames decoded so far (r88): the crop preview plays these
+++         *  while the rest still decodes, instead of sitting static
+++         *  until the whole file lands. */
+++        @Volatile var partial: Decoded? = null
 ++    }
 ++
 ++    @Volatile
@@ -138531,9 +139589,11 @@ index 0000000..285c40d
 ++        val appContext = context.applicationContext
 ++        Thread {
 ++            entry.result = try {
-++                decodeAnimated(appContext, uri, deadlineFromNow()) {
-++                    entry.progress = it
-++                }
+++                decodeAnimated(
+++                    appContext, uri, deadlineFromNow(),
+++                    onProgress = { entry.progress = it },
+++                    onPartial = { entry.partial = it }
+++                )
 ++            } catch (_: Throwable) {
 ++                null
 ++            }
@@ -138580,32 +139640,46 @@ index 0000000..285c40d
 ++     */
 ++    fun cropAnimation(animationKey: String): Pair<List<Bitmap>, List<Int>>? {
 ++        if (animationKey.isEmpty()) return null
-++        val entry = preDecode?.takeIf { it.key == animationKey && it.done }
+++        val entry = preDecode?.takeIf { it.key == animationKey }
 ++            ?: return null
-++        val decoded = entry.result ?: return null
+++        // R88: play the frames decoded so far; the crop screen keeps
+++        // polling and the loop grows to the full duration as the rest
+++        // lands. Waiting for the whole decode read as "not moving".
+++        val decoded = entry.result ?: entry.partial ?: return null
 ++        if (decoded.frames.size <= 1) return null
 ++        return decoded.frames to decoded.delays
 ++    }
+++
+++    /** Whether the pick-time pre-decode for [animationKey] finished. */
+++    fun cropAnimationDone(animationKey: String): Boolean =
+++        preDecode?.takeIf { it.key == animationKey }?.done ?: true
 ++
 ++    /** Full animated decode: video, or GIF. Null when neither/unreadable. */
 ++    private fun decodeAnimated(
 ++        context: Context,
 ++        uri: Uri,
 ++        deadlineMs: Long,
-++        onProgress: (Float) -> Unit
+++        onProgress: (Float) -> Unit,
+++        onPartial: (Decoded) -> Unit = {}
 ++    ): Decoded? {
 ++        if (isVideo(context, uri)) {
-++            return decodeVideo(context, uri, firstOnly = false, deadlineMs, onProgress)
-++                ?.let { Decoded(it.first, it.second) }
+++            return decodeVideo(
+++                context, uri, firstOnly = false, deadlineMs, onProgress,
+++                onPartial
+++            )?.let { Decoded(it.first, it.second) }
 ++        }
 ++        val header = readHeader(context, uri) ?: return null
 ++        if (ZaRustWebP.isAnimatedHeader(header)) {
-++            return decodeWebP(context, uri, firstOnly = false, deadlineMs, onProgress)
-++                ?.let { Decoded(it.first, it.second) }
+++            return decodeWebP(
+++                context, uri, firstOnly = false, deadlineMs, onProgress,
+++                onPartial
+++            )?.let { Decoded(it.first, it.second) }
 ++        }
 ++        if (!isGif(header)) return null
-++        return decodeGif(context, uri, firstOnly = false, deadlineMs, onProgress)
-++            ?.let { Decoded(it.first, it.second) }
+++        return decodeGif(
+++            context, uri, firstOnly = false, deadlineMs, onProgress,
+++            onPartial
+++        )?.let { Decoded(it.first, it.second) }
 ++    }
 ++
 ++    /**
@@ -138614,24 +139688,24 @@ index 0000000..285c40d
 ++     */
 ++    fun prepare(context: Context, uri: Uri): Prepared? {
 ++        if (isVideo(context, uri)) {
+++            startPreDecode(context, uri)
 ++            val frame = decodeVideo(
 ++                context, uri, firstOnly = true, deadlineFromNow()
 ++            ) {}?.first?.firstOrNull() ?: return null
-++            startPreDecode(context, uri)
 ++            return Prepared(frame, isLayout = false, animated = true, animationKey = uri.toString())
 ++        }
 ++        val header = readHeader(context, uri) ?: return null
 ++        if (ZaRustWebP.isAnimatedHeader(header)) {
+++            startPreDecode(context, uri)
 ++            decodeWebP(context, uri, firstOnly = true, deadlineFromNow()) {}
 ++                ?.first?.firstOrNull()?.let {
-++                    startPreDecode(context, uri)
 ++                    return Prepared(it, isLayout = false, animated = true, animationKey = uri.toString())
 ++                }
 ++        }
 ++        if (isGif(header)) {
+++            startPreDecode(context, uri)
 ++            decodeGif(context, uri, firstOnly = true, deadlineFromNow()) {}
 ++                ?.first?.firstOrNull()?.let {
-++                    startPreDecode(context, uri)
 ++                    return Prepared(it, isLayout = false, animated = true, animationKey = uri.toString())
 ++                }
 ++        }
@@ -138651,19 +139725,44 @@ index 0000000..285c40d
 ++        return Prepared(first, isLayout = true, animated = layout.frames > 1)
 ++    }
 ++
-++    /** One cape-layout preview PNG of [source] under [crop], for the crop screen's
-++     *  model preview. Call off the main thread. */
-++    fun previewPng(source: Bitmap, crop: Crop): ByteArray {
-++        // Full frame width (160x256 face), same as every other preview:
-++        // half width here was one of the burik previews. The crop dialog
-++        // conflates requests latest-wins, so a drag/animation frame that
-++        // arrives mid-compose replaces the queued one instead of piling up.
-++        val frame = composeFrame(source, FRAME_W, crop)
-++        val png = ByteArrayOutputStream().also {
-++            frame.compress(Bitmap.CompressFormat.PNG, 100, it)
+++    /** One preview frame of [source] under [crop], for the crop screen's
+++     *  model preview. Call off the main thread.
+++     *  R88: a face-only 160x256 JPEG (PetLib remaps layout UVs onto the
+++     *  face). Composing + PNG-encoding a whole 1024x512 layout per
+++     *  animation frame was why the crop preview stepped instead of
+++     *  playing at the source FPS; the face is 1/13 the pixels. A
+++     *  transparent source keeps the layout PNG so its alpha survives. */
+++    fun previewFace(source: Bitmap, crop: Crop): ByteArray {
+++        if (hasTransparency(listOf(source))) {
+++            val frame = composeFrame(source, FRAME_W, crop)
+++            val png = ByteArrayOutputStream().also {
+++                frame.compress(Bitmap.CompressFormat.PNG, 100, it)
+++            }.toByteArray()
+++            frame.recycle()
+++            return png
+++        }
+++        val face = composeFace(source, PREVIEW_FACE_W, crop)
+++        val jpeg = faceJpeg(face)
+++        face.recycle()
+++        return jpeg
+++    }
+++
+++    /** A face bitmap as preview JPEG bytes (scaled to the full-res
+++     *  160x256 face first when it arrives smaller, e.g. a container
+++     *  slice, so PetLib always samples the same face size). */
+++    private fun faceJpeg(face: Bitmap): ByteArray {
+++        val scaled = if (face.width == PREVIEW_FACE_W) {
+++            face
+++        } else {
+++            Bitmap.createScaledBitmap(
+++                face, PREVIEW_FACE_W, PREVIEW_FACE_W * 8 / 5, true
+++            )
+++        }
+++        val jpeg = ByteArrayOutputStream().also {
+++            scaled.compress(Bitmap.CompressFormat.JPEG, 90, it)
 ++        }.toByteArray()
-++        frame.recycle()
-++        return png
+++        if (scaled !== face) scaled.recycle()
+++        return jpeg
 ++    }
 ++
 ++    /**
@@ -138963,9 +140062,9 @@ index 0000000..285c40d
 ++            ZaRustCapeTiming.previewDelays(delays, indices, MIN_DELAY_MS)
 ++    }
 ++
-++    /** Preview PNGs from a v2 face sheet (no sidecar yet): each strided
-++     *  face row composed onto a full layout frame, so PetLib still gets
-++     *  the 1024x512 layout it samples. */
+++    /** Preview frames from a v2 face sheet (no sidecar yet): every face
+++     *  row as its own JPEG, all frames, delays exact — the loop plays
+++     *  its full duration at its own FPS. */
 ++    private fun facePreviewPngs(
 ++        sheet: Bitmap,
 ++        frames: Int,
@@ -138979,16 +140078,21 @@ index 0000000..285c40d
 ++            val face = Bitmap.createBitmap(
 ++                sheet, 0, indices[slot] * faceH, faceW, faceH
 ++            )
-++            pngs[slot] = previewPng(face, Crop.CENTER)
+++            pngs[slot] = faceJpeg(face)
 ++            face.recycle()
 ++        }
 ++        return pngs.map { it ?: ByteArray(0) } to
 ++            ZaRustCapeTiming.previewDelays(delays, indices, MIN_DELAY_MS)
 ++    }
 ++
-++    /** Runs [work] over [count] independent slots on up to 4 threads. */
+++    /** Runs [work] over [count] independent slots in parallel.
+++     *  R88: up to 8 workers (was 4) — cape upload compose/encode is
+++     *  embarrassingly parallel and Ben's phone has the cores; the
+++     *  4-thread cap left half of them idle during apply. */
 ++    private fun parallelSlots(count: Int, work: (Int) -> Unit) {
-++        val workers = minOf(4, count)
+++        val workers = minOf(
+++            8, Runtime.getRuntime().availableProcessors(), count
+++        )
 ++        if (workers <= 1) {
 ++            for (slot in 0 until count) work(slot)
 ++            return
@@ -139040,17 +140144,31 @@ index 0000000..285c40d
 ++        val pngs = arrayOfNulls<ByteArray>(indices.size)
 ++        val done = java.util.concurrent.atomic.AtomicInteger(0)
 ++        val failed = java.util.concurrent.atomic.AtomicBoolean(false)
+++        // R88: opaque non-layout sources preview as face JPEGs — every
+++        // frame, no sidecar stride, and apply no longer PNG-encodes 240
+++        // whole 1024x512 layouts (the slow upload's biggest slice).
+++        val facePreview = !layout && !hasTransparency(sources)
 ++        parallelSlots(indices.size) { slot ->
 ++            if (pastDeadline(deadlineMs)) {
 ++                failed.set(true)
 ++                return@parallelSlots
 ++            }
 ++            try {
-++                val frame = composeFrame(sources[indices[slot]], FRAME_W, crop, layout)
-++                pngs[slot] = ByteArrayOutputStream().also {
-++                    frame.compress(Bitmap.CompressFormat.PNG, 100, it)
-++                }.toByteArray()
-++                frame.recycle()
+++                if (facePreview) {
+++                    val face = composeFace(
+++                        sources[indices[slot]], PREVIEW_FACE_W, crop
+++                    )
+++                    pngs[slot] = faceJpeg(face)
+++                    face.recycle()
+++                } else {
+++                    val frame = composeFrame(
+++                        sources[indices[slot]], FRAME_W, crop, layout
+++                    )
+++                    pngs[slot] = ByteArrayOutputStream().also {
+++                        frame.compress(Bitmap.CompressFormat.PNG, 100, it)
+++                    }.toByteArray()
+++                    frame.recycle()
+++                }
 ++            } catch (_: Throwable) {
 ++                failed.set(true)
 ++            }
@@ -139172,7 +140290,8 @@ index 0000000..285c40d
 ++        uri: Uri,
 ++        firstOnly: Boolean,
 ++        deadlineMs: Long,
-++        onProgress: (Float) -> Unit
+++        onProgress: (Float) -> Unit,
+++        onPartial: (Decoded) -> Unit = {}
 ++    ): Pair<List<Bitmap>, List<Int>>? {
 ++        val bytes = readCapped(context, uri, 32 * 1024 * 1024) ?: return null
 ++        val animation = ZaRustWebP.parse(bytes) ?: return null
@@ -139235,6 +140354,17 @@ index 0000000..285c40d
 ++            if (index in keptSet) {
 ++                frames += canvasBitmap.copy(Bitmap.Config.ARGB_8888, false)
 ++                if (firstOnly) break
+++                if (frames.size >= 2 && frames.size % 4 == 0) {
+++                    onPartial(
+++                        Decoded(
+++                            ArrayList(frames),
+++                            ZaRustCapeTiming.previewDelays(
+++                                delays, kept.take(frames.size),
+++                                MIN_DELAY_MS
+++                            )
+++                        )
+++                    )
+++                }
 ++            }
 ++            if (index % 8 == 0) onProgress(index.toFloat() / all.size)
 ++        }
@@ -139262,7 +140392,8 @@ index 0000000..285c40d
 ++        uri: Uri,
 ++        firstOnly: Boolean,
 ++        deadlineMs: Long,
-++        onProgress: (Float) -> Unit
+++        onProgress: (Float) -> Unit,
+++        onPartial: (Decoded) -> Unit = {}
 ++    ): Pair<List<Bitmap>, List<Int>>? {
 ++        // Bytes first (capped): the declared delays live in the file, and
 ++        // Movie decodes from bytes as happily as from a stream. A huge
@@ -139342,6 +140473,11 @@ index 0000000..285c40d
 ++            movie.setTime(timesMs[i].coerceIn(0, duration - 1))
 ++            movie.draw(canvas, 0f, 0f)
 ++            frames += canvasBitmap.copy(Bitmap.Config.ARGB_8888, false)
+++            if (frames.size >= 2 && frames.size % 4 == 0) {
+++                onPartial(
+++                    Decoded(ArrayList(frames), delays.take(frames.size))
+++                )
+++            }
 ++            if (i % 8 == 0) onProgress(i.toFloat() / count)
 ++        }
 ++        onProgress(1f)
@@ -139387,7 +140523,8 @@ index 0000000..285c40d
 ++        uri: Uri,
 ++        firstOnly: Boolean,
 ++        deadlineMs: Long,
-++        onProgress: (Float) -> Unit
+++        onProgress: (Float) -> Unit,
+++        onPartial: (Decoded) -> Unit = {}
 ++    ): Pair<List<Bitmap>, List<Int>>? {
 ++        // Probe once for duration/size/rotation (metadata only, fast).
 ++        val probe = MediaMetadataRetriever()
@@ -139450,7 +140587,14 @@ index 0000000..285c40d
 ++        val slots = decodeVideoSequential(
 ++            context, uri, count, durationMs * 1000, dstW, dstH, rotation,
 ++            deadlineMs, onProgress
-++        ) ?: decodeVideoBySeeks(
+++        ) { partialFrames ->
+++            onPartial(
+++                Decoded(
+++                    partialFrames,
+++                    delays.take(partialFrames.size)
+++                )
+++            )
+++        } ?: decodeVideoBySeeks(
 ++            context, uri, count, durationMs, dstW, dstH, rotation,
 ++            deadlineMs, onProgress
 ++        ) ?: return null
@@ -139558,7 +140702,8 @@ index 0000000..285c40d
 ++        dstH: Int,
 ++        rotation: Int,
 ++        deadlineMs: Long,
-++        onProgress: (Float) -> Unit
+++        onProgress: (Float) -> Unit,
+++        onPartialFrames: (List<Bitmap>) -> Unit = {}
 ++    ): Array<Bitmap?>? {
 ++        val extractor = MediaExtractor()
 ++        var codec: MediaCodec? = null
@@ -139707,6 +140852,12 @@ index 0000000..285c40d
 ++                                    nextTarget++
 ++                                }
 ++                                onProgress(nextTarget.toFloat() / count)
+++                                if (nextTarget >= 2) {
+++                                    onPartialFrames(
+++                                        slots.take(nextTarget)
+++                                            .filterNotNull()
+++                                    )
+++                                }
 ++                            }
 ++                        }
 ++                        if (info.flags and
@@ -140216,21 +141367,8 @@ index 0000000..285c40d
 ++        // Frames compose independently; a 240-frame sheet one after another
 ++        // was a visible slice of the apply spinner.
 ++        val composed = arrayOfNulls<Bitmap>(sources.size)
-++        val workers = minOf(4, sources.size)
-++        if (workers <= 1) {
-++            sources.forEachIndexed { i, source ->
-++                composed[i] = composeFrame(source, frameW, crop, layout)
-++            }
-++        } else {
-++            (0 until workers).map { worker ->
-++                Thread {
-++                    var i = worker
-++                    while (i < sources.size) {
-++                        composed[i] = composeFrame(sources[i], frameW, crop, layout)
-++                        i += workers
-++                    }
-++                }.apply { start() }
-++            }.forEach { it.join() }
+++        parallelSlots(sources.size) { i ->
+++            composed[i] = composeFrame(sources[i], frameW, crop, layout)
 ++        }
 ++        val canvas = Canvas(sheet)
 ++        composed.forEachIndexed { i, frame ->
@@ -141823,15 +142961,17 @@ index 0000000..285c40d
 +             //FIXME: 依赖的是一个原版ID的版本，但这个版本可能是用户自行安装的，只是版本名称与ID一致，不保证客户端真的是对应版本
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameProcessWarmUp.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameProcessWarmUp.kt
 +new file mode 100644
-+index 0000000..396bfda
++index 0000000..5a7248e
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameProcessWarmUp.kt
-+@@ -0,0 +1,80 @@
++@@ -0,0 +1,127 @@
 ++package com.movtery.zalithlauncher.game.launch
 ++
 ++import android.content.BroadcastReceiver
 ++import android.content.Context
 ++import android.content.Intent
+++import android.app.Application
+++import android.os.Build
 ++import android.os.SystemClock
 ++import com.movtery.zalithlauncher.utils.GameStartTrace
 ++import com.movtery.zalithlauncher.utils.killProgress
@@ -141847,6 +142987,48 @@ index 0000000..285c40d
 ++var gameScreenCreatedInProcess = false
 ++
 ++private val enginePreloadStarted = AtomicBoolean(false)
+++
+++@Volatile
+++private var prewarmAheadAt = 0L
+++
+++/**
+++ * ZaRust r88 (loading): the game process is made ahead while the launcher is
+++ * in front, not only at the Play tap, so process/app creation and the engine
+++ * library load (about 380 ms of the r87 profile's Play-to-menu) are already
+++ * done when Play is tapped. Launcher process only; throttled so repeated
+++ * resumes do not spam broadcasts. If the system kills the idle game process,
+++ * the next resume asks again; a start given up before the game screen still
+++ * ends it (abortGameProcessWarmUp), and the next Play recreates it as before.
+++ */
+++fun prewarmGameProcessAhead(context: Context) {
+++    runCatching {
+++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+++        if (Application.getProcessName() != context.packageName) return
+++        val now = SystemClock.uptimeMillis()
+++        if (now - prewarmAheadAt < 5_000L) return
+++        prewarmAheadAt = now
+++        requestGameProcessWarmUp(context.applicationContext, true)
+++    }
+++}
+++
+++/**
+++ * ZaRust r88: classes the game screen's session creation loads (424 ms
+++ * unattributed in the r87 profile) are loaded ahead in the warm game
+++ * process, on a background thread, without running their initialisers.
+++ */
+++private fun preloadGameClasses() {
+++    Thread(Runnable {
+++        val loader = GameProcessWarmUp::class.java.classLoader
+++        for (name in arrayOf(
+++            "com.movtery.zalithlauncher.bridge.HorizonBridge",
+++            "com.movtery.zalithlauncher.game.launch.GameLauncher",
+++            "com.movtery.zalithlauncher.game.launch.handler.GameHandler",
+++            "com.movtery.zalithlauncher.ui.activities.VMActivity"
+++        )) {
+++            runCatching { Class.forName(name, false, loader) }
+++        }
+++    }, "game-class-preload").start()
+++}
 ++
 ++/**
 ++ * ZaRust: loads the Rust engine's library on a thread of its own, ahead of the engine's
@@ -141878,7 +143060,10 @@ index 0000000..285c40d
 ++        when (intent?.action) {
 ++            ACTION_WARM_UP -> {
 ++                GameStartTrace.mark("game process: request to start ahead received")
-++                if (intent.getBooleanExtra(EXTRA_RUST_ENGINE, false)) preloadEngineLibrary()
+++                if (intent.getBooleanExtra(EXTRA_RUST_ENGINE, false)) {
+++                    preloadEngineLibrary()
+++                    preloadGameClasses()
+++                }
 ++            }
 ++            ACTION_WARM_UP_ABORT -> {
 ++                if (!gameScreenCreatedInProcess) killProgress()
@@ -145970,15 +147155,18 @@ index 0000000..285c40d
 +     context.startActivity(intent)
 + }
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/base/BaseAppCompatActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/base/BaseAppCompatActivity.kt
-+index 034df3f..5685a10 100644
++index 034df3f..0287d6f 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/base/BaseAppCompatActivity.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/base/BaseAppCompatActivity.kt
-+@@ -45,6 +45,8 @@ open class BaseAppCompatActivity : FullScreenAppCompatActivity() {
++@@ -45,6 +45,11 @@ open class BaseAppCompatActivity : FullScreenAppCompatActivity() {
 +         loadAllSettings(this, true)
 +         checkStoragePermissions()
 +         refreshTaskDescription()
 ++        //ZaRust R30: back at the front with an old sign-in: its check runs now, behind the launcher
 ++        com.movtery.zalithlauncher.game.launch.ZaRustAccountCheck.ahead()
+++        //ZaRust r88: game process made ahead while the launcher is in front,
+++        //so Play does not pay process/app creation (launcher process only)
+++        com.movtery.zalithlauncher.game.launch.prewarmGameProcessAhead(this)
 +     }
 + 
 +     /**
@@ -148623,7 +149811,7 @@ index 0000000..285c40d
 + private fun SelectGameVersionContent(
 +     isVisible: Boolean,
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt
-+index 2e6a1e2..6954765 100644
++index 2e6a1e2..ab5baa2 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt
 +@@ -64,6 +64,7 @@ import androidx.compose.material3.DropdownMenuItem
@@ -148925,7 +150113,29 @@ index 0000000..285c40d
 +     // 皮肤状态变化时重载预览皮肤
 +     val previewSkin by produceState<ByteArray?>(null, skinState) {
 +         value = withContext(Dispatchers.IO) {
-+@@ -1536,11 +1716,20 @@ fun ChangeSkinDialog(
++@@ -1492,10 +1672,20 @@ fun ChangeSkinDialog(
++         ChangeSkin.ResetSkin -> ArmModel.Classic
++     }
++ 
+++    // R88: an accidental tap on empty area (or Back) must not dismiss
+++    // the wardrobe and throw away an uploaded custom cape / pending
+++    // change — re-uploading a video cape wastes minutes. Outside tap
+++    // and Back only dismiss when nothing is pending; Batal/Konfirmasi
+++    // stay the explicit exits.
+++    val hasPendingChange = capeState != ChangeCape.None ||
+++        skinState != ChangeSkin.None || customCapeMaking ||
+++        customCapeCrop != null
++     AppDialog(
++         onDismissRequest = onDismissRequest,
++         properties = DialogProperties(
++-            usePlatformDefaultWidth = false
+++            usePlatformDefaultWidth = false,
+++            dismissOnClickOutside = !hasPendingChange,
+++            dismissOnBackPress = !hasPendingChange
++         )
++     ) {
++         BoxWithConstraints(
++@@ -1536,11 +1726,20 @@ fun ChangeSkinDialog(
 +                             PetModelView(
 +                                 modifier = Modifier.fillMaxSize(),
 +                                 skin = previewSkin,
@@ -148948,7 +150158,7 @@ index 0000000..285c40d
 +                             )
 +                         }
 + 
-+@@ -1572,9 +1761,17 @@ fun ChangeSkinDialog(
++@@ -1572,9 +1771,17 @@ fun ChangeSkinDialog(
 +                                             }
 +                                         },
 +                                         onClick = {
@@ -148968,7 +150178,7 @@ index 0000000..285c40d
 +                                     )
 +                                 }
 + 
-+@@ -1625,8 +1822,8 @@ fun ChangeSkinDialog(
++@@ -1625,8 +1832,8 @@ fun ChangeSkinDialog(
 +                                 }
 +                             }
 + 
@@ -148979,7 +150189,7 @@ index 0000000..285c40d
 +                                 InfoLayoutTextItem(
 +                                     modifier = Modifier.fillMaxWidth(),
 +                                     title = if (isFetchingCapes) {
-+@@ -1655,6 +1852,59 @@ fun ChangeSkinDialog(
++@@ -1655,6 +1862,59 @@ fun ChangeSkinDialog(
 +                                 )
 +                             }
 + 
@@ -149039,7 +150249,7 @@ index 0000000..285c40d
 +                             //离线账号重置皮肤
 +                             if (account.isLocalAccount() && account.hasSkinFile && skinState != ChangeSkin.ResetSkin) {
 +                                 InfoLayoutTextItem(
-+@@ -1705,6 +1955,9 @@ fun ChangeSkinDialog(
++@@ -1705,6 +1965,9 @@ fun ChangeSkinDialog(
 +                                 if (capeState is ChangeCape.ChangeCapeData) {
 +                                     onApplyCape(capeState.cape)
 +                                 }
@@ -149049,7 +150259,7 @@ index 0000000..285c40d
 + 
 +                                 onDismissRequest()
 +                             }
-+@@ -1717,6 +1970,18 @@ fun ChangeSkinDialog(
++@@ -1717,6 +1980,18 @@ fun ChangeSkinDialog(
 +         }
 +     }
 + 
@@ -149068,7 +150278,7 @@ index 0000000..285c40d
 +     if (showCapeSelector) {
 +         //若当前未更改披风，则使用使用中的披风
 +         val cape = if (capeState is ChangeCape.ChangeCapeData) {
-+@@ -1728,7 +1993,7 @@ fun ChangeSkinDialog(
++@@ -1728,7 +2003,7 @@ fun ChangeSkinDialog(
 +         SelectCapeDialog(
 +             capes = buildList {
 +                 add(EmptyCape)
@@ -149077,7 +150287,7 @@ index 0000000..285c40d
 +             },
 +             selectedCape = cape,
 +             onSelected = { cape ->
-+@@ -1862,6 +2127,21 @@ private fun getCapeAvatar(
++@@ -1862,6 +2137,21 @@ private fun getCapeAvatar(
 +     size: Dp,
 +     density: Density
 + ): Bitmap? {
@@ -149101,10 +150311,10 @@ index 0000000..285c40d
 +         runCatching {
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/ZaRustCustomCapeCrop.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/ZaRustCustomCapeCrop.kt
 +new file mode 100644
-+index 0000000..a0f77d3
++index 0000000..2c4989b
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/ZaRustCustomCapeCrop.kt
-+@@ -0,0 +1,412 @@
++@@ -0,0 +1,429 @@
 ++/*
 ++ * ZaRust R79/R83: manual crop for "Custom jubah". After picking an image, GIF or
 ++ * MP4/WebM video, the player frames the part that fills the cape face's 10:16
@@ -149209,8 +150419,10 @@ index 0000000..285c40d
 ++    var crop by remember(source) { mutableStateOf(ZaRustCustomCape.Crop.CENTER) }
 ++    var boxSize by remember { mutableStateOf(IntSize.Zero) }
 ++
-++    // The animation, once the pick-time pre-decode lands (polled; bounded
-++    // past its own 55 s deadline, then the first frame simply stays).
+++    // The animation, playing the frames decoded so far while the
+++    // pick-time pre-decode runs (r88: waiting for the whole decode sat
+++    // static for seconds — "video preview not moving"). Polls keep
+++    // growing the loop to the full duration until decode finishes.
 ++    var animation by remember(source) {
 ++        mutableStateOf<Pair<List<android.graphics.Bitmap>, List<Int>>?>(null)
 ++    }
@@ -149219,24 +150431,33 @@ index 0000000..285c40d
 ++            return@LaunchedEffect
 ++        }
 ++        var polls = 0
-++        while (animation == null && polls < 400) {
-++            animation = ZaRustCustomCape.cropAnimation(prepared.animationKey)
-++            if (animation == null) {
-++                delay(150)
-++                polls++
-++            }
+++        while (polls < 400 &&
+++            !ZaRustCustomCape.cropAnimationDone(prepared.animationKey)
+++        ) {
+++            ZaRustCustomCape.cropAnimation(prepared.animationKey)
+++                ?.let { animation = it }
+++            delay(100)
+++            polls++
 ++        }
+++        ZaRustCustomCape.cropAnimation(prepared.animationKey)
+++            ?.let { animation = it }
 ++    }
-++    // Frame clock: a pure function of elapsed time, no accumulated drift.
+++    // Frame clock: a pure function of elapsed time, no accumulated
+++    // drift. Keyed by the picked file, not the animation list, so a
+++    // growing partial loop never restarts the clock.
 ++    var animFrame by remember(source) { mutableStateOf(0) }
-++    LaunchedEffect(animation) {
-++        val current = animation ?: return@LaunchedEffect
-++        if (current.first.size <= 1) return@LaunchedEffect
+++    val latestAnimation = androidx.compose.runtime.rememberUpdatedState(animation)
+++    LaunchedEffect(source, prepared.animationKey) {
 ++        var start = -1L
 ++        while (true) {
 ++            withFrameMillis { now ->
-++                if (start < 0) start = now
-++                animFrame = ZaRustCapeTiming.frameAt(current.second, now - start)
+++                val current = latestAnimation.value
+++                if (current != null && current.first.size > 1) {
+++                    if (start < 0) start = now
+++                    animFrame = ZaRustCapeTiming.frameAt(
+++                        current.second, now - start
+++                    )
+++                }
 ++            }
 ++        }
 ++    }
@@ -149257,7 +150478,7 @@ index 0000000..285c40d
 ++        for ((bitmap, requestedCrop) in previewRequests) {
 ++            val composed = withContext(Dispatchers.IO) {
 ++                runCatching {
-++                    ZaRustCustomCape.previewPng(bitmap, requestedCrop)
+++                    ZaRustCustomCape.previewFace(bitmap, requestedCrop)
 ++                }.getOrNull()
 ++            }
 ++            if (composed != null) previewCape = composed
@@ -149267,9 +150488,15 @@ index 0000000..285c40d
 ++        previewRequests.trySend(currentFrame to crop)
 ++    }
 ++
+++    // R88: no accidental dismiss — tapping empty area or Back used to
+++    // cancel the crop and force a full re-upload. Batal is the exit.
 ++    AppDialog(
 ++        onDismissRequest = onCancel,
-++        properties = DialogProperties(usePlatformDefaultWidth = false)
+++        properties = DialogProperties(
+++            usePlatformDefaultWidth = false,
+++            dismissOnClickOutside = false,
+++            dismissOnBackPress = false
+++        )
 ++    ) {
 ++        Surface(
 ++            modifier = Modifier
@@ -169148,10 +170375,10 @@ index 0000000..285c40d
 ++}
 +diff --git a/ZalithLauncher/src/test/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCapeTimingTest.kt b/ZalithLauncher/src/test/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCapeTimingTest.kt
 +new file mode 100644
-+index 0000000..1e3f285
++index 0000000..01f55d2
 +--- /dev/null
 ++++ b/ZalithLauncher/src/test/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCapeTimingTest.kt
-+@@ -0,0 +1,223 @@
++@@ -0,0 +1,244 @@
 ++package com.movtery.zalithlauncher.game.account.wardrobe
 ++
 ++import org.junit.Assert.assertEquals
@@ -169373,6 +170600,27 @@ index 0000000..285c40d
 ++        // Everything fits: keep all. Nothing fits but frame 0: keep frame 0.
 ++        assertEquals(sizes.indices.toList(), ZaRustCapeTiming.previewKeepIndices(sizes, 64L * 1024 * 1024))
 ++        assertEquals(listOf(0), ZaRustCapeTiming.previewKeepIndices(sizes, 1))
+++    }
+++
+++    @Test
+++    fun faceJpegPreviewKeepsEveryFrameFullDuration() {
+++        // R88: 240 face JPEGs (~30 KB each) fit the 24 MiB sidecar cap
+++        // whole — no stride, so the preview plays every frame at the
+++        // source FPS for the full duration, then loops. The old
+++        // 1024-wide PNGs (~500 KB) strided to every 8th frame.
+++        val faceSizes = List(240) { 30 * 1024 }
+++        val kept = ZaRustCapeTiming.previewKeepIndices(
+++            faceSizes, 24L * 1024 * 1024
+++        )
+++        assertEquals((0 until 240).toList(), kept)
+++        val delays = ZaRustCapeTiming.sampleDelays(4000, 240)
+++        assertEquals(4000, delays.sum())
+++        assertEquals(
+++            delays, ZaRustCapeTiming.previewDelays(delays, kept)
+++        )
+++        // Last frame shows until the exact end, then wraps.
+++        assertEquals(239, ZaRustCapeTiming.frameAt(delays, 3999))
+++        assertEquals(0, ZaRustCapeTiming.frameAt(delays, 4000))
 ++    }
 ++}
 +diff --git a/ZalithLauncher/src/test/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustWebPTest.kt b/ZalithLauncher/src/test/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustWebPTest.kt

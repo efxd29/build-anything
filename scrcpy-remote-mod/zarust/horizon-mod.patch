@@ -4697,7 +4697,7 @@ index 1733251..56895d0 100644
      fn item_luminance() {
          let l = Luminance::from_pairs(&[("minecraft:torch", 14)]);
 diff --git a/crates/horizon-client-render/src/entity.wgsl b/crates/horizon-client-render/src/entity.wgsl
-index 7d75156..f9aa582 100644
+index 7d75156..59a86de 100644
 --- a/crates/horizon-client-render/src/entity.wgsl
 +++ b/crates/horizon-client-render/src/entity.wgsl
 @@ -90,7 +90,9 @@ fn dynamic_block_light(pos: vec3<f32>) -> f32 {
@@ -4711,7 +4711,44 @@ index 7d75156..f9aa582 100644
      }
      return level * 16.0;
  }
-@@ -511,3 +513,82 @@ fn weather_color(in: Out) -> vec4<f32> {
+@@ -254,6 +256,25 @@ fn crumbling_uv(uv: vec2<f32>, packed_origin: vec2<f32>, sprite_size: vec2<f32>,
+ @fragment fn fs_entity(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+     return entity_color(in, front);
+ }
++// ZaRust overlay 37: a custom HD cape. The atlas sampler is nearest
++// (vanilla entity textures); a 160x256 photographic/video cape face
++// minified on the player's back shimmered and flickered under
++// nearest sampling as the cape swayed. Bilinear by hand (four
++// texel loads, cape pixels only) keeps every other entity texture
++// exactly as vanilla samples it, with no bind-group change.
++fn atlas_bilinear(uv: vec2<f32>) -> vec4<f32> {
++    let size = vec2<f32>(textureDimensions(atlas));
++    let p = uv * size - vec2(0.5);
++    let base = floor(p);
++    let f = p - base;
++    let i = vec2<i32>(base);
++    let hi = vec2<i32>(textureDimensions(atlas)) - vec2(1);
++    let c00 = textureLoad(atlas, clamp(i, vec2(0), hi), 0);
++    let c10 = textureLoad(atlas, clamp(i + vec2(1, 0), vec2(0), hi), 0);
++    let c01 = textureLoad(atlas, clamp(i + vec2(0, 1), vec2(0), hi), 0);
++    let c11 = textureLoad(atlas, clamp(i + vec2(1, 1), vec2(0), hi), 0);
++    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
++}
+ fn entity_color(in: Out, front: bool) -> vec4<f32> {
+     var uv = in.uv;
+     if in.overlay == 6u { uv.y = in.wrap.x + fract(in.uv.y) * in.wrap.y; }
+@@ -261,7 +282,9 @@ fn entity_color(in: Out, front: bool) -> vec4<f32> {
+         // Each crack's stage sprite origin comes in its light bytes (breaking::stage_light).
+         uv = crumbling_uv(in.uv, in.wrap, globals.crumbling_sprite.zw, textureDimensions(atlas));
+     }
+-    var color = textureSample(atlas, atlas_sampler, uv) * select(in.back_color, in.color, front);
++    var sampled = textureSample(atlas, atlas_sampler, uv);
++    if in.overlay == 37u { sampled = atlas_bilinear(uv); }
++    var color = sampled * select(in.back_color, in.color, front);
+     if in.overlay == 9u || in.overlay == 10u {
+         // rendertype_end_portal: end_sky and PORTAL_LAYERS (15 for portals, 16
+         // for gateways) layers of end_portal.png projected from the screen.
+@@ -511,3 +534,82 @@ fn weather_color(in: Out) -> vec4<f32> {
                  linear_fog(in.cylindrical, globals.fog.z, globals.fog.w));
      return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
  }
@@ -37969,10 +38006,10 @@ index 5468d97..8f8ab77 100644
      /// A profile's `texture` names a pack texture, never a file outside the
 diff --git a/crates/horizon-client-render/src/skins/custom_cape.rs b/crates/horizon-client-render/src/skins/custom_cape.rs
 new file mode 100644
-index 0000000..24f22a0
+index 0000000..b179331
 --- /dev/null
 +++ b/crates/horizon-client-render/src/skins/custom_cape.rs
-@@ -0,0 +1,733 @@
+@@ -0,0 +1,907 @@
 +//! ZaRust R74: custom cape, static image or animated, seen by other ZaRust players.
 +//!
 +//! The launcher's "Custom jubah" row (below "Ganti jubah" in Lemari Pakaian) takes any
@@ -38075,16 +38112,29 @@ index 0000000..24f22a0
 +    /// function of elapsed time over the loop's exact total duration, so
 +    /// playback never drifts and the last frame holds to the loop's end.
 +    pub fn frame_at(&self, elapsed_ms: u64) -> usize {
++        self.frame_at_us(elapsed_ms.saturating_mul(1000))
++    }
++    /// `frame_at` at microsecond resolution: frame starts are whole
++    /// milliseconds, but the playback phase is not, and rounding the
++    /// phase to milliseconds first moved frame boundaries by up to
++    /// 1 ms against the display cadence.
++    pub fn frame_at_us(&self, elapsed_us: u64) -> usize {
 +        if self.frames.len() <= 1 || self.total_ms == 0 {
 +            return 0;
 +        }
-+        let at = (elapsed_ms % u64::from(self.total_ms)) as u32;
-+        // Last frame whose start is at or before `at`.
-+        match self.starts_ms.binary_search(&at) {
-+            Ok(i) => i,
-+            Err(0) => 0,
-+            Err(i) => i - 1,
++        let at_us = elapsed_us % (u64::from(self.total_ms) * 1000);
++        // Last frame whose start is at or before `at_us`.
++        let mut lo = 0usize;
++        let mut hi = self.starts_ms.len();
++        while lo + 1 < hi {
++            let mid = (lo + hi) / 2;
++            if u64::from(self.starts_ms[mid]) * 1000 <= at_us {
++                lo = mid;
++            } else {
++                hi = mid;
++            }
 +        }
++        lo
 +    }
 +    /// The loop's total duration: the sum of the frame delays, exactly
 +    /// the source's duration as the launcher sampled it.
@@ -38122,6 +38172,74 @@ index 0000000..24f22a0
 +    /// The atlas location of this cape (one HD slot per cape, frames patched in place).
 +    pub fn location(&self) -> &str {
 +        &self.location
++    }
++}
++
++/// One shown cape's animation clock, locked to the render cadence.
++///
++/// Sampling `frame_at(wall_elapsed)` at whatever moment the CPU
++/// reached the cape code made frame holds irregular: the tick and
++/// the render both sampled, CPU build time before the present
++/// varied frame to frame, and a cape frame boundary falling near a
++/// display boundary flipped randomly between showing a frame once,
++/// twice, or not at all — the in-game flicker/judder, worst when
++/// the cape rate sits near the display rate (30/60 fps video on a
++/// 60 Hz phone). Instead the phase is the exact wall elapsed
++/// (so the loop keeps its exact total duration and source FPS),
++/// but the frame is sampled at the midpoint of the display
++/// interval being presented: the phase snapped to the estimated
++/// display grid (an EMA of the render dt), plus half an interval.
++/// CPU jitter of a few milliseconds cannot move the snapped
++/// sample, so holds follow a regular pattern (a 30 fps cape on a
++/// 60 Hz display holds every frame exactly twice; 24 fps holds
++/// 2,3,2,3…). A long gap (pause, hitch) advances the phase by the
++/// real gap: the loop skips ahead like a video, never
++/// slow-motions.
++#[derive(Clone, Copy, Debug)]
++pub struct Playback {
++    phase_us: u64,
++    interval_us: u64,
++}
++
++impl Default for Playback {
++    fn default() -> Self {
++        // 60 Hz until the render dt teaches otherwise (a 120 Hz
++        // display is followed within a few frames).
++        Self {
++            phase_us: 0,
++            interval_us: 16_667,
++        }
++    }
++}
++
++impl Playback {
++    /// Advance by one rendered frame that took `dt_us` since the
++    /// previous one (0 for the first frame a cape is shown).
++    pub fn advance(&mut self, dt_us: u64) {
++        if dt_us == 0 {
++            return;
++        }
++        self.phase_us = self.phase_us.saturating_add(dt_us);
++        // Track the display interval (EMA, 1/4): a sustained frame
++        // rate change is followed within a few frames, one jittery
++        // dt barely moves it. Pauses, hitches and duplicate renders
++        // (dt outside 4..50 ms) teach it nothing.
++        if (4_000..=50_000).contains(&dt_us) {
++            let delta = dt_us as i64 - self.interval_us as i64;
++            self.interval_us = (self.interval_us as i64 + delta / 4).max(1_000) as u64;
++        }
++    }
++    /// The frame to present for the interval that just began:
++    /// sampled at its midpoint on the display grid, so a boundary
++    /// near either edge cannot flip the choice between presents.
++    pub fn frame(&self, cape: &CustomCape) -> usize {
++        let interval = self.interval_us.max(1);
++        let snapped = (self.phase_us + interval / 2) / interval * interval;
++        cape.frame_at_us(snapped.saturating_add(interval / 2))
++    }
++    /// The accumulated phase, for tests and logging.
++    pub fn phase_us(&self) -> u64 {
++        self.phase_us
 +    }
 +}
 +
@@ -38671,6 +38789,99 @@ index 0000000..24f22a0
 +        let options = jpeg_options();
 +        assert!(options.max_width() >= MAX_FACE_W as usize);
 +        assert!(options.max_height() >= MAX_FRAMES * 256);
++    }
++
++    fn cape_with_delays(delays: &[u16]) -> CustomCape {
++        let container = build(false, 64, delays, &fake_png(64, 32 * delays.len() as u32)).unwrap();
++        parse(&container, fake_decode).unwrap()
++    }
++
++    #[test]
++    fn playback_holds_are_regular_under_cpu_jitter() {
++        // A 30 fps cape (33/34 ms delays, exact 1000 ms loop) on a
++        // 60 Hz display whose CPU-side render dt jitters around
++        // 16.667 ms: every cape frame holds exactly two presents,
++        // none skipped, none shown once or three times. Wall-clock
++        // sampling at the jittered instants breaks this pattern.
++        let delays: Vec<u16> = (0..30)
++            .map(|i| ((i + 1) * 1000 / 30 - i * 1000 / 30) as u16)
++            .collect();
++        let cape = cape_with_delays(&delays);
++        assert_eq!(cape.total_ms(), 1000);
++        let jitter = [12_000u64, 21_334, 15_000, 18_334, 13_500, 19_834];
++        let mut playback = Playback::default();
++        let mut shown = Vec::new();
++        for render in 0..61 {
++            if render > 0 {
++                playback.advance(jitter[(render - 1) % jitter.len()]);
++            }
++            shown.push(playback.frame(&cape));
++        }
++        // Two presents per cape frame, in order, wrapping at the
++        // exact loop end: 61 presents cover 30 frames twice plus
++        // the first frame of the next loop, with no hold of 1 or 3.
++        let mut holds: Vec<(usize, usize)> = Vec::new();
++        for frame in shown {
++            match holds.last_mut() {
++                Some((f, n)) if *f == frame => *n += 1,
++                _ => holds.push((frame, 1)),
++            }
++        }
++        assert_eq!(holds.len(), 31, "{holds:?}");
++        for (i, (frame, hold)) in holds.iter().enumerate() {
++            assert_eq!(*frame, i % 30, "hold {i}");
++            assert_eq!(*hold, if i == 30 { 1 } else { 2 }, "hold {i}");
++        }
++    }
++
++    #[test]
++    fn playback_keeps_exact_loop_duration_and_source_fps() {
++        // 120 fps cape (8/8/9 ms pattern, exact 1000 ms) at a steady
++        // 60 Hz: exactly two source frames per present, and after
++        // 60 presents the phase is one exact loop, frame 0 again.
++        let delays: Vec<u16> = (0..120)
++            .map(|i| ((i + 1) * 1000 / 120 - i * 1000 / 120) as u16)
++            .collect();
++        let cape = cape_with_delays(&delays);
++        assert_eq!(cape.total_ms(), 1000);
++        let mut playback = Playback::default();
++        let mut shown = Vec::new();
++        for render in 0..61 {
++            if render > 0 {
++                playback.advance(16_667);
++            }
++            shown.push(playback.frame(&cape));
++        }
++        for (render, frame) in shown.iter().enumerate() {
++            // Midpoint sampling: present r shows the source frame
++            // covering (r + 0.5) display intervals.
++            let expect = cape.frame_at_us(render as u64 * 16_667 + 8_333);
++            assert_eq!(*frame, expect, "render {render}");
++        }
++        assert_eq!(shown[60], shown[0], "exact loop after 60 presents");
++        // Long run: no drift — 600 more presents is 10 more loops.
++        for _ in 0..600 {
++            playback.advance(16_667);
++        }
++        assert_eq!(playback.frame(&cape), shown[0]);
++    }
++
++    #[test]
++    fn playback_hitch_skips_ahead_and_duplicate_render_does_not_jump() {
++        let cape = cape_with_delays(&[100, 100, 100, 100]);
++        let mut playback = Playback::default();
++        playback.advance(16_667);
++        assert_eq!(playback.frame(&cape), 0);
++        // A duplicate render 1 ms later advances ~1 ms, not a whole
++        // display interval.
++        let before = playback.phase_us();
++        playback.advance(1_000);
++        assert_eq!(playback.phase_us() - before, 1_000);
++        // A 350 ms pause skips ahead by the real gap (video-like):
++        // phase lands in frame 3, the loop total is unchanged.
++        playback.advance(350_000);
++        assert_eq!(playback.frame(&cape), 3);
++        assert_eq!(cape.total_ms(), 400);
 +    }
 +
 +    #[test]
@@ -80707,7 +80918,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..0b713cb 100644
+index d45b62a..27dec90 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -55,6 +55,7 @@ mod agent;
@@ -81326,7 +81537,7 @@ index d45b62a..0b713cb 100644
          // The pack prompt replaces the connecting screen (setScreen), but
          // in game it opens over the world.
          let mut batch = if (self.server_packs.prompt.is_some()
-@@ -8043,10 +8298,27 @@ impl Game<'_> {
+@@ -8043,10 +8298,35 @@ impl Game<'_> {
                  (b.height * b.scale).round() as u32,
              ];
              self.draw_debug_overlay(b, safe_size);
@@ -81351,12 +81562,20 @@ index d45b62a..0b713cb 100644
 +        {
 +            self.draw_host_fps(&mut batch);
 +        }
++        // ZaRust host mode: the ping bars and number, bottom left, over
++        // every in-game screen like the FPS badge above (r90, WORKLIST
++        // 76B — always visible while connected to a server). Only the
++        // whole-HUD gates hide it: F1 and Zoomify's hide-HUD-on-zoom.
++        // Not F3, not the voice GUI, not an open inventory/chat/pause.
++        if !self.ui.hide_gui && !android_bundled::zoomify::hud_hidden(self) {
++            self.draw_host_ping(&mut batch);
++        }
          self.draw_pad_cursor(&mut batch);
 +        self.zarust_chat_heads_frame();
          self.resolve_inline_profiles(&batch.inline_profiles);
          batch
      }
-@@ -8076,6 +8348,11 @@ impl Game<'_> {
+@@ -8076,6 +8356,11 @@ impl Game<'_> {
                  self.update_remote_skins();
              }
              self.draw_options(&mut batch);
@@ -81368,7 +81587,7 @@ index d45b62a..0b713cb 100644
              self.fire_screen_render_post(&mut batch);
              self.draw_split_hud(&mut batch, true);
              return batch;
-@@ -8083,6 +8360,11 @@ impl Game<'_> {
+@@ -8083,6 +8368,11 @@ impl Game<'_> {
          // A mod's settings page opened from Options > Mods at the title.
          if self.screen == Screen::Mod && self.title.is_some() {
              self.draw_mod_screen(&mut batch);
@@ -81380,7 +81599,7 @@ index d45b62a..0b713cb 100644
              return batch;
          }
          if let Some(title) = &mut self.title {
-@@ -8129,6 +8411,20 @@ impl Game<'_> {
+@@ -8129,6 +8419,20 @@ impl Game<'_> {
                  self.poll_native_builds();
                  self.draw_native_builds(&mut batch);
              }
@@ -81401,7 +81620,7 @@ index d45b62a..0b713cb 100644
              return batch;
          }
          let atlas_ptr: *const HudAtlas = &self.gui.atlas;
-@@ -8155,7 +8451,9 @@ impl Game<'_> {
+@@ -8155,7 +8459,9 @@ impl Game<'_> {
          // the sleep overlay, debug screen and open screens still draw.
          let spectator = self.spectator();
          let (wi, hi) = (w as i32, h as i32);
@@ -81412,7 +81631,7 @@ index d45b62a..0b713cb 100644
          // max(Hud.leftHeight, Hud.rightHeight) after the bars: the item name and
          // the action bar sit above it.
          let mut bar_height = 39;
-@@ -8184,9 +8482,16 @@ impl Game<'_> {
+@@ -8184,9 +8490,16 @@ impl Game<'_> {
                  let draws = hud_layout::crosshair(wi, hi, attack, full);
                  hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
              }
@@ -81430,7 +81649,7 @@ index d45b62a..0b713cb 100644
                  let partial = self.clock.fraction() as f32;
                  let inputs = hud_layout::HotbarInputs {
                      selected: self.selected as i32,
-@@ -8227,6 +8532,12 @@ impl Game<'_> {
+@@ -8227,6 +8540,12 @@ impl Game<'_> {
                      }
                  }
              }
@@ -81443,7 +81662,7 @@ index d45b62a..0b713cb 100644
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_effect_icons(b));
              // Hud: the action bar and titles draw over the hotbar (nextStratum).
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_boss_bars(b));
-@@ -8242,9 +8553,16 @@ impl Game<'_> {
+@@ -8242,9 +8561,16 @@ impl Game<'_> {
                  !spectator && self.jumpable_mount(),
                  self.mount_jumping(),
                  has_experience,
@@ -81461,7 +81680,7 @@ index d45b62a..0b713cb 100644
              // The mount's hearts (and the jump bar).
              let vehicle_hearts = if spectator {
                  0
-@@ -8350,15 +8668,65 @@ impl Game<'_> {
+@@ -8350,15 +8676,65 @@ impl Game<'_> {
                      self.audio.capture = capture;
                  }
              }
@@ -81530,17 +81749,18 @@ index d45b62a..0b713cb 100644
          let draws = hud_overlays::sleep_overlay(wi, hi, self.sleep_timer as i32);
          hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
          if show_hud {
-@@ -8377,6 +8745,9 @@ impl Game<'_> {
+@@ -8377,6 +8753,10 @@ impl Game<'_> {
              batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
          }
          self.draw_chat(&mut batch);
-+        if show_hud && !self.debug && !zarust_voicechat::gui_open() {
-+            self.draw_host_ping(&mut batch);
-+        }
++        // The ping bars/number are drawn in `hud` beside the FPS badge
++        // (r90, WORKLIST 76B): here they sat before `blur_at`, so an open
++        // screen blurred and covered them, and the F3/voice-GUI gate hid
++        // them outright — Ben's "disappearing" ping.
          self.draw_tab_list(&mut batch);
          // Screen.extractBlurredBackground blurs the world and HUD, while the
          // screen's background, widgets, toasts and debug overlay stay sharp.
-@@ -8388,6 +8759,8 @@ impl Game<'_> {
+@@ -8388,6 +8768,8 @@ impl Game<'_> {
          } else {
              self.screen
          };
@@ -81549,7 +81769,7 @@ index d45b62a..0b713cb 100644
          match screen {
              Screen::Paused if self.pause_menu => self.draw_pause_menu(&mut batch),
              // PauseScreen(false): only its title, at the top.
-@@ -8429,6 +8802,8 @@ impl Game<'_> {
+@@ -8429,6 +8811,8 @@ impl Game<'_> {
              Screen::Mod => self.draw_mod_screen(&mut batch),
              Screen::Playing | Screen::Options | Screen::Win => {}
          }
@@ -81558,7 +81778,7 @@ index d45b62a..0b713cb 100644
          self.fire_screen_render_post(&mut batch);
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_saving_indicator(b));
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_toasts(b, !show_hud));
-@@ -8967,6 +9342,15 @@ impl Game<'_> {
+@@ -8967,6 +9351,15 @@ impl Game<'_> {
                      if self.craft_size == 3 {
                          let inventory = self.translate("container.inventory", "Inventory");
                          batch.text(atlas, &inventory, ox + 8.0, oy + 72.0, grey, false);
@@ -81574,7 +81794,7 @@ index d45b62a..0b713cb 100644
                      }
                  }
              }
-@@ -8974,6 +9358,9 @@ impl Game<'_> {
+@@ -8974,6 +9367,9 @@ impl Game<'_> {
          if self.container.is_none() && self.craft_size != 3 && !self.mount_active() {
              self.draw_inventory_player(batch, ox, oy);
          }
@@ -81584,7 +81804,7 @@ index d45b62a..0b713cb 100644
          self.draw_hovered_slot_highlight(batch, false, ox, oy);
          self.draw_inventory_slots(batch, ox, oy);
          self.draw_hovered_slot_highlight(batch, true, ox, oy);
-@@ -9055,6 +9442,18 @@ impl Game<'_> {
+@@ -9055,6 +9451,18 @@ impl Game<'_> {
          slot: Option<usize>,
          button: i32,
          input: horizon_client::menu::Input,
@@ -81603,7 +81823,7 @@ index d45b62a..0b713cb 100644
      ) -> bool {
          if let Some(slot) = slot
              && slot >= Creative::DISPLAY
-@@ -9830,10 +10229,7 @@ impl Game<'_> {
+@@ -9830,10 +10238,7 @@ impl Game<'_> {
              return;
          }
          let (slot, outside) = self.inventory_target();
@@ -81615,7 +81835,7 @@ index d45b62a..0b713cb 100644
          let shift = self.has_shift_down();
          let target = Target::of(slot, outside);
          let input = self.inv_clicks.press(
-@@ -10238,7 +10634,62 @@ impl Game<'_> {
+@@ -10238,7 +10643,62 @@ impl Game<'_> {
              self.container_changed(key);
          }
      }
@@ -81678,7 +81898,7 @@ index d45b62a..0b713cb 100644
          if self.mod_browser_press(right) || self.mount_click(right) {
              return;
          }
-@@ -10862,6 +11313,8 @@ impl Game<'_> {
+@@ -10862,6 +11322,8 @@ impl Game<'_> {
          // Particles (ParticleEngine.extract): camera-facing quads.
          self.mark_stage(out.len(), "PARTICLES");
          let world = &self.world;
@@ -81687,7 +81907,7 @@ index d45b62a..0b713cb 100644
          self.particles.render(
              camera,
              self.yaw,
-@@ -10870,6 +11323,8 @@ impl Game<'_> {
+@@ -10870,6 +11332,8 @@ impl Game<'_> {
              &|b| world.light(b[0], b[1], b[2]),
              &mut out,
          );
@@ -81696,7 +81916,7 @@ index d45b62a..0b713cb 100644
          // Breaking progress overlays (destroy_stage_0..9): ours and the other players'.
          self.mark_stage(out.len(), "DESTROY");
          for &(pos, stage) in &cracks {
-@@ -10966,6 +11421,54 @@ impl Game<'_> {
+@@ -10966,6 +11430,54 @@ impl Game<'_> {
              .collect()
      }
  
@@ -81751,7 +81971,7 @@ index d45b62a..0b713cb 100644
      fn sky_darken(&self) -> i32 {
          if self.dim == Dim::Nether {
              return 11;
-@@ -11495,7 +11998,7 @@ impl Game<'_> {
+@@ -11495,7 +12007,7 @@ impl Game<'_> {
              "first_quarter",
              "waxing_gibbous",
          ];
@@ -81760,7 +81980,7 @@ index d45b62a..0b713cb 100644
          body(
              &format!("environment/celestial/moon/{phase}"),
              sky.moon_angle,
-@@ -11524,8 +12027,16 @@ impl Game<'_> {
+@@ -11524,8 +12036,16 @@ impl Game<'_> {
          match action {
              // A splitscreen player's title never ends the process (P1's does).
              Action::Quit if self.options.split_guest => {}
@@ -81778,7 +81998,7 @@ index d45b62a..0b713cb 100644
              Action::Accessibility => {
                  self.open_options_at(true, horizon_client::options_ui::Page::Accessibility)
              }
-@@ -11541,15 +12052,25 @@ impl Game<'_> {
+@@ -11541,15 +12061,25 @@ impl Game<'_> {
                  use horizon_client::clipboard::Clipboard;
                  self.clipboard.set(&text);
              }
@@ -81806,7 +82026,7 @@ index d45b62a..0b713cb 100644
                  self.connect_server_with_options(&address, &self.options.player_name(), None, lan)?
              }
              Action::DataPacks { dir, selected } => {
-@@ -11572,6 +12093,18 @@ impl Game<'_> {
+@@ -11572,6 +12102,18 @@ impl Game<'_> {
          creative: bool,
          create: Option<&horizon_client::title::WorldOptions>,
      ) -> Result<()> {
@@ -81825,7 +82045,7 @@ index d45b62a..0b713cb 100644
          // openWorldLoadLevelData: an existing world whose level data does not read opens
          // RecoverWorldDataScreen instead.
          if create.is_none()
-@@ -11591,6 +12124,12 @@ impl Game<'_> {
+@@ -11591,6 +12133,12 @@ impl Game<'_> {
              return Ok(());
          }
          self.join_world_rest()?;
@@ -81838,7 +82058,7 @@ index d45b62a..0b713cb 100644
          // Create World's data packs, in the world before it opens.
          if let Some(dir) = create.and_then(|o| o.pack_dir.as_deref()) {
              let world = std::env::current_dir()?.join("saves").join(folder);
-@@ -11686,6 +12225,7 @@ impl Game<'_> {
+@@ -11686,6 +12234,7 @@ impl Game<'_> {
          let dim = Dim::from_id(&level.dimension);
          self.level_shapes = shapes;
          self.world_root = save_root.clone();
@@ -81846,7 +82066,7 @@ index d45b62a..0b713cb 100644
          // The world's packs over the game's biomes (`Biomes::with_packs`),
          // the table its chunks were built with.
          self.world_biomes = self.packed_biomes();
-@@ -12103,6 +12643,9 @@ impl Game<'_> {
+@@ -12103,6 +12652,9 @@ impl Game<'_> {
                  std::thread::sleep(Duration::from_millis(1));
              }
          }
@@ -81856,7 +82076,7 @@ index d45b62a..0b713cb 100644
          if self.title.is_some() || self.saved_for_exit {
              return Ok(());
          }
-@@ -12530,15 +13073,17 @@ impl Game<'_> {
+@@ -12530,15 +13082,17 @@ impl Game<'_> {
              .items()
              .get(&stack.item)
              .and_then(|i| i.block_transformer.clone())?;
@@ -81883,7 +82103,7 @@ index d45b62a..0b713cb 100644
          let face_name = match face {
              [0, -1, 0] => "down",
              [0, 1, 0] => "up",
-@@ -13589,14 +14134,26 @@ impl Game<'_> {
+@@ -13589,14 +14143,26 @@ impl Game<'_> {
                  self.settings.touch.auto_jump = self.settings.auto_jump;
                  let _ = self.settings.touch.save();
              }
@@ -81911,7 +82131,7 @@ index d45b62a..0b713cb 100644
              }
              self.pad.touch.force_crosshair =
                  !crate::touch_visible() || self.settings.keypad.enabled;
-@@ -13701,6 +14258,10 @@ impl Game<'_> {
+@@ -13701,6 +14267,10 @@ impl Game<'_> {
          } else {
              15
          };
@@ -81922,7 +82142,7 @@ index d45b62a..0b713cb 100644
          let radius = self.settings.weather_radius.clamp(0, max_radius);
          let side = (radius * 2 + 1).max(0) as usize;
          let eye = camera.to_array();
-@@ -14007,7 +14568,12 @@ impl Game<'_> {
+@@ -14007,7 +14577,12 @@ impl Game<'_> {
          if self.enough_slept() {
              if self.ui.rules.bool("advance_time") {
                  let t = self.world.day_time;
@@ -81936,7 +82156,7 @@ index d45b62a..0b713cb 100644
              }
              // Level.isRaining: the rain level is above 0.2.
              if self.ui.rules.bool("advance_weather") && self.world.weather.levels(1.0).0 > 0.2 {
-@@ -14174,6 +14740,15 @@ impl Game<'_> {
+@@ -14174,6 +14749,15 @@ impl Game<'_> {
              }
              search.draw(batch, atlas, None);
          }
@@ -81952,7 +82172,7 @@ index d45b62a..0b713cb 100644
          // The hovered stack, and whether it is a grid slot (`CustomCreativeSlot`).
          let mut hovered: Option<(ItemStack, bool)> = None;
          if tab.inventory {
-@@ -14197,6 +14772,8 @@ impl Game<'_> {
+@@ -14197,6 +14781,8 @@ impl Game<'_> {
                  self.draw_slot_highlight(batch, true, ox + tx, oy + ty);
              }
              self.draw_hovered_slot_highlight(batch, true, ox, oy);
@@ -81961,7 +82181,7 @@ index d45b62a..0b713cb 100644
          } else {
              let items = self.creative_screen.items(&self.pack.names);
              let first = self.creative_screen.first_row(&self.pack.names);
-@@ -14372,6 +14949,11 @@ impl Game<'_> {
+@@ -14372,6 +14958,11 @@ impl Game<'_> {
          let batch = HudBatch::new(size);
          let (ox, oy) = Self::creative_origin(&batch);
          let (cx, cy) = self.cursor;
@@ -81973,7 +82193,7 @@ index d45b62a..0b713cb 100644
          // NeoForge's page buttons, when mods add tabs.
          if let Some(step) =
              Self::creative_page_button(ox, oy, (cx, cy), self.creative_screen.pages())
-@@ -14387,6 +14969,19 @@ impl Game<'_> {
+@@ -14387,6 +14978,19 @@ impl Game<'_> {
              }
              return;
          }
@@ -81993,7 +82213,7 @@ index d45b62a..0b713cb 100644
          let tabs = self.creative_screen.tabs.clone();
          for (i, t) in tabs.iter().enumerate() {
              if !self.creative_screen.on_page(t) {
-@@ -14405,7 +15000,11 @@ impl Game<'_> {
+@@ -14405,7 +15009,11 @@ impl Game<'_> {
          }
          if self.creative_inventory_open() {
              if Self::creative_trash_hovered(&batch, self.cursor) {
@@ -82006,7 +82226,7 @@ index d45b62a..0b713cb 100644
                      let before = self.player_equipment();
                      self.inventory.fill(None);
                      self.armor.fill(None);
-@@ -14593,6 +15192,7 @@ impl Game<'_> {
+@@ -14593,6 +15201,7 @@ impl Game<'_> {
          self.save_game_metadata()
      }
      fn save_game_metadata(&mut self) -> Result<()> {
@@ -82014,7 +82234,7 @@ index d45b62a..0b713cb 100644
          self.save_maps();
          self.save_random_sequences();
          self.save_fight();
-@@ -14697,6 +15297,9 @@ impl Game<'_> {
+@@ -14697,6 +15306,9 @@ impl Game<'_> {
          });
      }
      fn render(&mut self) -> Result<bool> {
@@ -82024,7 +82244,7 @@ index d45b62a..0b713cb 100644
          #[cfg(target_os = "android")]
          let device_preferences = crate::device_runtime::preferences();
          #[cfg(target_os = "android")]
-@@ -14813,6 +15416,20 @@ impl Game<'_> {
+@@ -14813,6 +15425,20 @@ impl Game<'_> {
                  );
                  return renderer.render(&loading_frame(&hud));
              }
@@ -82045,7 +82265,7 @@ index d45b62a..0b713cb 100644
              return Ok(false);
          }
          // A pack reload covers the frame with its progress
-@@ -14838,20 +15455,24 @@ impl Game<'_> {
+@@ -14838,20 +15464,24 @@ impl Game<'_> {
          else {
              return Ok(false);
          };
@@ -82076,7 +82296,7 @@ index d45b62a..0b713cb 100644
          #[cfg(not(target_os = "android"))]
          let in_world_stationary_overlay = false;
          let menu_blur = if in_world_stationary_overlay {
-@@ -14859,7 +15480,10 @@ impl Game<'_> {
+@@ -14859,7 +15489,10 @@ impl Game<'_> {
          } else {
              raw_menu_blur
          };
@@ -82088,7 +82308,7 @@ index d45b62a..0b713cb 100644
              && !self.shows_panorama()
              && menu_blur.is_some())
              || in_world_stationary_overlay;
-@@ -14958,7 +15582,9 @@ impl Game<'_> {
+@@ -14958,7 +15591,9 @@ impl Game<'_> {
          );
          // visual/water_fog_color: no dimension sets it, its default is #050533.
          let water_fog = blend(|b| Some(b.water_fog), [0.0; 3]);
@@ -82099,7 +82319,7 @@ index d45b62a..0b713cb 100644
          let (rain, thunder) = if self.dim == Dim::Overworld {
              self.world.weather.levels(alpha as f32)
          } else {
-@@ -15091,8 +15717,34 @@ impl Game<'_> {
+@@ -15091,8 +15726,34 @@ impl Game<'_> {
          } else {
              Vec::new()
          };
@@ -82134,7 +82354,7 @@ index d45b62a..0b713cb 100644
          {
              self.pad.touch.auxiliary_only =
                  self.settings.keypad.enabled && self.pad.touch.editor.is_none();
-@@ -15131,10 +15783,53 @@ impl Game<'_> {
+@@ -15131,10 +15792,53 @@ impl Game<'_> {
              self.pad.touch.in_menu = hud_in_menu;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -82188,7 +82408,7 @@ index d45b62a..0b713cb 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -15147,10 +15842,32 @@ impl Game<'_> {
+@@ -15147,10 +15851,32 @@ impl Game<'_> {
                      self.pad.touch.settings.contextual_interact && self.touch_context_use();
                  self.pad.touch.vertical_movement = self.player.as_ref().is_some_and(|p| p.flying);
                  self.pad.touch.swimming = self.player.as_ref().is_some_and(|p| p.swimming);
@@ -82221,7 +82441,7 @@ index d45b62a..0b713cb 100644
                  self.pad.touch.draw(&mut hud, &self.gui.atlas);
              }
              if !self.settings.keypad.enabled && (in_menu || !self.ui.hide_gui) {
-@@ -15245,6 +15962,13 @@ impl Game<'_> {
+@@ -15245,6 +15971,13 @@ impl Game<'_> {
          self.see_through_vertices.clear();
          self.glowing_vertices.get_mut().clear();
          self.shadow_only_vertices.get_mut().clear();
@@ -82235,7 +82455,7 @@ index d45b62a..0b713cb 100644
          let skip_world = title || skip_world_for_blur;
          if !skip_world {
              entities = horizon_client::spans::time("entity_geometry", || {
-@@ -15303,10 +16027,19 @@ impl Game<'_> {
+@@ -15303,10 +16036,19 @@ impl Game<'_> {
          }
          let weather = if !skip_world && self.dim == Dim::Overworld && self.settings.horizon.weather
          {
@@ -82256,7 +82476,7 @@ index d45b62a..0b713cb 100644
          let border = (!skip_world)
              .then(|| self.border_draw(camera.to_array(), alpha as f32))
              .flatten();
-@@ -15330,6 +16063,7 @@ impl Game<'_> {
+@@ -15330,6 +16072,7 @@ impl Game<'_> {
          let shadow_only = std::mem::take(self.shadow_only_vertices.get_mut());
          let frame = Frame {
              weather: &weather,
@@ -82264,7 +82484,7 @@ index d45b62a..0b713cb 100644
              weather_time: horizon_client::weather::Time::new(self.world.game_time, alpha as f32),
              nether_lighting: self.dim == Dim::Nether,
              camera,
-@@ -15483,6 +16217,13 @@ impl Game<'_> {
+@@ -15483,6 +16226,13 @@ impl Game<'_> {
                  self.settings.chunk_fade
              },
          };
@@ -82278,7 +82498,7 @@ index d45b62a..0b713cb 100644
          let result = match self.renderer.as_mut() {
              Some(renderer) => {
                  renderer.set_pass_timing(self.debug);
-@@ -15490,6 +16231,8 @@ impl Game<'_> {
+@@ -15490,6 +16240,8 @@ impl Game<'_> {
              }
              None => Err("renderer".into()),
          };
@@ -82287,7 +82507,7 @@ index d45b62a..0b713cb 100644
          // Restore storage even when rendering fails (for example, a lost surface).
          self.entity_vertices = entities;
          *self.entity_spans.get_mut() = entity_spans;
-@@ -15587,6 +16330,97 @@ impl Game<'_> {
+@@ -15587,6 +16339,97 @@ impl Game<'_> {
              .chain(self.spectated_post_effect.map(str::to_owned))
              .collect()
      }
@@ -82385,7 +82605,7 @@ index d45b62a..0b713cb 100644
      /// `Screen.extractBlurredBackground` over the panorama or the world and
      /// HUD, when `menuBackgroundBlurriness` is at least 1.
      fn menu_blur(&self) -> Option<f32> {
-@@ -16029,8 +16863,20 @@ impl Game<'_> {
+@@ -16029,8 +16872,20 @@ impl Game<'_> {
          self.streaming
              .extra
              .extend(waiting.into_iter().map(|chunk| (chunk, 0)));
@@ -82406,7 +82626,7 @@ index d45b62a..0b713cb 100644
          self.streaming.extra.truncate(areas);
          self.spawn_fresh_chunks();
          // Before the unloaded chunks' block entities are written and dropped.
-@@ -16206,6 +17052,10 @@ impl Game<'_> {
+@@ -16206,6 +17061,10 @@ impl Game<'_> {
  impl ApplicationHandler for Game<'_> {
      #[cfg(target_os = "android")]
      fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
@@ -82417,7 +82637,7 @@ index d45b62a..0b713cb 100644
          // Android may recreate the surface while the IME changes window size.
          // Preserve the text session; Android hides its window on real backgrounding.
          self.android_release_touch_keys(true);
-@@ -16291,21 +17141,40 @@ impl ApplicationHandler for Game<'_> {
+@@ -16291,21 +17150,40 @@ impl ApplicationHandler for Game<'_> {
          self.handle_window_event(event_loop, id, event);
      }
      fn device_event(&mut self, _: &ActiveEventLoop, device: DeviceId, event: DeviceEvent) {
@@ -82473,7 +82693,7 @@ index d45b62a..0b713cb 100644
              && self.focused
              && !self.options.offscreen
              && self.screen == Screen::Playing
-@@ -16313,6 +17182,10 @@ impl ApplicationHandler for Game<'_> {
+@@ -16313,6 +17191,10 @@ impl ApplicationHandler for Game<'_> {
          {
              // MouseHandler.onMove with the pointer grabbed; applied once per frame.
              #[cfg(target_os = "android")]
@@ -82484,7 +82704,7 @@ index d45b62a..0b713cb 100644
              let (x, y) = {
                  if !horizon_client::android_runtime::note_input(
                      horizon_client::android_gamepad::InputMode::KeyboardMouse,
-@@ -16340,22 +17213,32 @@ impl ApplicationHandler for Game<'_> {
+@@ -16340,22 +17222,32 @@ impl ApplicationHandler for Game<'_> {
              self.last_input = Instant::now();
          }
      }
@@ -82532,7 +82752,7 @@ index d45b62a..0b713cb 100644
      pub(super) fn handle_window_event(
          &mut self,
          event_loop: &dyn EventLoopCtl,
-@@ -16371,6 +17254,13 @@ impl Game<'_> {
+@@ -16371,6 +17263,13 @@ impl Game<'_> {
          if !ours {
              return;
          }
@@ -82546,7 +82766,7 @@ index d45b62a..0b713cb 100644
          #[cfg(target_os = "android")]
          if let WindowEvent::KeyboardInput { event, .. } = &mut event
              && !matches!(event.physical_key, PhysicalKey::Code(_))
-@@ -16494,6 +17384,19 @@ impl Game<'_> {
+@@ -16494,6 +17393,19 @@ impl Game<'_> {
          {
              return;
          }
@@ -82566,7 +82786,7 @@ index d45b62a..0b713cb 100644
          #[cfg(target_os = "android")]
          if matches!(&event,WindowEvent::KeyboardInput {event,..} if event.state==ElementState::Pressed && event.logical_key==winit::keyboard::Key::Named(winit::keyboard::NamedKey::BrowserBack))
          {
-@@ -16606,6 +17509,42 @@ impl Game<'_> {
+@@ -16606,6 +17518,42 @@ impl Game<'_> {
              }
          }
          #[cfg(target_os = "android")]
@@ -82609,7 +82829,7 @@ index d45b62a..0b713cb 100644
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
              && (self
-@@ -16649,6 +17588,7 @@ impl Game<'_> {
+@@ -16649,6 +17597,7 @@ impl Game<'_> {
          if let WindowEvent::Touch(touch) = &event {
              use winit::event::TouchPhase;
              self.last_input = Instant::now();
@@ -82617,7 +82837,7 @@ index d45b62a..0b713cb 100644
              self.pad.menu.keyboard_focus = false;
              let size = if let Some(r) = self.renderer.as_ref() {
                  winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
-@@ -16658,6 +17598,27 @@ impl Game<'_> {
+@@ -16658,6 +17607,27 @@ impl Game<'_> {
                  return;
              };
              self.pad.touch.viewport(size.width, size.height);
@@ -82645,7 +82865,7 @@ index d45b62a..0b713cb 100644
              if self.pad.touch.editor.is_some() {
                  let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
                  let mut b = HudBatch::new([size.width, size.height]);
-@@ -16691,7 +17652,18 @@ impl Game<'_> {
+@@ -16691,7 +17661,18 @@ impl Game<'_> {
                  }
              }
              if touch.phase == TouchPhase::Cancelled {
@@ -82665,7 +82885,7 @@ index d45b62a..0b713cb 100644
                  return;
              }
              let overlay_point = [
-@@ -16703,6 +17675,9 @@ impl Game<'_> {
+@@ -16703,6 +17684,9 @@ impl Game<'_> {
              self.pad.touch.in_menu = in_menu && !waiting_for_key;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -82675,7 +82895,7 @@ index d45b62a..0b713cb 100644
              let touch_controls_hidden = !crate::touch_visible()
                  && self.pad.touch.hud_opacity_scale <= 0.01
                  && self.pad.touch.editor.is_none();
-@@ -16779,6 +17754,25 @@ impl Game<'_> {
+@@ -16779,6 +17763,25 @@ impl Game<'_> {
                  {
                      return;
                  }
@@ -82701,7 +82921,7 @@ index d45b62a..0b713cb 100644
                  self.pad.in_use = true;
                  if !self.pad_in_menu() && !self.captured && self.focused {
                      self.capture(true);
-@@ -16791,7 +17785,9 @@ impl Game<'_> {
+@@ -16791,7 +17794,9 @@ impl Game<'_> {
                      ];
                      if let Some(slot) =
                          horizon_client::touch::hotbar_slot(batch.width, batch.height, point)
@@ -82712,7 +82932,7 @@ index d45b62a..0b713cb 100644
                              touch.location.x as f32 / size.width.max(1) as f32,
                              touch.location.y as f32 / size.height.max(1) as f32,
                          ])
-@@ -16849,8 +17845,18 @@ impl Game<'_> {
+@@ -16849,8 +17854,18 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -82732,7 +82952,7 @@ index d45b62a..0b713cb 100644
                      self.pad.touch.clear();
                      if let Err(error) = self.key_pressed(KeyCode::KeyT) {
                          log::warn!("Touch chat: {error}");
-@@ -16861,19 +17867,34 @@ impl Game<'_> {
+@@ -16861,19 +17876,34 @@ impl Game<'_> {
                      self.audio.play_button_click();
                      self.open_options(false);
                  } else if std::mem::take(&mut self.pad.touch.debug_requested) {
@@ -82769,7 +82989,7 @@ index d45b62a..0b713cb 100644
                  if !self.android_inventory_controls() {
                      self.pad.touch.clear_world_gesture();
                  }
-@@ -16886,6 +17907,22 @@ impl Game<'_> {
+@@ -16886,6 +17916,22 @@ impl Game<'_> {
                      self.android_virtual_touch(touch, event_loop, id);
                      return;
                  }
@@ -82792,7 +83012,7 @@ index d45b62a..0b713cb 100644
                  self.handle_window_event(
                      event_loop,
                      id,
-@@ -16894,7 +17931,19 @@ impl Game<'_> {
+@@ -16894,7 +17940,19 @@ impl Game<'_> {
                          position: touch.location,
                      },
                  );
@@ -82813,7 +83033,7 @@ index d45b62a..0b713cb 100644
                      self.handle_window_event(
                          event_loop,
                          id,
-@@ -16954,6 +18003,10 @@ impl Game<'_> {
+@@ -16954,6 +18012,10 @@ impl Game<'_> {
              }
          }
          if let WindowEvent::Focused(false) = &event {
@@ -82824,7 +83044,7 @@ index d45b62a..0b713cb 100644
              #[cfg(target_os = "android")]
              {
                  self.os_mouse_captured = false;
-@@ -16972,7 +18025,10 @@ impl Game<'_> {
+@@ -16972,7 +18034,10 @@ impl Game<'_> {
                  &mut self.physical_keys,
                  &self.settings.keys,
                  &mut self.toggles,
@@ -82836,7 +83056,7 @@ index d45b62a..0b713cb 100644
                  [
                      self.pad
                          .holds_action(&self.settings.controller, "key.sneak"),
-@@ -17124,6 +18180,45 @@ impl Game<'_> {
+@@ -17124,6 +18189,45 @@ impl Game<'_> {
          {
              return;
          }
@@ -82882,7 +83102,7 @@ index d45b62a..0b713cb 100644
          if self.pending_save.is_some() {
              match event {
                  WindowEvent::CloseRequested => {
-@@ -17322,7 +18417,7 @@ impl Game<'_> {
+@@ -17322,7 +18426,7 @@ impl Game<'_> {
                          // player sneaking or sprinting until the key is tapped.
                          for (slot, needs_toggle) in [
                              self.settings.toggle_crouch,
@@ -82891,7 +83111,7 @@ index d45b62a..0b713cb 100644
                              self.settings.toggle_attack,
                              self.settings.toggle_use,
                          ]
-@@ -17379,6 +18474,11 @@ impl Game<'_> {
+@@ -17379,6 +18483,11 @@ impl Game<'_> {
                              let _ = b;
                              self.options_drag()?;
                          }
@@ -82903,7 +83123,7 @@ index d45b62a..0b713cb 100644
                      }
                  }
                  WindowEvent::MouseWheel { delta, .. } => {
-@@ -17481,7 +18581,11 @@ impl Game<'_> {
+@@ -17481,7 +18590,11 @@ impl Game<'_> {
                      let bundle = bundles::takes_bundle_wheel(self.screen)
                          && d != 0.0
                          && self.bundle_scroll(scaled(raw_x), scaled(raw_y));
@@ -82916,7 +83136,7 @@ index d45b62a..0b713cb 100644
                          self.creative_screen.wheel(f64::from(d), &self.pack.names);
                      }
                      if self.screen == Screen::Inventory
-@@ -17540,6 +18644,15 @@ impl Game<'_> {
+@@ -17540,6 +18653,15 @@ impl Game<'_> {
                      }
                  }
                  WindowEvent::MouseInput { .. } if self.screen == Screen::Win => {}
@@ -82932,7 +83152,7 @@ index d45b62a..0b713cb 100644
                  WindowEvent::MouseInput { state, button, .. }
                      if self.screen == Screen::Mod && self.title.is_some() =>
                  {
-@@ -17572,26 +18685,7 @@ impl Game<'_> {
+@@ -17572,26 +18694,7 @@ impl Game<'_> {
                      button: MouseButton::Left,
                      ..
                  } if self.title.is_some() && state == ElementState::Pressed => {
@@ -82960,7 +83180,7 @@ index d45b62a..0b713cb 100644
                  }
                  WindowEvent::MouseInput { .. } if self.title.is_some() => {}
                  WindowEvent::MouseInput { state, button, .. } if self.book.is_some() => {
-@@ -17633,13 +18727,20 @@ impl Game<'_> {
+@@ -17633,13 +18736,20 @@ impl Game<'_> {
                      }
                      match self.screen {
                          Screen::Playing => {
@@ -82982,7 +83202,7 @@ index d45b62a..0b713cb 100644
                              if pressed
                                  && self.settings.keys.get("key.smoothCamera")
                                      == horizon_client::keybinds::mouse_name(button)
-@@ -17895,6 +18996,23 @@ impl Game<'_> {
+@@ -17895,6 +19005,23 @@ impl Game<'_> {
                  WindowEvent::KeyboardInput { event, .. } if self.screen == Screen::BlockEditor => {
                      self.block_editor_key(&event)
                  }
@@ -83006,7 +83226,7 @@ index d45b62a..0b713cb 100644
                  // Options consumes presses; releases still reach the bound
                  // gameplay mapping below, including sneak/sprint toggles.
                  WindowEvent::KeyboardInput { event, .. }
-@@ -18020,7 +19138,14 @@ impl Game<'_> {
+@@ -18020,7 +19147,14 @@ impl Game<'_> {
                          return Ok(());
                      };
                      self.mod_key(key, event.state == ElementState::Pressed, event.repeat);
@@ -83021,7 +83241,7 @@ index d45b62a..0b713cb 100644
                      // Screen.keyPressed sees the physical key, repeats included.
                      if event.state == ElementState::Pressed
                          && self.screen == Screen::Inventory
-@@ -18028,6 +19153,16 @@ impl Game<'_> {
+@@ -18028,6 +19162,16 @@ impl Game<'_> {
                      {
                          return Ok(());
                      }
@@ -83038,7 +83258,7 @@ index d45b62a..0b713cb 100644
                      // key.smoothCamera toggles the cinematic camera.
                      if self.screen == Screen::Playing
                          && event.state == ElementState::Pressed
-@@ -18166,12 +19301,43 @@ impl Game<'_> {
+@@ -18166,12 +19310,43 @@ impl Game<'_> {
                      self.mods_frame(elapsed);
                      self.poll_moved_extras();
                      self.extras_retry()?;
@@ -83082,7 +83302,7 @@ index d45b62a..0b713cb 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18196,6 +19362,10 @@ impl Game<'_> {
+@@ -18196,6 +19371,10 @@ impl Game<'_> {
                      }
                      #[cfg(target_os = "android")]
                      let mut performance_sample = None;
@@ -83093,7 +83313,7 @@ index d45b62a..0b713cb 100644
                      if let Some(r) = self.renderer.as_mut() {
                          let cpu = now.elapsed().saturating_sub(r.last_wait);
                          if rendered {
-@@ -18218,8 +19388,78 @@ impl Game<'_> {
+@@ -18218,8 +19397,78 @@ impl Game<'_> {
                                  ms(render),
                              ];
                              self.frame_stats.record_phases(phases);
@@ -83172,7 +83392,7 @@ index d45b62a..0b713cb 100644
                                  performance_sample = crate::performance::record(
                                      ms(elapsed),
                                      ms(cpu),
-@@ -18235,6 +19475,11 @@ impl Game<'_> {
+@@ -18235,6 +19484,11 @@ impl Game<'_> {
                      if let Some(sample) = performance_sample {
                          crate::performance::submit(sample, self.android_performance_context());
                      }
@@ -83184,7 +83404,7 @@ index d45b62a..0b713cb 100644
                      self.limit_frame();
                      self.pause = self.pauses_game();
                      if let Some(server) = &self.integrated {
-@@ -18279,10 +19524,57 @@ impl Game<'_> {
+@@ -18279,10 +19533,57 @@ impl Game<'_> {
                      }
                      if rendered {
                          self.frame_stats.record(elapsed.as_secs_f32() * 1000.0);
@@ -83242,7 +83462,7 @@ index d45b62a..0b713cb 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18360,6 +19652,16 @@ impl Game<'_> {
+@@ -18360,6 +19661,16 @@ impl Game<'_> {
                  return;
              }
          }
@@ -83259,7 +83479,7 @@ index d45b62a..0b713cb 100644
          if self.pending_save.is_some() {
              match self.poll_closing_save() {
                  Ok(true) => crate::game::exit_app(event_loop),
-@@ -18379,7 +19681,12 @@ impl Game<'_> {
+@@ -18379,7 +19690,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -83273,7 +83493,7 @@ index d45b62a..0b713cb 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18392,12 +19699,23 @@ impl Game<'_> {
+@@ -18392,12 +19708,23 @@ impl Game<'_> {
              event_loop.exit();
              return;
          }
@@ -83299,7 +83519,7 @@ index d45b62a..0b713cb 100644
          self.pause_if_inactive();
          if self.options.frames.is_some() && self.started.elapsed() > self.options.timeout {
              self.error = Some("frame-limited run timed out".into());
-@@ -18433,6 +19751,17 @@ impl Game<'_> {
+@@ -18433,6 +19760,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -83317,7 +83537,7 @@ index d45b62a..0b713cb 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +19830,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +19839,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -83325,7 +83545,7 @@ index d45b62a..0b713cb 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +19875,10 @@ impl<'a> Game<'a> {
+@@ -18545,6 +19884,10 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -83336,7 +83556,7 @@ index d45b62a..0b713cb 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -18558,6 +19892,8 @@ impl<'a> Game<'a> {
+@@ -18558,6 +19901,8 @@ impl<'a> Game<'a> {
              destroying: HashMap::new(),
              destroy_delay: 0,
              use_delay: 0,
@@ -83345,7 +83565,7 @@ index d45b62a..0b713cb 100644
              creative,
              mode: if creative {
                  horizon_client::command::args::GameMode::Creative
-@@ -18719,6 +20055,8 @@ impl<'a> Game<'a> {
+@@ -18719,6 +20064,8 @@ impl<'a> Game<'a> {
              avatar: Default::default(),
              flash: 0,
              rain_sound_time: 0,
@@ -83354,7 +83574,7 @@ index d45b62a..0b713cb 100644
              lightning_seen: [0; 2],
              sleeping: None,
              sleep_timer: 0,
-@@ -18795,7 +20133,13 @@ impl<'a> Game<'a> {
+@@ -18795,7 +20142,13 @@ impl<'a> Game<'a> {
                  downloads
              }),
              skin_profiles: RefCell::new(horizon_client::skins::Resolver::new()),
@@ -83368,7 +83588,7 @@ index d45b62a..0b713cb 100644
              trim_slots: Vec::new(),
              cart_models: prepared.cart_models,
              riding: None,
-@@ -18885,6 +20229,8 @@ impl<'a> Game<'a> {
+@@ -18885,6 +20238,8 @@ impl<'a> Game<'a> {
              text_selection: Default::default(),
              saved_for_exit: false,
              pending_save: None,
@@ -83377,7 +83597,7 @@ index d45b62a..0b713cb 100644
              world_icon: None,
              forced_hit: None,
              tick_hit: None,
-@@ -18936,6 +20282,10 @@ impl<'a> Game<'a> {
+@@ -18936,6 +20291,10 @@ impl<'a> Game<'a> {
              border_renderer: Default::default(),
              border_state: Default::default(),
              tab_list: Default::default(),
@@ -83388,7 +83608,7 @@ index d45b62a..0b713cb 100644
              subtitles: Default::default(),
              adv: Default::default(),
              restore_player_state: true,
-@@ -19054,10 +20404,204 @@ impl WorldRestLoader {
+@@ -19054,10 +20413,204 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -83594,7 +83814,7 @@ index d45b62a..0b713cb 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19071,6 +20615,17 @@ impl Game<'_> {
+@@ -19071,6 +20624,17 @@ impl Game<'_> {
          }
          self.pending_entry = Some(entry);
          log::info!("Horizon: world entry waiting for world resources");
@@ -83612,7 +83832,7 @@ index d45b62a..0b713cb 100644
          Ok(true)
      }
  
-@@ -19094,6 +20649,20 @@ impl Game<'_> {
+@@ -19094,6 +20658,20 @@ impl Game<'_> {
                  self.finish_open_world(prepared?)?;
              }
          }
@@ -83633,7 +83853,7 @@ index d45b62a..0b713cb 100644
          if self.rest_loader.is_some() {
              return Ok(());
          }
-@@ -19103,6 +20672,12 @@ impl Game<'_> {
+@@ -19103,6 +20681,12 @@ impl Game<'_> {
                  horizon_client::title::Mode::Main | horizon_client::title::Mode::Multiplayer(_)
              )
          });
@@ -83646,7 +83866,7 @@ index d45b62a..0b713cb 100644
          world_loading::preload_world_data(
              on_world_screens,
              &self.options.resources,
-@@ -19111,6 +20686,34 @@ impl Game<'_> {
+@@ -19111,6 +20695,34 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -83681,7 +83901,7 @@ index d45b62a..0b713cb 100644
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +20763,31 @@ impl Game<'_> {
+@@ -19160,14 +20772,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -83716,7 +83936,7 @@ index d45b62a..0b713cb 100644
              return;
          }
          if !self
-@@ -19403,6 +21023,24 @@ impl Progress {
+@@ -19403,6 +21032,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -83741,7 +83961,7 @@ index d45b62a..0b713cb 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19463,11 +21101,56 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
+@@ -19463,11 +21110,56 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
      }
  }
  
@@ -83799,7 +84019,7 @@ index d45b62a..0b713cb 100644
      item_renderer: horizon_client::item_render::ItemRenderer,
      visibility: horizon_world::block_render::FaceVisibility,
      gameplay: GameplayTables,
-@@ -19487,6 +21170,304 @@ struct GameplayTables {
+@@ -19487,6 +21179,304 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -84104,7 +84324,7 @@ index d45b62a..0b713cb 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19495,8 +21476,32 @@ fn load_core(
+@@ -19495,8 +21485,32 @@ fn load_core(
      headless: bool,
      parallel: bool,
      progress: &Progress,
@@ -84138,7 +84358,7 @@ index d45b62a..0b713cb 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,37 +21513,73 @@ fn load_core(
+@@ -19508,37 +21522,73 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -84227,7 +84447,7 @@ index d45b62a..0b713cb 100644
              (
                  render.join(),
                  gameplay,
-@@ -19566,21 +21607,76 @@ fn load_core(
+@@ -19566,21 +21616,76 @@ fn load_core(
          render,
      }))
  }
@@ -84311,7 +84531,7 @@ index d45b62a..0b713cb 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19589,15 +21685,23 @@ fn gameplay_tables(
+@@ -19589,15 +21694,23 @@ fn gameplay_tables(
      );
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
@@ -84340,7 +84560,7 @@ index d45b62a..0b713cb 100644
          motion: motion?,
          behaviour_json,
          facts,
-@@ -19621,6 +21725,42 @@ fn load_resources(
+@@ -19621,6 +21734,42 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -84383,7 +84603,7 @@ index d45b62a..0b713cb 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19632,6 +21772,12 @@ fn load_resources(
+@@ -19632,6 +21781,12 @@ fn load_resources(
      let load_ui = |root: &std::path::Path| {
          if headless {
              UiResources::server(root)
@@ -84396,7 +84616,7 @@ index d45b62a..0b713cb 100644
          } else {
              UiResources::load(root, vanilla_root)
          }
-@@ -19655,22 +21801,49 @@ fn load_resources(
+@@ -19655,22 +21810,49 @@ fn load_resources(
                  started.elapsed().as_millis()
              );
              publish(ui, root);
@@ -84451,7 +84671,7 @@ index d45b62a..0b713cb 100644
              (Err(e), _) if packs => e.to_string(),
              (_, Ok(Err(e))) if packs => e,
              (_, Ok(Err(e))) => {
-@@ -19707,7 +21880,6 @@ fn load_resources(
+@@ -19707,7 +21889,6 @@ fn load_resources(
          collision,
      } = core;
      let assets = Arc::new(assets);
@@ -84459,7 +84679,7 @@ index d45b62a..0b713cb 100644
      let biomes = Arc::new(biomes);
      if let Some(folder) = launch_world {
          world_loading::preload_launch_world(folder, &root, assets.registry, biomes.clone());
-@@ -19746,16 +21918,73 @@ fn load_resources(
+@@ -19746,16 +21927,73 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -84537,7 +84757,7 @@ index d45b62a..0b713cb 100644
      if menu {
          log::info!(
              "Horizon: handoff CPU resources prepared on worker in {} ms",
-@@ -19767,7 +21996,14 @@ fn load_resources(
+@@ -19767,7 +22005,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -84553,7 +84773,7 @@ index d45b62a..0b713cb 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19775,6 +22011,15 @@ fn load_resources(
+@@ -19775,6 +22020,15 @@ fn load_resources(
          let handle = std::thread::Builder::new()
              .name("world-rest-loader".into())
              .spawn(move || {
@@ -84569,7 +84789,7 @@ index d45b62a..0b713cb 100644
                  let rest = load_world_rest(
                      &root,
                      &resources,
-@@ -19793,10 +22038,11 @@ fn load_resources(
+@@ -19793,10 +22047,11 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -84583,7 +84803,7 @@ index d45b62a..0b713cb 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +22069,11 @@ fn load_resources(
+@@ -19823,10 +22078,11 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -84597,7 +84817,7 @@ index d45b62a..0b713cb 100644
          }
          None
      };
-@@ -19864,49 +22111,62 @@ fn load_world_rest(
+@@ -19864,49 +22120,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -84676,7 +84896,7 @@ index d45b62a..0b713cb 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +22206,21 @@ fn load_world_rest(
+@@ -19946,14 +22215,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -84700,7 +84920,7 @@ index d45b62a..0b713cb 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -19980,13 +22247,19 @@ fn load_world_rest(
+@@ -19980,13 +22256,19 @@ fn load_world_rest(
  
  /// CPU mip chains for the block sprites and world border.
  fn prepare_renderer_textures(pack: &PackResources) -> horizon_client::gfx::PreparedTextures {
@@ -84722,7 +84942,7 @@ index d45b62a..0b713cb 100644
      )
      .with_pbr(
          &assets.pbr_normals,
-@@ -20054,6 +22327,7 @@ fn build_renderer(
+@@ -20054,6 +22336,7 @@ fn build_renderer(
          prepared,
          previous,
          api,
@@ -84730,7 +84950,7 @@ index d45b62a..0b713cb 100644
      ))?;
      renderer.hud.sprite_animations = atlas
          .sprite_animations
-@@ -20115,6 +22389,9 @@ pub(crate) fn loading_renderer(
+@@ -20115,6 +22398,9 @@ pub(crate) fn loading_renderer(
          None,
          previous,
          api,
@@ -84740,7 +84960,7 @@ index d45b62a..0b713cb 100644
      ))?;
      if let Some(atlas) = atlas {
          renderer.hud.sprite_animations = atlas
-@@ -20144,6 +22421,7 @@ fn hwnd(window: &Window) -> Option<isize> {
+@@ -20144,6 +22430,7 @@ fn hwnd(window: &Window) -> Option<isize> {
  pub(crate) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
      Frame {
          weather: &[],
@@ -84748,7 +84968,7 @@ index d45b62a..0b713cb 100644
          weather_time: horizon_client::weather::Time::new(0, 0.0),
          camera: glam::DVec3::new(0.5, 100.0, 0.5),
          yaw: 0.0,
-@@ -20450,6 +22728,9 @@ struct Loading {
+@@ -20450,6 +22737,9 @@ struct Loading {
      loaded: Option<std::result::Result<Loaded, String>>,
      renderer_job: Option<JoinHandle<std::result::Result<Renderer, String>>>,
      prepared_renderer: Option<Renderer>,
@@ -84758,7 +84978,7 @@ index d45b62a..0b713cb 100644
      /// The loader's `Done` arrived: its channel closing afterwards is expected.
      delivered: bool,
      handle: Option<JoinHandle<()>>,
-@@ -20458,12 +22739,90 @@ struct Loading {
+@@ -20458,12 +22748,90 @@ struct Loading {
      error: Option<Box<dyn std::error::Error>>,
  }
  impl Loading {
@@ -84849,7 +85069,7 @@ index d45b62a..0b713cb 100644
          if let Some(job) = &self.renderer_job {
              if !job.is_finished() {
                  return Ok(());
-@@ -20514,7 +22873,7 @@ impl Loading {
+@@ -20514,7 +22882,7 @@ impl Loading {
                          assets.texture_layers,
                          &assets.sprite_mips,
                          &assets.animations,
@@ -84858,7 +85078,7 @@ index d45b62a..0b713cb 100644
                          (&glint.0, glint.1, glint.2),
                          (&glint_armor.0, glint_armor.1, glint_armor.2),
                          (&forcefield.2, forcefield.0),
-@@ -20522,15 +22881,16 @@ impl Loading {
+@@ -20522,15 +22890,16 @@ impl Loading {
                          prepared,
                          Some(context),
                          api,
@@ -84877,7 +85097,7 @@ index d45b62a..0b713cb 100644
                      result
                  })?,
          );
-@@ -20583,6 +22943,8 @@ impl Loading {
+@@ -20583,6 +22952,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -84886,7 +85106,7 @@ index d45b62a..0b713cb 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20606,6 +22968,12 @@ impl Loading {
+@@ -20606,6 +22977,12 @@ impl Loading {
              stop
          });
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
@@ -84899,7 +85119,7 @@ index d45b62a..0b713cb 100644
          match loading_renderer(
              window.clone(),
              offscreen,
-@@ -20616,7 +22984,34 @@ impl Loading {
+@@ -20616,7 +22993,34 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -84934,7 +85154,7 @@ index d45b62a..0b713cb 100644
              }
              Err(e) => {
                  #[cfg(target_os = "windows")]
-@@ -20663,11 +23058,25 @@ impl Loading {
+@@ -20663,11 +23067,25 @@ impl Loading {
          };
          let bundle = self.gui.as_ref().expect("the menu bundle was just set");
          if let Some(renderer) = &mut self.renderer {
@@ -84961,7 +85181,7 @@ index d45b62a..0b713cb 100644
              return;
          }
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-@@ -20683,6 +23092,7 @@ impl Loading {
+@@ -20683,6 +23101,7 @@ impl Loading {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
                  horizon_client::hud::GUI_SCALE.store(self.settings.gui_scale, Ordering::Relaxed);
                  self.renderer = Some(r);
@@ -84969,7 +85189,7 @@ index d45b62a..0b713cb 100644
              }
              Err(e) => self.error = Some(e),
          }
-@@ -20716,6 +23126,8 @@ impl Loading {
+@@ -20716,6 +23135,8 @@ impl Loading {
              crate::game::exit_app(event_loop);
              return;
          }
@@ -84978,7 +85198,7 @@ index d45b62a..0b713cb 100644
          #[cfg(target_os = "android")]
          if self.shown
              && self
-@@ -20734,6 +23146,31 @@ impl Loading {
+@@ -20734,6 +23155,31 @@ impl Loading {
              ));
              return;
          }
@@ -85010,7 +85230,7 @@ index d45b62a..0b713cb 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,8 +23224,23 @@ impl Loading {
+@@ -20787,8 +23233,23 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -85034,7 +85254,7 @@ index d45b62a..0b713cb 100644
                          self.menu.perf.title_shown();
                      }
                  }
-@@ -20817,7 +23269,19 @@ impl Loading {
+@@ -20817,7 +23278,19 @@ impl Loading {
          }
      }
      fn finish(&mut self, loaded: Loaded) -> Result<Option<split::Split<'static>>> {
@@ -85054,7 +85274,7 @@ index d45b62a..0b713cb 100644
          let mut options = self.options.take().ok_or("loading already finished")?;
          options.resources = loaded.root.clone();
          // StartupMenu owns world selection until it can hand it to Game.
-@@ -20826,7 +23290,7 @@ impl Loading {
+@@ -20826,7 +23299,7 @@ impl Loading {
          let gui = self.gui.take().ok_or("missing menu bundle")?;
          let window = self.window.clone().ok_or("window closed")?;
          let renderer_at = Instant::now();
@@ -85063,7 +85283,7 @@ index d45b62a..0b713cb 100644
              renderer
                  .activate_replacement(self.renderer.as_mut().ok_or("missing loading renderer")?)?;
              // Glyphs are still being drawn into the loading atlas until this
-@@ -20848,16 +23312,35 @@ impl Loading {
+@@ -20848,16 +23321,35 @@ impl Loading {
              .filter(|r| r.matches_sprite_layout(loaded.pack.render.texture_layers))
          {
              let assets = &loaded.pack.render;
@@ -85109,7 +85329,7 @@ index d45b62a..0b713cb 100644
              renderer.hud.sprite_animations = gui
                  .atlas
                  .sprite_animations
-@@ -20882,6 +23365,10 @@ impl Loading {
+@@ -20882,6 +23374,10 @@ impl Loading {
                  rendering_api(&self.settings),
              )?
          };
@@ -85120,7 +85340,7 @@ index d45b62a..0b713cb 100644
          log::info!(
              "Horizon: world renderer ready after {} ms",
              self.started.elapsed().as_millis()
-@@ -20937,6 +23424,11 @@ impl Loading {
+@@ -20937,6 +23433,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -85132,7 +85352,7 @@ index d45b62a..0b713cb 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +23528,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +23537,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -85145,7 +85365,7 @@ index d45b62a..0b713cb 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +23564,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +23573,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -85156,7 +85376,7 @@ index d45b62a..0b713cb 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +23595,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +23604,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -85186,7 +85406,7 @@ index d45b62a..0b713cb 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21103,15 +23626,25 @@ fn loading_app(
+@@ -21103,15 +23635,25 @@ fn loading_app(
      vanilla_root: PathBuf,
      pack_error: Option<String>,
      started: Instant,
@@ -85214,7 +85434,7 @@ index d45b62a..0b713cb 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21126,6 +23659,7 @@ fn loading_app(
+@@ -21126,6 +23668,7 @@ fn loading_app(
          loaded: None,
          renderer_job: None,
          prepared_renderer: None,
@@ -85222,7 +85442,7 @@ index d45b62a..0b713cb 100644
          delivered: false,
          handle: Some(loader),
          shown: false,
-@@ -21140,22 +23674,53 @@ fn loading_app(
+@@ -21140,22 +23683,53 @@ fn loading_app(
  /// layouts are initialized before the first frame.
  #[cfg(target_os = "android")]
  fn ensure_factory_touch_layout() {
@@ -85290,7 +85510,7 @@ index d45b62a..0b713cb 100644
      }
  }
  
-@@ -21168,16 +23733,27 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21168,16 +23742,27 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
          options.spikes = Some(50.0);
      }
      horizon_client::spans::enable(options.spikes.is_some());
@@ -85319,7 +85539,7 @@ index d45b62a..0b713cb 100644
      )?))
  }
  
-@@ -21188,7 +23764,7 @@ fn run_loading(
+@@ -21188,7 +23773,7 @@ fn run_loading(
      pack_error: Option<String>,
      started: Instant,
  ) -> Result<()> {
@@ -85328,7 +85548,7 @@ index d45b62a..0b713cb 100644
      let result = new_event_loop()?.run_app(&mut app);
      narrator::stop();
      match &mut app {
-@@ -21290,7 +23866,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +23875,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -85337,7 +85557,7 @@ index d45b62a..0b713cb 100644
      if !synchronous_startup(&options) {
          return run_loading(options, early_settings, vanilla_root, None, started);
      }
-@@ -22237,4 +24813,5 @@ fn write_level_for_role(
+@@ -22237,4 +24822,5 @@ fn write_level_for_role(
  #[cfg(target_os = "android")]
  pub(crate) fn android_reset_bundled_mods() {
      android_bundled::reset();
@@ -98639,10 +98859,10 @@ index 0000000..f3b83c6
 +}
 diff --git a/crates/horizon-client/src/game/host_ping.rs b/crates/horizon-client/src/game/host_ping.rs
 new file mode 100644
-index 0000000..4a06f30
+index 0000000..76201f4
 --- /dev/null
 +++ b/crates/horizon-client/src/game/host_ping.rs
-@@ -0,0 +1,307 @@
+@@ -0,0 +1,379 @@
 +//! ZaRust host mode: the signal bars and the ping in milliseconds at the bottom
 +//! left of the screen while the game is connected to a server over the network.
 +//! Never in single player (the integrated server answers within the tick). It is
@@ -98653,6 +98873,18 @@ index 0000000..4a06f30
 +//! the F3 network chart uses). Until the first answer the server's own figure for
 +//! this player from the player list is shown, and "unknown" bars before either.
 +//! The bars follow `PlayerTabOverlay`'s thresholds (`tab_list::ping_sprite`).
++//!
++//! r90 (WORKLIST 76B): the indicator never blinks out while connected. It
++//! used to vanish three ways: drawn inside `hud_layers` before
++//! `batch.blur_at`, so any open screen blurred/covered it (and the
++//! `!debug && !voicechat::gui_open()` gate hid it outright); a sample
++//! older than [`STALE`] with no player-list figure fell back to -1, i.e.
++//! dark-grey "unknown" bars and no number at all; and its place came from
++//! the renderer's config size, not the batch being drawn. Now it is drawn
++//! beside the FPS badge in `Game::hud` (over every in-game screen), the
++//! last measured value stays up until a fresher one replaces it, and the
++//! place is the batch's own size. Before any measurement it shows the
++//! unknown bars with a `--ms` placeholder instead of nothing.
 +use super::*;
 +
 +// ---------------------------------------------------------------------------
@@ -98680,8 +98912,13 @@ index 0000000..4a06f30
 +/// A request this often, by the clock and not by ticks, so the number renews once
 +/// a second whatever the tick rate is.
 +const EVERY: Duration = Duration::from_secs(1);
-+/// An answer older than this is no longer shown as current.
++/// An answer older than this is no longer shown as current: the server's
++/// player-list figure takes over when it has one. With neither, the last
++/// answer stays up (r90) rather than the indicator blinking out.
 +const STALE: Duration = Duration::from_secs(10);
++/// Before any measurement at all: the number's placeholder, so the
++/// indicator's place is never empty while connected.
++const PLACEHOLDER: &str = "--ms";
 +
 +/// The number shown is the network's share of the round trip: from the request
 +/// leaving to its answer being read from the socket. Off: the whole time until
@@ -98745,6 +98982,21 @@ index 0000000..4a06f30
 +        "icon/ping_3" => rgba(255, 170, 0, 255),
 +        "icon/ping_2" => rgba(255, 70, 0, 255),
 +        _ => rgba(255, 0, 0, 255),
++    }
++}
++
++/// The latency to show: this client's own round trip while it is fresh,
++/// else the server's player-list figure for this player, else the last
++/// round trip however old (never blink out, r90), else -1 (unknown bars
++/// and the placeholder). The server's 0 is its "not measured yet", not a
++/// real 0 ms, so it never replaces a measured value.
++fn shown_latency(last: Option<(i32, Duration)>, server: Option<i32>) -> i32 {
++    match last {
++        Some((ms, age)) if age < STALE => ms,
++        _ => match server.filter(|&ms| ms > 0) {
++            Some(ms) => ms,
++            None => last.map_or(-1, |(ms, _)| ms),
++        },
 +    }
 +}
 +
@@ -98913,41 +99165,81 @@ index 0000000..4a06f30
 +        #[cfg(not(target_os = "android"))]
 +        let _ = line;
 +    }
-+    /// The bars and the number, over the HUD.
++    /// The bars and the number, over the HUD. Called from `Game::hud`
++    /// beside the FPS badge (r90), not from `hud_layers`: there it sat
++    /// before `batch.blur_at`, so every open screen blurred it into its
++    /// background and drew over it. The caller keeps only the whole-HUD
++    /// gates (F1, Zoomify's hide-HUD); F3 and the voice GUI no longer
++    /// hide it.
 +    pub(super) fn draw_host_ping(&mut self, batch: &mut HudBatch) {
-+        if !self.host_ping_on() {
++        if !self.host_ping_on() || self.player.is_none() {
 +            return;
 +        }
-+        let Some(size) = self
-+            .renderer
-+            .as_ref()
-+            .map(|r| [r.config.width as f32, r.config.height as f32])
-+        else {
-+            return;
-+        };
-+        let latency = match self.host_ping.last {
-+            Some((ms, at)) if at.elapsed() < STALE => ms,
-+            // The server's figure for this player (0 until its first update).
-+            _ => self.remote_own_latency().filter(|&ms| ms > 0).unwrap_or(-1),
-+        };
++        let latency = shown_latency(
++            self.host_ping.last.map(|(ms, at)| (ms, at.elapsed())),
++            self.remote_own_latency(),
++        );
 +        let sprite = horizon_client::tab_list::ping_sprite(latency);
 +        let name = sprite.replace("icon/", "gui/zarust/hud/");
 +        let scale = batch.scale.max(1.0);
-+        // Whole screen pixels.
-+        let x = (LEFT * size[0]).round() / scale;
-+        let y = size[1] / scale - BOTTOM - ICON.1;
++        // The batch's own size (r90: the renderer's config size could
++        // disagree with it for a frame around a resize/resolution
++        // change, putting the bars off the bottom edge, and a missing
++        // renderer hid them outright). Whole screen pixels.
++        let x = ((LEFT * batch.width * scale).round() / scale).max(0.0);
++        let y = (batch.height - BOTTOM - ICON.1).max(0.0);
 +        let atlas = &self.gui.atlas;
-+        batch.sprite_scaled(atlas, &name, x, y, ICON.0, ICON.1, u32::MAX);
-+        if latency < 0 {
-+            return;
-+        }
-+        let text = format!("{latency}{SUFFIX}");
++        // The player's own bars; the vanilla sprite of the same level if
++        // this atlas was built without them (sprite_scaled alone would
++        // silently draw nothing).
++        let bars = if atlas.sprites.contains_key(&name) {
++            name.as_str()
++        } else {
++            sprite
++        };
++        batch.sprite_scaled(atlas, bars, x, y, ICON.0, ICON.1, u32::MAX);
++        let text = if latency < 0 {
++            PLACEHOLDER.to_owned()
++        } else {
++            format!("{latency}{SUFFIX}")
++        };
++        let colour = level_colour(sprite);
 +        let font = ((scale * TEXT).floor().max(1.0) / scale).min(1.0);
 +        // The text's bottom (its 7-pixel digits) sits on the bars' bottom.
 +        let (tx, ty) = (x + ICON.0 + GAP, y + ICON.1 - 7.0 * font);
 +        let start = batch.vertices.len();
-+        batch.text(atlas, &text, tx, ty, level_colour(sprite), false);
++        batch.text(atlas, &text, tx, ty, colour, false);
 +        batch.scale_since(start, tx, ty, font, font);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{PLACEHOLDER, STALE, shown_latency};
++    use std::time::Duration;
++
++    #[test]
++    fn r90_ping_never_blinks_out() {
++        let fresh = Some((100, Duration::from_millis(200)));
++        let stale = Some((100, STALE + Duration::from_secs(60)));
++        // A fresh own round trip wins over the server's figure.
++        assert_eq!(shown_latency(fresh, Some(40)), 100);
++        assert_eq!(shown_latency(fresh, None), 100);
++        // Stale: the server's fresher figure takes over...
++        assert_eq!(shown_latency(stale, Some(40)), 40);
++        // ...but with no server figure (absent, or its unmeasured 0/-1)
++        // the last measured value stays up instead of unknown/no number.
++        assert_eq!(shown_latency(stale, None), 100);
++        assert_eq!(shown_latency(stale, Some(0)), 100);
++        assert_eq!(shown_latency(stale, Some(-1)), 100);
++        // Before any measurement: unknown bars + placeholder, and a
++        // server figure alone is shown as before.
++        assert_eq!(shown_latency(None, None), -1);
++        assert_eq!(shown_latency(None, Some(0)), -1);
++        assert_eq!(shown_latency(None, Some(85)), 85);
++        assert_eq!(PLACEHOLDER, "--ms");
++        // A real 0 ms round trip is shown, not treated as unmeasured.
++        assert_eq!(shown_latency(Some((0, Duration::ZERO)), None), 0);
 +    }
 +}
 diff --git a/crates/horizon-client/src/game/integrated.rs b/crates/horizon-client/src/game/integrated.rs
@@ -102881,7 +103173,7 @@ index 720d96e..780213c 100644
      /// its mob. A server's client places them itself too, as the server sends
      /// no passenger's position.
 diff --git a/crates/horizon-client/src/game/perspective.rs b/crates/horizon-client/src/game/perspective.rs
-index fbb1287..2b47835 100644
+index fbb1287..87263c6 100644
 --- a/crates/horizon-client/src/game/perspective.rs
 +++ b/crates/horizon-client/src/game/perspective.rs
 @@ -422,6 +422,14 @@ impl Game<'_> {
@@ -102927,7 +103219,32 @@ index fbb1287..2b47835 100644
              false,
              horizon_client::mobs::render::base_transform(m, partial, camera),
              m.extra.elytra.angles(partial),
-@@ -904,6 +924,10 @@ impl Game<'_> {
+@@ -863,7 +883,8 @@ impl Game<'_> {
+             return;
+         };
+         let sprites = &self.gui.atlas.sprites;
+-        let rect = cape.and_then(|c| sprites.get(c));
++        let cape_rect = cape.and_then(|c| sprites.get(c));
++        let rect = cape_rect;
+         let (Some(model), Some(rect)) = (
+             assets
+                 .player
+@@ -873,6 +894,14 @@ impl Game<'_> {
+             return;
+         };
+         let base = base * glam::Mat4::from_translation(glam::Vec3::new(0.0, 0.0, 0.125));
++        let overlay = if overlay == 0
++            && cape.is_some_and(|c| c.starts_with("capes/custom/"))
++            && cape_rect.is_some()
++        {
++            horizon_client::mobs::render::HD_CAPE
++        } else {
++            overlay
++        };
+         horizon_client::mobs::render_model(
+             model,
+             base,
+@@ -904,6 +933,10 @@ impl Game<'_> {
          light: u32,
          out: &mut Vec<horizon_client::mesher::Vertex>,
      ) {
@@ -102938,6 +103255,29 @@ index fbb1287..2b47835 100644
          let Some(rect) = m
              .cape
              .as_deref()
+@@ -925,12 +958,22 @@ impl Game<'_> {
+         if layers.is_some_and(|k| k.contains_key("humanoid")) {
+             base *= glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.053125, 0.06875));
+         }
++        let overlay = if m
++            .cape
++            .as_deref()
++            .is_some_and(|c| c.starts_with("capes/custom/"))
++        {
++            horizon_client::mobs::render::HD_CAPE
++        } else {
++            0
++        };
+         horizon_client::mobs::render::cape(
+             m,
+             partial,
+             base,
+             [rect.u0, rect.v0, rect.u1, rect.v1],
+             light,
++            overlay,
+             self.res.mob_data(),
+             out,
+         );
 diff --git a/crates/horizon-client/src/game/r25_inventory.rs b/crates/horizon-client/src/game/r25_inventory.rs
 new file mode 100644
 index 0000000..ba60a8f
@@ -105216,7 +105556,7 @@ index 470799b..76be1b6 100644
      pub(super) fn recipe_search_value(&mut self) -> String {
          if let Some(edit) = self.recipe_ui.search.as_mut() {
 diff --git a/crates/horizon-client/src/game/remote.rs b/crates/horizon-client/src/game/remote.rs
-index ade68e8..38837d2 100644
+index ade68e8..39e9bec 100644
 --- a/crates/horizon-client/src/game/remote.rs
 +++ b/crates/horizon-client/src/game/remote.rs
 @@ -6,6 +6,9 @@
@@ -105229,7 +105569,7 @@ index ade68e8..38837d2 100644
  use super::remote_chunks::{ChunkDecoder, ChunkFormat, Next};
  use super::{Dim, Game, Mining, Screen};
  use horizon_client::first_person::{Hand, SwingAnimation};
-@@ -424,6 +427,17 @@ enum OwnProfile {
+@@ -424,6 +427,20 @@ enum OwnProfile {
      Done(Option<horizon_client::skins::Textures>),
  }
  
@@ -105237,7 +105577,10 @@ index ade68e8..38837d2 100644
 +/// and which frame is in its atlas slot now.
 +pub(super) struct CustomCapeShown {
 +    cape: horizon_client::skins::custom_cape::CustomCape,
-+    since: std::time::Instant,
++    /// Render-cadence animation clock (custom_cape::Playback):
++    /// advanced once per rendered frame, never on the tick.
++    playback: horizon_client::skins::custom_cape::Playback,
++    last_render: Option<std::time::Instant>,
 +    frame: Option<usize>,
 +    /// Atlas slot whose background this cape has patched (v2 face capes
 +    /// patch their layout background once per slot, then only faces).
@@ -105247,7 +105590,7 @@ index ade68e8..38837d2 100644
  pub(super) struct Remote {
      pub session: Session,
      pub brand: String,
-@@ -462,6 +476,10 @@ pub(super) struct Remote {
+@@ -462,6 +479,10 @@ pub(super) struct Remote {
      sequence: i32,
      position_sender: horizon_client::player_sync::PositionSender,
      last_input: u8,
@@ -105258,7 +105601,7 @@ index ade68e8..38837d2 100644
      was_sprinting: bool,
      carried: Option<usize>,
      /// The last ClientboundPlayerAbilitiesPacket. Vanilla's LocalPlayer
-@@ -554,6 +572,28 @@ pub(super) struct Remote {
+@@ -554,6 +575,28 @@ pub(super) struct Remote {
      skin_textures: HashMap<u128, horizon_client::skins::Textures>,
      /// Active skin and cape from the services profile when the server sent none.
      own_profile: OwnProfile,
@@ -105287,7 +105630,7 @@ index ade68e8..38837d2 100644
      /// The skin texture each profile's players show, once its download is ready.
      skins: HashMap<u128, String>,
      listed: std::collections::HashSet<u128>,
-@@ -638,6 +678,36 @@ pub(super) struct Remote {
+@@ -638,6 +681,36 @@ pub(super) struct Remote {
      pub(super) debug_query: super::debug_keys::DebugQuery,
  }
  
@@ -105324,7 +105667,7 @@ index ade68e8..38837d2 100644
  /// The time a frame spends on chunk packets before it leaves the rest of
  /// the received events for the next frame. A batch of 25 to 60 columns
  /// (0.1 ms each on an M4 Pro) all in one frame was a 3 to 8 ms frame every
-@@ -648,6 +718,10 @@ const CHUNK_PACKETS_PER_FRAME: Duration = Duration::from_millis(1);
+@@ -648,6 +721,10 @@ const CHUNK_PACKETS_PER_FRAME: Duration = Duration::from_millis(1);
  /// decoding. Android boosts its chunk budget while retaining a frame bound;
  /// the queue continues progressing in order instead of causing a long burst.
  const BACKLOG_LIMIT: Duration = Duration::from_millis(50);
@@ -105335,7 +105678,7 @@ index ade68e8..38837d2 100644
  /// The open menu name of a server's horse inventory, then its chest's
  /// columns (the packet names no `MenuType`).
  const MOUNT_MENU: &str = "horizon:mount";
-@@ -732,6 +806,16 @@ impl Game<'_> {
+@@ -732,6 +809,16 @@ impl Game<'_> {
          cookies: Option<horizon_client::net::Cookies>,
          lan: bool,
      ) -> Result<()> {
@@ -105352,7 +105695,7 @@ index ade68e8..38837d2 100644
          super::world_loading::preload_server_loot(&self.options.resources);
          if self.defer_world_entry(super::PendingWorldEntry::Server {
              address: address.to_owned(),
-@@ -780,12 +864,15 @@ impl Game<'_> {
+@@ -780,12 +867,15 @@ impl Game<'_> {
      ) -> Result<()> {
          self.reset_tutorial();
          self.perf.world_opening();
@@ -105370,7 +105713,7 @@ index ade68e8..38837d2 100644
              .ok_or("Resources are incomplete: registries.json is missing or invalid. Click \"Prepare again\" in the launcher (or run horizon-prepare), then try again.")?;
          let lang = Arc::new(horizon_client::net::load_language(&root));
          // Options.createInformation: what the server learns about this player,
-@@ -946,7 +1033,7 @@ impl Game<'_> {
+@@ -946,7 +1036,7 @@ impl Game<'_> {
              brand: "unknown".into(),
              quiet_commands: false,
              mod_net: false,
@@ -105379,7 +105722,7 @@ index ade68e8..38837d2 100644
              status: lang
                  .get("connect.connecting")
                  .cloned()
-@@ -971,6 +1058,7 @@ impl Game<'_> {
+@@ -971,6 +1061,7 @@ impl Game<'_> {
              sequence: 0,
              position_sender: Default::default(),
              last_input: 0,
@@ -105387,7 +105730,7 @@ index ade68e8..38837d2 100644
              was_sprinting: false,
              carried: None,
              abilities: None,
-@@ -1012,6 +1100,16 @@ impl Game<'_> {
+@@ -1012,6 +1103,16 @@ impl Game<'_> {
              tab_players: HashMap::new(),
              skin_textures: HashMap::new(),
              own_profile: OwnProfile::Idle,
@@ -105404,7 +105747,7 @@ index ade68e8..38837d2 100644
              skins: HashMap::new(),
              listed: Default::default(),
              online_mode: false,
-@@ -1056,20 +1154,43 @@ impl Game<'_> {
+@@ -1056,20 +1157,43 @@ impl Game<'_> {
          // The player's advancements and statistics are the server's.
          self.adv = Default::default();
          self.stats = Default::default();
@@ -105448,7 +105791,7 @@ index ade68e8..38837d2 100644
          self.hud_disconnected();
          // Vanilla's Hud also ticks on the title and connect screens, so the
          // action bar has run out by the next world; Horizon's ticks in one.
-@@ -1085,8 +1206,12 @@ impl Game<'_> {
+@@ -1085,8 +1209,12 @@ impl Game<'_> {
              r.session.disconnect();
          }
          super::lan::forget_sync_data();
@@ -105461,7 +105804,7 @@ index ade68e8..38837d2 100644
          self.code_of_conduct = None;
          self.reset_tutorial();
          self.close_dialogs();
-@@ -1101,11 +1226,29 @@ impl Game<'_> {
+@@ -1101,11 +1229,29 @@ impl Game<'_> {
          // Single player's server thread saves the world before the title shows.
          let single_player = match self.integrated.take() {
              Some(server) => {
@@ -105491,7 +105834,7 @@ index ade68e8..38837d2 100644
          // A splitscreen player leaving says nothing of where P1 plays.
          if !self.options.split_guest {
              horizon_client::crash::clear_detail("Server");
-@@ -1116,7 +1259,11 @@ impl Game<'_> {
+@@ -1116,7 +1262,11 @@ impl Game<'_> {
          self.score.board = Default::default();
          self.streaming = Streaming::new(Arc::new(NoTerrain), self.pack.context.clone(), 1);
          self.streaming.paused = true;
@@ -105503,7 +105846,7 @@ index ade68e8..38837d2 100644
          self.player = None;
          self.potions = Default::default();
          // The vehicle went with the level: an id kept here would seat the
-@@ -1133,19 +1280,35 @@ impl Game<'_> {
+@@ -1133,19 +1283,35 @@ impl Game<'_> {
          self.pickups.clear();
          self.score.board = Default::default();
          self.tab_list = Default::default();
@@ -105539,7 +105882,7 @@ index ade68e8..38837d2 100644
          if single_player && reason.is_none() {
              self.title = Some(title);
              self.capture(false);
-@@ -1179,6 +1342,25 @@ impl Game<'_> {
+@@ -1179,6 +1345,25 @@ impl Game<'_> {
              r.session.send(packet);
          }
      }
@@ -105565,7 +105908,7 @@ index ade68e8..38837d2 100644
      fn next_sequence(&mut self) -> i32 {
          let r = self.remote.as_mut().expect("remote");
          r.sequence += 1;
-@@ -1719,12 +1901,17 @@ impl Game<'_> {
+@@ -1719,12 +1904,17 @@ impl Game<'_> {
          let overdue = r
              .backlog_since
              .is_some_and(|since| since.elapsed() >= BACKLOG_LIMIT);
@@ -105584,7 +105927,7 @@ index ade68e8..38837d2 100644
                  Duration::from_millis(2)
              } else {
                  Duration::from_micros(1200)
-@@ -1760,6 +1947,10 @@ impl Game<'_> {
+@@ -1760,6 +1950,10 @@ impl Game<'_> {
                          }
                      };
                      if let C::LevelChunkWithLight(p) = *packet {
@@ -105595,7 +105938,7 @@ index ade68e8..38837d2 100644
                          self.remote_chunk(&p, Some((&format, column)));
                      }
                      chunks += started.map_or(Duration::ZERO, |t| t.elapsed());
-@@ -1768,6 +1959,10 @@ impl Game<'_> {
+@@ -1768,6 +1962,10 @@ impl Game<'_> {
              };
              match event {
                  Event::Status(s) => {
@@ -105606,7 +105949,7 @@ index ade68e8..38837d2 100644
                      if let Some(r) = self.remote.as_mut() {
                          r.status = s;
                      }
-@@ -1777,6 +1972,10 @@ impl Game<'_> {
+@@ -1777,6 +1975,10 @@ impl Game<'_> {
                      name,
                      uuid,
                  } => {
@@ -105617,7 +105960,7 @@ index ade68e8..38837d2 100644
                      self.set_registries(registries);
                      self.extras_joined();
                      // handleLogin: the level loading screen replaces any dialog.
-@@ -1911,6 +2110,15 @@ impl Game<'_> {
+@@ -1911,6 +2113,15 @@ impl Game<'_> {
              };
              r.backlog = events;
          }
@@ -105633,7 +105976,7 @@ index ade68e8..38837d2 100644
          self.send_suggestion_request();
          Ok(())
      }
-@@ -2908,10 +3116,21 @@ impl Game<'_> {
+@@ -2908,10 +3119,21 @@ impl Game<'_> {
              C::CustomPayload(p) if p.channel == horizon_protocol::mod_net::CHANNEL => {
                  self.remote_native_net(&p.data);
              }
@@ -105655,7 +105998,7 @@ index ade68e8..38837d2 100644
              }
              C::Login(p) => {
                  self.test_highlights.clear();
-@@ -3032,10 +3251,25 @@ impl Game<'_> {
+@@ -3032,10 +3254,25 @@ impl Game<'_> {
                      renderer.remove_columns([(x, z)]);
                  }
              }
@@ -105683,7 +106026,7 @@ index ade68e8..38837d2 100644
                  }));
              }
              C::BlockUpdate(p) => self.server_block(p.pos, p.state),
-@@ -3924,7 +4158,16 @@ impl Game<'_> {
+@@ -3924,7 +4161,16 @@ impl Game<'_> {
                      duration: p.duration,
                  };
                  if self.remote.as_ref().is_some_and(|r| r.entity_id == p.id) {
@@ -105701,7 +106044,7 @@ index ade68e8..38837d2 100644
                  } else if let Some(m) = self.mobs.iter_mut().find(|m| m.id == p.id as u32) {
                      m.swing_hand_modified(hand == Hand::Off, animation);
                  }
-@@ -4014,6 +4257,7 @@ impl Game<'_> {
+@@ -4014,6 +4260,7 @@ impl Game<'_> {
              // another clock (the End's) must not overwrite day_time, or the
              // sky follows game_time and looks inverted vs the server's day.
              C::SetTime(p) => {
@@ -105709,7 +106052,7 @@ index ade68e8..38837d2 100644
                  self.world.game_time = p.game_time;
                  self.remote_clock_tick();
                  let clock = {
-@@ -4037,6 +4281,16 @@ impl Game<'_> {
+@@ -4037,6 +4284,16 @@ impl Game<'_> {
                          .cloned()
                  };
                  if let Some(c) = clock {
@@ -105726,7 +106069,7 @@ index ade68e8..38837d2 100644
                      self.world.day_time = c.total_ticks;
                      if let Some(r) = self.remote.as_mut() {
                          r.clock = Some(c.clock);
-@@ -4286,9 +4540,13 @@ impl Game<'_> {
+@@ -4286,9 +4543,13 @@ impl Game<'_> {
                  if p.overlay {
                      self.say_system_queued(&text);
                      self.titles.set_overlay(text, false);
@@ -105743,7 +106086,7 @@ index ade68e8..38837d2 100644
                  }
              }
              C::PlayerChat(p) => {
-@@ -4364,6 +4622,22 @@ impl Game<'_> {
+@@ -4364,6 +4625,22 @@ impl Game<'_> {
                      return Ok(());
                  };
                  let signature = signature.filter(|_| validated == secure_chat::Validated::Signed);
@@ -105766,7 +106109,7 @@ index ade68e8..38837d2 100644
                  // ChatListener.handlePlayerChatMessage: Only Show Secure Chat
                  // shows the signed content, never the server's replacement.
                  // The narrator says the message's own decorated content
-@@ -4389,14 +4663,30 @@ impl Game<'_> {
+@@ -4389,14 +4666,30 @@ impl Game<'_> {
                      p.unsigned_content.as_ref(),
                      &line,
                  );
@@ -105797,7 +106140,7 @@ index ade68e8..38837d2 100644
                  self.handle_player_chat(line, None, ChatTrust::Secure, narration);
              }
              C::DeleteChat(p) => self.handle_delete_chat(&p.signature)?,
-@@ -4418,6 +4708,10 @@ impl Game<'_> {
+@@ -4418,6 +4711,10 @@ impl Game<'_> {
                                  r.tab_players.entry(e.uuid).or_insert_with(|| {
                                      horizon_client::tab_list::TabPlayer::new(e.uuid, name.clone())
                                  });
@@ -105808,7 +106151,7 @@ index ade68e8..38837d2 100644
                                  if let Some(t) = e.properties.iter().find(|p| p.name == "textures")
                                  {
                                      // Without the services' profile property keys a
-@@ -4474,10 +4768,18 @@ impl Game<'_> {
+@@ -4474,10 +4771,18 @@ impl Game<'_> {
                  if let Some(r) = self.remote.as_mut() {
                      for u in p.uuids {
                          r.players.remove(&u);
@@ -105827,7 +106170,7 @@ index ade68e8..38837d2 100644
                          r.listed.remove(&u);
                      }
                  }
-@@ -4730,6 +5032,24 @@ impl Game<'_> {
+@@ -4730,6 +5035,24 @@ impl Game<'_> {
      /// The player list's view of the connection: the listed players (with
      /// their downloaded skins once ready), online mode, and which players
      /// are in the level with an upside-down name.
@@ -105852,7 +106195,7 @@ index ade68e8..38837d2 100644
      pub(super) fn remote_tab_players(
          &mut self,
      ) -> Option<(Vec<horizon_client::tab_list::TabPlayer>, bool, Vec<u128>)> {
-@@ -4772,6 +5092,10 @@ impl Game<'_> {
+@@ -4772,6 +5095,10 @@ impl Game<'_> {
      pub(super) fn resolve_inline_profiles(&mut self, profiles: &[serde_json::Value]) {
          use horizon_client::skins;
          for profile in profiles {
@@ -105863,7 +106206,7 @@ index ade68e8..38837d2 100644
              let skin = skins::head_skin(
                  profile,
                  &mut self.skin_profiles.borrow_mut(),
-@@ -4805,6 +5129,302 @@ impl Game<'_> {
+@@ -4805,6 +5132,361 @@ impl Game<'_> {
              }
          }
      }
@@ -105931,15 +106274,25 @@ index ade68e8..38837d2 100644
 +                let hash_hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
 +                if let Some(cape) = custom_cape_cache_read(&hash_hex) {
 +                    if let Some(r) = self.remote.as_mut() {
-+                        r.custom_capes.insert(
-+                            uuid,
-+                            CustomCapeShown {
-+                                cape,
-+                                since: std::time::Instant::now(),
-+                                frame: None,
-+                                background_slot: None,
-+                            },
-+                        );
++                        // A roster re-send for the cape already shown
++                        // must not restart its animation clock or
++                        // force a re-patch (visible flicker).
++                        let shown = r
++                            .custom_capes
++                            .get(&uuid)
++                            .is_some_and(|e| e.cape.hash == cape.hash);
++                        if !shown {
++                            r.custom_capes.insert(
++                                uuid,
++                                CustomCapeShown {
++                                    cape,
++                                    playback: Default::default(),
++                                    last_render: None,
++                                    frame: None,
++                                    background_slot: None,
++                                },
++                            );
++                        }
 +                    }
 +                    return;
 +                }
@@ -105974,15 +106327,22 @@ index ade68e8..38837d2 100644
 +                        custom_cape_cache_write(&cape);
 +                        if let Some(r) = self.remote.as_mut() {
 +                            r.custom_cape_parts.remove(&uuid);
-+                            r.custom_capes.insert(
-+                                uuid,
-+                                CustomCapeShown {
-+                                    cape,
-+                                    since: std::time::Instant::now(),
-+                                    frame: None,
-+                                    background_slot: None,
-+                                },
-+                            );
++                            let shown = r
++                                .custom_capes
++                                .get(&uuid)
++                                .is_some_and(|e| e.cape.hash == cape.hash);
++                            if !shown {
++                                r.custom_capes.insert(
++                                    uuid,
++                                    CustomCapeShown {
++                                        cape,
++                                        playback: Default::default(),
++                                        last_render: None,
++                                        frame: None,
++                                        background_slot: None,
++                                    },
++                                );
++                            }
 +                        }
 +                    }
 +                }
@@ -106028,13 +106388,17 @@ index ade68e8..38837d2 100644
 +                },
 +            ));
 +        }
-+        self.custom_cape_animate();
++        // No animation advance here: the 20 Hz tick sampled the
++        // frame at a vsync-unaligned instant and queued a patch the
++        // render then superseded (extra upload, irregular holds).
++        // custom_cape_animate runs once per rendered frame only.
 +    }
-+    /// ZaRust R79: advance custom cape animation. Called every rendered frame
-+    /// (game.rs render) as well as on the tick: at the 20 Hz tick a 120 fps
-+    /// video cape stepped in 50 ms jumps. The frame is a pure function of
-+    /// elapsed time, and the atlas patch uploads only when the frame changes,
-+    /// so a static cape costs one comparison per frame and nothing else.
++    /// ZaRust R79/R90: advance custom cape animation, once per
++    /// rendered frame (game.rs render) and never on the tick: the
++    /// playback clock is locked to the render cadence
++    /// (custom_cape::Playback), so holds are regular and the atlas
++    /// patch uploads only when the presented frame changes. A
++    /// static cape costs one comparison per frame and nothing else.
 +    pub(super) fn custom_cape_animate(&mut self) {
 +        // The own cape animates through the same path, keyed by the local profile.
 +        if let Some(r) = self.remote.as_mut() {
@@ -106046,7 +106410,8 @@ index ade68e8..38837d2 100644
 +                        own,
 +                        CustomCapeShown {
 +                            cape,
-+                            since: std::time::Instant::now(),
++                            playback: Default::default(),
++                            last_render: None,
 +                            frame: None,
 +                            background_slot: None,
 +                        },
@@ -106061,14 +106426,37 @@ index ade68e8..38837d2 100644
 +        let Some(r) = self.remote.as_mut() else {
 +            return;
 +        };
++        let now = std::time::Instant::now();
++        // One patch per cape location per render: two wearers of the
++        // same cape share one atlas slot, and patching it from both
++        // entries' clocks flip-flopped the slot between two phases.
++        let mut patched: std::collections::HashMap<
++            String,
++            (usize, Option<usize>, horizon_client::skins::custom_cape::Playback),
++        > =
++            std::collections::HashMap::new();
 +        for entry in r.custom_capes.values_mut() {
++            let dt_us = entry
++                .last_render
++                .map(|last| now.duration_since(last).as_micros() as u64)
++                .unwrap_or(0);
++            entry.last_render = Some(now);
 +            if !entry.cape.animated() && entry.frame.is_some() {
 +                continue;
 +            }
-+            let frame = entry
-+                .cape
-+                .frame_at(entry.since.elapsed().as_millis() as u64);
++            entry.playback.advance(dt_us);
++            if let Some(&(frame, slot, playback)) = patched.get(entry.cape.location()) {
++                entry.frame = Some(frame);
++                entry.background_slot = slot;
++                entry.playback = playback;
++                continue;
++            }
++            let frame = entry.playback.frame(&entry.cape);
 +            if entry.frame == Some(frame) && entry.background_slot.is_some() {
++                patched.insert(
++                    entry.cape.location().to_owned(),
++                    (frame, entry.background_slot, entry.playback),
++                );
 +                continue;
 +            }
 +            if patch_custom_cape(
@@ -106080,6 +106468,10 @@ index ade68e8..38837d2 100644
 +                frame,
 +            ) {
 +                entry.frame = Some(frame);
++                patched.insert(
++                    entry.cape.location().to_owned(),
++                    (frame, entry.background_slot, entry.playback),
++                );
 +            }
 +        }
 +    }
@@ -106117,6 +106509,16 @@ index ade68e8..38837d2 100644
 +    let (layout_w, layout_h) = cape.layout_size();
 +    let slot_x = (slot_rect.u0 * atlas.0).round() as u32;
 +    let slot_y = (slot_rect.v0 * atlas.1).round() as u32;
++    // Coalesce: a still-queued patch for this slot (the frame was
++    // not drawn, or the surface was lost) is superseded by this
++    // one. Uploading every queued frame in one encoder was a
++    // hitch, and the queue grew without bound while no frame drew.
++    patches.retain(|p| {
++        !(p.x >= slot_x
++            && p.y >= slot_y
++            && p.x + p.width <= slot_x + layout_w.max(cape.frame_w)
++            && p.y + p.height <= slot_y + layout_h.max(cape.frame_h))
++    });
 +    let mut push = |x: u32, y: u32, width: u32, height: u32, rgba: Vec<u8>| {
 +        patches.push(horizon_client::font::Patch {
 +            x: slot_x + x,
@@ -106166,7 +106568,7 @@ index ade68e8..38837d2 100644
      fn poll_own_profile(&mut self) {
          let Some(r) = self.remote.as_mut() else {
              return;
-@@ -4842,6 +5462,36 @@ impl Game<'_> {
+@@ -4842,6 +5524,36 @@ impl Game<'_> {
              return;
          };
          let local = local.unwrap_or(r.profile);
@@ -106203,7 +106605,7 @@ index ade68e8..38837d2 100644
          let mut entries = skin_entries(
              &r.level_players,
              &r.skin_textures,
-@@ -4944,6 +5594,71 @@ impl Game<'_> {
+@@ -4944,6 +5656,71 @@ impl Game<'_> {
              }
              capes.insert(local, OFFLINE.into());
          }
@@ -106275,7 +106677,7 @@ index ade68e8..38837d2 100644
          // PlayerInfo.getSkin: the downloaded skin and its model, else the
          // profile's default skin (DefaultPlayerSkin.get), slim or wide.
          let skin_of = |skins: &HashMap<u128, String>, uuid: u128| match skins.get(&uuid) {
-@@ -5104,6 +5819,24 @@ impl Game<'_> {
+@@ -5104,6 +5881,24 @@ impl Game<'_> {
      /// drawn; if not (new, or its slot taken), its image is queued for upload
      /// again and it is drawn from the next frame.
      fn again_skin(&mut self, location: &str) -> bool {
@@ -106300,7 +106702,7 @@ index ade68e8..38837d2 100644
          let mut downloads = self.skin_downloads.borrow_mut();
          // A slot without its sprite (the atlas was rebuilt, or the upload
          // never happened) counts as missing, so the skin is stored again.
-@@ -5134,6 +5867,31 @@ impl Game<'_> {
+@@ -5134,6 +5929,31 @@ impl Game<'_> {
      pub(super) fn face_skin(&mut self, uuid: u128, skin: &str) -> String {
          self.drawn_skin(uuid, (skin.to_owned(), false)).0
      }
@@ -106332,7 +106734,7 @@ index ade68e8..38837d2 100644
      /// ChatType.Bound.decorate (`Decoration::Chat`) and `decorateNarration`
      /// (`Decoration::Narration`): the chat type's decoration from the
      /// server's registry, applied to `content`.
-@@ -5226,6 +5984,16 @@ impl Game<'_> {
+@@ -5226,6 +6046,16 @@ impl Game<'_> {
              self.end.remote_eye_motion(id as u32, velocity);
          }
      }
@@ -106349,7 +106751,7 @@ index ade68e8..38837d2 100644
      fn apply_remote_health(&mut self) {
          let Some((health, food, saturation)) = self.remote.as_ref().map(|r| r.health) else {
              return;
-@@ -5430,6 +6198,8 @@ impl Game<'_> {
+@@ -5430,6 +6260,8 @@ impl Game<'_> {
              return;
          }
          r.level_load.finish();
@@ -106358,7 +106760,7 @@ index ade68e8..38837d2 100644
          if !r.loaded_sent {
              r.loaded_sent = true;
              self.send(S::PlayerLoaded(Empty));
-@@ -5448,8 +6218,12 @@ impl Game<'_> {
+@@ -5448,8 +6280,12 @@ impl Game<'_> {
          // Client mods tick on any server, single player's own included.
          self.tick_mods();
          self.native_net.to_server = 0;
@@ -106371,7 +106773,7 @@ index ade68e8..38837d2 100644
          // Minecraft.tick sends this even when the player cannot tick yet,
          // including while waiting for chunks. Keep it outside early returns.
          if self.remote.as_ref().is_some_and(|r| r.joined) {
-@@ -5541,13 +6315,14 @@ impl Game<'_> {
+@@ -5541,13 +6377,14 @@ impl Game<'_> {
          self.tick_client_effects();
          // Player.tick's sleep counter (the darkening and the wake-up fade).
          self.sleep_timer = super::tick_sleep_timer(self.sleep_timer, self.sleeping.is_some());
@@ -106387,7 +106789,7 @@ index ade68e8..38837d2 100644
          let Some(player) = self.player.as_mut() else {
              return Ok(());
          };
-@@ -5616,6 +6391,7 @@ impl Game<'_> {
+@@ -5616,6 +6453,7 @@ impl Game<'_> {
          // The server sends no passenger's position: they sit where their
          // vehicles are now.
          self.position_riders();
@@ -106395,7 +106797,7 @@ index ade68e8..38837d2 100644
          // Entity.getFluidInteractionBox asks the vehicle: a boat afloat shelters
          // its passenger's eyes (AbstractBoat.modifyPassengerFluidInteractionBox).
          let boat = self
-@@ -5978,6 +6754,7 @@ impl Game<'_> {
+@@ -5978,6 +6816,7 @@ impl Game<'_> {
          }
      }
      fn tick_remote_entities(&mut self, running: bool) {
@@ -106403,7 +106805,7 @@ index ade68e8..38837d2 100644
          if running {
              self.tick_text_displays();
              self.tick_remote_ominous_item_spawners();
-@@ -6524,7 +7301,17 @@ impl Game<'_> {
+@@ -6524,7 +7363,17 @@ impl Game<'_> {
          }
      }
      /// LocalPlayer.sendPosition plus input, sprint and held-slot updates.
@@ -106422,7 +106824,7 @@ index ade68e8..38837d2 100644
          let Some(p) = self.player.as_ref() else {
              return;
          };
-@@ -6917,10 +7704,65 @@ impl Game<'_> {
+@@ -6917,10 +7766,65 @@ impl Game<'_> {
          if self.hands_busy() {
              return;
          }
@@ -106488,7 +106890,7 @@ index ade68e8..38837d2 100644
      }
  
      /// `Minecraft.startUseItem`'s entity turn for `hand`: Interact goes to
-@@ -6973,7 +7815,20 @@ impl Game<'_> {
+@@ -6973,7 +7877,20 @@ impl Game<'_> {
              }) {
                  self.open_cart_command_block(hit.id as u32);
              }
@@ -106510,7 +106912,7 @@ index ade68e8..38837d2 100644
                  self.swing_arm();
              }
              return true;
-@@ -6996,7 +7851,11 @@ impl Game<'_> {
+@@ -6996,7 +7913,11 @@ impl Game<'_> {
                  .is_some_and(|r| r.level_players.contains_key(&id));
              if !player && self.remote_mob_takes(i, hand) {
                  self.remote_feed_particles(i, hand);
@@ -106523,7 +106925,7 @@ index ade68e8..38837d2 100644
                  return true;
              }
          }
-@@ -7006,7 +7865,7 @@ impl Game<'_> {
+@@ -7006,7 +7927,7 @@ impl Game<'_> {
      /// `Minecraft.startUseItem`'s block turn for `hand`: a use that swung drops
      /// the hand (`LocalPlayer.itemUsed`) when it spent the held item or the
      /// player has infinite materials.
@@ -106532,7 +106934,7 @@ index ade68e8..38837d2 100644
          let before = self.with_hand(hand, |g| g.held().map(|s| s.count));
          let swings = self.swings_started;
          let done = self.remote_use_item_on(hand);
-@@ -7040,22 +7899,13 @@ impl Game<'_> {
+@@ -7040,22 +7961,13 @@ impl Game<'_> {
                      && (self.stack_in(self.selected).is_some() || self.offhand.is_some()))
                  && self.shelf_hit(&hit).is_some();
              let spectator = self.spectator();
@@ -106561,7 +106963,7 @@ index ade68e8..38837d2 100644
              };
              // DebugStickItem.useOn once the block passed: SUCCESS on the client
              // too (the hand swings below); only the server changes the block.
-@@ -7097,6 +7947,91 @@ impl Game<'_> {
+@@ -7097,6 +8009,91 @@ impl Game<'_> {
                  && held
                      .as_ref()
                      .is_some_and(|s| self.armor_stand_spawn(&hit, s).is_some());
@@ -106653,7 +107055,7 @@ index ade68e8..38837d2 100644
              let seq = self.next_sequence();
              let cursor = [
                  (hit.point[0] - f64::from(hit.pos[0])) as f32,
-@@ -7166,6 +8101,17 @@ impl Game<'_> {
+@@ -7166,6 +8163,17 @@ impl Game<'_> {
                  // and the click ends.
                  self.with_hand(hand, Game::swing_arm);
                  return true;
@@ -106671,7 +107073,7 @@ index ade68e8..38837d2 100644
              } else if let Some(stack) = held.as_ref()
                  && (self.predict_item_on_block(stack, &hit)
                      || self.predict_map_on_banner(stack, &hit))
-@@ -7338,19 +8284,39 @@ impl Game<'_> {
+@@ -7338,19 +8346,39 @@ impl Game<'_> {
          &mut self,
          hit: &super::Hit,
          held: Option<&ItemStack>,
@@ -106712,7 +107114,7 @@ index ade68e8..38837d2 100644
              return (InteractionResult::Pass, DryUse::default());
          }
          // BeehiveBlock.useItemOn: shears or a glass bottle on a full hive
-@@ -7381,15 +8347,16 @@ impl Game<'_> {
+@@ -7381,15 +8409,16 @@ impl Game<'_> {
          let player = self.use_context();
          self.with_level(|b, level, _| {
              let mut level = DryLevel::new(level);
@@ -106738,7 +107140,7 @@ index ade68e8..38837d2 100644
              (result, (level.changed.into_iter().collect(), level.sounds))
          })
      }
-@@ -7523,6 +8490,23 @@ impl Game<'_> {
+@@ -7523,6 +8552,23 @@ impl Game<'_> {
          let Some(held) = self.with_hand(hand, |g| g.held().cloned()) else {
              return false;
          };
@@ -106762,7 +107164,7 @@ index ade68e8..38837d2 100644
          let seq = self.next_sequence();
          self.send(S::UseItem(play::UseItem {
              hand: hand_id(hand),
-@@ -7543,6 +8527,13 @@ impl Game<'_> {
+@@ -7543,6 +8589,13 @@ impl Game<'_> {
          if self.with_hand(hand, |g| g.start_mod_use(&held)) {
              return true;
          }
@@ -106776,7 +107178,7 @@ index ade68e8..38837d2 100644
          // Item.use: Equippable.swapWithEquipmentSlot runs on this client too, so
          // the armor slot and the hand change at once (the server confirms).
          if info.equip_slot.is_some() && self.with_hand(hand, |g| g.equip_from_hand(&held)) {
-@@ -7692,9 +8683,15 @@ impl Game<'_> {
+@@ -7692,9 +8745,15 @@ impl Game<'_> {
                  self.creative || self.projectile_slot("minecraft:crossbow").is_some()
              }
              // TridentItem.use: not about to break, Riptide only in water or rain.
@@ -106793,7 +107195,7 @@ index ade68e8..38837d2 100644
              }
              // SpyglassItem.use (its sound is the server's).
              "minecraft:spyglass" => true,
-@@ -7718,7 +8715,12 @@ impl Game<'_> {
+@@ -7718,7 +8777,12 @@ impl Game<'_> {
          if start {
              self.start_using_item();
          }
@@ -106807,7 +107209,7 @@ index ade68e8..38837d2 100644
      }
      /// `InstrumentItem.use` on this client: unless the horn is on cooldown,
      /// it is held up, plays its sound at the player and starts its cooldown.
-@@ -7777,25 +8779,35 @@ impl Game<'_> {
+@@ -7777,25 +8841,35 @@ impl Game<'_> {
              };
              if self.remote_use_item(hand) {
                  self.heights.item_used(hand);
@@ -106844,7 +107246,7 @@ index ade68e8..38837d2 100644
          }
      }
      /// `LivingEntity.updatingUsingItem` on a server client: an item held in
-@@ -7949,6 +8961,9 @@ impl Game<'_> {
+@@ -7949,6 +9023,9 @@ impl Game<'_> {
                  self.toggles
                      .button(3, pressed, false, self.settings.toggle_use);
                  self.right = self.toggles.is_down(3);
@@ -106854,7 +107256,7 @@ index ade68e8..38837d2 100644
                  Some(Button::Use)
              }
              MouseButton::Middle => Some(Button::Pick),
-@@ -8305,6 +9320,16 @@ impl Game<'_> {
+@@ -8305,6 +9382,16 @@ impl Game<'_> {
      /// runs the client half of `Item.releaseUsing` (a Riptide launch moves the
      /// player itself). Vanilla reaches it both when the use key is let go and,
      /// in the same tick, when a keybind opens a screen.
@@ -106871,7 +107273,7 @@ index ade68e8..38837d2 100644
      fn release_remote_use(&mut self) {
          self.send(S::PlayerAction(play::PlayerAction {
              action: 6,
-@@ -9542,6 +10567,428 @@ fn synced_local_use(
+@@ -9542,6 +10629,428 @@ fn synced_local_use(
  
  struct RemoteInputWorld<'g, 'a>(&'g mut Game<'a>);
  
@@ -107300,7 +107702,7 @@ index ade68e8..38837d2 100644
  struct RemoteUseWorld<'g, 'a>(&'g mut Game<'a>);
  
  impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_> {
-@@ -9550,7 +10997,18 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
+@@ -9550,7 +11059,18 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
          if self.0.pad.touch_shield {
              return false;
          }
@@ -107320,7 +107722,7 @@ index ade68e8..38837d2 100644
      }
      fn use_block(&mut self) -> bool {
          #[cfg(target_os = "android")]
-@@ -9570,7 +11028,11 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
+@@ -9570,7 +11090,11 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
                  return false;
              }
          }
@@ -107333,7 +107735,7 @@ index ade68e8..38837d2 100644
      }
      fn use_item(&mut self) {
          self.0.remote_use_hands();
-@@ -10422,3 +11884,40 @@ mod tests {
+@@ -10422,3 +11946,40 @@ mod tests {
          }
      }
  }
@@ -113907,10 +114309,10 @@ index 0000000..1a5e522
 +}
 diff --git a/crates/horizon-client/src/game/zarust_voicechat.rs b/crates/horizon-client/src/game/zarust_voicechat.rs
 new file mode 100644
-index 0000000..5975ebf
+index 0000000..64a4e7f
 --- /dev/null
 +++ b/crates/horizon-client/src/game/zarust_voicechat.rs
-@@ -0,0 +1,6712 @@
+@@ -0,0 +1,7153 @@
 +//! ZaRust voice chat client: a port of Simple Voice Chat (henkelmax,
 +//! 2.7.0-pre2+26.3) for Ben's private use — proximity voice, whisper,
 +//! password groups (normal/open/isolated), per-player volume, PTT / voice
@@ -115317,6 +115719,210 @@ index 0000000..5975ebf
 +    Unavailable,
 +}
 +
++/// ZaRust default group (WORKLIST 76): on a remote voice connection a
++/// player who is in no group is put into the group named `Voice` so
++/// they can just talk, new or old. The server already keeps a
++/// persistent `Voice` and force-joins, so this is only the client
++/// fallback and must not fight it: a grace period lets the server's
++/// forced join (or a manual choice) land first, joining an existing
++/// `Voice` waits less than creating one (a create only happens once
++/// the group list has had time to sync and another client's create
++/// to propagate, so duplicates are not spawned), and any group the
++/// player ends up in — or any manual join/create/leave — ends the
++/// attempt for the rest of the server session. Retries are bounded
++/// with backoff; nothing re-forces per tick. Remote servers only:
++/// the local singleplayer session has nobody to talk to and keeps
++/// the original behaviour untouched.
++pub(super) const DEFAULT_GROUP_NAME: &str = "Voice";
++const DEFAULT_GROUP_JOIN_GRACE: Duration = Duration::from_secs(2);
++const DEFAULT_GROUP_CREATE_GRACE: Duration = Duration::from_secs(5);
++const DEFAULT_GROUP_RETRY: Duration = Duration::from_secs(5);
++const DEFAULT_GROUP_MAX_JOIN_ATTEMPTS: u8 = 3;
++const DEFAULT_GROUP_MAX_CREATE_ATTEMPTS: u8 = 2;
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum DefaultGroupAction {
++    Join(Uuid),
++    Create,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum DefaultGroupPhase {
++    Waiting,
++    JoinSent,
++    CreateSent,
++    Done,
++}
++
++#[derive(Clone, Copy, Debug)]
++struct DefaultGroup {
++    phase: DefaultGroupPhase,
++    /// First tick the connection was eligible (connected, groups
++    /// enabled, voice not disabled); graces run from here.
++    eligible_since: Option<Instant>,
++    next_at: Option<Instant>,
++    join_attempts: u8,
++    create_attempts: u8,
++}
++
++impl Default for DefaultGroup {
++    fn default() -> Self {
++        Self {
++            phase: DefaultGroupPhase::Waiting,
++            eligible_since: None,
++            next_at: None,
++            join_attempts: 0,
++            create_attempts: 0,
++        }
++    }
++}
++
++impl DefaultGroup {
++    /// The player made their own group choice (manual join, create
++    /// or leave): never auto-join again this server session.
++    fn suppress(&mut self) {
++        self.phase = DefaultGroupPhase::Done;
++        self.next_at = None;
++    }
++
++    /// The joinable `Voice`: no password, name matched
++    /// case-insensitively so a `voice` is not duplicated. Among
++    /// duplicates every client picks the same one (persistent
++    /// first, then Normal, then lowest uuid) so they converge on a
++    /// single group instead of scattering.
++    fn candidate(groups: &[Group]) -> Option<&Group> {
++        groups
++            .iter()
++            .filter(|g| !g.has_password && g.name.eq_ignore_ascii_case(DEFAULT_GROUP_NAME))
++            .min_by_key(|g| (!g.persistent, g.kind as u8, g.uuid))
++    }
++
++    fn any_named(groups: &[Group]) -> bool {
++        groups
++            .iter()
++            .any(|g| g.name.eq_ignore_ascii_case(DEFAULT_GROUP_NAME))
++    }
++
++    fn send_join(&mut self, now: Instant, uuid: Uuid) -> Option<DefaultGroupAction> {
++        self.phase = DefaultGroupPhase::JoinSent;
++        self.join_attempts += 1;
++        self.next_at = Some(now + DEFAULT_GROUP_RETRY * u32::from(self.join_attempts));
++        Some(DefaultGroupAction::Join(uuid))
++    }
++
++    fn send_create(&mut self, now: Instant) -> Option<DefaultGroupAction> {
++        self.phase = DefaultGroupPhase::CreateSent;
++        self.create_attempts += 1;
++        self.next_at = Some(now + DEFAULT_GROUP_RETRY * u32::from(self.create_attempts));
++        Some(DefaultGroupAction::Create)
++    }
++
++    /// One decision step. `eligible` is connected + groups enabled
++    /// + voice not disabled (remote only; the caller excludes the
++    /// local session). Returns at most one wire action.
++    fn tick(
++        &mut self,
++        now: Instant,
++        eligible: bool,
++        own_group: Uuid,
++        groups: &[Group],
++    ) -> Option<DefaultGroupAction> {
++        // Already in a group — the server's forced join, a manual
++        // join, any group at all: done, never pull the player out
++        // of it or back in after they leave it.
++        if own_group != ZERO_UUID {
++            self.suppress();
++            return None;
++        }
++        if self.phase == DefaultGroupPhase::Done {
++            return None;
++        }
++        if !eligible {
++            // Grace only counts while actually able to act, so
++            // enabling voice mid-session still gets the full
++            // server-forced-join window.
++            self.eligible_since = None;
++            return None;
++        }
++        match self.phase {
++            DefaultGroupPhase::Done => None,
++            DefaultGroupPhase::Waiting => {
++                let since = *self.eligible_since.get_or_insert(now);
++                if let Some(group) = Self::candidate(groups) {
++                    if now >= since + DEFAULT_GROUP_JOIN_GRACE {
++                        let uuid = group.uuid;
++                        self.send_join(now, uuid)
++                    } else {
++                        None
++                    }
++                } else if Self::any_named(groups) {
++                    // A password-protected `Voice` exists: it is not
++                    // absent, so do not create a second one and do
++                    // not guess at the password.
++                    if now >= since + DEFAULT_GROUP_JOIN_GRACE {
++                        self.suppress();
++                    }
++                    None
++                } else if now >= since + DEFAULT_GROUP_CREATE_GRACE {
++                    self.send_create(now)
++                } else {
++                    None
++                }
++            }
++            DefaultGroupPhase::JoinSent => {
++                if self.next_at.is_some_and(|t| now < t) {
++                    return None;
++                }
++                if let Some(group) = Self::candidate(groups) {
++                    if self.join_attempts >= DEFAULT_GROUP_MAX_JOIN_ATTEMPTS {
++                        self.suppress();
++                        None
++                    } else {
++                        let uuid = group.uuid;
++                        self.send_join(now, uuid)
++                    }
++                } else if Self::any_named(groups) {
++                    self.suppress();
++                    None
++                } else if self.create_attempts >= DEFAULT_GROUP_MAX_CREATE_ATTEMPTS {
++                    self.suppress();
++                    None
++                } else {
++                    // The group vanished before the join landed:
++                    // fall back to the create path, with its grace
++                    // restarted so a recreate can propagate first.
++                    self.phase = DefaultGroupPhase::Waiting;
++                    self.eligible_since = Some(now);
++                    self.join_attempts = 0;
++                    self.next_at = None;
++                    None
++                }
++            }
++            DefaultGroupPhase::CreateSent => {
++                if let Some(group) = Self::candidate(groups) {
++                    // Ours (or another client's) `Voice` appeared.
++                    // Join at once: if the server also auto-joins
++                    // the creator, setting the same group is a
++                    // no-op, not a fight.
++                    let uuid = group.uuid;
++                    self.join_attempts = 0;
++                    self.send_join(now, uuid)
++                } else if Self::any_named(groups) {
++                    self.suppress();
++                    None
++                } else if self.next_at.is_some_and(|t| now < t) {
++                    None
++                } else if self.create_attempts >= DEFAULT_GROUP_MAX_CREATE_ATTEMPTS {
++                    self.suppress();
++                    None
++                } else {
++                    self.send_create(now)
++                }
++            }
++        }
++    }
++}
++
 +#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 +enum Page {
 +    /// Voice Chat menu panel 195x76.
@@ -115445,6 +116051,9 @@ index 0000000..5975ebf
 +    recording_started: Option<Instant>,
 +    /// Connected to the local (singleplayer/LAN-host) voice server.
 +    local: bool,
++    /// Default `Voice` group auto-join (WORKLIST 76), once per
++    /// server session.
++    default_group: DefaultGroup,
 +}
 +
 +impl Default for State {
@@ -115509,6 +116118,7 @@ index 0000000..5975ebf
 +            ctrl_held: false,
 +            recording_started: None,
 +            local: false,
++            default_group: DefaultGroup::default(),
 +        }
 +    }
 +}
@@ -115799,6 +116409,7 @@ index 0000000..5975ebf
 +        st.players.clear();
 +        st.groups.clear();
 +        st.own_group = ZERO_UUID;
++        st.default_group = DefaultGroup::default();
 +        st.requested_at = None;
 +        st.retry_at = None;
 +        st.retry_delay = 0;
@@ -116052,6 +116663,12 @@ index 0000000..5975ebf
 +        let settings = settings_of(&st);
 +        if st.server_address != address {
 +            st.server_address = address.clone();
++            // A different server: its group list replaces the old
++            // one, and the default-group attempt starts fresh
++            // (a stale `Voice` uuid must never be joined here).
++            st.groups.clear();
++            st.own_group = ZERO_UUID;
++            st.default_group = DefaultGroup::default();
 +            if st.conn != Conn::Idle {
 +                close_udp(&mut st);
 +                st.secret = None;
@@ -116174,6 +116791,38 @@ index 0000000..5975ebf
 +                    _ => {}
 +                }
 +            }
++        }
++        // Default `Voice` group (WORKLIST 76): after the datagrams
++        // above, so a connection that just authenticated counts
++        // from this tick and a server forced join already seen in
++        // `own_group` wins. Same wire actions as the GUI buttons.
++        let default_group_eligible = st.conn == Conn::Connected
++            && !st.local
++            && !settings.disabled
++            && st.secret.as_ref().is_some_and(|sec| sec.groups_enabled);
++        // `st` is a mutex guard, so the group list is cloned for
++        // the decision step (a handful of entries, and only until
++        // the attempt is done for the session).
++        let default_group_action =
++            if st.default_group.phase == DefaultGroupPhase::Done {
++                None
++            } else {
++                let own_group = st.own_group;
++                let groups = st.groups.clone();
++                st.default_group
++                    .tick(now, default_group_eligible, own_group, &groups)
++            };
++        match default_group_action {
++            Some(DefaultGroupAction::Join(uuid)) => {
++                actions.push(Action::Send(channel::SET_GROUP, encode_set_group(uuid, "")));
++            }
++            Some(DefaultGroupAction::Create) => {
++                actions.push(Action::Send(
++                    channel::CREATE_GROUP,
++                    encode_create_group(DEFAULT_GROUP_NAME, "", GroupType::Normal),
++                ));
++            }
++            None => {}
 +        }
 +        // Jitter playout -> mixer voice channels.
 +        let threshold = settings.audio_packet_threshold as usize;
@@ -118266,6 +118915,11 @@ index 0000000..5975ebf
 +                }
 +            }
 +            GuiAction::JoinGroup(uuid) => {
++                if uuid != st.own_group {
++                    // Manual group choice: no default-group
++                    // auto-join may override it this session.
++                    st.default_group.suppress();
++                }
 +                if uuid == st.own_group {
 +                    if let Some(gui) = &mut st.gui {
 +                        gui.page = Page::Group;
@@ -118300,6 +118954,9 @@ index 0000000..5975ebf
 +                }
 +            }
 +            GuiAction::LeaveGroup => {
++                // Leaving by hand is final for this session: the
++                // default group must not pull the player back in.
++                st.default_group.suppress();
 +                if st.local {
 +                    st.own_group = ZERO_UUID;
 +                    let own_uuid = st.own_uuid;
@@ -118333,6 +118990,7 @@ index 0000000..5975ebf
 +                if !valid_group_name(&name) {
 +                    return;
 +                }
++                st.default_group.suppress();
 +                if st.local {
 +                    let uuid = {
 +                        let mut h: u128 = 0x6c6f_6361_6c67_726f_7570_0000_0000_0001;
@@ -118377,6 +119035,7 @@ index 0000000..5975ebf
 +                if st.join_password.is_empty() {
 +                    return;
 +                }
++                st.default_group.suppress();
 +                actions.push(Action::Send(
 +                    channel::SET_GROUP,
 +                    encode_set_group(st.pending_join, &st.join_password),
@@ -120582,6 +121241,190 @@ index 0000000..5975ebf
 +        let _ = std::fs::remove_dir_all(&dir);
 +    }
 +
++    fn dg_group(uuid: Uuid, name: &str, has_password: bool, persistent: bool) -> Group {
++        Group {
++            uuid,
++            name: name.to_owned(),
++            kind: GroupType::Normal,
++            has_password,
++            persistent,
++        }
++    }
++
++    #[test]
++    fn default_group_server_forced_join_wins_and_never_reforces() {
++        let t0 = Instant::now();
++        let groups = [dg_group(7, "Voice", false, true)];
++        let mut dg = DefaultGroup::default();
++        // Server force-joined us (any group) before the grace ran
++        // out: no client action, ever, even after leaving it.
++        assert_eq!(dg.tick(t0, true, 7, &groups), None);
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(60), true, ZERO_UUID, &groups),
++            None
++        );
++        // Same when the forced group is some other group.
++        let mut dg = DefaultGroup::default();
++        assert_eq!(dg.tick(t0, true, 99, &groups), None);
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(60), true, ZERO_UUID, &groups),
++            None
++        );
++    }
++
++    #[test]
++    fn default_group_joins_existing_voice_after_grace_with_bounded_retry() {
++        let t0 = Instant::now();
++        let groups = [dg_group(7, "Voice", false, true)];
++        let mut dg = DefaultGroup::default();
++        assert_eq!(dg.tick(t0, true, ZERO_UUID, &groups), None);
++        assert_eq!(
++            dg.tick(t0 + Duration::from_millis(1999), true, ZERO_UUID, &groups),
++            None
++        );
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(2), true, ZERO_UUID, &groups),
++            Some(DefaultGroupAction::Join(7))
++        );
++        // No per-tick re-force while the join is in flight.
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(3), true, ZERO_UUID, &groups),
++            None
++        );
++        // Bounded retries with backoff, then it stops for good.
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(7), true, ZERO_UUID, &groups),
++            Some(DefaultGroupAction::Join(7))
++        );
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(17), true, ZERO_UUID, &groups),
++            Some(DefaultGroupAction::Join(7))
++        );
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(60), true, ZERO_UUID, &groups),
++            None
++        );
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(600), true, ZERO_UUID, &groups),
++            None
++        );
++    }
++
++    #[test]
++    fn default_group_creates_voice_when_absent_then_joins_it() {
++        let t0 = Instant::now();
++        let mut dg = DefaultGroup::default();
++        assert_eq!(dg.tick(t0, true, ZERO_UUID, &[]), None);
++        // Join grace alone is not enough to create: the group list
++        // (and another client's create) gets longer to arrive.
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(2), true, ZERO_UUID, &[]),
++            None
++        );
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(5), true, ZERO_UUID, &[]),
++            Some(DefaultGroupAction::Create)
++        );
++        // The created group shows up: join it at once, no second
++        // create. The create wire form is name + empty password +
++        // Normal, exactly the GUI's create flow.
++        let groups = [dg_group(11, "Voice", false, false)];
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(6), true, ZERO_UUID, &groups),
++            Some(DefaultGroupAction::Join(11))
++        );
++        let create = encode_create_group(DEFAULT_GROUP_NAME, "", GroupType::Normal);
++        let mut r = Reader::new(&create);
++        assert_eq!(r.string().unwrap(), "Voice");
++        assert_eq!(r.string().unwrap(), "");
++        assert_eq!(r.u8().unwrap(), 0);
++    }
++
++    #[test]
++    fn default_group_create_retry_is_bounded() {
++        let t0 = Instant::now();
++        let mut dg = DefaultGroup::default();
++        assert_eq!(dg.tick(t0, true, ZERO_UUID, &[]), None);
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(5), true, ZERO_UUID, &[]),
++            Some(DefaultGroupAction::Create)
++        );
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(9), true, ZERO_UUID, &[]),
++            None
++        );
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(10), true, ZERO_UUID, &[]),
++            Some(DefaultGroupAction::Create)
++        );
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(120), true, ZERO_UUID, &[]),
++            None
++        );
++    }
++
++    #[test]
++    fn default_group_password_voice_is_not_joined_or_duplicated() {
++        let t0 = Instant::now();
++        let groups = [dg_group(7, "Voice", true, true)];
++        let mut dg = DefaultGroup::default();
++        assert_eq!(dg.tick(t0, true, ZERO_UUID, &groups), None);
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(30), true, ZERO_UUID, &groups),
++            None
++        );
++        // Still nothing later: no duplicate `Voice` is created.
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(600), true, ZERO_UUID, &[]),
++            None
++        );
++    }
++
++    #[test]
++    fn default_group_manual_choice_and_ineligible_wait() {
++        let t0 = Instant::now();
++        let groups = [dg_group(7, "Voice", false, true)];
++        // Manual join/create/leave suppresses for the session.
++        let mut dg = DefaultGroup::default();
++        dg.suppress();
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(60), true, ZERO_UUID, &groups),
++            None
++        );
++        // Ineligible time (not connected / groups off / voice
++        // disabled) does not burn the grace: it starts when the
++        // connection first becomes eligible.
++        let mut dg = DefaultGroup::default();
++        assert_eq!(dg.tick(t0, false, ZERO_UUID, &groups), None);
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(3600), true, ZERO_UUID, &groups),
++            None
++        );
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(3602), true, ZERO_UUID, &groups),
++            Some(DefaultGroupAction::Join(7))
++        );
++    }
++
++    #[test]
++    fn default_group_duplicate_voice_converges_on_persistent() {
++        let t0 = Instant::now();
++        // A transient duplicate with a lower uuid and different
++        // case must not win over the server's persistent `Voice`;
++        // every client picks the same target.
++        let groups = [
++            dg_group(3, "voice", false, false),
++            dg_group(9, "Voice", false, true),
++            dg_group(5, "Crew", false, true),
++        ];
++        let mut dg = DefaultGroup::default();
++        assert_eq!(dg.tick(t0, true, ZERO_UUID, &groups), None);
++        assert_eq!(
++            dg.tick(t0 + Duration::from_secs(2), true, ZERO_UUID, &groups),
++            Some(DefaultGroupAction::Join(9))
++        );
++    }
++
 +    #[test]
 +    fn retry_backoff_and_gui_hit_test() {
 +        assert_eq!(next_retry_delay(0), 5);
@@ -121679,10 +122522,25 @@ index 93da173..508c63e 100644
              };
              serde_json::from_slice::<Value>(&bytes)
 diff --git a/crates/horizon-client/src/mobs/render.rs b/crates/horizon-client/src/mobs/render.rs
-index 9f8ec65..dea9149 100644
+index 9f8ec65..7091fd7 100644
 --- a/crates/horizon-client/src/mobs/render.rs
 +++ b/crates/horizon-client/src/mobs/render.rs
-@@ -1060,7 +1060,8 @@ pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4
+@@ -21,6 +21,14 @@ pub type Atlas<'a> = &'a dyn Fn(&str) -> Option<[f32; 4]>;
+ /// transforms the model UV and reads `enchanted_glint_armor`.
+ pub const ARMOR_GLINT: u32 = 36;
+ 
++/// ZaRust: a custom HD cape (`capes/custom/…`, up to a 160x256
++/// face). entity.wgsl samples it bilinearly instead of with the
++/// atlas's nearest sampler: minified on the player's back, nearest
++/// sampling of a photographic/video face crawled and flickered as
++/// the cape swayed. Vanilla/gallery capes keep overlay 0 (nearest,
++/// original look).
++pub const HD_CAPE: u32 = 37;
++
+ /// `RenderTypes.breezeWind`: the texture of the breeze's wind layer scrolls
+ /// by 0.02 of the texture per tick.
+ pub const BREEZE_WIND_SCROLL: f32 = 0.02;
+@@ -1060,7 +1068,8 @@ pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4
          }
      }
      // AvatarRenderer.setupRotations, after LivingEntityRenderer's.
@@ -121692,6 +122550,26 @@ index 9f8ec65..dea9149 100644
          let ticks = m.extra.fall_fly_ticks as f32 + alpha;
          let scale = (ticks * ticks / 100.0).min(1.0);
          let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
+@@ -1391,6 +1400,7 @@ pub fn cape(
+     base: glam::Mat4,
+     uv: [f32; 4],
+     light: u32,
++    overlay: u32,
+     data: &MobData,
+     out: &mut Vec<Vertex>,
+ ) {
+@@ -1419,8 +1429,9 @@ pub fn cape(
+     let now = glam::Quat::from_euler(glam::EulerRot::ZYX, pose[5], pose[4], pose[3]);
+     let (z, y, x) = (now * by).to_euler(glam::EulerRot::ZYX);
+     (pose[3], pose[4], pose[5]) = (x, y, z);
+-    // RenderTypes.entitySolid with OverlayTexture.NO_OVERLAY.
+-    draw(model, base, &poses, uv, 0xFFFF_FFFF, light, 0, out);
++    // RenderTypes.entitySolid with OverlayTexture.NO_OVERLAY
++    // (overlay is HD_CAPE for a custom cape, else 0).
++    draw(model, base, &poses, uv, 0xFFFF_FFFF, light, overlay, out);
+ }
+ /// `Deadmau5EarsLayer.submit` with `PlayerEarsModel`: the player model's
+ /// head carrying two 6x6x1 ears (the model's other cubes are cleared),
 diff --git a/crates/horizon-client/src/mobs/spawn_selection.rs b/crates/horizon-client/src/mobs/spawn_selection.rs
 index 6691f3f..f66ee8d 100644
 --- a/crates/horizon-client/src/mobs/spawn_selection.rs
@@ -137981,10 +138859,46 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..1b38c72
+index 0000000..a07c970
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,37922 @@
+@@ -0,0 +1,38115 @@
++diff --git a/LayerController/src/main/java/com/movtery/layer_controller/ControlEditor.kt b/LayerController/src/main/java/com/movtery/layer_controller/ControlEditor.kt
++index 48e9ce1..54e5219 100644
++--- a/LayerController/src/main/java/com/movtery/layer_controller/ControlEditor.kt
+++++ b/LayerController/src/main/java/com/movtery/layer_controller/ControlEditor.kt
++@@ -107,6 +107,11 @@ fun ControlEditorLayer(
++     snapInAllLayers: Boolean,
++     snapMode: SnapMode,
++     focusedLayer: ObservableControlLayer? = null,
+++    //ZaRust WORKLIST 77: overall opacity of the launcher widgets themselves in the
+++    //editor (the MCPE side previews controlsOpacityMcpe live; 1f = as before). The
+++    //selection box, handles and floating buttons stay fully opaque editor chrome,
+++    //and alpha does not block touches, so a faded widget is still selectable.
+++    widgetOpacity: Float = 1f,
++     isDark: Boolean = isSystemInDarkTheme(),
++     localSnapRange: Dp = 20.dp,
++     snapThresholdValue: Dp = 4.dp
++@@ -180,6 +185,11 @@ fun ControlEditorLayer(
++                 }
++             }
++ 
+++            Box(
+++                modifier = Modifier
+++                    .fillMaxSize()
+++                    .alpha(widgetOpacity.coerceIn(0f, 1f))
+++            ) {
++             ControlWidgetRenderer(
++                 screenSize = screenSize,
++                 isDark = isDark,
++@@ -199,6 +209,7 @@ fun ControlEditorLayer(
++                     guideLines.remove(data)
++                 }
++             )
+++            }
++             //绘制参考线与选中框
++             Canvas(modifier = Modifier.fillMaxSize()) {
++                 guideLines.values.forEach { guidelines ->
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +index 8d067e6..164a698 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
@@ -158638,7 +159552,7 @@ index 0000000..1b38c72
 ++    }
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/GameMenuSubscreen.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/GameMenuSubscreen.kt
-+index bfbe355..0fdbec8 100644
++index bfbe355..e0d1994 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/GameMenuSubscreen.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/GameMenuSubscreen.kt
 +@@ -56,6 +56,8 @@ import androidx.compose.ui.res.stringResource
@@ -158827,7 +159741,7 @@ index 0000000..1b38c72
 +         }
 +         //编辑布局
 +         item {
-+@@ -610,15 +579,152 @@ private fun ControlOverview(
++@@ -610,19 +579,161 @@ private fun ControlOverview(
 +                 contentColor = contentColor,
 +             )
 +         }
@@ -158864,7 +159778,7 @@ index 0000000..1b38c72
 ++            item {
 ++                MenuSwitchButton(
 ++                    modifier = Modifier.fillMaxWidth(),
-++                    text = "Angkat Shield Saat Jongkok",
+++                    text = "Shield Jongkok",
 ++                    switch = McpeLayoutStore.shieldSneak,
 ++                    onSwitch = {
 ++                        McpeLayoutStore.changeShieldSneak(it)
@@ -158923,7 +159837,7 @@ index 0000000..1b38c72
 ++            item {
 ++                MenuSwitchButton(
 ++                    modifier = Modifier.fillMaxWidth(),
-++                    text = "Pick Block",
+++                    text = "Tiru Block",
 ++                    switch = McpeLayoutStore.pickBlock,
 ++                    onSwitch = {
 ++                        McpeLayoutStore.changePickBlock(it)
@@ -158967,23 +159881,40 @@ index 0000000..1b38c72
 ++            }
 ++        }
 +         //控制布局不透明度
-+         item {
-++            //ZaRust: Default and the MCPE side each keep their own value
-++            val opacityUnit = if (mcpeMode != 0) GameUiSettings.controlsOpacityMcpe else GameUiSettings.controlsOpacity
-+             MenuSliderLayout(
-+                 modifier = Modifier.fillMaxWidth(),
-+                 title = stringResource(R.string.game_menu_option_controls_opacity),
++-        item {
++-            MenuSliderLayout(
++-                modifier = Modifier.fillMaxWidth(),
++-                title = stringResource(R.string.game_menu_option_controls_opacity),
 +-                value = GameUiSettings.controlsOpacity.state,
 +-                valueRange = GameUiSettings.controlsOpacity.floatRange,
 +-                onValueChange = { GameUiSettings.controlsOpacity.updateState(it) },
 +-                onValueChangeFinished = { GameUiSettings.controlsOpacity.save(it) },
-++                value = opacityUnit.state,
-++                valueRange = opacityUnit.floatRange,
-++                onValueChange = { opacityUnit.updateState(it) },
-++                onValueChangeFinished = { opacityUnit.save(it) },
-+                 suffix = "%",
-+                 color = color,
-+                 contentColor = contentColor,
++-                suffix = "%",
++-                color = color,
++-                contentColor = contentColor,
++-            )
+++        //ZaRust WORKLIST 77: MCPE has no "Opasitas Layout Kontrol" row here any more;
+++        //the MCPE value (controlsOpacityMcpe, kept as stored) is set from the Opacity
+++        //button beside Pengaturan in the MCPE control editor. Default keeps its row
+++        //and its own value exactly as before.
+++        if (mcpeMode == 0) {
+++            item {
+++                val opacityUnit = GameUiSettings.controlsOpacity
+++                MenuSliderLayout(
+++                    modifier = Modifier.fillMaxWidth(),
+++                    title = stringResource(R.string.game_menu_option_controls_opacity),
+++                    value = opacityUnit.state,
+++                    valueRange = opacityUnit.floatRange,
+++                    onValueChange = { opacityUnit.updateState(it) },
+++                    onValueChangeFinished = { opacityUnit.save(it) },
+++                    suffix = "%",
+++                    color = color,
+++                    contentColor = contentColor,
+++                )
+++            }
++         }
++     }
++ }
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/LogBox.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/LogBox.kt
 +index dedf9ec..1952c52 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/game/elements/LogBox.kt
@@ -159544,7 +160475,7 @@ index 0000000..1b38c72
 +         )
 +     } else {
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/ControlEditor.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/ControlEditor.kt
-+index 31c580e..a8dd56b 100644
++index 31c580e..c08226e 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/ControlEditor.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/ControlEditor.kt
 +@@ -30,6 +30,10 @@ import androidx.compose.material3.MaterialTheme
@@ -159569,7 +160500,7 @@ index 0000000..1b38c72
 + import com.movtery.zalithlauncher.setting.GameUiSettings
 + import com.movtery.zalithlauncher.setting.enums.isLauncherInDarkTheme
 + import com.movtery.zalithlauncher.ui.components.MenuState
-+@@ -79,10 +86,19 @@ import java.io.File
++@@ -79,10 +86,33 @@ import java.io.File
 + fun BoxWithConstraintsScope.ControlEditor(
 +     viewModel: EditorViewModel,
 +     targetFile: File,
@@ -159583,13 +160514,27 @@ index 0000000..1b38c72
 ++    val mcpeMode = if (mcpeSide) ControlSettings.mcpeControlMode.state else 0
 ++    val mcpeSkin = if (mcpeMode != 0) rememberMcpeButtonSkin() else null
 ++    var mcpeSelected by remember { mutableStateOf<Int?>(null) }
+++    //ZaRust WORKLIST 77: the MCPE button opacity slider, opened by the Opacity
+++    //button beside Pengaturan; it closes when the selection or the style goes away
+++    var mcpeOpacityOpen by remember { mutableStateOf(false) }
+++    LaunchedEffect(mcpeMode, viewModel.selectedWidget) {
+++        if (mcpeMode == 0 || viewModel.selectedWidget == null) mcpeOpacityOpen = false
+++    }
+++    //The Zalith buttons in MCPE directly use the MCPE opacity value, live in the
+++    //editor and its preview as in game; the Default side is unchanged (full here,
+++    //its own controlsOpacity in game)
+++    val mcpeButtonOpacity = if (mcpeMode != 0) {
+++        GameUiSettings.controlsOpacityMcpe.state / 100f
+++    } else {
+++        1f
+++    }
 ++
 +     val guides = rememberAppGuides()
 ++    CompositionLocalProvider(LocalMcpeButtonSkin provides mcpeSkin) {
 +     GuideHost(
 +         guides.editorScreen, guides.joystickEvents,
 +         nextTip = { NextTipLabel(it) }
-+@@ -92,6 +108,13 @@ fun BoxWithConstraintsScope.ControlEditor(
++@@ -92,6 +122,13 @@ fun BoxWithConstraintsScope.ControlEditor(
 +         }
 + 
 +         val layers by viewModel.observableLayout.layers.collectAsStateWithLifecycle()
@@ -159603,7 +160548,13 @@ index 0000000..1b38c72
 +         val styles by viewModel.observableLayout.styles.collectAsStateWithLifecycle()
 +         val joystickStyles by viewModel.observableLayout.joystickStyles.collectAsStateWithLifecycle()
 + 
-+@@ -116,10 +139,14 @@ fun BoxWithConstraintsScope.ControlEditor(
++@@ -111,15 +148,20 @@ fun BoxWithConstraintsScope.ControlEditor(
++                 observableLayout = viewModel.observableLayout,
++                 previewScenario = viewModel.previewScenario,
++                 previewHideLayerWhen = viewModel.previewHideLayerWhen,
+++                opacity = mcpeButtonOpacity,
++             )
++         } else {
 +             ControlEditorLayer(
 +                 observedLayout = viewModel.observableLayout,
 +                 selectedWidget = viewModel.selectedWidget?.data,
@@ -159619,8 +160570,31 @@ index 0000000..1b38c72
 +                 },
 +                 floatingButtons = {
 +                     //设置属性
-+@@ -157,6 +184,20 @@ fun BoxWithConstraintsScope.ControlEditor(
++@@ -128,6 +170,19 @@ fun BoxWithConstraintsScope.ControlEditor(
++                         text = stringResource(R.string.generic_setting),
++                         onClick = viewModel::openWidgetEditor
++                     )
+++                    //ZaRust WORKLIST 77: MCPE only, beside Pengaturan, the same
+++                    //Zalith-default-style button; it opens the MCPE slider for the
+++                    //opacity the Zalith buttons use in MCPE (live + persisted).
+++                    //The button itself stays opaque editor chrome like Pengaturan,
+++                    //so it can always be found and tapped again to close the slider
+++                    //even at 0%; the Zalith buttons behind it show the value live.
+++                    if (mcpeMode != 0) {
+++                        ActionButton(
+++                            painter = painterResource(R.drawable.ic_visibility_outlined),
+++                            text = "Opacity",
+++                            onClick = { mcpeOpacityOpen = !mcpeOpacityOpen }
+++                        )
+++                    }
++                     //复制控件
++                     ActionButton(
++                         painter = painterResource(R.drawable.ic_file_copy_filled),
++@@ -155,8 +210,28 @@ fun BoxWithConstraintsScope.ControlEditor(
++                 snapInAllLayers = GameUiSettings.editorSnapInAllLayers.state,
++                 snapMode = GameUiSettings.editorWidgetSnapMode.state,
 +                 focusedLayer = viewModel.selectedLayer?.takeIf { viewModel.isLayerFocus },
+++                widgetOpacity = mcpeButtonOpacity,
 +                 isDark = isLauncherInDarkTheme()
 +             )
 ++
@@ -159637,10 +160611,15 @@ index 0000000..1b38c72
 ++                    }
 ++                )
 ++            }
+++            //Over the MCPE editor layer, so the slider takes its own touches; the
+++            //empty area around the panel lets touches through to the editor below
+++            if (mcpeMode != 0 && mcpeOpacityOpen) {
+++                McpeButtonOpacityPanel()
+++            }
 +         }
 + 
 +         EditorMenu(
-+@@ -303,6 +344,7 @@ fun BoxWithConstraintsScope.ControlEditor(
++@@ -303,6 +378,7 @@ fun BoxWithConstraintsScope.ControlEditor(
 +         //全部对话框
 +         EditorDialogHost(viewModel)
 +     }
@@ -159709,10 +160688,10 @@ index 0000000..1b38c72
 +         }
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/McpeLayoutEditor.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/McpeLayoutEditor.kt
 +new file mode 100644
-+index 0000000..eef954e
++index 0000000..500d8fc
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/McpeLayoutEditor.kt
-+@@ -0,0 +1,1055 @@
++@@ -0,0 +1,1135 @@
 ++/*
 ++ * ZaRust (modified version of Zalith Launcher 2)
 ++ *
@@ -159797,6 +160776,7 @@ index 0000000..1b38c72
 ++import com.movtery.zalithlauncher.R
 ++import com.movtery.zalithlauncher.bridge.HorizonBridge
 ++import com.movtery.zalithlauncher.game.control.McpeLayoutStore
+++import com.movtery.zalithlauncher.setting.GameUiSettings
 ++import kotlin.math.max
 ++import kotlin.math.min
 ++import kotlin.math.roundToInt
@@ -160473,6 +161453,85 @@ index 0000000..1b38c72
 ++    }
 ++}
 ++
+++/**
+++ * ZaRust WORKLIST 77: the overall opacity of the Zalith (launcher) buttons while the
+++ * MCPE controls run, opened by the "Opacity" button beside Pengaturan in the control
+++ * editor. It is the same stored value the removed MCPE "Opasitas Layout Kontrol" game
+++ * menu row used ([GameUiSettings.controlsOpacityMcpe], 0..100, no migration), shown
+++ * with the MCPE (Bedrock) slider of the per-button opacity panel above. Moving it
+++ * updates the state at once, so the Zalith buttons in the editor (and in game, where
+++ * GameScreen already reads this value) fade live; lifting the finger saves it. The
+++ * arrow puts it back to 100%. This is not the per-MCPE-button opacity of
+++ * [McpeLayoutStore] placements, which the selected MCPE button's own Opacity sets.
+++ */
+++@Composable
+++fun McpeButtonOpacityPanel() {
+++    val skin = rememberMcpeButtonSkin()
+++    val font = skin.fontFamily
+++    val percent = GameUiSettings.controlsOpacityMcpe.state
+++    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+++        val density = LocalDensity.current
+++        val height = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+++        val unit = height / 1080f
+++        fun u(value: Float): Dp = with(density) { (value * unit).toDp() }
+++        val textSize = with(density) { (36f * unit).toSp() }
+++        BedrockPanel(
+++            modifier = Modifier
+++                .align(Alignment.BottomCenter)
+++                //Above the Reset Default / Done bar (160 units) of the MCPE editor
+++                .padding(bottom = u(176f))
+++                .size(width = u(1200f), height = u(176f)),
+++            border = u(6f)
+++        ) {
+++            Text(
+++                text = "Opacity: $percent%",
+++                color = Color.White,
+++                fontFamily = font,
+++                fontSize = textSize,
+++                maxLines = 1,
+++                modifier = Modifier.offset(x = u(26f), y = u(12f))
+++            )
+++            BedrockSlider(
+++                fraction = (percent / 100f).coerceIn(0f, 1f),
+++                onChange = { fraction ->
+++                    GameUiSettings.controlsOpacityMcpe.updateState(
+++                        (fraction * 100f).roundToInt()
+++                    )
+++                },
+++                onDone = { GameUiSettings.controlsOpacityMcpe.save() },
+++                unit = { u(it) },
+++                modifier = Modifier
+++                    .offset(x = u(24f), y = u(60f))
+++                    .size(width = u(1038f), height = u(72f))
+++            )
+++            //Back to fully opaque, as the per-button panel's arrow
+++            val arrowSource = remember { MutableInteractionSource() }
+++            val arrowPressed by arrowSource.collectIsPressedAsState()
+++            Box(
+++                modifier = Modifier
+++                    .offset(x = u(1106f), y = u(52f))
+++                    .size(u(72f))
+++                    .clickable(
+++                        indication = null,
+++                        interactionSource = arrowSource
+++                    ) {
+++                        GameUiSettings.controlsOpacityMcpe.save(100)
+++                    },
+++                contentAlignment = Alignment.Center
+++            ) {
+++                Icon(
+++                    painter = painterResource(R.drawable.ic_restart_alt),
+++                    contentDescription = null,
+++                    tint = if (arrowPressed) ArrowPressed else Color.White,
+++                    modifier = Modifier
+++                        .offset(y = if (arrowPressed) u(4f) else u(0f))
+++                        .size(u(60f))
+++                )
+++            }
+++        }
+++    }
+++}
+++
 ++/** Bedrock's check box with its label, as in "Apply to all buttons". */
 ++@Composable
 ++private fun BedrockCheck(
@@ -160769,10 +161828,20 @@ index 0000000..1b38c72
 ++    }
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/PreviewLayout.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/PreviewLayout.kt
-+index 8c5c99a..5c1f2bb 100644
++index 8c5c99a..872dbb9 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/PreviewLayout.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/PreviewLayout.kt
-+@@ -59,7 +59,10 @@ fun BoxWithConstraintsScope.PreviewControlBox(
++@@ -47,6 +47,9 @@ fun BoxWithConstraintsScope.PreviewControlBox(
++     previewScenario: PreviewScenario,
++     previewHideLayerWhen: HideLayerWhen,
++     modifier: Modifier = Modifier,
+++    //ZaRust WORKLIST 77: MCPE preview uses the MCPE button opacity like the game;
+++    //Default keeps 1f here as before
+++    opacity: Float = 1f,
++ ) {
++     val occupiedPointers = remember(observableLayout) { mutableStateSetOf<PointerId>() }
++     val moveOnlyPointers = remember(observableLayout) { mutableStateSetOf<PointerId>() }
++@@ -59,8 +62,12 @@ fun BoxWithConstraintsScope.PreviewControlBox(
 +         checkOccupiedPointers = { occupiedPointers.contains(it) },
 +         markPointerAsMoveOnly = { moveOnlyPointers.add(it) },
 +         onOccupiedPointer = { occupiedPointers.add(it) },
@@ -160782,8 +161851,10 @@ index 0000000..1b38c72
 ++            moveOnlyPointers.remove(it)
 ++        },
 +         isCursorGrabbing = previewScenario.isCursorGrabbing,
+++        opacity = { opacity.coerceIn(0f, 1f) },
 +         hideLayerWhen = previewHideLayerWhen,
 +         isDark = isLauncherInDarkTheme()
++     ) {
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/edit_widget/EditTextStyle.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/edit_widget/EditTextStyle.kt
 +index e3afa86..025a234 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/main/control_editor/edit_widget/EditTextStyle.kt

@@ -81368,10 +81368,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..0a43883
+index 0000000..87afb7d
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,35145 @@
+@@ -0,0 +1,35307 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt b/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
 +index 8d067e6..164a698 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/Layout.kt
@@ -86448,10 +86448,10 @@ index 0000000..0a43883
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCapeTiming.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCapeTiming.kt
 +new file mode 100644
-+index 0000000..548c418
++index 0000000..f4a7ab4
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCapeTiming.kt
-+@@ -0,0 +1,57 @@
++@@ -0,0 +1,100 @@
 ++/*
 ++ * ZaRust R79: pure timing/trim decisions for custom cape animation, kept free of
 ++ * Android types so they are unit-testable. The engine's frame_at mirrors frameAt.
@@ -86499,6 +86499,49 @@ index 0000000..0a43883
 ++     * past [maxFrames] total. A 120 fps video (8 ms) and a 20 fps GIF (50 ms)
 ++     * both get factor 1; a 10 fps GIF gets 2 (a blend every 50 ms).
 ++     */
+++    /**
+++     * First frame width whose decoded pixels fit [maxPixels] for [frames]
+++     * frames: start the container fit there instead of composing and PNG
+++     * encoding at 1024, 512, 256... only to throw each sheet away (a
+++     * 240-frame video composed five sheets before one could even be tried).
+++     */
+++    fun initialFrameWidth(frames: Int, maxPixels: Long, fullWidth: Int = 1024): Int {
+++        var width = fullWidth
+++        while (width > 64 &&
+++            frames.toLong() * width * (width / 2) > maxPixels
+++        ) width /= 2
+++        return width
+++    }
+++
+++    /**
+++     * Next container-fit step after a sheet encoded to [containerSize] bytes
+++     * over [maxContainer]: jump straight by the overshoot (width by its
+++     * square root, then frame count) instead of halving one step per full
+++     * recompose+encode. Returns (frameWidth, frameStride) to apply, or null
+++     * when nothing can shrink further. Every step strictly shrinks width or
+++     * count, so the fit loop always terminates.
+++     */
+++    fun nextFit(
+++        frameWidth: Int,
+++        frames: Int,
+++        containerSize: Int,
+++        maxContainer: Int
+++    ): Pair<Int, Int>? {
+++        if (containerSize <= maxContainer) return frameWidth to 1
+++        val ratio = containerSize.toDouble() / maxContainer
+++        if (frameWidth > 64) {
+++            var width = frameWidth / 2
+++            while (width > 64 &&
+++                (frameWidth.toDouble() / width) * (frameWidth.toDouble() / width) < ratio
+++            ) width /= 2
+++            return width to 1
+++        }
+++        if (frames <= 1) return null
+++        var stride = 2
+++        while (stride < frames && stride < ratio) stride *= 2
+++        return frameWidth to stride
+++    }
+++
 ++    fun smoothFactor(delaysMs: List<Int>, maxFrames: Int, targetStepMs: Int = 50): Int {
 ++        if (delaysMs.size <= 1) return 1
 ++        val sorted = delaysMs.sorted()
@@ -86785,10 +86828,10 @@ index 0000000..0a43883
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCustomCape.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCustomCape.kt
 +new file mode 100644
-+index 0000000..a6b26a0
++index 0000000..8b034f1
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCustomCape.kt
-+@@ -0,0 +1,766 @@
++@@ -0,0 +1,838 @@
 ++/*
 ++ * ZaRust R74/R79: custom cape ("Custom jubah", below "Ganti jubah" in Lemari Pakaian).
 ++ *
@@ -86812,6 +86855,14 @@ index 0000000..0a43883
 ++ * animated routes. A still JPG/PNG/WebP is always exactly one frame: only a PNG can
 ++ * be a cape-layout texture or a vertical spritesheet, so a poster whose dimensions
 ++ * happen to divide like a sheet can never slice itself into a moving cape.
+++ *
+++ * R84 speed: applying used to spin for minutes on a 1 MB video — 240 exact-frame
+++ * seeks one after another, then a full compose+PNG encode at every frame width
+++ * the container fit threw away, then 60 more full-res preview encodes. Now video
+++ * frames decode on parallel retrievers at cape-face size, the fit starts at the
+++ * width whose pixels fit and jumps by the overshoot, and previews slice the
+++ * already-composed sheet instead of recomposing. The picker also times out with
+++ * an error instead of spinning forever.
 ++ *
 ++ * R83: an original Minecraft cape-layout PNG (64x32 layout at any HD multiple, or a
 ++ * vertical spritesheet of layout frames) is auto-detected from the file's true
@@ -86944,10 +86995,7 @@ index 0000000..0a43883
 ++            val sheet = BitmapFactory.decodeByteArray(bytes, pngAt, bytes.size - pngAt)
 ++                ?: return null
 ++            if (sheet.width != frameW || sheet.height != frameH * frames) return null
-++            val sources = (0 until frames).map { i ->
-++                Bitmap.createBitmap(sheet, 0, i * frameH, frameW, frameH)
-++            }
-++            val (previews, previewDelays) = previewPngs(sources, delays, Crop.CENTER, layout = true)
+++            val (previews, previewDelays) = previewPngs(sheet, frames, frameW, delays)
 ++            Made(
 ++                file,
 ++                file.name.removeSuffix(".zcape"),
@@ -87016,7 +87064,9 @@ index 0000000..0a43883
 ++    /** One cape-layout preview PNG of [source] under [crop], for the crop screen's
 ++     *  model preview. Call off the main thread. */
 ++    fun previewPng(source: Bitmap, crop: Crop): ByteArray {
-++        val frame = composeFrame(source, FRAME_W, crop)
+++        // Crop-dialog model preview only: half frame width is past what the
+++        // dialog can show and encodes four times faster on every drag settle.
+++        val frame = composeFrame(source, FRAME_W / 2, crop)
 ++        val png = ByteArrayOutputStream().also {
 ++            frame.compress(Bitmap.CompressFormat.PNG, 100, it)
 ++        }.toByteArray()
@@ -87049,48 +87099,49 @@ index 0000000..0a43883
 ++            smooth(trimBlackEnds(decoded.frames to decoded.delays))
 ++        }
 ++
-++        // Fit the sync copy: full 1024x512 frames first, then smaller frames, then
-++        // fewer frames, until the container and the decoded-pixel budget both fit.
-++        // Input resolution never refuses; frame count (fps) is given up last.
-++        var frameW = FRAME_W
+++        // Fit the sync copy, starting at the width whose decoded pixels
+++        // already fit and jumping by the container overshoot: composing and
+++        // PNG-encoding a sheet at every width/count on the way down was most
+++        // of the minutes-long apply spinner on animated capes.
+++        var frameW = ZaRustCapeTiming.initialFrameWidth(
+++            sources.size, MAX_FRAME_PIXELS.toLong(), FRAME_W
+++        )
 ++        var frames = sources
 ++        var frameDelays = delays
 ++        while (true) {
-++            val pixels = frames.size.toLong() * frameW * (frameW / 2)
-++            if (pixels <= MAX_FRAME_PIXELS) {
-++                val sheet = composeSheet(frames, frameW, crop, decoded.layout)
-++                val png = ByteArrayOutputStream().also {
-++                    sheet.compress(Bitmap.CompressFormat.PNG, 100, it)
-++                }.toByteArray()
-++                sheet.recycle()
-++                val container = container(frameW, frameDelays, png)
-++                if (container.size <= MAX_CONTAINER) {
-++                    val hash = sha256Hex(container)
-++                    val directory = dir()
-++                    directory.mkdirs()
-++                    val file = File(directory, "$hash.zcape")
-++                    if (!file.isFile) {
-++                        val temp = File(directory, "$hash.zcape.tmp")
-++                        temp.writeBytes(container)
-++                        if (!temp.renameTo(file)) {
-++                            file.delete()
-++                            temp.renameTo(file)
-++                        }
+++            val sheet = composeSheet(frames, frameW, crop, decoded.layout)
+++            val png = ByteArrayOutputStream().also {
+++                sheet.compress(Bitmap.CompressFormat.PNG, 100, it)
+++            }.toByteArray()
+++            val container = container(frameW, frameDelays, png)
+++            if (container.size <= MAX_CONTAINER) {
+++                val hash = sha256Hex(container)
+++                val directory = dir()
+++                directory.mkdirs()
+++                val file = File(directory, "$hash.zcape")
+++                if (!file.isFile) {
+++                    val temp = File(directory, "$hash.zcape.tmp")
+++                    temp.writeBytes(container)
+++                    if (!temp.renameTo(file)) {
+++                        file.delete()
+++                        temp.renameTo(file)
 ++                    }
-++                    val (previews, previewDelays) =
-++                        previewPngs(frames, frameDelays, crop, decoded.layout)
-++                    return Made(file, hash, frames.size, frameDelays, previews, previewDelays)
 ++                }
+++                // Previews slice this sheet: no second compose/encode pass.
+++                val (previews, previewDelays) =
+++                    previewPngs(sheet, frames.size, frameW, frameDelays)
+++                sheet.recycle()
+++                return Made(file, hash, frames.size, frameDelays, previews, previewDelays)
 ++            }
-++            when {
-++                frameW > 64 -> frameW /= 2
-++                frames.size > 1 -> {
-++                    // Halve the frame count, doubling delays: same animation, coarser.
-++                    frames = frames.filterIndexed { i, _ -> i % 2 == 0 }
-++                    frameDelays = frameDelays.filterIndexed { i, _ -> i % 2 == 0 }
-++                        .map { (it * 2).coerceAtMost(10_000) }
-++                }
-++                else -> return null
+++            sheet.recycle()
+++            val (nextW, stride) = ZaRustCapeTiming.nextFit(
+++                frameW, frames.size, container.size, MAX_CONTAINER
+++            ) ?: return null
+++            frameW = nextW
+++            if (stride > 1) {
+++                frames = frames.filterIndexed { i, _ -> i % stride == 0 }
+++                frameDelays = frameDelays.chunked(stride)
+++                    .map { it.sum().coerceAtMost(10_000) }
 ++            }
 ++        }
 ++    }
@@ -87102,30 +87153,29 @@ index 0000000..0a43883
 ++        null
 ++    }
 ++
-++    /** Preview PNGs (cape layout) for the wardrobe's model preview, strided to at most
-++     *  [MAX_PREVIEW_FRAMES] with the skipped frames' delays summed into the kept ones. */
+++    /** Preview PNGs sliced from the already-composed [sheet] (strided to at
+++     *  most [MAX_PREVIEW_FRAMES], skipped delays summed): the old version
+++     *  recomposed and PNG-encoded up to 60 full-res frames after the cape
+++     *  itself was already made. */
 ++    private fun previewPngs(
-++        sources: List<Bitmap>,
-++        delays: List<Int>,
-++        crop: Crop,
-++        layout: Boolean = false
+++        sheet: Bitmap,
+++        frames: Int,
+++        frameW: Int,
+++        delays: List<Int>
 ++    ): Pair<List<ByteArray>, List<Int>> {
-++        val stride = (sources.size + MAX_PREVIEW_FRAMES - 1) / MAX_PREVIEW_FRAMES
+++        val frameH = frameW / 2
+++        val stride = (frames + MAX_PREVIEW_FRAMES - 1) / MAX_PREVIEW_FRAMES
 ++        val pngs = mutableListOf<ByteArray>()
 ++        val previewDelays = mutableListOf<Int>()
 ++        var i = 0
-++        while (i < sources.size) {
-++            pngs += if (layout) {
-++                // Layout sources preview at the same full frame size as in game.
-++                val frame = composeFrame(sources[i], FRAME_W, crop, layout = true)
-++                ByteArrayOutputStream().also {
-++                    frame.compress(Bitmap.CompressFormat.PNG, 100, it)
-++                }.toByteArray().also { frame.recycle() }
-++            } else {
-++                previewPng(sources[i], crop)
-++            }
+++        while (i < frames) {
+++            val row = Bitmap.createBitmap(sheet, 0, i * frameH, frameW, frameH)
+++            pngs += ByteArrayOutputStream().also {
+++                row.compress(Bitmap.CompressFormat.PNG, 100, it)
+++            }.toByteArray()
+++            row.recycle()
 ++            var delay = 0
-++            for (j in i until minOf(i + stride, sources.size)) {
+++            for (j in i until minOf(i + stride, frames)) {
 ++                delay += delays.getOrElse(j) { 100 }
 ++            }
 ++            previewDelays += delay.coerceIn(MIN_DELAY_MS, 10_000)
@@ -87224,9 +87274,10 @@ index 0000000..0a43883
 ++        val height = movie.height().takeIf { it > 0 } ?: return null
 ++        val count = if (firstOnly) 1 else (duration / MIN_DELAY_MS).coerceIn(1, MAX_FRAMES)
 ++        val delay = (duration / count).coerceIn(MIN_DELAY_MS, 10_000)
-++        // Draw at most 1024 wide (the cape face is 160x256 at full frame size);
-++        // taller-than-wide GIFs cap by height so the face keeps its detail.
-++        val scale = minOf(1024f / width, 2048f / height, 1f)
+++        // Draw at most 512 wide: the cape face crop keeps 160x256 of detail
+++        // from that, and every later compose/blend runs on a quarter of the
+++        // pixels. Taller-than-wide GIFs cap by height instead.
+++        val scale = minOf(512f / width, 1024f / height, 1f)
 ++        // Cumulative canvas: many GIFs store partial frames (only what changed),
 ++        // so drawing each sampled frame onto a fresh transparent bitmap left the
 ++        // rest black/transparent for seconds of the loop. Drawing sequentially
@@ -87261,87 +87312,130 @@ index 0000000..0a43883
 ++        uri: Uri,
 ++        firstOnly: Boolean
 ++    ): Pair<List<Bitmap>, List<Int>>? {
-++        val retriever = MediaMetadataRetriever()
+++        // Probe once for duration/size/rotation, then decode the sampled
+++        // frames on parallel retrievers: exact-frame seeks are the slow part
+++        // (240 of them one after another spun for minutes on a 1 MB clip),
+++        // and each retriever seeks independently.
+++        val probe = MediaMetadataRetriever()
+++        val durationMs: Long
+++        val rotation: Int
+++        val srcW: Int
+++        val srcH: Int
 ++        try {
-++            retriever.setDataSource(context, uri)
-++            val durationMs = retriever
+++            probe.setDataSource(context, uri)
+++            durationMs = probe
 ++                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
 ++                ?.toLongOrNull()?.takeIf { it > 0 } ?: return null
-++            val rotation = retriever
+++            rotation = probe
 ++                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
 ++                ?.toIntOrNull() ?: 0
-++            val srcW = retriever
+++            srcW = probe
 ++                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
 ++                ?.toIntOrNull()?.takeIf { it > 0 } ?: return null
-++            val srcH = retriever
+++            srcH = probe
 ++                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
 ++                ?.toIntOrNull()?.takeIf { it > 0 } ?: return null
-++            val count = if (firstOnly) {
-++                1
-++            } else {
-++                (durationMs / MIN_DELAY_MS).toInt().coerceIn(1, MAX_FRAMES)
-++            }
-++            val delay = (durationMs / count).toInt().coerceIn(MIN_DELAY_MS, 10_000)
-++            // 1024 wide is the cape's full detail; taller-than-wide clips cap by height.
-++            val scale = minOf(1024f / srcW, 2048f / srcH, 1f)
-++            val dstW = (srcW * scale).roundToInt().coerceAtLeast(1)
-++            val dstH = (srcH * scale).roundToInt().coerceAtLeast(1)
-++            val frames = mutableListOf<Bitmap>()
-++            val delays = mutableListOf<Int>()
-++            var lastSignature: IntArray? = null
-++            for (i in 0 until count) {
-++                val timeUs = i * durationMs * 1000 / count
-++                var frame = try {
-++                    if (Build.VERSION.SDK_INT >= 27) {
-++                        retriever.getScaledFrameAtTime(
-++                            timeUs,
-++                            MediaMetadataRetriever.OPTION_CLOSEST,
-++                            dstW,
-++                            dstH
-++                        )
-++                    } else {
-++                        retriever.getFrameAtTime(
-++                            timeUs,
-++                            MediaMetadataRetriever.OPTION_CLOSEST
-++                        )?.let { Bitmap.createScaledBitmap(it, dstW, dstH, true) }
-++                    }
-++                } catch (_: Throwable) {
-++                    null
-++                } ?: continue
-++                if (rotation != 0) {
-++                    val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
-++                    frame = Bitmap.createBitmap(frame, 0, 0, frame.width, frame.height, matrix, true)
-++                }
-++                if (firstOnly) return listOf(frame) to listOf(delay)
-++                val signature = signature(frame)
-++                if (signature.contentEquals(lastSignature)) {
-++                    delays[delays.lastIndex] =
-++                        (delays.last() + delay).coerceAtMost(10_000)
-++                    frame.recycle()
-++                } else {
-++                    frames += frame
-++                    delays += delay
-++                    lastSignature = signature
-++                }
-++            }
-++            if (frames.isEmpty()) return null
-++            return frames to delays
 ++        } catch (_: Throwable) {
 ++            return null
 ++        } finally {
 ++            try {
-++                retriever.release()
+++                probe.release()
 ++            } catch (_: Throwable) {
 ++            }
 ++        }
+++        val count = if (firstOnly) {
+++            1
+++        } else {
+++            (durationMs / MIN_DELAY_MS).toInt().coerceIn(1, MAX_FRAMES)
+++        }
+++        val delay = (durationMs / count).toInt().coerceIn(MIN_DELAY_MS, 10_000)
+++        // Decode at cape-face size, not full frame size: a 512-wide frame
+++        // still gives the 10:16 face crop its 160x256 of detail, and every
+++        // later compose/blend/signature runs on a quarter of the pixels.
+++        // Taller-than-wide clips cap by height instead.
+++        val scale = minOf(512f / srcW, 1024f / srcH, 1f)
+++        val dstW = (srcW * scale).roundToInt().coerceAtLeast(1)
+++        val dstH = (srcH * scale).roundToInt().coerceAtLeast(1)
+++        val slots = arrayOfNulls<Bitmap>(count)
+++        val workers = minOf(4, count)
+++        val threads = (0 until workers).map { worker ->
+++            Thread {
+++                val retriever = MediaMetadataRetriever()
+++                try {
+++                    retriever.setDataSource(context, uri)
+++                    var i = worker
+++                    while (i < count) {
+++                        val timeUs = i * durationMs * 1000 / count
+++                        var frame = try {
+++                            if (Build.VERSION.SDK_INT >= 27) {
+++                                retriever.getScaledFrameAtTime(
+++                                    timeUs,
+++                                    MediaMetadataRetriever.OPTION_CLOSEST,
+++                                    dstW,
+++                                    dstH
+++                                )
+++                            } else {
+++                                retriever.getFrameAtTime(
+++                                    timeUs,
+++                                    MediaMetadataRetriever.OPTION_CLOSEST
+++                                )?.let { Bitmap.createScaledBitmap(it, dstW, dstH, true) }
+++                            }
+++                        } catch (_: Throwable) {
+++                            null
+++                        }
+++                        if (frame != null && rotation != 0) {
+++                            val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+++                            frame = Bitmap.createBitmap(
+++                                frame, 0, 0, frame.width, frame.height, matrix, true
+++                            )
+++                        }
+++                        slots[i] = frame
+++                        i += workers
+++                    }
+++                } catch (_: Throwable) {
+++                } finally {
+++                    try {
+++                        retriever.release()
+++                    } catch (_: Throwable) {
+++                    }
+++                }
+++            }.apply { start() }
+++        }
+++        threads.forEach { it.join() }
+++        if (firstOnly) {
+++            val frame = slots.firstOrNull() ?: return null
+++            return listOf(frame) to listOf(delay)
+++        }
+++        val frames = mutableListOf<Bitmap>()
+++        val delays = mutableListOf<Int>()
+++        var lastSignature: IntArray? = null
+++        for (frame in slots) {
+++            if (frame == null) continue
+++            val signature = signature(frame)
+++            if (signature.contentEquals(lastSignature)) {
+++                delays[delays.lastIndex] = (delays.last() + delay).coerceAtMost(10_000)
+++                frame.recycle()
+++            } else {
+++                frames += frame
+++                delays += delay
+++                lastSignature = signature
+++            }
+++        }
+++        if (frames.isEmpty()) return null
+++        return frames to delays
 ++    }
 ++
-++    /** A 16x16 pixel signature, for merging duplicate video frames. */
+++    /** A 16x16 sampled pixel signature, for merging duplicate video frames.
+++     *  Sampled in place: scaling a copy of every frame was pure overhead. */
 ++    private fun signature(bitmap: Bitmap): IntArray {
-++        val small = Bitmap.createScaledBitmap(bitmap, 16, 16, true)
 ++        val pixels = IntArray(16 * 16)
-++        small.getPixels(pixels, 0, 16, 0, 0, 16, 16)
-++        if (small !== bitmap) small.recycle()
+++        for (y in 0 until 16) {
+++            for (x in 0 until 16) {
+++                pixels[y * 16 + x] = bitmap.getPixel(
+++                    x * bitmap.width / 16, y * bitmap.height / 16
+++                )
+++            }
+++        }
 ++        return pixels
 ++    }
 ++
@@ -87349,19 +87443,20 @@ index 0000000..0a43883
 ++     *  frame and a parked black frame both read as this; a dark scene with a
 ++     *  subject does not (its bright pixels lift the dark fraction). */
 ++    private fun isBlack(bitmap: Bitmap): Boolean {
-++        val small = Bitmap.createScaledBitmap(bitmap, 32, 32, true)
-++        val pixels = IntArray(32 * 32)
-++        small.getPixels(pixels, 0, 32, 0, 0, 32, 32)
-++        if (small !== bitmap) small.recycle()
 ++        var dark = 0
-++        for (pixel in pixels) {
-++            val r = (pixel shr 16) and 0xff
-++            val g = (pixel shr 8) and 0xff
-++            val b = pixel and 0xff
-++            val a = (pixel ushr 24) and 0xff
-++            if (a < 16 || (r + g + b) / 3 < 14) dark++
+++        for (y in 0 until 32) {
+++            for (x in 0 until 32) {
+++                val pixel = bitmap.getPixel(
+++                    x * bitmap.width / 32, y * bitmap.height / 32
+++                )
+++                val r = (pixel shr 16) and 0xff
+++                val g = (pixel shr 8) and 0xff
+++                val b = pixel and 0xff
+++                val a = (pixel ushr 24) and 0xff
+++                if (a < 16 || (r + g + b) / 3 < 14) dark++
+++            }
 ++        }
-++        return dark > pixels.size * 92 / 100
+++        return dark > 32 * 32 * 92 / 100
 ++    }
 ++
 ++    private fun trimBlackEnds(
@@ -87521,11 +87616,31 @@ index 0000000..0a43883
 ++    ): Bitmap {
 ++        val frameH = frameW / 2
 ++        val sheet = Bitmap.createBitmap(frameW, frameH * sources.size, Bitmap.Config.ARGB_8888)
+++        // Frames compose independently; a 240-frame sheet one after another
+++        // was a visible slice of the apply spinner.
+++        val composed = arrayOfNulls<Bitmap>(sources.size)
+++        val workers = minOf(4, sources.size)
+++        if (workers <= 1) {
+++            sources.forEachIndexed { i, source ->
+++                composed[i] = composeFrame(source, frameW, crop, layout)
+++            }
+++        } else {
+++            (0 until workers).map { worker ->
+++                Thread {
+++                    var i = worker
+++                    while (i < sources.size) {
+++                        composed[i] = composeFrame(sources[i], frameW, crop, layout)
+++                        i += workers
+++                    }
+++                }.apply { start() }
+++            }.forEach { it.join() }
+++        }
 ++        val canvas = Canvas(sheet)
-++        sources.forEachIndexed { i, source ->
-++            val frame = composeFrame(source, frameW, crop, layout)
-++            canvas.drawBitmap(frame, 0f, (i * frameH).toFloat(), null)
-++            frame.recycle()
+++        composed.forEachIndexed { i, frame ->
+++            if (frame != null) {
+++                canvas.drawBitmap(frame, 0f, (i * frameH).toFloat(), null)
+++                frame.recycle()
+++            }
 ++        }
 ++        return sheet
 ++    }
@@ -95732,10 +95847,10 @@ index 0000000..0a43883
 + private fun SelectGameVersionContent(
 +     isVisible: Boolean,
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt
-+index 2e6a1e2..98e3a32 100644
++index 2e6a1e2..13f2bb3 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/screens/content/elements/AccountElements.kt
-+@@ -118,15 +118,23 @@ import com.movtery.zalithlauncher.game.account.AccountType
++@@ -118,15 +118,24 @@ import com.movtery.zalithlauncher.game.account.AccountType
 + import com.movtery.zalithlauncher.game.account.AccountsManager
 + import com.movtery.zalithlauncher.game.account.accountErrorText
 + import com.movtery.zalithlauncher.game.account.accountUUID
@@ -95751,6 +95866,7 @@ index 0000000..0a43883
 ++import androidx.lifecycle.compose.LifecycleEventEffect
 ++import androidx.compose.runtime.rememberCoroutineScope
 ++import kotlinx.coroutines.launch
+++import kotlinx.coroutines.withTimeoutOrNull
 + import com.movtery.zalithlauncher.game.account.isSkinChangeAllowed
 + import com.movtery.zalithlauncher.game.account.wardrobe.EmptyCape
 + import com.movtery.zalithlauncher.game.account.wardrobe.SkinModelType
@@ -95759,7 +95875,7 @@ index 0000000..0a43883
 + import com.movtery.zalithlauncher.game.account.wardrobe.capeLocalRes
 + import com.movtery.zalithlauncher.game.account.wardrobe.toArmModel
 + import com.movtery.zalithlauncher.game.account.yggdrasil.PlayerProfile
-+@@ -171,6 +179,9 @@ import kotlin.math.roundToInt
++@@ -171,6 +180,9 @@ import kotlin.math.roundToInt
 + 
 + private const val TAG = "AccountElements"
 + 
@@ -95769,7 +95885,7 @@ index 0000000..0a43883
 + /** 账号登录菜单操作状态 */
 + sealed interface LoginMenuOperation {
 +     data object None : LoginMenuOperation
-+@@ -398,7 +409,9 @@ fun AccountItem(
++@@ -398,7 +410,9 @@ fun AccountItem(
 +                                     contentDescription = null
 +                                 )
 +                             },
@@ -95780,7 +95896,7 @@ index 0000000..0a43883
 +                             onClick = {
 +                                 menuExpanded = false
 +                                 openChangeSkinDialog()
-+@@ -528,6 +541,18 @@ fun LoginMenuDialog(
++@@ -528,6 +542,18 @@ fun LoginMenuDialog(
 +                                 )
 +                             }
 + 
@@ -95799,7 +95915,7 @@ index 0000000..0a43883
 +                             items(authServers) { server ->
 +                                 LoginItem(
 +                                     title = server.serverName,
-+@@ -1156,6 +1181,8 @@ fun OtherServerLoginDialog(
++@@ -1156,6 +1182,8 @@ fun OtherServerLoginDialog(
 +                             supportingText = {
 +                                 if (password.isEmpty()) {
 +                                     Text(text = stringResource(R.string.account_supporting_password_invalid_empty))
@@ -95808,7 +95924,7 @@ index 0000000..0a43883
 +                                 }
 +                             },
 +                             keyboardOptions = KeyboardOptions.Default.copy(
-+@@ -1399,6 +1426,11 @@ sealed interface ChangeCape {
++@@ -1399,6 +1427,11 @@ sealed interface ChangeCape {
 +     data class ChangeCapeData(
 +         val cape: PlayerProfile.Cape
 +     ) : ChangeCape
@@ -95820,7 +95936,7 @@ index 0000000..0a43883
 + }
 + 
 + @Composable
-+@@ -1415,35 +1447,87 @@ fun ChangeSkinDialog(
++@@ -1415,35 +1448,87 @@ fun ChangeSkinDialog(
 +     onResetSkin: () -> Unit,
 +     onApplySkin: (File, SkinModelType) -> Unit,
 +     onApplyCape: (PlayerProfile.Cape) -> Unit,
@@ -95915,7 +96031,7 @@ index 0000000..0a43883
 +                 // 列表已加载完成才会走到这里
 +                 runCatching {
 +                     currentCapeToLoad
-+@@ -1451,7 +1535,7 @@ fun ChangeSkinDialog(
++@@ -1451,7 +1536,7 @@ fun ChangeSkinDialog(
 +                         .inputStream()
 +                         .use { it.readBytes() }
 +                 }.getOrNull()
@@ -95924,7 +96040,7 @@ index 0000000..0a43883
 +                 // 列表就绪前若本地有缓存披风则优先显示，列表加载完或切换时更新 ↑
 +                 runCatching {
 +                     account.getCapeFile()
-+@@ -1469,6 +1553,77 @@ fun ChangeSkinDialog(
++@@ -1469,6 +1554,88 @@ fun ChangeSkinDialog(
 +             uri?.let(onSkinPicked)
 +         }
 + 
@@ -95934,19 +96050,27 @@ index 0000000..0a43883
 ++    // first (pan/pinch inside the cape face guide); a source that already is a
 ++    // cape layout skips the crop. Made off the main thread.
 ++    var customCapeMaking by remember { mutableStateOf(false) }
+++    var customCapeFailed by remember { mutableStateOf(false) }
 ++    var customCapeCrop by remember {
 ++        mutableStateOf<Pair<Uri, ZaRustCustomCape.Prepared>?>(null)
 ++    }
 ++    val customCapeScope = rememberCoroutineScope()
 ++    fun makeCustomCape(uri: Uri, crop: ZaRustCustomCape.Crop) {
 ++        customCapeMaking = true
+++        customCapeFailed = false
 ++        customCapeScope.launch {
-++            val made = withContext(Dispatchers.IO) {
-++                runCatching { ZaRustCustomCape.make(zarustContext, uri, crop) }.getOrNull()
+++            // Bounded: a file the decoder chokes on ends in an error the
+++            // player can act on, never a spinner that runs forever.
+++            val made = withTimeoutOrNull(90_000) {
+++                withContext(Dispatchers.IO) {
+++                    runCatching { ZaRustCustomCape.make(zarustContext, uri, crop) }.getOrNull()
+++                }
 ++            }
 ++            customCapeMaking = false
 ++            if (made != null) {
 ++                onCapeStateChange(ChangeCape.CustomCapeData(made))
+++            } else {
+++                customCapeFailed = true
 ++            }
 ++        }
 ++    }
@@ -95954,13 +96078,16 @@ index 0000000..0a43883
 ++        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
 ++            if (uri != null) {
 ++                customCapeMaking = true
+++                customCapeFailed = false
 ++                customCapeScope.launch {
-++                    val prepared = withContext(Dispatchers.IO) {
-++                        runCatching { ZaRustCustomCape.prepare(zarustContext, uri) }.getOrNull()
+++                    val prepared = withTimeoutOrNull(30_000) {
+++                        withContext(Dispatchers.IO) {
+++                            runCatching { ZaRustCustomCape.prepare(zarustContext, uri) }.getOrNull()
+++                        }
 ++                    }
 ++                    customCapeMaking = false
 ++                    when {
-++                        prepared == null -> {}
+++                        prepared == null -> customCapeFailed = true
 ++                        prepared.isLayout -> makeCustomCape(uri, ZaRustCustomCape.Crop.CENTER)
 ++                        else -> customCapeCrop = uri to prepared
 ++                    }
@@ -96002,7 +96129,7 @@ index 0000000..0a43883
 +     // 皮肤状态变化时重载预览皮肤
 +     val previewSkin by produceState<ByteArray?>(null, skinState) {
 +         value = withContext(Dispatchers.IO) {
-+@@ -1536,11 +1691,20 @@ fun ChangeSkinDialog(
++@@ -1536,11 +1703,20 @@ fun ChangeSkinDialog(
 +                             PetModelView(
 +                                 modifier = Modifier.fillMaxSize(),
 +                                 skin = previewSkin,
@@ -96025,7 +96152,7 @@ index 0000000..0a43883
 +                             )
 +                         }
 + 
-+@@ -1572,9 +1736,17 @@ fun ChangeSkinDialog(
++@@ -1572,9 +1748,17 @@ fun ChangeSkinDialog(
 +                                             }
 +                                         },
 +                                         onClick = {
@@ -96045,7 +96172,7 @@ index 0000000..0a43883
 +                                     )
 +                                 }
 + 
-+@@ -1625,8 +1797,8 @@ fun ChangeSkinDialog(
++@@ -1625,8 +1809,8 @@ fun ChangeSkinDialog(
 +                                 }
 +                             }
 + 
@@ -96056,7 +96183,7 @@ index 0000000..0a43883
 +                                 InfoLayoutTextItem(
 +                                     modifier = Modifier.fillMaxWidth(),
 +                                     title = if (isFetchingCapes) {
-+@@ -1655,6 +1827,32 @@ fun ChangeSkinDialog(
++@@ -1655,6 +1839,39 @@ fun ChangeSkinDialog(
 +                                 )
 +                             }
 + 
@@ -96085,11 +96212,18 @@ index 0000000..0a43883
 ++                                },
 ++                                enabled = !customCapeMaking
 ++                            )
+++                            if (customCapeFailed) {
+++                                Text(
+++                                    text = stringResource(R.string.account_custom_cape_failed),
+++                                    style = MaterialTheme.typography.bodySmall,
+++                                    color = MaterialTheme.colorScheme.error
+++                                )
+++                            }
 ++
 +                             //离线账号重置皮肤
 +                             if (account.isLocalAccount() && account.hasSkinFile && skinState != ChangeSkin.ResetSkin) {
 +                                 InfoLayoutTextItem(
-+@@ -1705,6 +1903,9 @@ fun ChangeSkinDialog(
++@@ -1705,6 +1922,9 @@ fun ChangeSkinDialog(
 +                                 if (capeState is ChangeCape.ChangeCapeData) {
 +                                     onApplyCape(capeState.cape)
 +                                 }
@@ -96099,7 +96233,7 @@ index 0000000..0a43883
 + 
 +                                 onDismissRequest()
 +                             }
-+@@ -1717,6 +1918,18 @@ fun ChangeSkinDialog(
++@@ -1717,6 +1937,18 @@ fun ChangeSkinDialog(
 +         }
 +     }
 + 
@@ -96118,7 +96252,7 @@ index 0000000..0a43883
 +     if (showCapeSelector) {
 +         //若当前未更改披风，则使用使用中的披风
 +         val cape = if (capeState is ChangeCape.ChangeCapeData) {
-+@@ -1728,7 +1941,7 @@ fun ChangeSkinDialog(
++@@ -1728,7 +1960,7 @@ fun ChangeSkinDialog(
 +         SelectCapeDialog(
 +             capes = buildList {
 +                 add(EmptyCape)
@@ -96127,7 +96261,7 @@ index 0000000..0a43883
 +             },
 +             selectedCape = cape,
 +             onSelected = { cape ->
-+@@ -1862,6 +2075,21 @@ private fun getCapeAvatar(
++@@ -1862,6 +2094,21 @@ private fun getCapeAvatar(
 +     size: Dp,
 +     density: Density
 + ): Bitmap? {
@@ -115694,7 +115828,7 @@ index 0000000..0a43883
 +     <string name="settings_game_auto_pick_java_runtime_summary">Cuando se requiera Java, el launcher seleccionará automáticamente el entorno apropiado. Si no puede determinarlo, utilizará el entorno Java predeterminado</string>
 +     <string name="settings_game_java_runtime_title">Java Runtime</string>
 +diff --git a/ZalithLauncher/src/main/res/values-in/strings.xml b/ZalithLauncher/src/main/res/values-in/strings.xml
-+index 62258a0..ab6331d 100644
++index 62258a0..c86f809 100644
 +--- a/ZalithLauncher/src/main/res/values-in/strings.xml
 ++++ b/ZalithLauncher/src/main/res/values-in/strings.xml
 +@@ -317,6 +317,7 @@
@@ -115714,17 +115848,18 @@ index 0000000..0a43883
 +     <string name="settings_game_auto_pick_java_runtime_title">Pilih Otomatis Java</string>
 +     <string name="settings_game_auto_pick_java_runtime_summary">Saat Java dibutuhkan, launcher bakal otomatis memilih lingkungan yang sesuai. Jika tidak bisa ditentukan, launcher bakal menggunakan lingkungan Java bawaan</string>
 +     <string name="settings_game_java_runtime_title">Runtime Java</string>
-+@@ -765,6 +766,9 @@
++@@ -765,6 +766,10 @@
 +     <string name="account_change_skin_update_local">Perbarui skin lokal</string>
 +     <string name="account_change_skin_update_toast">Skin berhasil diunggah. Jika tidak ada perubahan, silakan refresh akun Anda setelah beberapa waktu</string>
 +     <string name="account_change_cape">Ganti jubah</string>
 ++    <string name="account_custom_cape">Custom jubah</string>
 ++    <string name="account_custom_cape_crop">Potong Jubah</string>
 ++    <string name="account_custom_cape_crop_hint">Geser buat mindahin, cubit buat zoom. Kotaknya itu yang tampil di jubah.</string>
+++    <string name="account_custom_cape_failed">File itu gagal dibikin jubah. Coba gambar, GIF, atau video lain.</string>
 +     <string name="account_change_cape_fetch_all">Ambil semua jubah</string>
 +     <string name="account_change_cape_fetch_all_failed">Tidak dapat mengambil jubah</string>
 +     <string name="account_change_cape_select_cape">Pilih jubah</string>
-+@@ -1409,9 +1413,9 @@
++@@ -1409,9 +1414,9 @@
 +     <string name="guide_editor_styles_title">Ingin mengubah tampilan kontrolmu?</string>
 +     <string name="guide_editor_styles_text">Kamu bisa membuat tampilan untuk kontrol agar cepat digunakan kembali dan ditukar</string>
 +     <!--  样式收藏柜  -->
@@ -115737,7 +115872,7 @@ index 0000000..0a43883
 +     <string name="control_editor_style_cabinet_favorited">Gaya telah ditambahkan ke koleksi</string>
 +     <string name="control_editor_style_cabinet_add_to_layout">Tambahkan ke Layout Kontrol Saat Ini</string>
 +     <string name="control_editor_style_cabinet_added_to_layout">Telah ditambahkan ke layout kontrol saat ini</string>
-+@@ -1419,7 +1423,7 @@
++@@ -1419,7 +1424,7 @@
 +     <string name="control_editor_style_cabinet_add_conflict_message">Gaya dengan ID yang sama sudah ada di layout kontrol saat ini.</string>
 +     <string name="control_editor_style_cabinet_add_conflict_independent">Tambahkan sebagai Salinan</string>
 +     <string name="control_editor_style_cabinet_conflict_title">Gaya Sudah Ada di Koleksi</string>
@@ -115746,7 +115881,7 @@ index 0000000..0a43883
 +     <string name="control_editor_style_cabinet_conflict_overwrite">Timpa yang Ada</string>
 +     <string name="control_editor_style_cabinet_conflict_independent">Simpan sebagai Salinan Terpisah</string>
 +     <string name="control_editor_style_cabinet_delete">Yakin ingin menghapus gaya yang dikoleksi %s?</string>
-+@@ -1632,4 +1636,68 @@
++@@ -1632,4 +1637,68 @@
 +     <string name="sponsors_empty">Tidak ada data yang tersedia</string>
 +     <string name="sponsors_last_month_title">Sponsor Bulan Lalu</string>
 +     <string name="sponsors_last_month_summary">Berikut adalah para sponsor yang mendukung %s bulan lalu. Terima kasih atas semua dukungannya!</string>
@@ -115951,7 +116086,7 @@ index 0000000..0a43883
 +     <string name="settings_game_auto_pick_java_runtime_summary">在需要使用 Java 時，啟動器將自動選擇合適的環境。若無法判斷，將使用預設 Java 環境</string>
 +     <string name="settings_game_java_runtime_title">遊戲 Java 環境</string>
 +diff --git a/ZalithLauncher/src/main/res/values/strings.xml b/ZalithLauncher/src/main/res/values/strings.xml
-+index c8e9537..d49a733 100644
++index c8e9537..22c6ee7 100644
 +--- a/ZalithLauncher/src/main/res/values/strings.xml
 ++++ b/ZalithLauncher/src/main/res/values/strings.xml
 +@@ -1000,6 +1000,9 @@
@@ -115964,17 +116099,18 @@ index 0000000..0a43883
 +     <!-- Title of the dialog for adding a new authentication server -->
 +     <string name="account_add_new_server">Add Auth Server</string>
 +     <!-- Item in the add account menu that opens the add auth server dialog -->
-+@@ -1038,6 +1041,9 @@
++@@ -1038,6 +1041,10 @@
 +     <string name="account_change_skin_update_toast">Skin uploaded successfully. If there are no changes, please refresh your account after some time</string>
 +     <!-- Item in the wardrobe dialog that opens the cape selection, Microsoft accounts only -->
 +     <string name="account_change_cape">Change Cape</string>
 ++    <string name="account_custom_cape">Custom Cape</string>
 ++    <string name="account_custom_cape_crop">Crop Cape</string>
 ++    <string name="account_custom_cape_crop_hint">Drag to move, pinch to zoom. The frame is what shows on the cape.</string>
+++    <string name="account_custom_cape_failed">That file could not be made into a cape. Try another image, GIF or video.</string>
 +     <!-- Title of the wardrobe item while the cape list is being fetched -->
 +     <string name="account_change_cape_fetch_all">Fetching all capes</string>
 +     <!-- Title of the error shown when fetching the cape list fails -->
-+@@ -1960,8 +1966,8 @@
++@@ -1960,8 +1967,8 @@
 +     <string name="settings_game_skip_game_integrity_check_summary">When launching the game, mismatched game files will not be re-downloaded</string>
 +     <!-- Text field title in the Game tab and version settings for custom text shown inside the game -->
 +     <string name="settings_game_version_custom_info_title">Custom Version Info</string>
@@ -115985,7 +116121,7 @@ index 0000000..0a43883
 +     <!-- Switch title in the Game settings tab to let the launcher pick a matching Java runtime -->
 +     <string name="settings_game_auto_pick_java_runtime_title">Auto-Select Java</string>
 +     <!-- Summary of the auto-select Java switch in the Game settings tab -->
-+@@ -3242,4 +3248,75 @@
++@@ -3242,4 +3249,75 @@
 +     <string name="note_weaver_room_size">Room size</string>
 +     <!-- Parameter slider in the NoteWeaver reverb effect -->
 +     <string name="note_weaver_damping">Damping</string>
@@ -116454,10 +116590,10 @@ index 0000000..0a43883
 ++}
 +diff --git a/ZalithLauncher/src/test/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCapeTimingTest.kt b/ZalithLauncher/src/test/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCapeTimingTest.kt
 +new file mode 100644
-+index 0000000..51aeb3b
++index 0000000..e2e81ba
 +--- /dev/null
 ++++ b/ZalithLauncher/src/test/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCapeTimingTest.kt
-+@@ -0,0 +1,59 @@
++@@ -0,0 +1,85 @@
 ++package com.movtery.zalithlauncher.game.account.wardrobe
 ++
 ++import org.junit.Assert.assertEquals
@@ -116503,6 +116639,32 @@ index 0000000..0a43883
 ++        assertEquals(
 ++            0..1,
 ++            ZaRustCapeTiming.trimBlackEnds(listOf(true, true))
+++        )
+++    }
+++
+++    @Test
+++    fun fitStartsAtFittingWidthAndJumpsByOvershoot() {
+++        val budget = 16L * 1024 * 512
+++        // A still keeps full width; a 240-frame video starts at 256 wide
+++        // (240*256*128 fits) instead of composing 1024/512 sheets first.
+++        assertEquals(1024, ZaRustCapeTiming.initialFrameWidth(1, budget))
+++        assertEquals(256, ZaRustCapeTiming.initialFrameWidth(240, budget))
+++        assertEquals(1024, ZaRustCapeTiming.initialFrameWidth(16, budget))
+++        // 4x over the cap at 256 wide jumps straight to 128 (area quarters).
+++        assertEquals(
+++            128 to 1,
+++            ZaRustCapeTiming.nextFit(256, 240, 4 * 512 * 1024, 512 * 1024)
+++        )
+++        // At minimum width the frame count strides by the overshoot.
+++        assertEquals(
+++            64 to 4,
+++            ZaRustCapeTiming.nextFit(64, 240, 3 * 512 * 1024, 512 * 1024)
+++        )
+++        // Nothing left to shrink: the fit gives up instead of looping.
+++        assertEquals(null, ZaRustCapeTiming.nextFit(64, 1, 600 * 1024, 512 * 1024))
+++        assertEquals(
+++            256 to 1,
+++            ZaRustCapeTiming.nextFit(256, 240, 500 * 1024, 512 * 1024)
 ++        )
 ++    }
 ++

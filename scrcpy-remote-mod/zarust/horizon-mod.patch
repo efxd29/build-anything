@@ -116045,10 +116045,10 @@ index 0000000..e5e4af2
 +}
 diff --git a/crates/horizon-client/src/game/zarust_voicechat.rs b/crates/horizon-client/src/game/zarust_voicechat.rs
 new file mode 100644
-index 0000000..c094aff
+index 0000000..edbb88a
 --- /dev/null
 +++ b/crates/horizon-client/src/game/zarust_voicechat.rs
-@@ -0,0 +1,7583 @@
+@@ -0,0 +1,7616 @@
 +//! ZaRust voice chat client: a port of Simple Voice Chat (henkelmax,
 +//! 2.7.0-pre2+26.3) for Ben's private use — proximity voice, whisper,
 +//! password groups (normal/open/isolated), per-player volume, PTT / voice
@@ -118387,6 +118387,20 @@ index 0000000..c094aff
 +        match channel_name {
 +            channel::SECRET => {
 +                if let Some(secret) = decode_secret(data) {
++                    // WORKLIST 85: a fresh secret is a fresh voice
++                    // session (every server entry/rejoin and every
++                    // secret re-request). Drop stale group state first:
++                    // a surviving `own_group` from the previous session
++                    // made the default-group fallback believe the
++                    // player was already grouped, so on rejoin they
++                    // were never put back into `Voice`. The server
++                    // resends add_group + player_states + joined_group
++                    // right after the secret, in order.
++                    if !st.local {
++                        st.groups.clear();
++                        st.own_group = ZERO_UUID;
++                        st.default_group = DefaultGroup::default();
++                    }
 +                    start_udp(&mut st, secret, &mut actions);
 +                }
 +            }
@@ -118608,13 +118622,32 @@ index 0000000..c094aff
 +        return;
 +    }
 +    if !joined {
-+        // A new server session is still logging in: the default
-+        // group attempt starts fresh for it, even on a reconnect
-+        // to the same address that never went through a manual
-+        // leave. (Disconnect/address change reset it too.)
-+        if let Ok(mut st) = state().lock() {
++        // A new server session is still logging in (WORKLIST 85): if
++        // voice state from the previous session survived (connection
++        // lost / reconnect path that never ran `leave_server`), drop
++        // it whole — stale `conn == Connected` meant no new
++        // `request_secret` was ever sent on rejoin, so the server
++        // never auto-joined the player and the client fallback saw a
++        // stale `own_group` and did nothing: in the group on first
++        // entry, out of it after leaving and re-entering. Resetting
++        // here makes every entry re-request the secret and re-arm
++        // the default `Voice` join. Runs once: after the reset the
++        // state is idle/empty and this is a no-op.
++        let stale = state()
++            .lock()
++            .map(|st| {
++                st.conn != Conn::Idle
++                    || st.secret.is_some()
++                    || !st.groups.is_empty()
++                    || st.own_group != ZERO_UUID
++            })
++            .unwrap_or(false);
++        if stale {
++            on_disconnect(game);
++        } else if let Ok(mut st) = state().lock() {
 +            st.default_group = DefaultGroup::default();
 +        }
++        return;
 +    }
 +    // Speaker positions for positional playback, gathered before the lock.
 +    let mut positions: HashMap<Uuid, [f64; 3]> = HashMap::new();

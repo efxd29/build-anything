@@ -78308,10 +78308,10 @@ index 0282883..f6887a3 100644
      }
 diff --git a/crates/horizon-client/src/android/host.rs b/crates/horizon-client/src/android/host.rs
 new file mode 100644
-index 0000000..785d888
+index 0000000..f5b5dc4
 --- /dev/null
 +++ b/crates/horizon-client/src/android/host.rs
-@@ -0,0 +1,2059 @@
+@@ -0,0 +1,2081 @@
 +//! Host mode: the engine runs inside another launcher's Activity.
 +//!
 +//! The embedding launcher (a Kotlin/Java app) owns the Activity, the surface, every
@@ -78808,6 +78808,28 @@ index 0000000..785d888
 +    let mut started = BOOT_FADE.lock().unwrap_or_else(|e| e.into_inner());
 +    let since = started.get_or_insert_with(Instant::now).elapsed().as_secs_f32() * 1000.0;
 +    (since < BOOT_FADE_MS).then(|| 1.0 - since / BOOT_FADE_MS)
++}
++
++/// r93 (WORKLIST 86): the player left the main menu, so the loading
++/// screen's fade-out is over for good — it must never reappear over
++/// the Multiplayer list or any other screen, nor again on return.
++pub(crate) fn boot_fade_finish() {
++    let mut started = BOOT_FADE.lock().unwrap_or_else(|e| e.into_inner());
++    if started.is_none() {
++        *started = Some(
++            Instant::now()
++                .checked_sub(std::time::Duration::from_millis(BOOT_FADE_MS as u64 + 1))
++                .unwrap_or_else(Instant::now),
++        );
++    } else if let Some(at) = *started
++        && at.elapsed().as_secs_f32() * 1000.0 < BOOT_FADE_MS
++    {
++        *started = Some(
++            Instant::now()
++                .checked_sub(std::time::Duration::from_millis(BOOT_FADE_MS as u64 + 1))
++                .unwrap_or_else(Instant::now),
++        );
++    }
 +}
 +
 +/// One "startup timing:" line in the host's log, counted from `nativeStart`.
@@ -81274,7 +81296,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..e345b19 100644
+index d45b62a..4aa80a5 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -55,6 +55,7 @@ mod agent;
@@ -81988,28 +82010,39 @@ index d45b62a..e345b19 100644
              return batch;
          }
          if let Some(title) = &mut self.title {
-@@ -8129,6 +8452,20 @@ impl Game<'_> {
+@@ -8129,6 +8452,31 @@ impl Game<'_> {
                  self.poll_native_builds();
                  self.draw_native_builds(&mut batch);
              }
 +            // ZaRust host mode: the loading screen fades out over the title
 +            // (`LoadingOverlay`, 1 s). Only drawn: the title under it takes input
 +            // from its first frame.
++            // r93 (WORKLIST 86): main menu only — navigating anywhere else
++            // ends the fade for good, so the Mojang screen never reappears
++            // over the Multiplayer list or any other screen.
 +            #[cfg(target_os = "android")]
-+            if horizon_client::android_runtime::host_mode()
-+                && let Some(alpha) = crate::host::boot_fade_alpha()
-+            {
-+                horizon_client::level_loading::draw_loading_fade(
-+                    &mut batch,
-+                    &self.gui.atlas,
-+                    self.settings.file.bool("darkMojangStudiosBackground"),
-+                    alpha,
-+                );
++            if horizon_client::android_runtime::host_mode() {
++                let on_main = self
++                    .title
++                    .as_ref()
++                    .is_some_and(|t| matches!(t.mode, horizon_client::title::Mode::Main));
++                if on_main {
++                    if let Some(alpha) = crate::host::boot_fade_alpha() {
++                        horizon_client::level_loading::draw_loading_fade(
++                            &mut batch,
++                            &self.gui.atlas,
++                            self.settings.file.bool("darkMojangStudiosBackground"),
++                            alpha,
++                        );
++                    }
++                } else {
++                    crate::host::boot_fade_finish();
++                }
 +            }
              return batch;
          }
          let atlas_ptr: *const HudAtlas = &self.gui.atlas;
-@@ -8155,7 +8492,9 @@ impl Game<'_> {
+@@ -8155,7 +8503,9 @@ impl Game<'_> {
          // the sleep overlay, debug screen and open screens still draw.
          let spectator = self.spectator();
          let (wi, hi) = (w as i32, h as i32);
@@ -82020,7 +82053,7 @@ index d45b62a..e345b19 100644
          // max(Hud.leftHeight, Hud.rightHeight) after the bars: the item name and
          // the action bar sit above it.
          let mut bar_height = 39;
-@@ -8184,9 +8523,16 @@ impl Game<'_> {
+@@ -8184,9 +8534,16 @@ impl Game<'_> {
                  let draws = hud_layout::crosshair(wi, hi, attack, full);
                  hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
              }
@@ -82038,7 +82071,7 @@ index d45b62a..e345b19 100644
                  let partial = self.clock.fraction() as f32;
                  let inputs = hud_layout::HotbarInputs {
                      selected: self.selected as i32,
-@@ -8227,6 +8573,12 @@ impl Game<'_> {
+@@ -8227,6 +8584,12 @@ impl Game<'_> {
                      }
                  }
              }
@@ -82051,7 +82084,7 @@ index d45b62a..e345b19 100644
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_effect_icons(b));
              // Hud: the action bar and titles draw over the hotbar (nextStratum).
              horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_boss_bars(b));
-@@ -8242,9 +8594,16 @@ impl Game<'_> {
+@@ -8242,9 +8605,16 @@ impl Game<'_> {
                  !spectator && self.jumpable_mount(),
                  self.mount_jumping(),
                  has_experience,
@@ -82069,7 +82102,7 @@ index d45b62a..e345b19 100644
              // The mount's hearts (and the jump bar).
              let vehicle_hearts = if spectator {
                  0
-@@ -8350,15 +8709,65 @@ impl Game<'_> {
+@@ -8350,15 +8720,65 @@ impl Game<'_> {
                      self.audio.capture = capture;
                  }
              }
@@ -82138,7 +82171,7 @@ index d45b62a..e345b19 100644
          let draws = hud_overlays::sleep_overlay(wi, hi, self.sleep_timer as i32);
          hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
          if show_hud {
-@@ -8377,6 +8786,10 @@ impl Game<'_> {
+@@ -8377,6 +8797,10 @@ impl Game<'_> {
              batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
          }
          self.draw_chat(&mut batch);
@@ -82149,7 +82182,7 @@ index d45b62a..e345b19 100644
          self.draw_tab_list(&mut batch);
          // Screen.extractBlurredBackground blurs the world and HUD, while the
          // screen's background, widgets, toasts and debug overlay stay sharp.
-@@ -8388,6 +8801,8 @@ impl Game<'_> {
+@@ -8388,6 +8812,8 @@ impl Game<'_> {
          } else {
              self.screen
          };
@@ -82158,7 +82191,7 @@ index d45b62a..e345b19 100644
          match screen {
              Screen::Paused if self.pause_menu => self.draw_pause_menu(&mut batch),
              // PauseScreen(false): only its title, at the top.
-@@ -8429,6 +8844,8 @@ impl Game<'_> {
+@@ -8429,6 +8855,8 @@ impl Game<'_> {
              Screen::Mod => self.draw_mod_screen(&mut batch),
              Screen::Playing | Screen::Options | Screen::Win => {}
          }
@@ -82167,7 +82200,7 @@ index d45b62a..e345b19 100644
          self.fire_screen_render_post(&mut batch);
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_saving_indicator(b));
          horizon_client::hud::inset_overlay(&mut batch, margins, |b| self.draw_toasts(b, !show_hud));
-@@ -8967,6 +9384,15 @@ impl Game<'_> {
+@@ -8967,6 +9395,15 @@ impl Game<'_> {
                      if self.craft_size == 3 {
                          let inventory = self.translate("container.inventory", "Inventory");
                          batch.text(atlas, &inventory, ox + 8.0, oy + 72.0, grey, false);
@@ -82183,7 +82216,7 @@ index d45b62a..e345b19 100644
                      }
                  }
              }
-@@ -8974,6 +9400,9 @@ impl Game<'_> {
+@@ -8974,6 +9411,9 @@ impl Game<'_> {
          if self.container.is_none() && self.craft_size != 3 && !self.mount_active() {
              self.draw_inventory_player(batch, ox, oy);
          }
@@ -82193,7 +82226,7 @@ index d45b62a..e345b19 100644
          self.draw_hovered_slot_highlight(batch, false, ox, oy);
          self.draw_inventory_slots(batch, ox, oy);
          self.draw_hovered_slot_highlight(batch, true, ox, oy);
-@@ -9055,6 +9484,18 @@ impl Game<'_> {
+@@ -9055,6 +9495,18 @@ impl Game<'_> {
          slot: Option<usize>,
          button: i32,
          input: horizon_client::menu::Input,
@@ -82212,7 +82245,7 @@ index d45b62a..e345b19 100644
      ) -> bool {
          if let Some(slot) = slot
              && slot >= Creative::DISPLAY
-@@ -9830,10 +10271,7 @@ impl Game<'_> {
+@@ -9830,10 +10282,7 @@ impl Game<'_> {
              return;
          }
          let (slot, outside) = self.inventory_target();
@@ -82224,7 +82257,7 @@ index d45b62a..e345b19 100644
          let shift = self.has_shift_down();
          let target = Target::of(slot, outside);
          let input = self.inv_clicks.press(
-@@ -10238,7 +10676,62 @@ impl Game<'_> {
+@@ -10238,7 +10687,62 @@ impl Game<'_> {
              self.container_changed(key);
          }
      }
@@ -82287,7 +82320,7 @@ index d45b62a..e345b19 100644
          if self.mod_browser_press(right) || self.mount_click(right) {
              return;
          }
-@@ -10862,6 +11355,8 @@ impl Game<'_> {
+@@ -10862,6 +11366,8 @@ impl Game<'_> {
          // Particles (ParticleEngine.extract): camera-facing quads.
          self.mark_stage(out.len(), "PARTICLES");
          let world = &self.world;
@@ -82296,7 +82329,7 @@ index d45b62a..e345b19 100644
          self.particles.render(
              camera,
              self.yaw,
-@@ -10870,6 +11365,8 @@ impl Game<'_> {
+@@ -10870,6 +11376,8 @@ impl Game<'_> {
              &|b| world.light(b[0], b[1], b[2]),
              &mut out,
          );
@@ -82305,7 +82338,7 @@ index d45b62a..e345b19 100644
          // Breaking progress overlays (destroy_stage_0..9): ours and the other players'.
          self.mark_stage(out.len(), "DESTROY");
          for &(pos, stage) in &cracks {
-@@ -10966,6 +11463,54 @@ impl Game<'_> {
+@@ -10966,6 +11474,54 @@ impl Game<'_> {
              .collect()
      }
  
@@ -82360,7 +82393,7 @@ index d45b62a..e345b19 100644
      fn sky_darken(&self) -> i32 {
          if self.dim == Dim::Nether {
              return 11;
-@@ -11495,7 +12040,7 @@ impl Game<'_> {
+@@ -11495,7 +12051,7 @@ impl Game<'_> {
              "first_quarter",
              "waxing_gibbous",
          ];
@@ -82369,7 +82402,7 @@ index d45b62a..e345b19 100644
          body(
              &format!("environment/celestial/moon/{phase}"),
              sky.moon_angle,
-@@ -11524,8 +12069,16 @@ impl Game<'_> {
+@@ -11524,8 +12080,16 @@ impl Game<'_> {
          match action {
              // A splitscreen player's title never ends the process (P1's does).
              Action::Quit if self.options.split_guest => {}
@@ -82387,7 +82420,7 @@ index d45b62a..e345b19 100644
              Action::Accessibility => {
                  self.open_options_at(true, horizon_client::options_ui::Page::Accessibility)
              }
-@@ -11541,15 +12094,25 @@ impl Game<'_> {
+@@ -11541,15 +12105,25 @@ impl Game<'_> {
                  use horizon_client::clipboard::Clipboard;
                  self.clipboard.set(&text);
              }
@@ -82415,7 +82448,7 @@ index d45b62a..e345b19 100644
                  self.connect_server_with_options(&address, &self.options.player_name(), None, lan)?
              }
              Action::DataPacks { dir, selected } => {
-@@ -11572,6 +12135,18 @@ impl Game<'_> {
+@@ -11572,6 +12146,18 @@ impl Game<'_> {
          creative: bool,
          create: Option<&horizon_client::title::WorldOptions>,
      ) -> Result<()> {
@@ -82434,7 +82467,7 @@ index d45b62a..e345b19 100644
          // openWorldLoadLevelData: an existing world whose level data does not read opens
          // RecoverWorldDataScreen instead.
          if create.is_none()
-@@ -11591,6 +12166,12 @@ impl Game<'_> {
+@@ -11591,6 +12177,12 @@ impl Game<'_> {
              return Ok(());
          }
          self.join_world_rest()?;
@@ -82447,7 +82480,7 @@ index d45b62a..e345b19 100644
          // Create World's data packs, in the world before it opens.
          if let Some(dir) = create.and_then(|o| o.pack_dir.as_deref()) {
              let world = std::env::current_dir()?.join("saves").join(folder);
-@@ -11686,6 +12267,7 @@ impl Game<'_> {
+@@ -11686,6 +12278,7 @@ impl Game<'_> {
          let dim = Dim::from_id(&level.dimension);
          self.level_shapes = shapes;
          self.world_root = save_root.clone();
@@ -82455,7 +82488,7 @@ index d45b62a..e345b19 100644
          // The world's packs over the game's biomes (`Biomes::with_packs`),
          // the table its chunks were built with.
          self.world_biomes = self.packed_biomes();
-@@ -12103,6 +12685,9 @@ impl Game<'_> {
+@@ -12103,6 +12696,9 @@ impl Game<'_> {
                  std::thread::sleep(Duration::from_millis(1));
              }
          }
@@ -82465,7 +82498,7 @@ index d45b62a..e345b19 100644
          if self.title.is_some() || self.saved_for_exit {
              return Ok(());
          }
-@@ -12530,15 +13115,17 @@ impl Game<'_> {
+@@ -12530,15 +13126,17 @@ impl Game<'_> {
              .items()
              .get(&stack.item)
              .and_then(|i| i.block_transformer.clone())?;
@@ -82492,7 +82525,7 @@ index d45b62a..e345b19 100644
          let face_name = match face {
              [0, -1, 0] => "down",
              [0, 1, 0] => "up",
-@@ -13589,14 +14176,26 @@ impl Game<'_> {
+@@ -13589,14 +14187,26 @@ impl Game<'_> {
                  self.settings.touch.auto_jump = self.settings.auto_jump;
                  let _ = self.settings.touch.save();
              }
@@ -82520,7 +82553,7 @@ index d45b62a..e345b19 100644
              }
              self.pad.touch.force_crosshair =
                  !crate::touch_visible() || self.settings.keypad.enabled;
-@@ -13701,6 +14300,10 @@ impl Game<'_> {
+@@ -13701,6 +14311,10 @@ impl Game<'_> {
          } else {
              15
          };
@@ -82531,7 +82564,7 @@ index d45b62a..e345b19 100644
          let radius = self.settings.weather_radius.clamp(0, max_radius);
          let side = (radius * 2 + 1).max(0) as usize;
          let eye = camera.to_array();
-@@ -14007,7 +14610,12 @@ impl Game<'_> {
+@@ -14007,7 +14621,12 @@ impl Game<'_> {
          if self.enough_slept() {
              if self.ui.rules.bool("advance_time") {
                  let t = self.world.day_time;
@@ -82545,7 +82578,7 @@ index d45b62a..e345b19 100644
              }
              // Level.isRaining: the rain level is above 0.2.
              if self.ui.rules.bool("advance_weather") && self.world.weather.levels(1.0).0 > 0.2 {
-@@ -14174,6 +14782,15 @@ impl Game<'_> {
+@@ -14174,6 +14793,15 @@ impl Game<'_> {
              }
              search.draw(batch, atlas, None);
          }
@@ -82561,7 +82594,7 @@ index d45b62a..e345b19 100644
          // The hovered stack, and whether it is a grid slot (`CustomCreativeSlot`).
          let mut hovered: Option<(ItemStack, bool)> = None;
          if tab.inventory {
-@@ -14197,6 +14814,8 @@ impl Game<'_> {
+@@ -14197,6 +14825,8 @@ impl Game<'_> {
                  self.draw_slot_highlight(batch, true, ox + tx, oy + ty);
              }
              self.draw_hovered_slot_highlight(batch, true, ox, oy);
@@ -82570,7 +82603,7 @@ index d45b62a..e345b19 100644
          } else {
              let items = self.creative_screen.items(&self.pack.names);
              let first = self.creative_screen.first_row(&self.pack.names);
-@@ -14372,6 +14991,11 @@ impl Game<'_> {
+@@ -14372,6 +15002,11 @@ impl Game<'_> {
          let batch = HudBatch::new(size);
          let (ox, oy) = Self::creative_origin(&batch);
          let (cx, cy) = self.cursor;
@@ -82582,7 +82615,7 @@ index d45b62a..e345b19 100644
          // NeoForge's page buttons, when mods add tabs.
          if let Some(step) =
              Self::creative_page_button(ox, oy, (cx, cy), self.creative_screen.pages())
-@@ -14387,6 +15011,19 @@ impl Game<'_> {
+@@ -14387,6 +15022,19 @@ impl Game<'_> {
              }
              return;
          }
@@ -82602,7 +82635,7 @@ index d45b62a..e345b19 100644
          let tabs = self.creative_screen.tabs.clone();
          for (i, t) in tabs.iter().enumerate() {
              if !self.creative_screen.on_page(t) {
-@@ -14405,7 +15042,11 @@ impl Game<'_> {
+@@ -14405,7 +15053,11 @@ impl Game<'_> {
          }
          if self.creative_inventory_open() {
              if Self::creative_trash_hovered(&batch, self.cursor) {
@@ -82615,7 +82648,7 @@ index d45b62a..e345b19 100644
                      let before = self.player_equipment();
                      self.inventory.fill(None);
                      self.armor.fill(None);
-@@ -14593,6 +15234,7 @@ impl Game<'_> {
+@@ -14593,6 +15245,7 @@ impl Game<'_> {
          self.save_game_metadata()
      }
      fn save_game_metadata(&mut self) -> Result<()> {
@@ -82623,7 +82656,7 @@ index d45b62a..e345b19 100644
          self.save_maps();
          self.save_random_sequences();
          self.save_fight();
-@@ -14697,6 +15339,9 @@ impl Game<'_> {
+@@ -14697,6 +15350,9 @@ impl Game<'_> {
          });
      }
      fn render(&mut self) -> Result<bool> {
@@ -82633,7 +82666,7 @@ index d45b62a..e345b19 100644
          #[cfg(target_os = "android")]
          let device_preferences = crate::device_runtime::preferences();
          #[cfg(target_os = "android")]
-@@ -14813,6 +15458,20 @@ impl Game<'_> {
+@@ -14813,6 +15469,20 @@ impl Game<'_> {
                  );
                  return renderer.render(&loading_frame(&hud));
              }
@@ -82654,7 +82687,7 @@ index d45b62a..e345b19 100644
              return Ok(false);
          }
          // A pack reload covers the frame with its progress
-@@ -14838,20 +15497,24 @@ impl Game<'_> {
+@@ -14838,20 +15508,24 @@ impl Game<'_> {
          else {
              return Ok(false);
          };
@@ -82685,7 +82718,7 @@ index d45b62a..e345b19 100644
          #[cfg(not(target_os = "android"))]
          let in_world_stationary_overlay = false;
          let menu_blur = if in_world_stationary_overlay {
-@@ -14859,7 +15522,10 @@ impl Game<'_> {
+@@ -14859,7 +15533,10 @@ impl Game<'_> {
          } else {
              raw_menu_blur
          };
@@ -82697,7 +82730,7 @@ index d45b62a..e345b19 100644
              && !self.shows_panorama()
              && menu_blur.is_some())
              || in_world_stationary_overlay;
-@@ -14958,7 +15624,9 @@ impl Game<'_> {
+@@ -14958,7 +15635,9 @@ impl Game<'_> {
          );
          // visual/water_fog_color: no dimension sets it, its default is #050533.
          let water_fog = blend(|b| Some(b.water_fog), [0.0; 3]);
@@ -82708,7 +82741,7 @@ index d45b62a..e345b19 100644
          let (rain, thunder) = if self.dim == Dim::Overworld {
              self.world.weather.levels(alpha as f32)
          } else {
-@@ -15091,8 +15759,34 @@ impl Game<'_> {
+@@ -15091,8 +15770,34 @@ impl Game<'_> {
          } else {
              Vec::new()
          };
@@ -82743,7 +82776,7 @@ index d45b62a..e345b19 100644
          {
              self.pad.touch.auxiliary_only =
                  self.settings.keypad.enabled && self.pad.touch.editor.is_none();
-@@ -15131,10 +15825,53 @@ impl Game<'_> {
+@@ -15131,10 +15836,53 @@ impl Game<'_> {
              self.pad.touch.in_menu = hud_in_menu;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -82797,7 +82830,7 @@ index d45b62a..e345b19 100644
                      || self.android_inventory_controls()
                      || self.pad.touch.in_inventory
                      || self.pad.touch.settings.layouts[self.pad.touch.settings.mode.index()]
-@@ -15147,10 +15884,32 @@ impl Game<'_> {
+@@ -15147,10 +15895,32 @@ impl Game<'_> {
                      self.pad.touch.settings.contextual_interact && self.touch_context_use();
                  self.pad.touch.vertical_movement = self.player.as_ref().is_some_and(|p| p.flying);
                  self.pad.touch.swimming = self.player.as_ref().is_some_and(|p| p.swimming);
@@ -82830,7 +82863,7 @@ index d45b62a..e345b19 100644
                  self.pad.touch.draw(&mut hud, &self.gui.atlas);
              }
              if !self.settings.keypad.enabled && (in_menu || !self.ui.hide_gui) {
-@@ -15245,6 +16004,13 @@ impl Game<'_> {
+@@ -15245,6 +16015,13 @@ impl Game<'_> {
          self.see_through_vertices.clear();
          self.glowing_vertices.get_mut().clear();
          self.shadow_only_vertices.get_mut().clear();
@@ -82844,7 +82877,7 @@ index d45b62a..e345b19 100644
          let skip_world = title || skip_world_for_blur;
          if !skip_world {
              entities = horizon_client::spans::time("entity_geometry", || {
-@@ -15303,10 +16069,19 @@ impl Game<'_> {
+@@ -15303,10 +16080,19 @@ impl Game<'_> {
          }
          let weather = if !skip_world && self.dim == Dim::Overworld && self.settings.horizon.weather
          {
@@ -82865,7 +82898,7 @@ index d45b62a..e345b19 100644
          let border = (!skip_world)
              .then(|| self.border_draw(camera.to_array(), alpha as f32))
              .flatten();
-@@ -15330,6 +16105,7 @@ impl Game<'_> {
+@@ -15330,6 +16116,7 @@ impl Game<'_> {
          let shadow_only = std::mem::take(self.shadow_only_vertices.get_mut());
          let frame = Frame {
              weather: &weather,
@@ -82873,7 +82906,7 @@ index d45b62a..e345b19 100644
              weather_time: horizon_client::weather::Time::new(self.world.game_time, alpha as f32),
              nether_lighting: self.dim == Dim::Nether,
              camera,
-@@ -15483,6 +16259,13 @@ impl Game<'_> {
+@@ -15483,6 +16270,13 @@ impl Game<'_> {
                  self.settings.chunk_fade
              },
          };
@@ -82887,7 +82920,7 @@ index d45b62a..e345b19 100644
          let result = match self.renderer.as_mut() {
              Some(renderer) => {
                  renderer.set_pass_timing(self.debug);
-@@ -15490,6 +16273,8 @@ impl Game<'_> {
+@@ -15490,6 +16284,8 @@ impl Game<'_> {
              }
              None => Err("renderer".into()),
          };
@@ -82896,7 +82929,7 @@ index d45b62a..e345b19 100644
          // Restore storage even when rendering fails (for example, a lost surface).
          self.entity_vertices = entities;
          *self.entity_spans.get_mut() = entity_spans;
-@@ -15587,6 +16372,97 @@ impl Game<'_> {
+@@ -15587,6 +16383,97 @@ impl Game<'_> {
              .chain(self.spectated_post_effect.map(str::to_owned))
              .collect()
      }
@@ -82994,7 +83027,7 @@ index d45b62a..e345b19 100644
      /// `Screen.extractBlurredBackground` over the panorama or the world and
      /// HUD, when `menuBackgroundBlurriness` is at least 1.
      fn menu_blur(&self) -> Option<f32> {
-@@ -16029,8 +16905,20 @@ impl Game<'_> {
+@@ -16029,8 +16916,20 @@ impl Game<'_> {
          self.streaming
              .extra
              .extend(waiting.into_iter().map(|chunk| (chunk, 0)));
@@ -83015,7 +83048,7 @@ index d45b62a..e345b19 100644
          self.streaming.extra.truncate(areas);
          self.spawn_fresh_chunks();
          // Before the unloaded chunks' block entities are written and dropped.
-@@ -16206,6 +17094,10 @@ impl Game<'_> {
+@@ -16206,6 +17105,10 @@ impl Game<'_> {
  impl ApplicationHandler for Game<'_> {
      #[cfg(target_os = "android")]
      fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
@@ -83026,7 +83059,7 @@ index d45b62a..e345b19 100644
          // Android may recreate the surface while the IME changes window size.
          // Preserve the text session; Android hides its window on real backgrounding.
          self.android_release_touch_keys(true);
-@@ -16291,17 +17183,36 @@ impl ApplicationHandler for Game<'_> {
+@@ -16291,17 +17194,36 @@ impl ApplicationHandler for Game<'_> {
          self.handle_window_event(event_loop, id, event);
      }
      fn device_event(&mut self, _: &ActiveEventLoop, device: DeviceId, event: DeviceEvent) {
@@ -83074,7 +83107,7 @@ index d45b62a..e345b19 100644
          let _ = device;
          // Offscreen games never consume physical pointer motion.
          if self.pending_save.is_none()
-@@ -16313,6 +17224,10 @@ impl ApplicationHandler for Game<'_> {
+@@ -16313,6 +17235,10 @@ impl ApplicationHandler for Game<'_> {
          {
              // MouseHandler.onMove with the pointer grabbed; applied once per frame.
              #[cfg(target_os = "android")]
@@ -83085,7 +83118,7 @@ index d45b62a..e345b19 100644
              let (x, y) = {
                  if !horizon_client::android_runtime::note_input(
                      horizon_client::android_gamepad::InputMode::KeyboardMouse,
-@@ -16340,22 +17255,32 @@ impl ApplicationHandler for Game<'_> {
+@@ -16340,22 +17266,32 @@ impl ApplicationHandler for Game<'_> {
              self.last_input = Instant::now();
          }
      }
@@ -83133,7 +83166,7 @@ index d45b62a..e345b19 100644
      pub(super) fn handle_window_event(
          &mut self,
          event_loop: &dyn EventLoopCtl,
-@@ -16371,6 +17296,13 @@ impl Game<'_> {
+@@ -16371,6 +17307,13 @@ impl Game<'_> {
          if !ours {
              return;
          }
@@ -83147,7 +83180,7 @@ index d45b62a..e345b19 100644
          #[cfg(target_os = "android")]
          if let WindowEvent::KeyboardInput { event, .. } = &mut event
              && !matches!(event.physical_key, PhysicalKey::Code(_))
-@@ -16494,6 +17426,19 @@ impl Game<'_> {
+@@ -16494,6 +17437,19 @@ impl Game<'_> {
          {
              return;
          }
@@ -83167,7 +83200,7 @@ index d45b62a..e345b19 100644
          #[cfg(target_os = "android")]
          if matches!(&event,WindowEvent::KeyboardInput {event,..} if event.state==ElementState::Pressed && event.logical_key==winit::keyboard::Key::Named(winit::keyboard::NamedKey::BrowserBack))
          {
-@@ -16606,6 +17551,42 @@ impl Game<'_> {
+@@ -16606,6 +17562,42 @@ impl Game<'_> {
              }
          }
          #[cfg(target_os = "android")]
@@ -83210,7 +83243,7 @@ index d45b62a..e345b19 100644
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && event.state == ElementState::Pressed
              && (self
-@@ -16649,6 +17630,7 @@ impl Game<'_> {
+@@ -16649,6 +17641,7 @@ impl Game<'_> {
          if let WindowEvent::Touch(touch) = &event {
              use winit::event::TouchPhase;
              self.last_input = Instant::now();
@@ -83218,7 +83251,7 @@ index d45b62a..e345b19 100644
              self.pad.menu.keyboard_focus = false;
              let size = if let Some(r) = self.renderer.as_ref() {
                  winit::dpi::PhysicalSize::new(r.config.width, r.config.height)
-@@ -16658,6 +17640,27 @@ impl Game<'_> {
+@@ -16658,6 +17651,27 @@ impl Game<'_> {
                  return;
              };
              self.pad.touch.viewport(size.width, size.height);
@@ -83246,7 +83279,7 @@ index d45b62a..e345b19 100644
              if self.pad.touch.editor.is_some() {
                  let ended = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
                  let mut b = HudBatch::new([size.width, size.height]);
-@@ -16691,7 +17694,18 @@ impl Game<'_> {
+@@ -16691,7 +17705,18 @@ impl Game<'_> {
                  }
              }
              if touch.phase == TouchPhase::Cancelled {
@@ -83266,7 +83299,7 @@ index d45b62a..e345b19 100644
                  return;
              }
              let overlay_point = [
-@@ -16703,6 +17717,9 @@ impl Game<'_> {
+@@ -16703,6 +17728,9 @@ impl Game<'_> {
              self.pad.touch.in_menu = in_menu && !waiting_for_key;
              self.pad.touch.in_inventory =
                  matches!(self.screen, Screen::Inventory | Screen::Creative);
@@ -83276,7 +83309,7 @@ index d45b62a..e345b19 100644
              let touch_controls_hidden = !crate::touch_visible()
                  && self.pad.touch.hud_opacity_scale <= 0.01
                  && self.pad.touch.editor.is_none();
-@@ -16779,6 +17796,25 @@ impl Game<'_> {
+@@ -16779,6 +17807,25 @@ impl Game<'_> {
                  {
                      return;
                  }
@@ -83302,7 +83335,7 @@ index d45b62a..e345b19 100644
                  self.pad.in_use = true;
                  if !self.pad_in_menu() && !self.captured && self.focused {
                      self.capture(true);
-@@ -16791,7 +17827,9 @@ impl Game<'_> {
+@@ -16791,7 +17838,9 @@ impl Game<'_> {
                      ];
                      if let Some(slot) =
                          horizon_client::touch::hotbar_slot(batch.width, batch.height, point)
@@ -83313,7 +83346,7 @@ index d45b62a..e345b19 100644
                              touch.location.x as f32 / size.width.max(1) as f32,
                              touch.location.y as f32 / size.height.max(1) as f32,
                          ])
-@@ -16849,8 +17887,18 @@ impl Game<'_> {
+@@ -16849,8 +17898,18 @@ impl Game<'_> {
                          .mouse(f64::from(delta[0]), f64::from(delta[1]));
                      self.turn_player(f64::from(delta[0]) / 0.15, f64::from(delta[1]) / 0.15);
                  }
@@ -83333,7 +83366,7 @@ index d45b62a..e345b19 100644
                      self.pad.touch.clear();
                      if let Err(error) = self.key_pressed(KeyCode::KeyT) {
                          log::warn!("Touch chat: {error}");
-@@ -16861,19 +17909,34 @@ impl Game<'_> {
+@@ -16861,19 +17920,34 @@ impl Game<'_> {
                      self.audio.play_button_click();
                      self.open_options(false);
                  } else if std::mem::take(&mut self.pad.touch.debug_requested) {
@@ -83370,7 +83403,7 @@ index d45b62a..e345b19 100644
                  if !self.android_inventory_controls() {
                      self.pad.touch.clear_world_gesture();
                  }
-@@ -16886,6 +17949,22 @@ impl Game<'_> {
+@@ -16886,6 +17960,22 @@ impl Game<'_> {
                      self.android_virtual_touch(touch, event_loop, id);
                      return;
                  }
@@ -83393,7 +83426,7 @@ index d45b62a..e345b19 100644
                  self.handle_window_event(
                      event_loop,
                      id,
-@@ -16894,7 +17973,19 @@ impl Game<'_> {
+@@ -16894,7 +17984,19 @@ impl Game<'_> {
                          position: touch.location,
                      },
                  );
@@ -83414,7 +83447,7 @@ index d45b62a..e345b19 100644
                      self.handle_window_event(
                          event_loop,
                          id,
-@@ -16954,6 +18045,10 @@ impl Game<'_> {
+@@ -16954,6 +18056,10 @@ impl Game<'_> {
              }
          }
          if let WindowEvent::Focused(false) = &event {
@@ -83425,7 +83458,7 @@ index d45b62a..e345b19 100644
              #[cfg(target_os = "android")]
              {
                  self.os_mouse_captured = false;
-@@ -16972,7 +18067,10 @@ impl Game<'_> {
+@@ -16972,7 +18078,10 @@ impl Game<'_> {
                  &mut self.physical_keys,
                  &self.settings.keys,
                  &mut self.toggles,
@@ -83437,7 +83470,7 @@ index d45b62a..e345b19 100644
                  [
                      self.pad
                          .holds_action(&self.settings.controller, "key.sneak"),
-@@ -17124,6 +18222,45 @@ impl Game<'_> {
+@@ -17124,6 +18233,45 @@ impl Game<'_> {
          {
              return;
          }
@@ -83483,7 +83516,7 @@ index d45b62a..e345b19 100644
          if self.pending_save.is_some() {
              match event {
                  WindowEvent::CloseRequested => {
-@@ -17322,7 +18459,7 @@ impl Game<'_> {
+@@ -17322,7 +18470,7 @@ impl Game<'_> {
                          // player sneaking or sprinting until the key is tapped.
                          for (slot, needs_toggle) in [
                              self.settings.toggle_crouch,
@@ -83492,7 +83525,7 @@ index d45b62a..e345b19 100644
                              self.settings.toggle_attack,
                              self.settings.toggle_use,
                          ]
-@@ -17379,6 +18516,11 @@ impl Game<'_> {
+@@ -17379,6 +18527,11 @@ impl Game<'_> {
                              let _ = b;
                              self.options_drag()?;
                          }
@@ -83504,7 +83537,7 @@ index d45b62a..e345b19 100644
                      }
                  }
                  WindowEvent::MouseWheel { delta, .. } => {
-@@ -17481,7 +18623,11 @@ impl Game<'_> {
+@@ -17481,7 +18634,11 @@ impl Game<'_> {
                      let bundle = bundles::takes_bundle_wheel(self.screen)
                          && d != 0.0
                          && self.bundle_scroll(scaled(raw_x), scaled(raw_y));
@@ -83517,7 +83550,7 @@ index d45b62a..e345b19 100644
                          self.creative_screen.wheel(f64::from(d), &self.pack.names);
                      }
                      if self.screen == Screen::Inventory
-@@ -17540,6 +18686,15 @@ impl Game<'_> {
+@@ -17540,6 +18697,15 @@ impl Game<'_> {
                      }
                  }
                  WindowEvent::MouseInput { .. } if self.screen == Screen::Win => {}
@@ -83533,7 +83566,7 @@ index d45b62a..e345b19 100644
                  WindowEvent::MouseInput { state, button, .. }
                      if self.screen == Screen::Mod && self.title.is_some() =>
                  {
-@@ -17572,26 +18727,7 @@ impl Game<'_> {
+@@ -17572,26 +18738,7 @@ impl Game<'_> {
                      button: MouseButton::Left,
                      ..
                  } if self.title.is_some() && state == ElementState::Pressed => {
@@ -83561,7 +83594,7 @@ index d45b62a..e345b19 100644
                  }
                  WindowEvent::MouseInput { .. } if self.title.is_some() => {}
                  WindowEvent::MouseInput { state, button, .. } if self.book.is_some() => {
-@@ -17633,13 +18769,20 @@ impl Game<'_> {
+@@ -17633,13 +18780,20 @@ impl Game<'_> {
                      }
                      match self.screen {
                          Screen::Playing => {
@@ -83583,7 +83616,7 @@ index d45b62a..e345b19 100644
                              if pressed
                                  && self.settings.keys.get("key.smoothCamera")
                                      == horizon_client::keybinds::mouse_name(button)
-@@ -17895,6 +19038,23 @@ impl Game<'_> {
+@@ -17895,6 +19049,23 @@ impl Game<'_> {
                  WindowEvent::KeyboardInput { event, .. } if self.screen == Screen::BlockEditor => {
                      self.block_editor_key(&event)
                  }
@@ -83607,7 +83640,7 @@ index d45b62a..e345b19 100644
                  // Options consumes presses; releases still reach the bound
                  // gameplay mapping below, including sneak/sprint toggles.
                  WindowEvent::KeyboardInput { event, .. }
-@@ -18020,7 +19180,14 @@ impl Game<'_> {
+@@ -18020,7 +19191,14 @@ impl Game<'_> {
                          return Ok(());
                      };
                      self.mod_key(key, event.state == ElementState::Pressed, event.repeat);
@@ -83622,7 +83655,7 @@ index d45b62a..e345b19 100644
                      // Screen.keyPressed sees the physical key, repeats included.
                      if event.state == ElementState::Pressed
                          && self.screen == Screen::Inventory
-@@ -18028,6 +19195,16 @@ impl Game<'_> {
+@@ -18028,6 +19206,16 @@ impl Game<'_> {
                      {
                          return Ok(());
                      }
@@ -83639,7 +83672,7 @@ index d45b62a..e345b19 100644
                      // key.smoothCamera toggles the cinematic camera.
                      if self.screen == Screen::Playing
                          && event.state == ElementState::Pressed
-@@ -18166,12 +19343,43 @@ impl Game<'_> {
+@@ -18166,12 +19354,43 @@ impl Game<'_> {
                      self.mods_frame(elapsed);
                      self.poll_moved_extras();
                      self.extras_retry()?;
@@ -83683,7 +83716,7 @@ index d45b62a..e345b19 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18196,6 +19404,10 @@ impl Game<'_> {
+@@ -18196,6 +19415,10 @@ impl Game<'_> {
                      }
                      #[cfg(target_os = "android")]
                      let mut performance_sample = None;
@@ -83694,7 +83727,7 @@ index d45b62a..e345b19 100644
                      if let Some(r) = self.renderer.as_mut() {
                          let cpu = now.elapsed().saturating_sub(r.last_wait);
                          if rendered {
-@@ -18218,8 +19430,78 @@ impl Game<'_> {
+@@ -18218,8 +19441,78 @@ impl Game<'_> {
                                  ms(render),
                              ];
                              self.frame_stats.record_phases(phases);
@@ -83773,7 +83806,7 @@ index d45b62a..e345b19 100644
                                  performance_sample = crate::performance::record(
                                      ms(elapsed),
                                      ms(cpu),
-@@ -18235,6 +19517,11 @@ impl Game<'_> {
+@@ -18235,6 +19528,11 @@ impl Game<'_> {
                      if let Some(sample) = performance_sample {
                          crate::performance::submit(sample, self.android_performance_context());
                      }
@@ -83785,7 +83818,7 @@ index d45b62a..e345b19 100644
                      self.limit_frame();
                      self.pause = self.pauses_game();
                      if let Some(server) = &self.integrated {
-@@ -18279,10 +19566,57 @@ impl Game<'_> {
+@@ -18279,10 +19577,57 @@ impl Game<'_> {
                      }
                      if rendered {
                          self.frame_stats.record(elapsed.as_secs_f32() * 1000.0);
@@ -83843,7 +83876,7 @@ index d45b62a..e345b19 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18360,6 +19694,16 @@ impl Game<'_> {
+@@ -18360,6 +19705,16 @@ impl Game<'_> {
                  return;
              }
          }
@@ -83860,7 +83893,7 @@ index d45b62a..e345b19 100644
          if self.pending_save.is_some() {
              match self.poll_closing_save() {
                  Ok(true) => crate::game::exit_app(event_loop),
-@@ -18379,7 +19723,12 @@ impl Game<'_> {
+@@ -18379,7 +19734,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -83874,7 +83907,7 @@ index d45b62a..e345b19 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18392,12 +19741,23 @@ impl Game<'_> {
+@@ -18392,12 +19752,23 @@ impl Game<'_> {
              event_loop.exit();
              return;
          }
@@ -83899,7 +83932,7 @@ index d45b62a..e345b19 100644
          self.pause_if_inactive();
          if self.options.frames.is_some() && self.started.elapsed() > self.options.timeout {
              self.error = Some("frame-limited run timed out".into());
-@@ -18433,6 +19793,17 @@ impl Game<'_> {
+@@ -18433,6 +19804,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -83917,7 +83950,7 @@ index d45b62a..e345b19 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +19872,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +19883,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -83925,7 +83958,7 @@ index d45b62a..e345b19 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +19917,10 @@ impl<'a> Game<'a> {
+@@ -18545,6 +19928,10 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -83936,7 +83969,7 @@ index d45b62a..e345b19 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -18558,6 +19934,8 @@ impl<'a> Game<'a> {
+@@ -18558,6 +19945,8 @@ impl<'a> Game<'a> {
              destroying: HashMap::new(),
              destroy_delay: 0,
              use_delay: 0,
@@ -83945,7 +83978,7 @@ index d45b62a..e345b19 100644
              creative,
              mode: if creative {
                  horizon_client::command::args::GameMode::Creative
-@@ -18719,6 +20097,8 @@ impl<'a> Game<'a> {
+@@ -18719,6 +20108,8 @@ impl<'a> Game<'a> {
              avatar: Default::default(),
              flash: 0,
              rain_sound_time: 0,
@@ -83954,7 +83987,7 @@ index d45b62a..e345b19 100644
              lightning_seen: [0; 2],
              sleeping: None,
              sleep_timer: 0,
-@@ -18795,7 +20175,13 @@ impl<'a> Game<'a> {
+@@ -18795,7 +20186,13 @@ impl<'a> Game<'a> {
                  downloads
              }),
              skin_profiles: RefCell::new(horizon_client::skins::Resolver::new()),
@@ -83968,7 +84001,7 @@ index d45b62a..e345b19 100644
              trim_slots: Vec::new(),
              cart_models: prepared.cart_models,
              riding: None,
-@@ -18885,6 +20271,8 @@ impl<'a> Game<'a> {
+@@ -18885,6 +20282,8 @@ impl<'a> Game<'a> {
              text_selection: Default::default(),
              saved_for_exit: false,
              pending_save: None,
@@ -83977,7 +84010,7 @@ index d45b62a..e345b19 100644
              world_icon: None,
              forced_hit: None,
              tick_hit: None,
-@@ -18936,6 +20324,10 @@ impl<'a> Game<'a> {
+@@ -18936,6 +20335,10 @@ impl<'a> Game<'a> {
              border_renderer: Default::default(),
              border_state: Default::default(),
              tab_list: Default::default(),
@@ -83988,7 +84021,7 @@ index d45b62a..e345b19 100644
              subtitles: Default::default(),
              adv: Default::default(),
              restore_player_state: true,
-@@ -19054,10 +20446,204 @@ impl WorldRestLoader {
+@@ -19054,10 +20457,204 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -84194,7 +84227,7 @@ index d45b62a..e345b19 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19071,6 +20657,17 @@ impl Game<'_> {
+@@ -19071,6 +20668,17 @@ impl Game<'_> {
          }
          self.pending_entry = Some(entry);
          log::info!("Horizon: world entry waiting for world resources");
@@ -84212,7 +84245,7 @@ index d45b62a..e345b19 100644
          Ok(true)
      }
  
-@@ -19094,6 +20691,20 @@ impl Game<'_> {
+@@ -19094,6 +20702,20 @@ impl Game<'_> {
                  self.finish_open_world(prepared?)?;
              }
          }
@@ -84233,7 +84266,7 @@ index d45b62a..e345b19 100644
          if self.rest_loader.is_some() {
              return Ok(());
          }
-@@ -19103,6 +20714,12 @@ impl Game<'_> {
+@@ -19103,6 +20725,12 @@ impl Game<'_> {
                  horizon_client::title::Mode::Main | horizon_client::title::Mode::Multiplayer(_)
              )
          });
@@ -84246,7 +84279,7 @@ index d45b62a..e345b19 100644
          world_loading::preload_world_data(
              on_world_screens,
              &self.options.resources,
-@@ -19111,6 +20728,34 @@ impl Game<'_> {
+@@ -19111,6 +20739,34 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -84281,7 +84314,7 @@ index d45b62a..e345b19 100644
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +20805,31 @@ impl Game<'_> {
+@@ -19160,14 +20816,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -84316,7 +84349,7 @@ index d45b62a..e345b19 100644
              return;
          }
          if !self
-@@ -19403,6 +21065,24 @@ impl Progress {
+@@ -19403,6 +21076,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -84341,7 +84374,7 @@ index d45b62a..e345b19 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19463,11 +21143,56 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
+@@ -19463,11 +21154,56 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
      }
  }
  
@@ -84399,7 +84432,7 @@ index d45b62a..e345b19 100644
      item_renderer: horizon_client::item_render::ItemRenderer,
      visibility: horizon_world::block_render::FaceVisibility,
      gameplay: GameplayTables,
-@@ -19487,6 +21212,304 @@ struct GameplayTables {
+@@ -19487,6 +21223,304 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
@@ -84704,7 +84737,7 @@ index d45b62a..e345b19 100644
  /// environment need no block facts and load beside them. The outer error
  /// fails the load; the inner one is the packs' (the registry or the block
  /// models), which `load_resources` rolls back from.
-@@ -19495,8 +21518,32 @@ fn load_core(
+@@ -19495,8 +21529,32 @@ fn load_core(
      headless: bool,
      parallel: bool,
      progress: &Progress,
@@ -84738,7 +84771,7 @@ index d45b62a..e345b19 100644
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
-@@ -19508,37 +21555,73 @@ fn load_core(
+@@ -19508,37 +21566,73 @@ fn load_core(
              let render = Step::spawn(scope, parallel, move || {
                  // A server reads no block sprites' pixels, which only the
                  // renderer draws (32 MB).
@@ -84827,7 +84860,7 @@ index d45b62a..e345b19 100644
              (
                  render.join(),
                  gameplay,
-@@ -19566,21 +21649,76 @@ fn load_core(
+@@ -19566,21 +21660,76 @@ fn load_core(
          render,
      }))
  }
@@ -84911,7 +84944,7 @@ index d45b62a..e345b19 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19589,15 +21727,23 @@ fn gameplay_tables(
+@@ -19589,15 +21738,23 @@ fn gameplay_tables(
      );
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
@@ -84940,7 +84973,7 @@ index d45b62a..e345b19 100644
          motion: motion?,
          behaviour_json,
          facts,
-@@ -19621,6 +21767,46 @@ fn load_resources(
+@@ -19621,6 +21778,46 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -84987,7 +85020,7 @@ index d45b62a..e345b19 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19632,6 +21818,12 @@ fn load_resources(
+@@ -19632,6 +21829,12 @@ fn load_resources(
      let load_ui = |root: &std::path::Path| {
          if headless {
              UiResources::server(root)
@@ -85000,7 +85033,7 @@ index d45b62a..e345b19 100644
          } else {
              UiResources::load(root, vanilla_root)
          }
-@@ -19643,34 +21835,67 @@ fn load_resources(
+@@ -19643,34 +21846,67 @@ fn load_resources(
      let parallel = threads > 1;
      let mut offer = |ui: UiResources, root: &std::path::Path| {
          if menu {
@@ -85079,7 +85112,7 @@ index d45b62a..e345b19 100644
              (Err(e), _) if packs => e.to_string(),
              (_, Ok(Err(e))) if packs => e,
              (_, Ok(Err(e))) => {
-@@ -19707,7 +21932,6 @@ fn load_resources(
+@@ -19707,7 +21943,6 @@ fn load_resources(
          collision,
      } = core;
      let assets = Arc::new(assets);
@@ -85087,7 +85120,7 @@ index d45b62a..e345b19 100644
      let biomes = Arc::new(biomes);
      if let Some(folder) = launch_world {
          world_loading::preload_launch_world(folder, &root, assets.registry, biomes.clone());
-@@ -19746,16 +21970,73 @@ fn load_resources(
+@@ -19746,16 +21981,73 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -85165,7 +85198,7 @@ index d45b62a..e345b19 100644
      if menu {
          log::info!(
              "Horizon: handoff CPU resources prepared on worker in {} ms",
-@@ -19767,7 +22048,14 @@ fn load_resources(
+@@ -19767,7 +22059,14 @@ fn load_resources(
      let visibility = pack.context.tables.visibility.clone();
      // On Android, complete all rest resources and worldgen preload on the loading worker
      // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
@@ -85181,7 +85214,7 @@ index d45b62a..e345b19 100644
          let resources = resources.clone();
          let root = root.clone();
          let rest_progress = progress.clone();
-@@ -19775,6 +22063,15 @@ fn load_resources(
+@@ -19775,6 +22074,15 @@ fn load_resources(
          let handle = std::thread::Builder::new()
              .name("world-rest-loader".into())
              .spawn(move || {
@@ -85197,7 +85230,7 @@ index d45b62a..e345b19 100644
                  let rest = load_world_rest(
                      &root,
                      &resources,
-@@ -19793,10 +22090,11 @@ fn load_resources(
+@@ -19793,10 +22101,11 @@ fn load_resources(
                      .map_err(|_| "world resources already loaded".to_owned())?;
                  progress.set(9);
                  horizon_client::telemetry::mark_rest_ready();
@@ -85211,7 +85244,7 @@ index d45b62a..e345b19 100644
                  Ok(())
              })?;
          Some(WorldRestLoader {
-@@ -19823,10 +22121,11 @@ fn load_resources(
+@@ -19823,10 +22132,11 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -85225,7 +85258,7 @@ index d45b62a..e345b19 100644
          }
          None
      };
-@@ -19864,49 +22163,62 @@ fn load_world_rest(
+@@ -19864,49 +22174,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -85304,7 +85337,7 @@ index d45b62a..e345b19 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +22258,21 @@ fn load_world_rest(
+@@ -19946,14 +22269,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -85328,7 +85361,7 @@ index d45b62a..e345b19 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -19980,13 +22299,19 @@ fn load_world_rest(
+@@ -19980,13 +22310,19 @@ fn load_world_rest(
  
  /// CPU mip chains for the block sprites and world border.
  fn prepare_renderer_textures(pack: &PackResources) -> horizon_client::gfx::PreparedTextures {
@@ -85350,7 +85383,7 @@ index d45b62a..e345b19 100644
      )
      .with_pbr(
          &assets.pbr_normals,
-@@ -20054,6 +22379,7 @@ fn build_renderer(
+@@ -20054,6 +22390,7 @@ fn build_renderer(
          prepared,
          previous,
          api,
@@ -85358,7 +85391,7 @@ index d45b62a..e345b19 100644
      ))?;
      renderer.hud.sprite_animations = atlas
          .sprite_animations
-@@ -20115,6 +22441,9 @@ pub(crate) fn loading_renderer(
+@@ -20115,6 +22452,9 @@ pub(crate) fn loading_renderer(
          None,
          previous,
          api,
@@ -85368,7 +85401,7 @@ index d45b62a..e345b19 100644
      ))?;
      if let Some(atlas) = atlas {
          renderer.hud.sprite_animations = atlas
-@@ -20144,6 +22473,7 @@ fn hwnd(window: &Window) -> Option<isize> {
+@@ -20144,6 +22484,7 @@ fn hwnd(window: &Window) -> Option<isize> {
  pub(crate) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
      Frame {
          weather: &[],
@@ -85376,7 +85409,7 @@ index d45b62a..e345b19 100644
          weather_time: horizon_client::weather::Time::new(0, 0.0),
          camera: glam::DVec3::new(0.5, 100.0, 0.5),
          yaw: 0.0,
-@@ -20450,6 +22780,9 @@ struct Loading {
+@@ -20450,6 +22791,9 @@ struct Loading {
      loaded: Option<std::result::Result<Loaded, String>>,
      renderer_job: Option<JoinHandle<std::result::Result<Renderer, String>>>,
      prepared_renderer: Option<Renderer>,
@@ -85386,7 +85419,7 @@ index d45b62a..e345b19 100644
      /// The loader's `Done` arrived: its channel closing afterwards is expected.
      delivered: bool,
      handle: Option<JoinHandle<()>>,
-@@ -20458,12 +22791,98 @@ struct Loading {
+@@ -20458,12 +22802,98 @@ struct Loading {
      error: Option<Box<dyn std::error::Error>>,
  }
  impl Loading {
@@ -85485,7 +85518,7 @@ index d45b62a..e345b19 100644
          if let Some(job) = &self.renderer_job {
              if !job.is_finished() {
                  return Ok(());
-@@ -20514,7 +22933,7 @@ impl Loading {
+@@ -20514,7 +22944,7 @@ impl Loading {
                          assets.texture_layers,
                          &assets.sprite_mips,
                          &assets.animations,
@@ -85494,7 +85527,7 @@ index d45b62a..e345b19 100644
                          (&glint.0, glint.1, glint.2),
                          (&glint_armor.0, glint_armor.1, glint_armor.2),
                          (&forcefield.2, forcefield.0),
-@@ -20522,15 +22941,16 @@ impl Loading {
+@@ -20522,15 +22952,16 @@ impl Loading {
                          prepared,
                          Some(context),
                          api,
@@ -85513,7 +85546,7 @@ index d45b62a..e345b19 100644
                      result
                  })?,
          );
-@@ -20583,6 +23003,8 @@ impl Loading {
+@@ -20583,6 +23014,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -85522,7 +85555,7 @@ index d45b62a..e345b19 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20606,6 +23028,12 @@ impl Loading {
+@@ -20606,6 +23039,12 @@ impl Loading {
              stop
          });
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
@@ -85535,7 +85568,7 @@ index d45b62a..e345b19 100644
          match loading_renderer(
              window.clone(),
              offscreen,
-@@ -20616,7 +23044,34 @@ impl Loading {
+@@ -20616,7 +23055,34 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -85570,7 +85603,7 @@ index d45b62a..e345b19 100644
              }
              Err(e) => {
                  #[cfg(target_os = "windows")]
-@@ -20663,11 +23118,25 @@ impl Loading {
+@@ -20663,11 +23129,25 @@ impl Loading {
          };
          let bundle = self.gui.as_ref().expect("the menu bundle was just set");
          if let Some(renderer) = &mut self.renderer {
@@ -85597,7 +85630,7 @@ index d45b62a..e345b19 100644
              return;
          }
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-@@ -20683,6 +23152,7 @@ impl Loading {
+@@ -20683,6 +23163,7 @@ impl Loading {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
                  horizon_client::hud::GUI_SCALE.store(self.settings.gui_scale, Ordering::Relaxed);
                  self.renderer = Some(r);
@@ -85605,7 +85638,7 @@ index d45b62a..e345b19 100644
              }
              Err(e) => self.error = Some(e),
          }
-@@ -20716,6 +23186,8 @@ impl Loading {
+@@ -20716,6 +23197,8 @@ impl Loading {
              crate::game::exit_app(event_loop);
              return;
          }
@@ -85614,7 +85647,7 @@ index d45b62a..e345b19 100644
          #[cfg(target_os = "android")]
          if self.shown
              && self
-@@ -20734,6 +23206,31 @@ impl Loading {
+@@ -20734,6 +23217,31 @@ impl Loading {
              ));
              return;
          }
@@ -85646,7 +85679,7 @@ index d45b62a..e345b19 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,8 +23284,23 @@ impl Loading {
+@@ -20787,8 +23295,23 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -85670,7 +85703,7 @@ index d45b62a..e345b19 100644
                          self.menu.perf.title_shown();
                      }
                  }
-@@ -20817,7 +23329,23 @@ impl Loading {
+@@ -20817,7 +23340,23 @@ impl Loading {
          }
      }
      fn finish(&mut self, loaded: Loaded) -> Result<Option<split::Split<'static>>> {
@@ -85694,7 +85727,7 @@ index d45b62a..e345b19 100644
          let mut options = self.options.take().ok_or("loading already finished")?;
          options.resources = loaded.root.clone();
          // StartupMenu owns world selection until it can hand it to Game.
-@@ -20826,7 +23354,7 @@ impl Loading {
+@@ -20826,7 +23365,7 @@ impl Loading {
          let gui = self.gui.take().ok_or("missing menu bundle")?;
          let window = self.window.clone().ok_or("window closed")?;
          let renderer_at = Instant::now();
@@ -85703,7 +85736,7 @@ index d45b62a..e345b19 100644
              renderer
                  .activate_replacement(self.renderer.as_mut().ok_or("missing loading renderer")?)?;
              // Glyphs are still being drawn into the loading atlas until this
-@@ -20848,16 +23376,35 @@ impl Loading {
+@@ -20848,16 +23387,35 @@ impl Loading {
              .filter(|r| r.matches_sprite_layout(loaded.pack.render.texture_layers))
          {
              let assets = &loaded.pack.render;
@@ -85749,7 +85782,7 @@ index d45b62a..e345b19 100644
              renderer.hud.sprite_animations = gui
                  .atlas
                  .sprite_animations
-@@ -20882,6 +23429,10 @@ impl Loading {
+@@ -20882,6 +23440,10 @@ impl Loading {
                  rendering_api(&self.settings),
              )?
          };
@@ -85760,7 +85793,7 @@ index d45b62a..e345b19 100644
          log::info!(
              "Horizon: world renderer ready after {} ms",
              self.started.elapsed().as_millis()
-@@ -20937,6 +23488,11 @@ impl Loading {
+@@ -20937,6 +23499,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -85772,7 +85805,7 @@ index d45b62a..e345b19 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +23592,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +23603,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -85785,7 +85818,7 @@ index d45b62a..e345b19 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +23628,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +23639,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -85796,7 +85829,7 @@ index d45b62a..e345b19 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +23659,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +23670,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -85826,7 +85859,7 @@ index d45b62a..e345b19 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21103,15 +23690,25 @@ fn loading_app(
+@@ -21103,15 +23701,25 @@ fn loading_app(
      vanilla_root: PathBuf,
      pack_error: Option<String>,
      started: Instant,
@@ -85854,7 +85887,7 @@ index d45b62a..e345b19 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21126,6 +23723,7 @@ fn loading_app(
+@@ -21126,6 +23734,7 @@ fn loading_app(
          loaded: None,
          renderer_job: None,
          prepared_renderer: None,
@@ -85862,7 +85895,7 @@ index d45b62a..e345b19 100644
          delivered: false,
          handle: Some(loader),
          shown: false,
-@@ -21140,22 +23738,70 @@ fn loading_app(
+@@ -21140,22 +23749,70 @@ fn loading_app(
  /// layouts are initialized before the first frame.
  #[cfg(target_os = "android")]
  fn ensure_factory_touch_layout() {
@@ -85947,7 +85980,7 @@ index d45b62a..e345b19 100644
      }
  }
  
-@@ -21168,16 +23814,27 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21168,16 +23825,27 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
          options.spikes = Some(50.0);
      }
      horizon_client::spans::enable(options.spikes.is_some());
@@ -85976,7 +86009,7 @@ index d45b62a..e345b19 100644
      )?))
  }
  
-@@ -21188,7 +23845,7 @@ fn run_loading(
+@@ -21188,7 +23856,7 @@ fn run_loading(
      pack_error: Option<String>,
      started: Instant,
  ) -> Result<()> {
@@ -85985,7 +86018,7 @@ index d45b62a..e345b19 100644
      let result = new_event_loop()?.run_app(&mut app);
      narrator::stop();
      match &mut app {
-@@ -21290,7 +23947,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +23958,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -85994,7 +86027,7 @@ index d45b62a..e345b19 100644
      if !synchronous_startup(&options) {
          return run_loading(options, early_settings, vanilla_root, None, started);
      }
-@@ -22237,4 +24894,5 @@ fn write_level_for_role(
+@@ -22237,4 +24905,5 @@ fn write_level_for_role(
  #[cfg(target_os = "android")]
  pub(crate) fn android_reset_bundled_mods() {
      android_bundled::reset();
@@ -110692,7 +110725,7 @@ index 417fbc1..6b601c9 100644
              .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
              .and_then(|v| {
 diff --git a/crates/horizon-client/src/game/startup_menu.rs b/crates/horizon-client/src/game/startup_menu.rs
-index 79d4a50..b6f3233 100644
+index 79d4a50..595e2d7 100644
 --- a/crates/horizon-client/src/game/startup_menu.rs
 +++ b/crates/horizon-client/src/game/startup_menu.rs
 @@ -74,7 +74,13 @@ impl StartupMenu {
@@ -111077,17 +111110,11 @@ index 79d4a50..b6f3233 100644
              let logs = horizon_client::logging::recent_lines();
              horizon_client::ui_theme::draw_boot(&self.boot, batch, &logs);
              return;
-@@ -2374,15 +2548,27 @@ impl Loading {
+@@ -2374,33 +2548,17 @@ impl Loading {
              );
              return;
          }
-+        // r89 menu-first: with the menu bundle in, the title itself
-+        // is the loading screen — interactive while the core, the
-+        // deferred atlas regions and the panorama finish behind it.
-+        // Only a queued world/server entry shows the overlay.
-+        // ZaRust host mode: that overlay is the logo and the bar only, and
-+        // the bar is the measured one (`boot_progress`).
-         #[cfg(target_os = "android")]
+-        #[cfg(target_os = "android")]
 -        let android_boot_loading = cfg!(target_os = "android")
 -            && self.window.is_some()
 -            && self.loaded.is_none()
@@ -111096,24 +111123,39 @@ index 79d4a50..b6f3233 100644
 -        #[cfg(not(target_os = "android"))]
 -        let android_boot_loading = false;
 -        if self.menu.pending.is_some() || android_boot_loading {
-+        if self.menu.pending.is_some()
-+            && horizon_client::android_runtime::host_mode()
-+            && let Some(fraction) = horizon_core::boot_progress::fraction()
-+        {
-+            horizon_client::level_loading::draw_loading_overlay(
-+                batch,
-+                &gui.atlas,
-+                "",
-+                fraction,
-+                self.settings.file.bool("darkMojangStudiosBackground"),
-+            );
-+            return;
-+        }
-+        if self.menu.pending.is_some() {
-             horizon_client::level_loading::draw_loading_overlay(
-                 batch,
-                 &gui.atlas,
-@@ -2439,6 +2625,24 @@ impl Loading {
+-            horizon_client::level_loading::draw_loading_overlay(
+-                batch,
+-                &gui.atlas,
+-                if cfg!(target_os = "android")
+-                    && self
+-                        .renderer
+-                        .as_ref()
+-                        .is_some_and(|r| r.info.backend == wgpu::Backend::Gl)
+-                    && matches!(self.loaded, Some(Ok(_)))
+-                {
+-                    "Preparing world graphics"
+-                } else {
+-                    self.progress.line()
+-                },
+-                self.progress.fraction(),
+-                self.settings.file.bool("darkMojangStudiosBackground"),
+-            );
+-        } else if let Some((win, frame)) = &mut self.menu.win {
++        // r89 menu-first: with the menu bundle in, the title itself
++        // is the loading screen — interactive while the core, the
++        // deferred atlas regions and the panorama finish behind it.
++        // r93 (WORKLIST 86): a queued world/server entry must NOT bring
++        // the Mojang loading screen back over the shown menu (Ben: it
++        // appeared a second time for 2-3 s on the way to Multiplayer /
++        // anywhere). The menu stays drawn and navigable; the entry's
++        // progress is a small bar over it (below), and the entry itself
++        // starts at the hand-over as before. The Mojang overlay is the
++        // initial load only (the `gui` None branch above).
++        if let Some((win, frame)) = &mut self.menu.win {
+             let now = Instant::now();
+             // 20 ticks a second: the startup menu runs no tick rate.
+             let delta_ticks = now.duration_since(*frame).as_secs_f32() * 20.0;
+@@ -2439,6 +2597,52 @@ impl Loading {
                  self.menu.cursor,
                  self.settings.file.bool("hideSplashTexts"),
              );
@@ -111126,15 +111168,43 @@ index 79d4a50..b6f3233 100644
 +                if self.loaded.is_some() {
 +                    super::boot_finished();
 +                }
-+                if let Some(alpha) = crate::host::boot_fade_alpha() {
-+                    horizon_client::level_loading::draw_loading_fade(
-+                        batch,
-+                        &gui.atlas,
-+                        self.settings.file.bool("darkMojangStudiosBackground"),
-+                        alpha,
-+                    );
++                // r93 (WORKLIST 86): the fade-out belongs to the main
++                // menu's first frame only. Navigating anywhere else
++                // ends it for good, so it never reappears over the
++                // Multiplayer list or any other screen.
++                if matches!(title.mode, horizon_client::title::Mode::Main) {
++                    if let Some(alpha) = crate::host::boot_fade_alpha() {
++                        horizon_client::level_loading::draw_loading_fade(
++                            batch,
++                            &gui.atlas,
++                            self.settings.file.bool("darkMojangStudiosBackground"),
++                            alpha,
++                        );
++                    }
++                } else {
++                    crate::host::boot_fade_finish();
 +                }
 +            }
++        }
++        // r93 (WORKLIST 86): a queued entry waiting for the core/rest
++        // shows its progress as a small bar over the still-usable menu,
++        // never the full Mojang loading screen again.
++        if let Some(pending) = &self.menu.pending {
++            let line = match pending {
++                PendingWorldEntry::Server { .. } => {
++                    horizon_client::lang::get_or("connect.connecting", "Connecting to the server...")
++                }
++                PendingWorldEntry::Local { .. } => horizon_client::lang::get_or(
++                    "horizon.loading.opening_world",
++                    "Opening world",
++                ),
++            };
++            #[cfg(target_os = "android")]
++            let fraction = horizon_core::boot_progress::fraction()
++                .unwrap_or_else(|| self.progress.fraction());
++            #[cfg(not(target_os = "android"))]
++            let fraction = self.progress.fraction();
++            horizon_client::level_loading::draw_progress(batch, &gui.atlas, &line, fraction);
          }
          if let Some(focus) = self.menu.key_focus
              && self.menu.pending.is_none()

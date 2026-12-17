@@ -40166,7 +40166,7 @@ index b4ee210..a7e81eb 100644
      let mut reader = decoder.read_info()?;
      let mut bytes = vec![
 diff --git a/crates/horizon-client-render/src/streaming.rs b/crates/horizon-client-render/src/streaming.rs
-index 0f246c7..c82a64b 100644
+index 0f246c7..4ef5a17 100644
 --- a/crates/horizon-client-render/src/streaming.rs
 +++ b/crates/horizon-client-render/src/streaming.rs
 @@ -612,6 +612,28 @@ impl GenerationScan {
@@ -40253,7 +40253,7 @@ index 0f246c7..c82a64b 100644
                                              let decorated = generator.is_decorated(&proto);
                                              Done::Proto(x, z, proto, decorated)
                                          }
-@@ -1303,7 +1354,21 @@ impl Streaming {
+@@ -1303,7 +1354,28 @@ impl Streaming {
          let received = self.shared.done.take();
          // Meshes made stale meanwhile, freed with the uploaded ones (`free`).
          let mut stale = Vec::new();
@@ -40261,12 +40261,19 @@ index 0f246c7..c82a64b 100644
 +        // WORKLIST 113: integrate finished jobs within a frame budget;
 +        // a worker catch-up burst must not land in one frame. Order kept.
 +        let integrate_started = std::time::Instant::now();
++        // r125: entry bursts (hundreds of finished jobs) integrate at a
++        // loading budget; ordinary gameplay bursts keep the r113 3 ms cap.
++        let integrate_budget = if deferred.len() + received.len() > 64 {
++            std::time::Duration::from_millis(10)
++        } else {
++            std::time::Duration::from_millis(3)
++        };
 +        let mut integrate_iter = deferred.into_iter().chain(received).peekable();
 +        let mut integrated_any = false;
 +        while let Some(done) = integrate_iter.next() {
 +            if integrated_any
 +                && cfg!(target_os = "android")
-+                && integrate_started.elapsed() >= std::time::Duration::from_millis(3)
++                && integrate_started.elapsed() >= integrate_budget
 +            {
 +                self.deferred.push(done);
 +                self.deferred.extend(integrate_iter);
@@ -40276,6 +40283,17 @@ index 0f246c7..c82a64b 100644
              match done {
                  Done::Proto(x, z, proto, decorated) => {
                      self.generation_scan.exhausted = false;
+@@ -2024,6 +2096,10 @@ impl Streaming {
+     /// Wait up to `timeout` for a worker to finish a job; the next `update`
+     /// takes it. A server pumps generation with this between its ticks.
+     pub fn wait(&mut self, timeout: std::time::Duration) {
++        // r125: work already queued needs no wait (settle-spawn pacing).
++        if !self.deferred.is_empty() {
++            return;
++        }
+         if let Some(done) = self.shared.done.recv_timeout(timeout) {
+             self.deferred.push(done);
+         }
 diff --git a/crates/horizon-client-render/src/telemetry.rs b/crates/horizon-client-render/src/telemetry.rs
 index afd2dbc..b8eb35d 100644
 --- a/crates/horizon-client-render/src/telemetry.rs
@@ -40301,10 +40319,25 @@ index afd2dbc..b8eb35d 100644
              .and_then(|t| {
                  t.lines()
 diff --git a/crates/horizon-client-render/src/terrain.wgsl b/crates/horizon-client-render/src/terrain.wgsl
-index 666d935..8d6bea6 100644
+index 666d935..f7b380b 100644
 --- a/crates/horizon-client-render/src/terrain.wgsl
 +++ b/crates/horizon-client-render/src/terrain.wgsl
-@@ -243,7 +243,9 @@ fn dynamic_block_light(pos: vec3<f32>) -> f32 {
+@@ -107,6 +107,14 @@ fn sample_nearest(uv: vec2<f32>, layer: u32, pixel: vec2<f32>, du: vec2<f32>, dv
+         offset = (offset - 0.5) * pixel / max(texel_screen, vec2(1e-12)) + 0.5;
+     }
+     offset = clamp(offset, vec2(0.0), vec2(1.0));
++    // Magnification fast path (128x packs): when a screen pixel covers at most
++    // one texel, mip selection is level 0 and anisotropy has nothing to do, so
++    // an explicit level-0 sample returns the identical texels without the
++    // gradient/aniso machinery. No quality change at any distance: minified
++    // pixels keep the full gradient sample below.
++    if max(length(du), length(dv)) * globals.filtering.y <= 1.0 {
++        return sprite_level((center + offset) * pixel, layer, 0.0);
++    }
+     let du_safe = clamp(du, vec2(-0.5), vec2(0.5));
+     let dv_safe = clamp(dv, vec2(-0.5), vec2(0.5));
+     return sprite_grad((center + offset) * pixel, layer, du_safe, dv_safe);
+@@ -243,7 +251,9 @@ fn dynamic_block_light(pos: vec3<f32>) -> f32 {
      var level = 0.0;
      for (var i = 0u; i < count; i++) {
          let l = globals.dynamic_lights[i];
@@ -81881,7 +81914,7 @@ index 48d01d5..bd230b6 100644
          assert_eq!(saved["profile"], "performance");
          assert!(DebugEntries::load(&dir).is_using_profile(Profile::Performance));
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d45b62a..43e9659 100644
+index d45b62a..54c0f88 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -55,6 +55,7 @@ mod agent;
@@ -84664,7 +84697,17 @@ index d45b62a..43e9659 100644
                      // key.smoothCamera toggles the cinematic camera.
                      if self.screen == Screen::Playing
                          && event.state == ElementState::Pressed
-@@ -18130,7 +19537,7 @@ impl Game<'_> {
+@@ -18119,6 +19526,9 @@ impl Game<'_> {
+                     }
+                     if self.title.is_none() {
+                         horizon_client::spans::time("update_world", || self.update_world());
++                        // r125: lift the loading screen as soon as the player's
++                        // column is lit, not at the next 20 Hz tick (avg +25 ms).
++                        self.tick_client_load();
+                         horizon_client::spans::time("spawn_player", || self.spawn_player())?;
+                     }
+                     let updated = Instant::now();
+@@ -18130,7 +19540,7 @@ impl Game<'_> {
                      let steps = self.clock.advance(elapsed);
                      // The world ticking in the frame: once its ticks took a
                      // tick's length, the rest are dropped (`FixedStep::tick_fits`).
@@ -84673,7 +84716,7 @@ index d45b62a..43e9659 100644
                      let mut spent = Duration::ZERO;
                      for step in 0..steps {
                          if in_frame && !self.clock.tick_fits(spent) {
-@@ -18166,12 +19573,43 @@ impl Game<'_> {
+@@ -18166,12 +19576,43 @@ impl Game<'_> {
                      self.mods_frame(elapsed);
                      self.poll_moved_extras();
                      self.extras_retry()?;
@@ -84717,7 +84760,7 @@ index d45b62a..43e9659 100644
                      self.apply_cursor_icon();
                      if let Some(threshold) = self.options.spikes
                          && let Some(r) = self.renderer.as_ref()
-@@ -18196,6 +19634,10 @@ impl Game<'_> {
+@@ -18196,6 +19637,10 @@ impl Game<'_> {
                      }
                      #[cfg(target_os = "android")]
                      let mut performance_sample = None;
@@ -84728,7 +84771,7 @@ index d45b62a..43e9659 100644
                      if let Some(r) = self.renderer.as_mut() {
                          let cpu = now.elapsed().saturating_sub(r.last_wait);
                          if rendered {
-@@ -18218,8 +19660,78 @@ impl Game<'_> {
+@@ -18218,8 +19663,78 @@ impl Game<'_> {
                                  ms(render),
                              ];
                              self.frame_stats.record_phases(phases);
@@ -84807,7 +84850,7 @@ index d45b62a..43e9659 100644
                                  performance_sample = crate::performance::record(
                                      ms(elapsed),
                                      ms(cpu),
-@@ -18235,6 +19747,11 @@ impl Game<'_> {
+@@ -18235,6 +19750,11 @@ impl Game<'_> {
                      if let Some(sample) = performance_sample {
                          crate::performance::submit(sample, self.android_performance_context());
                      }
@@ -84819,7 +84862,7 @@ index d45b62a..43e9659 100644
                      self.limit_frame();
                      self.pause = self.pauses_game();
                      if let Some(server) = &self.integrated {
-@@ -18279,10 +19796,57 @@ impl Game<'_> {
+@@ -18279,10 +19799,57 @@ impl Game<'_> {
                      }
                      if rendered {
                          self.frame_stats.record(elapsed.as_secs_f32() * 1000.0);
@@ -84877,7 +84920,7 @@ index d45b62a..43e9659 100644
                              // The launcher times Play to this line (launcher/src/perf.rs).
                              log::info!(
                                  "Horizon: first frame after {} ms",
-@@ -18360,6 +19924,16 @@ impl Game<'_> {
+@@ -18360,6 +19927,16 @@ impl Game<'_> {
                  return;
              }
          }
@@ -84894,7 +84937,7 @@ index d45b62a..43e9659 100644
          if self.pending_save.is_some() {
              match self.poll_closing_save() {
                  Ok(true) => crate::game::exit_app(event_loop),
-@@ -18379,7 +19953,12 @@ impl Game<'_> {
+@@ -18379,7 +19956,12 @@ impl Game<'_> {
              }
              return;
          }
@@ -84908,7 +84951,7 @@ index d45b62a..43e9659 100644
              self.error = Some(error);
              self.exit_on_error(event_loop);
              return;
-@@ -18392,12 +19971,23 @@ impl Game<'_> {
+@@ -18392,12 +19974,23 @@ impl Game<'_> {
              event_loop.exit();
              return;
          }
@@ -84933,7 +84976,7 @@ index d45b62a..43e9659 100644
          self.pause_if_inactive();
          if self.options.frames.is_some() && self.started.elapsed() > self.options.timeout {
              self.error = Some("frame-limited run timed out".into());
-@@ -18433,6 +20023,17 @@ impl Game<'_> {
+@@ -18433,6 +20026,17 @@ impl Game<'_> {
          event_loop.set_control_flow(ControlFlow::Poll);
      }
  }
@@ -84951,7 +84994,7 @@ index d45b62a..43e9659 100644
  /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).
  fn load_clouds(root: &std::path::Path) -> (u32, u32, Vec<bool>) {
      horizon_client::hud::decode(&root.join("assets/minecraft/textures/environment/clouds.png"))
-@@ -18501,6 +20102,7 @@ impl<'a> Game<'a> {
+@@ -18501,6 +20105,7 @@ impl<'a> Game<'a> {
              res: res.clone(),
              rest_loader: None,
              pending_entry: None,
@@ -84959,7 +85002,7 @@ index d45b62a..43e9659 100644
              world_loader: None,
              debug_density: RefCell::default(),
              pending_pack_reload: false,
-@@ -18545,6 +20147,10 @@ impl<'a> Game<'a> {
+@@ -18545,6 +20150,10 @@ impl<'a> Game<'a> {
              craft_size: 2,
              craft_table: None,
              inv_drag: None,
@@ -84970,7 +85013,7 @@ index d45b62a..43e9659 100644
              tweaks: Default::default(),
              bundle_mouse: Default::default(),
              inv_clicks: Default::default(),
-@@ -18558,6 +20164,8 @@ impl<'a> Game<'a> {
+@@ -18558,6 +20167,8 @@ impl<'a> Game<'a> {
              destroying: HashMap::new(),
              destroy_delay: 0,
              use_delay: 0,
@@ -84979,7 +85022,7 @@ index d45b62a..43e9659 100644
              creative,
              mode: if creative {
                  horizon_client::command::args::GameMode::Creative
-@@ -18668,6 +20276,7 @@ impl<'a> Game<'a> {
+@@ -18668,6 +20279,7 @@ impl<'a> Game<'a> {
              attack_item: None,
              last_hurt_by_player: HashMap::new(),
              lead_killers: HashMap::new(),
@@ -84987,7 +85030,7 @@ index d45b62a..43e9659 100644
              love_cause: HashMap::new(),
              died: Default::default(),
              be_anims: {
-@@ -18719,6 +20328,8 @@ impl<'a> Game<'a> {
+@@ -18719,6 +20331,8 @@ impl<'a> Game<'a> {
              avatar: Default::default(),
              flash: 0,
              rain_sound_time: 0,
@@ -84996,7 +85039,7 @@ index d45b62a..43e9659 100644
              lightning_seen: [0; 2],
              sleeping: None,
              sleep_timer: 0,
-@@ -18795,7 +20406,13 @@ impl<'a> Game<'a> {
+@@ -18795,7 +20409,13 @@ impl<'a> Game<'a> {
                  downloads
              }),
              skin_profiles: RefCell::new(horizon_client::skins::Resolver::new()),
@@ -85010,7 +85053,7 @@ index d45b62a..43e9659 100644
              trim_slots: Vec::new(),
              cart_models: prepared.cart_models,
              riding: None,
-@@ -18885,6 +20502,8 @@ impl<'a> Game<'a> {
+@@ -18885,6 +20505,8 @@ impl<'a> Game<'a> {
              text_selection: Default::default(),
              saved_for_exit: false,
              pending_save: None,
@@ -85019,7 +85062,7 @@ index d45b62a..43e9659 100644
              world_icon: None,
              forced_hit: None,
              tick_hit: None,
-@@ -18936,6 +20555,10 @@ impl<'a> Game<'a> {
+@@ -18936,6 +20558,10 @@ impl<'a> Game<'a> {
              border_renderer: Default::default(),
              border_state: Default::default(),
              tab_list: Default::default(),
@@ -85030,7 +85073,7 @@ index d45b62a..43e9659 100644
              subtitles: Default::default(),
              adv: Default::default(),
              restore_player_state: true,
-@@ -19054,10 +20677,204 @@ impl WorldRestLoader {
+@@ -19054,10 +20680,204 @@ impl WorldRestLoader {
  }
  
  impl Game<'_> {
@@ -85236,7 +85279,7 @@ index d45b62a..43e9659 100644
          }
          self.perf.world_opening();
          if self.title.is_none() {
-@@ -19071,6 +20888,17 @@ impl Game<'_> {
+@@ -19071,6 +20891,17 @@ impl Game<'_> {
          }
          self.pending_entry = Some(entry);
          log::info!("Horizon: world entry waiting for world resources");
@@ -85254,7 +85297,7 @@ index d45b62a..43e9659 100644
          Ok(true)
      }
  
-@@ -19094,6 +20922,20 @@ impl Game<'_> {
+@@ -19094,6 +20925,20 @@ impl Game<'_> {
                  self.finish_open_world(prepared?)?;
              }
          }
@@ -85275,7 +85318,7 @@ index d45b62a..43e9659 100644
          if self.rest_loader.is_some() {
              return Ok(());
          }
-@@ -19103,6 +20945,12 @@ impl Game<'_> {
+@@ -19103,6 +20948,12 @@ impl Game<'_> {
                  horizon_client::title::Mode::Main | horizon_client::title::Mode::Multiplayer(_)
              )
          });
@@ -85288,7 +85331,7 @@ index d45b62a..43e9659 100644
          world_loading::preload_world_data(
              on_world_screens,
              &self.options.resources,
-@@ -19111,6 +20959,34 @@ impl Game<'_> {
+@@ -19111,6 +20962,34 @@ impl Game<'_> {
          if std::mem::take(&mut self.pending_pack_reload) {
              self.reload_packs();
          }
@@ -85323,7 +85366,7 @@ index d45b62a..43e9659 100644
          match self.pending_entry.take() {
              Some(PendingWorldEntry::Local {
                  folder,
-@@ -19160,14 +21036,31 @@ impl Game<'_> {
+@@ -19160,14 +21039,31 @@ impl Game<'_> {
                      )
                  })
                  .unwrap_or_default();
@@ -85358,7 +85401,7 @@ index d45b62a..43e9659 100644
              return;
          }
          if !self
-@@ -19403,6 +21296,24 @@ impl Progress {
+@@ -19403,6 +21299,24 @@ impl Progress {
          }
      }
      fn set(&self, stage: u32) {
@@ -85383,7 +85426,7 @@ index d45b62a..43e9659 100644
          self.value.store(stage, Ordering::Relaxed);
      }
      fn fraction(&self) -> f32 {
-@@ -19463,11 +21374,56 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
+@@ -19463,11 +21377,56 @@ impl<'scope, T: Send + 'scope> Step<'scope, T> {
      }
  }
  
@@ -85441,10 +85484,74 @@ index d45b62a..43e9659 100644
      item_renderer: horizon_client::item_render::ItemRenderer,
      visibility: horizon_world::block_render::FaceVisibility,
      gameplay: GameplayTables,
-@@ -19487,6 +21443,304 @@ struct GameplayTables {
+@@ -19487,70 +21446,428 @@ struct GameplayTables {
  /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
  /// the block models and sprites (then the item models, which share their
  /// parsed models), the face visibility, the collisions, the biomes and the
+-/// environment need no block facts and load beside them. The outer error
+-/// fails the load; the inner one is the packs' (the registry or the block
+-/// models), which `load_resources` rolls back from.
+-fn load_core(
+-    root: &std::path::Path,
+-    headless: bool,
+-    parallel: bool,
+-    progress: &Progress,
+-) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
+-    let assets = match Assets::load(root) {
+-        Ok(assets) => assets,
+-        Err(e) => return Ok(Err(e.to_string())),
+-    };
+-    progress.set(1);
+-    let registry = assets.registry;
+-    let (render, gameplay, visibility, biomes, environment, collision) =
+-        std::thread::scope(|scope| {
+-            let assets = &assets;
+-            let render = Step::spawn(scope, parallel, move || {
+-                // A server reads no block sprites' pixels, which only the
+-                // renderer draws (32 MB).
+-                let render = if headless {
+-                    assets.reload_for_server(root)
+-                } else {
+-                    assets.reload(root)
+-                }
+-                .map_err(|e| e.to_string())?;
+-                let item_renderer = horizon_client::item_render::ItemRenderer::load_with_library(
+-                    root,
+-                    render.model_library.clone(),
+-                )
+-                .map_err(|e| e.to_string());
+-                Ok((render, item_renderer))
+-            });
+-            // Nor the face visibility the mesher and the block entity
+-            // renderer cull with (19 MB).
+-            let visibility = Step::spawn(scope, parallel, || {
+-                if headless {
+-                    return Ok(horizon_world::block_render::FaceVisibility::empty());
+-                }
+-                models::load_visibility(root, registry).map_err(|e| e.to_string())
+-            });
+-            let biomes = Step::spawn(scope, parallel, || {
+-                Biomes::load(root).map_err(|e| e.to_string())
+-            });
+-            let environment = Step::spawn(scope, parallel, || {
+-                Environment::load(root).map_err(|e| e.to_string())
+-            });
+-            let collision = Step::spawn(scope, parallel, || {
+-                collisions::load(root, registry).map_err(|e| e.to_string())
+-            });
+-            let gameplay = gameplay_tables(root, assets, parallel, progress);
+-            (
+-                render.join(),
+-                gameplay,
+-                visibility.join(),
+-                biomes.join(),
+-                environment.join(),
+-                collision.join(),
+-            )
+-        });
+-    // The packs' failure first: it rolls back whatever else failed.
+-    let (render, item_renderer) = match render {
+-        Ok(render) => render,
 +/// ZaRust: one part of a loading stage, timed into the host's log ("sub-stage").
 +fn sub_timed<T>(name: &str, work: impl FnOnce() -> T) -> T {
 +    let started = std::time::Instant::now();
@@ -85743,17 +85850,17 @@ index d45b62a..43e9659 100644
 +    ));
 +}
 +
- /// environment need no block facts and load beside them. The outer error
- /// fails the load; the inner one is the packs' (the registry or the block
- /// models), which `load_resources` rolls back from.
-@@ -19495,8 +21749,32 @@ fn load_core(
-     headless: bool,
-     parallel: bool,
-     progress: &Progress,
++/// environment need no block facts and load beside them. The outer error
++/// fails the load; the inner one is the packs' (the registry or the block
++/// models), which `load_resources` rolls back from.
++fn load_core(
++    root: &std::path::Path,
++    headless: bool,
++    parallel: bool,
++    progress: &Progress,
 +    packs: bool,
 +    early_textures: bool,
- ) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
--    let assets = match Assets::load(root) {
++) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
 +    #[cfg(target_os = "android")]
 +    probe_data_reads(root);
 +    // ZaRust start-up R29: the behaviour document and the model files need no
@@ -85777,18 +85884,17 @@ index d45b62a..43e9659 100644
 +        )
 +    });
 +    let assets = match assets {
-         Ok(assets) => assets,
-         Err(e) => return Ok(Err(e.to_string())),
-     };
-@@ -19508,37 +21786,73 @@ fn load_core(
-             let render = Step::spawn(scope, parallel, move || {
-                 // A server reads no block sprites' pixels, which only the
-                 // renderer draws (32 MB).
--                let render = if headless {
--                    assets.reload_for_server(root)
--                } else {
--                    assets.reload(root)
--                }
++        Ok(assets) => assets,
++        Err(e) => return Ok(Err(e.to_string())),
++    };
++    progress.set(1);
++    let registry = assets.registry;
++    let (render, gameplay, visibility, biomes, environment, collision) =
++        std::thread::scope(|scope| {
++            let assets = &assets;
++            let render = Step::spawn(scope, parallel, move || {
++                // A server reads no block sprites' pixels, which only the
++                // renderer draws (32 MB).
 +                let render = sub_timed("block models and sprites", || {
 +                    if headless {
 +                        assets.reload_for_server(root)
@@ -85798,12 +85904,7 @@ index d45b62a..43e9659 100644
 +                        assets.reload(root)
 +                    }
 +                })
-                 .map_err(|e| e.to_string())?;
--                let item_renderer = horizon_client::item_render::ItemRenderer::load_with_library(
--                    root,
--                    render.model_library.clone(),
--                )
--                .map_err(|e| e.to_string());
++                .map_err(|e| e.to_string())?;
 +                if let Some(split) = horizon_client::assets::take_stage_split() {
 +                    stage_line(format!("Horizon: {split}"));
 +                }
@@ -85833,43 +85934,50 @@ index d45b62a..43e9659 100644
 +                    })
 +                    .map_err(|e| e.to_string())
 +                });
-                 Ok((render, item_renderer))
-             });
-             // Nor the face visibility the mesher and the block entity
-             // renderer cull with (19 MB).
-             let visibility = Step::spawn(scope, parallel, || {
++                Ok((render, item_renderer))
++            });
++            // Nor the face visibility the mesher and the block entity
++            // renderer cull with (19 MB).
++            let visibility = Step::spawn(scope, parallel, || {
 +                ui_gate_wait();
-                 if headless {
-                     return Ok(horizon_world::block_render::FaceVisibility::empty());
-                 }
--                models::load_visibility(root, registry).map_err(|e| e.to_string())
++                if headless {
++                    return Ok(horizon_world::block_render::FaceVisibility::empty());
++                }
 +                sub_timed("face visibility", || models::load_visibility(root, registry))
 +                    .map_err(|e| e.to_string())
-             });
-             let biomes = Step::spawn(scope, parallel, || {
--                Biomes::load(root).map_err(|e| e.to_string())
++            });
++            let biomes = Step::spawn(scope, parallel, || {
 +                ui_gate_wait();
 +                sub_timed("biomes", || Biomes::load(root)).map_err(|e| e.to_string())
-             });
-             let environment = Step::spawn(scope, parallel, || {
--                Environment::load(root).map_err(|e| e.to_string())
++            });
++            let environment = Step::spawn(scope, parallel, || {
 +                ui_gate_wait();
 +                sub_timed("environment", || Environment::load(root)).map_err(|e| e.to_string())
-             });
-             let collision = Step::spawn(scope, parallel, || {
--                collisions::load(root, registry).map_err(|e| e.to_string())
++            });
++            let collision = Step::spawn(scope, parallel, || {
 +                ui_gate_wait();
 +                sub_timed("collision shapes", || collisions::load(root, registry))
 +                    .map_err(|e| e.to_string())
 +            });
 +            let gameplay = sub_timed("gameplay tables (block facts)", || {
 +                gameplay_tables(root, assets, parallel, progress, behaviour_json, packs)
-             });
--            let gameplay = gameplay_tables(root, assets, parallel, progress);
-             (
-                 render.join(),
-                 gameplay,
-@@ -19566,21 +21880,76 @@ fn load_core(
++            });
++            (
++                render.join(),
++                gameplay,
++                visibility.join(),
++                biomes.join(),
++                environment.join(),
++                collision.join(),
++            )
++        });
++    // The packs' failure first: it rolls back whatever else failed.
++    let (render, item_renderer) = match render {
++        Ok(render) => render,
+         Err(e) => return Ok(Err(e)),
+     };
+     let gameplay = gameplay?;
+@@ -19566,21 +21883,76 @@ fn load_core(
          render,
      }))
  }
@@ -85953,7 +86061,7 @@ index d45b62a..43e9659 100644
      horizon_client::block_contact::set_mod_blocks(
          facts
              .states
-@@ -19589,15 +21958,23 @@ fn gameplay_tables(
+@@ -19589,15 +21961,23 @@ fn gameplay_tables(
      );
      progress.set(2);
      let (light, motion) = std::thread::scope(|scope| {
@@ -85982,7 +86090,7 @@ index d45b62a..43e9659 100644
          motion: motion?,
          behaviour_json,
          facts,
-@@ -19621,6 +21998,46 @@ fn load_resources(
+@@ -19621,6 +22001,46 @@ fn load_resources(
      publish: &mut dyn FnMut(UiResources, &std::path::Path),
  ) -> Result<Loaded> {
      let threads = settings.horizon.worker_threads();
@@ -86029,7 +86137,7 @@ index d45b62a..43e9659 100644
      horizon_client::sprites::set_texture_budget(settings.horizon.texture_budget_mib);
      horizon_client::sprites::set_labpbr_maps(shader_packs::picks_native_pack(settings));
      // Stage A: the menu bundle (atlas and panorama). With a loading screen it is
-@@ -19632,6 +22049,12 @@ fn load_resources(
+@@ -19632,6 +22052,12 @@ fn load_resources(
      let load_ui = |root: &std::path::Path| {
          if headless {
              UiResources::server(root)
@@ -86042,7 +86150,7 @@ index d45b62a..43e9659 100644
          } else {
              UiResources::load(root, vanilla_root)
          }
-@@ -19643,34 +22066,67 @@ fn load_resources(
+@@ -19643,34 +22069,67 @@ fn load_resources(
      let parallel = threads > 1;
      let mut offer = |ui: UiResources, root: &std::path::Path| {
          if menu {
@@ -86121,15 +86229,19 @@ index d45b62a..43e9659 100644
              (Err(e), _) if packs => e.to_string(),
              (_, Ok(Err(e))) if packs => e,
              (_, Ok(Err(e))) => {
-@@ -19707,7 +22163,6 @@ fn load_resources(
+@@ -19707,8 +22166,10 @@ fn load_resources(
          collision,
      } = core;
      let assets = Arc::new(assets);
 -    let render = Arc::new(render);
      let biomes = Arc::new(biomes);
++    // r125: rest may start beside the hand-over tail (below), consuming these.
++    let mut behaviour_json = Some(behaviour_json);
++    let mut gameplay_projection = Some(gameplay_projection);
      if let Some(folder) = launch_world {
          world_loading::preload_launch_world(folder, &root, assets.registry, biomes.clone());
-@@ -19746,16 +22201,73 @@ fn load_resources(
+     }
+@@ -19746,30 +22207,36 @@ fn load_resources(
      let resources = Arc::new(resources);
      if menu {
          horizon_client::telemetry::mark_core_ready();
@@ -86137,6 +86249,17 @@ index d45b62a..43e9659 100644
 +        stage_line(format!(
              "Horizon: core-ready after {} ms",
              started.elapsed().as_millis()
+-        );
+-    }
+-    // Finish fallible CPU preparation before starting the tail, so an error
+-    // cannot detach a tail worker that races the next pack-loader generation.
+-    let prepared_at = Instant::now();
+-    let game_cpu = menu.then(|| GameCpuResources::load(&root)).transpose()?;
+-    let renderer_cpu = menu.then(|| prepare_renderer_textures(&pack));
+-    if menu {
+-        log::info!(
+-            "Horizon: handoff CPU resources prepared on worker in {} ms",
+-            prepared_at.elapsed().as_millis()
 -        );
 +        ));
 +        // ZaRust speed R14: the loader thread's own share (its workers are not in it).
@@ -86149,11 +86272,54 @@ index d45b62a..43e9659 100644
 +            ));
 +        }
      }
-     // Finish fallible CPU preparation before starting the tail, so an error
-     // cannot detach a tail worker that races the next pack-loader generation.
-     let prepared_at = Instant::now();
--    let game_cpu = menu.then(|| GameCpuResources::load(&root)).transpose()?;
--    let renderer_cpu = menu.then(|| prepare_renderer_textures(&pack));
+-    // The block entity renderer's face visibility: the meshes' own, whose
+-    // shapes already hold their faces, not a second load of the same tables.
+-    let visibility = pack.context.tables.visibility.clone();
+-    // On Android, complete all rest resources and worldgen preload on the loading worker
+-    // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
+-    let rest_loader = if menu && !cfg!(target_os = "android") {
++    // r125 (WORKLIST 122): start the rest loader NOW, beside the hand-over
++    // CPU tail and the hand-over itself, instead of after both. The menu is
++    // already shown; rest results are identical, only earlier, so a world or
++    // server tapped right away waits seconds less. No TITLE_SHOWN wait: that
++    // serialized rest behind the hand-over frames for no correctness reason.
++    #[cfg(target_os = "android")]
++    let staged = horizon_client::android_runtime::host_mode();
++    #[cfg(not(target_os = "android"))]
++    let staged = true;
++    let early_rest_loader = if menu && staged {
+         let resources = resources.clone();
+         let root = root.clone();
++        let assets = assets.clone();
++        let behaviour_json = behaviour_json.take().expect("rest inputs once");
++        let gameplay_projection = gameplay_projection.take().expect("rest inputs once");
++        let visibility = pack.context.tables.visibility.clone();
+         let rest_progress = progress.clone();
+         let progress = progress.clone();
+         let handle = std::thread::Builder::new()
+@@ -19793,10 +22260,11 @@ fn load_resources(
+                     .map_err(|_| "world resources already loaded".to_owned())?;
+                 progress.set(9);
+                 horizon_client::telemetry::mark_rest_ready();
+-                log::info!(
++                table_cache::rest_ready();
++                stage_line(format!(
+                     "Horizon: rest-ready after {} ms",
+                     started.elapsed().as_millis()
+-                );
++                ));
+                 Ok(())
+             })?;
+         Some(WorldRestLoader {
+@@ -19804,12 +22272,77 @@ fn load_resources(
+             handle,
+         })
+     } else {
++        None
++    };
++    // Finish fallible CPU preparation before starting the tail, so an error
++    // cannot detach a tail worker that races the next pack-loader generation.
++    let prepared_at = Instant::now();
 +    // ZaRust start-up R29: the two do not read each other's work, so the textures
 +    // are prepared on a thread of their own while this one loads the game's part.
 +    // ZaRust start-up R41: the textures prepared early. Unclaimed: carried along
@@ -86204,56 +86370,28 @@ index d45b62a..43e9659 100644
 +            menu.then(|| prepare_renderer_textures(&pack)),
 +        )
 +    };
-     if menu {
-         log::info!(
-             "Horizon: handoff CPU resources prepared on worker in {} ms",
-@@ -19767,7 +22279,14 @@ fn load_resources(
-     let visibility = pack.context.tables.visibility.clone();
-     // On Android, complete all rest resources and worldgen preload on the loading worker
-     // before transitioning to the MC Title Menu so the title menu never freezes on handoff.
--    let rest_loader = if menu && !cfg!(target_os = "android") {
-+    // ZaRust host mode: staged like the desktop and like Horizon Android 0.7.6 (the
-+    // title as soon as the core is ready, the rest on `world-rest-loader`; a world or
-+    // server entered meanwhile waits under the loading screen, `defer_world_entry`).
-+    #[cfg(target_os = "android")]
-+    let staged = horizon_client::android_runtime::host_mode();
-+    #[cfg(not(target_os = "android"))]
-+    let staged = true;
-+    let rest_loader = if menu && staged {
-         let resources = resources.clone();
-         let root = root.clone();
-         let rest_progress = progress.clone();
-@@ -19775,6 +22294,15 @@ fn load_resources(
-         let handle = std::thread::Builder::new()
-             .name("world-rest-loader".into())
-             .spawn(move || {
-+                // r87: rest work starts after the Game title's first
-+                // frame, not beside the hand-over. Failsafe: 15 s, so a
-+                // start that never shows a title still loads the rest.
-+                let wait_from = Instant::now();
-+                while !TITLE_SHOWN.load(std::sync::atomic::Ordering::Acquire)
-+                    && wait_from.elapsed() < std::time::Duration::from_secs(15)
-+                {
-+                    std::thread::sleep(std::time::Duration::from_millis(10));
-+                }
-                 let rest = load_world_rest(
-                     &root,
-                     &resources,
-@@ -19793,10 +22321,11 @@ fn load_resources(
-                     .map_err(|_| "world resources already loaded".to_owned())?;
-                 progress.set(9);
-                 horizon_client::telemetry::mark_rest_ready();
--                log::info!(
-+                table_cache::rest_ready();
-+                stage_line(format!(
-                     "Horizon: rest-ready after {} ms",
-                     started.elapsed().as_millis()
--                );
-+                ));
-                 Ok(())
-             })?;
-         Some(WorldRestLoader {
-@@ -19823,10 +22352,11 @@ fn load_resources(
++    if menu {
++        log::info!(
++            "Horizon: handoff CPU resources prepared on worker in {} ms",
++            prepared_at.elapsed().as_millis()
++        );
++    }
++    let rest_loader = if let Some(loader) = early_rest_loader {
++        Some(loader)
++    } else {
++        let visibility = pack.context.tables.visibility.clone();
+         let rest = load_world_rest(
+             &root,
+             &resources,
+             &assets,
+-            &behaviour_json,
+-            &gameplay_projection,
++            &behaviour_json.take().expect("rest inputs once"),
++            &gameplay_projection.take().expect("rest inputs once"),
+             visibility,
+             progress,
+             started,
+@@ -19823,10 +22356,11 @@ fn load_resources(
              world_loading::preload_world_data_now(&root, assets.registry);
              progress.set(9);
              horizon_client::telemetry::mark_rest_ready();
@@ -86267,7 +86405,7 @@ index d45b62a..43e9659 100644
          }
          None
      };
-@@ -19864,49 +22394,62 @@ fn load_world_rest(
+@@ -19864,49 +22398,62 @@ fn load_world_rest(
      // Independent tables load together, within the worker budget the settings
      // allow. Only the recipes and the stations read another table: the items.
      let load_items = || -> Result<_> {
@@ -86346,7 +86484,7 @@ index d45b62a..43e9659 100644
          Ok((transformers, models))
      };
      // The errors cross threads as text.
-@@ -19946,14 +22489,21 @@ fn load_world_rest(
+@@ -19946,14 +22493,21 @@ fn load_world_rest(
      let (animate, fog) = animate?;
      let (mob_types, mob_data) = mobs?;
      let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -86370,7 +86508,7 @@ index d45b62a..43e9659 100644
      progress.set(8);
      Ok(WorldRest {
          stations,
-@@ -19980,13 +22530,19 @@ fn load_world_rest(
+@@ -19980,13 +22534,19 @@ fn load_world_rest(
  
  /// CPU mip chains for the block sprites and world border.
  fn prepare_renderer_textures(pack: &PackResources) -> horizon_client::gfx::PreparedTextures {
@@ -86392,7 +86530,7 @@ index d45b62a..43e9659 100644
      )
      .with_pbr(
          &assets.pbr_normals,
-@@ -20054,6 +22610,7 @@ fn build_renderer(
+@@ -20054,6 +22614,7 @@ fn build_renderer(
          prepared,
          previous,
          api,
@@ -86400,7 +86538,7 @@ index d45b62a..43e9659 100644
      ))?;
      renderer.hud.sprite_animations = atlas
          .sprite_animations
-@@ -20115,6 +22672,9 @@ pub(crate) fn loading_renderer(
+@@ -20115,6 +22676,9 @@ pub(crate) fn loading_renderer(
          None,
          previous,
          api,
@@ -86410,7 +86548,7 @@ index d45b62a..43e9659 100644
      ))?;
      if let Some(atlas) = atlas {
          renderer.hud.sprite_animations = atlas
-@@ -20144,6 +22704,7 @@ fn hwnd(window: &Window) -> Option<isize> {
+@@ -20144,6 +22708,7 @@ fn hwnd(window: &Window) -> Option<isize> {
  pub(crate) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
      Frame {
          weather: &[],
@@ -86418,7 +86556,7 @@ index d45b62a..43e9659 100644
          weather_time: horizon_client::weather::Time::new(0, 0.0),
          camera: glam::DVec3::new(0.5, 100.0, 0.5),
          yaw: 0.0,
-@@ -20450,6 +23011,9 @@ struct Loading {
+@@ -20450,6 +23015,9 @@ struct Loading {
      loaded: Option<std::result::Result<Loaded, String>>,
      renderer_job: Option<JoinHandle<std::result::Result<Renderer, String>>>,
      prepared_renderer: Option<Renderer>,
@@ -86428,7 +86566,7 @@ index d45b62a..43e9659 100644
      /// The loader's `Done` arrived: its channel closing afterwards is expected.
      delivered: bool,
      handle: Option<JoinHandle<()>>,
-@@ -20458,12 +23022,98 @@ struct Loading {
+@@ -20458,12 +23026,98 @@ struct Loading {
      error: Option<Box<dyn std::error::Error>>,
  }
  impl Loading {
@@ -86527,7 +86665,7 @@ index d45b62a..43e9659 100644
          if let Some(job) = &self.renderer_job {
              if !job.is_finished() {
                  return Ok(());
-@@ -20514,7 +23164,7 @@ impl Loading {
+@@ -20514,7 +23168,7 @@ impl Loading {
                          assets.texture_layers,
                          &assets.sprite_mips,
                          &assets.animations,
@@ -86536,7 +86674,7 @@ index d45b62a..43e9659 100644
                          (&glint.0, glint.1, glint.2),
                          (&glint_armor.0, glint_armor.1, glint_armor.2),
                          (&forcefield.2, forcefield.0),
-@@ -20522,15 +23172,16 @@ impl Loading {
+@@ -20522,15 +23176,16 @@ impl Loading {
                          prepared,
                          Some(context),
                          api,
@@ -86555,7 +86693,7 @@ index d45b62a..43e9659 100644
                      result
                  })?,
          );
-@@ -20583,6 +23234,8 @@ impl Loading {
+@@ -20583,6 +23238,8 @@ impl Loading {
              }
          };
          horizon_client::telemetry::note_display(&window);
@@ -86564,7 +86702,7 @@ index d45b62a..43e9659 100644
          // The renderer takes seconds to build and winit's window sits white
          // until the first frame presents, so paint the boot screen on it and
          // keep repainting it as the console's lines arrive; the wgpu frames
-@@ -20606,6 +23259,12 @@ impl Loading {
+@@ -20606,6 +23263,12 @@ impl Loading {
              stop
          });
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
@@ -86577,7 +86715,7 @@ index d45b62a..43e9659 100644
          match loading_renderer(
              window.clone(),
              offscreen,
-@@ -20616,7 +23275,34 @@ impl Loading {
+@@ -20616,7 +23279,34 @@ impl Loading {
          ) {
              Ok(mut r) => {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
@@ -86612,7 +86750,7 @@ index d45b62a..43e9659 100644
              }
              Err(e) => {
                  #[cfg(target_os = "windows")]
-@@ -20663,11 +23349,25 @@ impl Loading {
+@@ -20663,11 +23353,25 @@ impl Loading {
          };
          let bundle = self.gui.as_ref().expect("the menu bundle was just set");
          if let Some(renderer) = &mut self.renderer {
@@ -86639,7 +86777,7 @@ index d45b62a..43e9659 100644
              return;
          }
          let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-@@ -20683,6 +23383,7 @@ impl Loading {
+@@ -20683,6 +23387,7 @@ impl Loading {
                  r.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
                  horizon_client::hud::GUI_SCALE.store(self.settings.gui_scale, Ordering::Relaxed);
                  self.renderer = Some(r);
@@ -86647,7 +86785,7 @@ index d45b62a..43e9659 100644
              }
              Err(e) => self.error = Some(e),
          }
-@@ -20716,6 +23417,8 @@ impl Loading {
+@@ -20716,6 +23421,8 @@ impl Loading {
              crate::game::exit_app(event_loop);
              return;
          }
@@ -86656,7 +86794,7 @@ index d45b62a..43e9659 100644
          #[cfg(target_os = "android")]
          if self.shown
              && self
-@@ -20734,6 +23437,31 @@ impl Loading {
+@@ -20734,6 +23441,31 @@ impl Loading {
              ));
              return;
          }
@@ -86688,7 +86826,7 @@ index d45b62a..43e9659 100644
          if let Some(w) = &self.window {
              if self.options.as_ref().is_some_and(|o| o.offscreen) {
                  self.draw();
-@@ -20787,8 +23515,23 @@ impl Loading {
+@@ -20787,8 +23519,23 @@ impl Loading {
          if let Some(renderer) = &mut self.renderer {
              match renderer.render(&frame) {
                  Ok(true) => {
@@ -86712,7 +86850,7 @@ index d45b62a..43e9659 100644
                          self.menu.perf.title_shown();
                      }
                  }
-@@ -20817,7 +23560,23 @@ impl Loading {
+@@ -20817,7 +23564,23 @@ impl Loading {
          }
      }
      fn finish(&mut self, loaded: Loaded) -> Result<Option<split::Split<'static>>> {
@@ -86736,7 +86874,7 @@ index d45b62a..43e9659 100644
          let mut options = self.options.take().ok_or("loading already finished")?;
          options.resources = loaded.root.clone();
          // StartupMenu owns world selection until it can hand it to Game.
-@@ -20826,7 +23585,7 @@ impl Loading {
+@@ -20826,7 +23589,7 @@ impl Loading {
          let gui = self.gui.take().ok_or("missing menu bundle")?;
          let window = self.window.clone().ok_or("window closed")?;
          let renderer_at = Instant::now();
@@ -86745,7 +86883,7 @@ index d45b62a..43e9659 100644
              renderer
                  .activate_replacement(self.renderer.as_mut().ok_or("missing loading renderer")?)?;
              // Glyphs are still being drawn into the loading atlas until this
-@@ -20848,16 +23607,35 @@ impl Loading {
+@@ -20848,16 +23611,35 @@ impl Loading {
              .filter(|r| r.matches_sprite_layout(loaded.pack.render.texture_layers))
          {
              let assets = &loaded.pack.render;
@@ -86791,7 +86929,7 @@ index d45b62a..43e9659 100644
              renderer.hud.sprite_animations = gui
                  .atlas
                  .sprite_animations
-@@ -20882,6 +23660,10 @@ impl Loading {
+@@ -20882,6 +23664,10 @@ impl Loading {
                  rendering_api(&self.settings),
              )?
          };
@@ -86802,7 +86940,7 @@ index d45b62a..43e9659 100644
          log::info!(
              "Horizon: world renderer ready after {} ms",
              self.started.elapsed().as_millis()
-@@ -20937,6 +23719,11 @@ impl Loading {
+@@ -20937,6 +23723,11 @@ impl Loading {
              renderer_ms,
              game_ms
          );
@@ -86814,7 +86952,7 @@ index d45b62a..43e9659 100644
          Ok(Some(split::Split::new(game)))
      }
  }
-@@ -21036,7 +23823,11 @@ impl ApplicationHandler for App {
+@@ -21036,7 +23827,11 @@ impl ApplicationHandler for App {
                  } {
                      None => Step::Waiting,
                      Some(Err(e)) => Step::Failed(e.into()),
@@ -86827,7 +86965,7 @@ index d45b62a..43e9659 100644
                          Ok(Some(game)) => Step::Ready(Box::new(game)),
                          Ok(None) => Step::Done,
                          Err(e) => Step::Failed(e),
-@@ -21068,6 +23859,10 @@ impl ApplicationHandler for App {
+@@ -21068,6 +23863,10 @@ impl ApplicationHandler for App {
              };
              if let Some(error) = error {
                  log::error!("Horizon: {error}");
@@ -86838,7 +86976,7 @@ index d45b62a..43e9659 100644
                  let home = crate::backend::game_home();
                  crate::diagnostics::record_error(&error.to_string());
                  horizon_client::crash::report_error(&home, "client", &**error);
-@@ -21095,6 +23890,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
+@@ -21095,6 +23894,29 @@ fn missing_resources(root: &std::path::Path) -> Option<String> {
      ))
  }
  
@@ -86868,7 +87006,7 @@ index d45b62a..43e9659 100644
  /// The ordinary launch: load the resources on a worker while the window shows
  /// the loading screen, then swap in the game on the main thread.
  fn loading_app(
-@@ -21103,15 +23921,25 @@ fn loading_app(
+@@ -21103,15 +23925,25 @@ fn loading_app(
      vanilla_root: PathBuf,
      pack_error: Option<String>,
      started: Instant,
@@ -86896,7 +87034,7 @@ index d45b62a..43e9659 100644
          gui: None,
          settings,
          fullscreen: horizon_client::window::FullscreenState::new(false),
-@@ -21126,6 +23954,7 @@ fn loading_app(
+@@ -21126,6 +23958,7 @@ fn loading_app(
          loaded: None,
          renderer_job: None,
          prepared_renderer: None,
@@ -86904,7 +87042,7 @@ index d45b62a..43e9659 100644
          delivered: false,
          handle: Some(loader),
          shown: false,
-@@ -21140,22 +23969,70 @@ fn loading_app(
+@@ -21140,22 +23973,70 @@ fn loading_app(
  /// layouts are initialized before the first frame.
  #[cfg(target_os = "android")]
  fn ensure_factory_touch_layout() {
@@ -86989,7 +87127,7 @@ index d45b62a..43e9659 100644
      }
  }
  
-@@ -21168,16 +24045,27 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
+@@ -21168,16 +24049,27 @@ pub(crate) fn android_game(arguments: Vec<String>) -> Result<Box<dyn Application
          options.spikes = Some(50.0);
      }
      horizon_client::spans::enable(options.spikes.is_some());
@@ -87018,7 +87156,7 @@ index d45b62a..43e9659 100644
      )?))
  }
  
-@@ -21188,7 +24076,7 @@ fn run_loading(
+@@ -21188,7 +24080,7 @@ fn run_loading(
      pack_error: Option<String>,
      started: Instant,
  ) -> Result<()> {
@@ -87027,7 +87165,7 @@ index d45b62a..43e9659 100644
      let result = new_event_loop()?.run_app(&mut app);
      narrator::stop();
      match &mut app {
-@@ -21290,7 +24178,7 @@ pub fn run() -> Result<()> {
+@@ -21290,7 +24182,7 @@ pub fn run() -> Result<()> {
      }
      // Snapshots of derived tables live in the game folder, never beside the
      // shared resources.
@@ -87036,7 +87174,7 @@ index d45b62a..43e9659 100644
      if !synchronous_startup(&options) {
          return run_loading(options, early_settings, vanilla_root, None, started);
      }
-@@ -22237,4 +25125,5 @@ fn write_level_for_role(
+@@ -22237,4 +25129,5 @@ fn write_level_for_role(
  #[cfg(target_os = "android")]
  pub(crate) fn android_reset_bundled_mods() {
      android_bundled::reset();
@@ -110826,7 +110964,7 @@ index 470799b..76be1b6 100644
      pub(super) fn recipe_search_value(&mut self) -> String {
          if let Some(edit) = self.recipe_ui.search.as_mut() {
 diff --git a/crates/horizon-client/src/game/remote.rs b/crates/horizon-client/src/game/remote.rs
-index ade68e8..35b131e 100644
+index ade68e8..b21f5a7 100644
 --- a/crates/horizon-client/src/game/remote.rs
 +++ b/crates/horizon-client/src/game/remote.rs
 @@ -6,6 +6,9 @@
@@ -111206,7 +111344,7 @@ index ade68e8..35b131e 100644
      fn next_sequence(&mut self) -> i32 {
          let r = self.remote.as_mut().expect("remote");
          r.sequence += 1;
-@@ -1719,12 +1918,17 @@ impl Game<'_> {
+@@ -1719,12 +1918,22 @@ impl Game<'_> {
          let overdue = r
              .backlog_since
              .is_some_and(|since| since.elapsed() >= BACKLOG_LIMIT);
@@ -111217,22 +111355,28 @@ index ade68e8..35b131e 100644
          // a decoder that needed >50 ms otherwise turns its whole queue into
          // one long main-thread stall. Boost progress without changing order.
          let bounded = cfg!(target_os = "android") || !overdue;
-         let chunk_budget = if cfg!(target_os = "android") {
+-        let chunk_budget = if cfg!(target_os = "android") {
 -            if overdue {
++        // r125: while the loading screen is up there is no gameplay FPS to
++        // protect; drain the first batches at loading budgets, order kept.
++        let entry_loading = r.level_load.is_active() || !r.loaded_sent;
++        let chunk_budget = if cfg!(target_os = "android") && entry_loading {
++            Duration::from_millis(8)
++        } else if cfg!(target_os = "android") {
 +            if stalled {
 +                Duration::from_millis(4)
 +            } else if overdue {
                  Duration::from_millis(2)
              } else {
                  Duration::from_micros(1200)
-@@ -1733,7 +1937,17 @@ impl Game<'_> {
+@@ -1733,7 +1942,17 @@ impl Game<'_> {
              CHUNK_PACKETS_PER_FRAME
          };
          let mut chunks = Duration::ZERO;
 +        // WORKLIST 113: total packet budget, not just chunks. Order preserved:
 +        // the remainder stays in backlog for the next frame.
 +        let poll_started = Instant::now();
-+        let total_budget = chunk_budget * 3;
++        let total_budget = if entry_loading { Duration::from_millis(12) } else { chunk_budget * 3 };
 +        let mut handled_any = false;
          while let Some(item) = events.pop_front() {
 +            if handled_any && cfg!(target_os = "android") && poll_started.elapsed() >= total_budget {
@@ -111243,7 +111387,7 @@ index ade68e8..35b131e 100644
              let chunk = matches!(item, Received::Chunk(_));
              if chunk && bounded && chunks >= chunk_budget {
                  events.push_front(item);
-@@ -1760,6 +1974,10 @@ impl Game<'_> {
+@@ -1760,6 +1979,10 @@ impl Game<'_> {
                          }
                      };
                      if let C::LevelChunkWithLight(p) = *packet {
@@ -111254,7 +111398,7 @@ index ade68e8..35b131e 100644
                          self.remote_chunk(&p, Some((&format, column)));
                      }
                      chunks += started.map_or(Duration::ZERO, |t| t.elapsed());
-@@ -1768,6 +1986,10 @@ impl Game<'_> {
+@@ -1768,6 +1991,10 @@ impl Game<'_> {
              };
              match event {
                  Event::Status(s) => {
@@ -111265,7 +111409,7 @@ index ade68e8..35b131e 100644
                      if let Some(r) = self.remote.as_mut() {
                          r.status = s;
                      }
-@@ -1777,6 +1999,10 @@ impl Game<'_> {
+@@ -1777,6 +2004,10 @@ impl Game<'_> {
                      name,
                      uuid,
                  } => {
@@ -111276,7 +111420,7 @@ index ade68e8..35b131e 100644
                      self.set_registries(registries);
                      self.extras_joined();
                      // handleLogin: the level loading screen replaces any dialog.
-@@ -1911,6 +2137,15 @@ impl Game<'_> {
+@@ -1911,6 +2142,15 @@ impl Game<'_> {
              };
              r.backlog = events;
          }
@@ -111292,7 +111436,7 @@ index ade68e8..35b131e 100644
          self.send_suggestion_request();
          Ok(())
      }
-@@ -2908,10 +3143,19 @@ impl Game<'_> {
+@@ -2908,10 +3148,19 @@ impl Game<'_> {
              C::CustomPayload(p) if p.channel == horizon_protocol::mod_net::CHANNEL => {
                  self.remote_native_net(&p.data);
              }
@@ -111312,7 +111456,7 @@ index ade68e8..35b131e 100644
              }
              C::Login(p) => {
                  self.test_highlights.clear();
-@@ -2930,6 +3174,7 @@ impl Game<'_> {
+@@ -2930,6 +3179,7 @@ impl Game<'_> {
                  if let Some(r) = self.remote.as_mut() {
                      r.carried = Some(0);
                      r.own_invisible = false;
@@ -111320,7 +111464,7 @@ index ade68e8..35b131e 100644
                      r.online_mode = p.online_mode;
                      r.enforces_secure_chat = p.enforces_secure_chat;
                      r.entity_id = p.player_id;
-@@ -2971,6 +3216,7 @@ impl Game<'_> {
+@@ -2971,6 +3221,7 @@ impl Game<'_> {
                      // (its shared flags) to the new one; without it they reset.
                      if let Some(r) = self.remote.as_mut() {
                          r.own_invisible = false;
@@ -111328,7 +111472,7 @@ index ade68e8..35b131e 100644
                      }
                  }
                  let dimension_changed = self.dim != Dim::from_id(&p.spawn.dimension);
-@@ -3032,10 +3278,25 @@ impl Game<'_> {
+@@ -3032,10 +3283,25 @@ impl Game<'_> {
                      renderer.remove_columns([(x, z)]);
                  }
              }
@@ -111356,7 +111500,7 @@ index ade68e8..35b131e 100644
                  }));
              }
              C::BlockUpdate(p) => self.server_block(p.pos, p.state),
-@@ -3462,6 +3723,7 @@ impl Game<'_> {
+@@ -3462,6 +3728,7 @@ impl Game<'_> {
                                      pl.sprinting = flags & 0x08 != 0;
                                  }
                                  if let Some(r) = self.remote.as_mut() {
@@ -111364,7 +111508,7 @@ index ade68e8..35b131e 100644
                                      r.own_invisible = flags & 0x20 != 0;
                                  }
                              }
-@@ -3924,7 +4186,16 @@ impl Game<'_> {
+@@ -3924,7 +4191,16 @@ impl Game<'_> {
                      duration: p.duration,
                  };
                  if self.remote.as_ref().is_some_and(|r| r.entity_id == p.id) {
@@ -111382,7 +111526,7 @@ index ade68e8..35b131e 100644
                  } else if let Some(m) = self.mobs.iter_mut().find(|m| m.id == p.id as u32) {
                      m.swing_hand_modified(hand == Hand::Off, animation);
                  }
-@@ -4014,6 +4285,7 @@ impl Game<'_> {
+@@ -4014,6 +4290,7 @@ impl Game<'_> {
              // another clock (the End's) must not overwrite day_time, or the
              // sky follows game_time and looks inverted vs the server's day.
              C::SetTime(p) => {
@@ -111390,7 +111534,7 @@ index ade68e8..35b131e 100644
                  self.world.game_time = p.game_time;
                  self.remote_clock_tick();
                  let clock = {
-@@ -4037,6 +4309,16 @@ impl Game<'_> {
+@@ -4037,6 +4314,16 @@ impl Game<'_> {
                          .cloned()
                  };
                  if let Some(c) = clock {
@@ -111407,7 +111551,7 @@ index ade68e8..35b131e 100644
                      self.world.day_time = c.total_ticks;
                      if let Some(r) = self.remote.as_mut() {
                          r.clock = Some(c.clock);
-@@ -4283,12 +4565,22 @@ impl Game<'_> {
+@@ -4283,12 +4570,22 @@ impl Game<'_> {
                  // The component as sent, translated in the client's own
                  // language. ChatListener.handleOverlay for the action bar.
                  let text = remote_text(&p.content);
@@ -111434,7 +111578,7 @@ index ade68e8..35b131e 100644
                  }
              }
              C::PlayerChat(p) => {
-@@ -4364,6 +4656,22 @@ impl Game<'_> {
+@@ -4364,6 +4661,22 @@ impl Game<'_> {
                      return Ok(());
                  };
                  let signature = signature.filter(|_| validated == secure_chat::Validated::Signed);
@@ -111457,7 +111601,7 @@ index ade68e8..35b131e 100644
                  // ChatListener.handlePlayerChatMessage: Only Show Secure Chat
                  // shows the signed content, never the server's replacement.
                  // The narrator says the message's own decorated content
-@@ -4389,14 +4697,30 @@ impl Game<'_> {
+@@ -4389,14 +4702,30 @@ impl Game<'_> {
                      p.unsigned_content.as_ref(),
                      &line,
                  );
@@ -111488,7 +111632,7 @@ index ade68e8..35b131e 100644
                  self.handle_player_chat(line, None, ChatTrust::Secure, narration);
              }
              C::DeleteChat(p) => self.handle_delete_chat(&p.signature)?,
-@@ -4418,6 +4742,10 @@ impl Game<'_> {
+@@ -4418,6 +4747,10 @@ impl Game<'_> {
                                  r.tab_players.entry(e.uuid).or_insert_with(|| {
                                      horizon_client::tab_list::TabPlayer::new(e.uuid, name.clone())
                                  });
@@ -111499,7 +111643,7 @@ index ade68e8..35b131e 100644
                                  if let Some(t) = e.properties.iter().find(|p| p.name == "textures")
                                  {
                                      // Without the services' profile property keys a
-@@ -4474,10 +4802,18 @@ impl Game<'_> {
+@@ -4474,10 +4807,18 @@ impl Game<'_> {
                  if let Some(r) = self.remote.as_mut() {
                      for u in p.uuids {
                          r.players.remove(&u);
@@ -111518,7 +111662,7 @@ index ade68e8..35b131e 100644
                          r.listed.remove(&u);
                      }
                  }
-@@ -4730,6 +5066,24 @@ impl Game<'_> {
+@@ -4730,6 +5071,24 @@ impl Game<'_> {
      /// The player list's view of the connection: the listed players (with
      /// their downloaded skins once ready), online mode, and which players
      /// are in the level with an upside-down name.
@@ -111543,7 +111687,7 @@ index ade68e8..35b131e 100644
      pub(super) fn remote_tab_players(
          &mut self,
      ) -> Option<(Vec<horizon_client::tab_list::TabPlayer>, bool, Vec<u128>)> {
-@@ -4772,6 +5126,10 @@ impl Game<'_> {
+@@ -4772,6 +5131,10 @@ impl Game<'_> {
      pub(super) fn resolve_inline_profiles(&mut self, profiles: &[serde_json::Value]) {
          use horizon_client::skins;
          for profile in profiles {
@@ -111554,7 +111698,7 @@ index ade68e8..35b131e 100644
              let skin = skins::head_skin(
                  profile,
                  &mut self.skin_profiles.borrow_mut(),
-@@ -4805,6 +5163,362 @@ impl Game<'_> {
+@@ -4805,6 +5168,362 @@ impl Game<'_> {
              }
          }
      }
@@ -111917,7 +112061,7 @@ index ade68e8..35b131e 100644
      fn poll_own_profile(&mut self) {
          let Some(r) = self.remote.as_mut() else {
              return;
-@@ -4842,6 +5556,36 @@ impl Game<'_> {
+@@ -4842,6 +5561,36 @@ impl Game<'_> {
              return;
          };
          let local = local.unwrap_or(r.profile);
@@ -111954,7 +112098,7 @@ index ade68e8..35b131e 100644
          let mut entries = skin_entries(
              &r.level_players,
              &r.skin_textures,
-@@ -4944,6 +5688,70 @@ impl Game<'_> {
+@@ -4944,6 +5693,70 @@ impl Game<'_> {
              }
              capes.insert(local, OFFLINE.into());
          }
@@ -112025,7 +112169,7 @@ index ade68e8..35b131e 100644
          // PlayerInfo.getSkin: the downloaded skin and its model, else the
          // profile's default skin (DefaultPlayerSkin.get), slim or wide.
          let skin_of = |skins: &HashMap<u128, String>, uuid: u128| match skins.get(&uuid) {
-@@ -5104,6 +5912,22 @@ impl Game<'_> {
+@@ -5104,6 +5917,22 @@ impl Game<'_> {
      /// drawn; if not (new, or its slot taken), its image is queued for upload
      /// again and it is drawn from the next frame.
      fn again_skin(&mut self, location: &str) -> bool {
@@ -112048,7 +112192,7 @@ index ade68e8..35b131e 100644
          let mut downloads = self.skin_downloads.borrow_mut();
          // A slot without its sprite (the atlas was rebuilt, or the upload
          // never happened) counts as missing, so the skin is stored again.
-@@ -5134,6 +5958,34 @@ impl Game<'_> {
+@@ -5134,6 +5963,34 @@ impl Game<'_> {
      pub(super) fn face_skin(&mut self, uuid: u128, skin: &str) -> String {
          self.drawn_skin(uuid, (skin.to_owned(), false)).0
      }
@@ -112083,7 +112227,7 @@ index ade68e8..35b131e 100644
      /// ChatType.Bound.decorate (`Decoration::Chat`) and `decorateNarration`
      /// (`Decoration::Narration`): the chat type's decoration from the
      /// server's registry, applied to `content`.
-@@ -5226,6 +6078,16 @@ impl Game<'_> {
+@@ -5226,6 +6083,16 @@ impl Game<'_> {
              self.end.remote_eye_motion(id as u32, velocity);
          }
      }
@@ -112100,7 +112244,16 @@ index ade68e8..35b131e 100644
      fn apply_remote_health(&mut self) {
          let Some((health, food, saturation)) = self.remote.as_ref().map(|r| r.health) else {
              return;
-@@ -5430,6 +6292,8 @@ impl Game<'_> {
+@@ -5391,7 +6258,7 @@ impl Game<'_> {
+     /// player's section is shown once its column is lit; when the level is
+     /// ready the loading screen closes and the server hears `PlayerLoaded`
+     /// (`notifyPlayerLoaded`).
+-    fn tick_client_load(&mut self) {
++    pub(super) fn tick_client_load(&mut self) {
+         let Some(player) = self.player.as_ref() else {
+             return;
+         };
+@@ -5430,6 +6297,8 @@ impl Game<'_> {
              return;
          }
          r.level_load.finish();
@@ -112109,7 +112262,7 @@ index ade68e8..35b131e 100644
          if !r.loaded_sent {
              r.loaded_sent = true;
              self.send(S::PlayerLoaded(Empty));
-@@ -5448,13 +6312,21 @@ impl Game<'_> {
+@@ -5448,13 +6317,21 @@ impl Game<'_> {
          // Client mods tick on any server, single player's own included.
          self.tick_mods();
          self.native_net.to_server = 0;
@@ -112131,7 +112284,7 @@ index ade68e8..35b131e 100644
          Ok(())
      }
  
-@@ -5541,13 +6413,14 @@ impl Game<'_> {
+@@ -5541,13 +6418,14 @@ impl Game<'_> {
          self.tick_client_effects();
          // Player.tick's sleep counter (the darkening and the wake-up fade).
          self.sleep_timer = super::tick_sleep_timer(self.sleep_timer, self.sleeping.is_some());
@@ -112147,7 +112300,7 @@ index ade68e8..35b131e 100644
          let Some(player) = self.player.as_mut() else {
              return Ok(());
          };
-@@ -5616,6 +6489,7 @@ impl Game<'_> {
+@@ -5616,6 +6494,7 @@ impl Game<'_> {
          // The server sends no passenger's position: they sit where their
          // vehicles are now.
          self.position_riders();
@@ -112155,7 +112308,7 @@ index ade68e8..35b131e 100644
          // Entity.getFluidInteractionBox asks the vehicle: a boat afloat shelters
          // its passenger's eyes (AbstractBoat.modifyPassengerFluidInteractionBox).
          let boat = self
-@@ -5978,6 +6852,7 @@ impl Game<'_> {
+@@ -5978,6 +6857,7 @@ impl Game<'_> {
          }
      }
      fn tick_remote_entities(&mut self, running: bool) {
@@ -112163,7 +112316,7 @@ index ade68e8..35b131e 100644
          if running {
              self.tick_text_displays();
              self.tick_remote_ominous_item_spawners();
-@@ -6524,7 +7399,17 @@ impl Game<'_> {
+@@ -6524,7 +7404,17 @@ impl Game<'_> {
          }
      }
      /// LocalPlayer.sendPosition plus input, sprint and held-slot updates.
@@ -112182,7 +112335,7 @@ index ade68e8..35b131e 100644
          let Some(p) = self.player.as_ref() else {
              return;
          };
-@@ -6917,10 +7802,65 @@ impl Game<'_> {
+@@ -6917,10 +7807,65 @@ impl Game<'_> {
          if self.hands_busy() {
              return;
          }
@@ -112248,7 +112401,7 @@ index ade68e8..35b131e 100644
      }
  
      /// `Minecraft.startUseItem`'s entity turn for `hand`: Interact goes to
-@@ -6973,7 +7913,18 @@ impl Game<'_> {
+@@ -6973,7 +7918,18 @@ impl Game<'_> {
              }) {
                  self.open_cart_command_block(hit.id as u32);
              }
@@ -112268,7 +112421,7 @@ index ade68e8..35b131e 100644
                  self.swing_arm();
              }
              return true;
-@@ -6996,7 +7947,11 @@ impl Game<'_> {
+@@ -6996,7 +7952,11 @@ impl Game<'_> {
                  .is_some_and(|r| r.level_players.contains_key(&id));
              if !player && self.remote_mob_takes(i, hand) {
                  self.remote_feed_particles(i, hand);
@@ -112281,7 +112434,7 @@ index ade68e8..35b131e 100644
                  return true;
              }
          }
-@@ -7006,7 +7961,7 @@ impl Game<'_> {
+@@ -7006,7 +7966,7 @@ impl Game<'_> {
      /// `Minecraft.startUseItem`'s block turn for `hand`: a use that swung drops
      /// the hand (`LocalPlayer.itemUsed`) when it spent the held item or the
      /// player has infinite materials.
@@ -112290,7 +112443,7 @@ index ade68e8..35b131e 100644
          let before = self.with_hand(hand, |g| g.held().map(|s| s.count));
          let swings = self.swings_started;
          let done = self.remote_use_item_on(hand);
-@@ -7040,22 +7995,13 @@ impl Game<'_> {
+@@ -7040,22 +8000,13 @@ impl Game<'_> {
                      && (self.stack_in(self.selected).is_some() || self.offhand.is_some()))
                  && self.shelf_hit(&hit).is_some();
              let spectator = self.spectator();
@@ -112319,7 +112472,7 @@ index ade68e8..35b131e 100644
              };
              // DebugStickItem.useOn once the block passed: SUCCESS on the client
              // too (the hand swings below); only the server changes the block.
-@@ -7097,6 +8043,87 @@ impl Game<'_> {
+@@ -7097,6 +8048,87 @@ impl Game<'_> {
                  && held
                      .as_ref()
                      .is_some_and(|s| self.armor_stand_spawn(&hit, s).is_some());
@@ -112407,7 +112560,7 @@ index ade68e8..35b131e 100644
              let seq = self.next_sequence();
              let cursor = [
                  (hit.point[0] - f64::from(hit.pos[0])) as f32,
-@@ -7166,6 +8193,17 @@ impl Game<'_> {
+@@ -7166,6 +8198,17 @@ impl Game<'_> {
                  // and the click ends.
                  self.with_hand(hand, Game::swing_arm);
                  return true;
@@ -112425,7 +112578,7 @@ index ade68e8..35b131e 100644
              } else if let Some(stack) = held.as_ref()
                  && (self.predict_item_on_block(stack, &hit)
                      || self.predict_map_on_banner(stack, &hit))
-@@ -7338,19 +8376,39 @@ impl Game<'_> {
+@@ -7338,19 +8381,39 @@ impl Game<'_> {
          &mut self,
          hit: &super::Hit,
          held: Option<&ItemStack>,
@@ -112466,7 +112619,7 @@ index ade68e8..35b131e 100644
              return (InteractionResult::Pass, DryUse::default());
          }
          // BeehiveBlock.useItemOn: shears or a glass bottle on a full hive
-@@ -7381,15 +8439,16 @@ impl Game<'_> {
+@@ -7381,15 +8444,16 @@ impl Game<'_> {
          let player = self.use_context();
          self.with_level(|b, level, _| {
              let mut level = DryLevel::new(level);
@@ -112492,7 +112645,7 @@ index ade68e8..35b131e 100644
              (result, (level.changed.into_iter().collect(), level.sounds))
          })
      }
-@@ -7523,6 +8582,23 @@ impl Game<'_> {
+@@ -7523,6 +8587,23 @@ impl Game<'_> {
          let Some(held) = self.with_hand(hand, |g| g.held().cloned()) else {
              return false;
          };
@@ -112516,7 +112669,7 @@ index ade68e8..35b131e 100644
          let seq = self.next_sequence();
          self.send(S::UseItem(play::UseItem {
              hand: hand_id(hand),
-@@ -7543,6 +8619,13 @@ impl Game<'_> {
+@@ -7543,6 +8624,13 @@ impl Game<'_> {
          if self.with_hand(hand, |g| g.start_mod_use(&held)) {
              return true;
          }
@@ -112530,7 +112683,7 @@ index ade68e8..35b131e 100644
          // Item.use: Equippable.swapWithEquipmentSlot runs on this client too, so
          // the armor slot and the hand change at once (the server confirms).
          if info.equip_slot.is_some() && self.with_hand(hand, |g| g.equip_from_hand(&held)) {
-@@ -7692,9 +8775,15 @@ impl Game<'_> {
+@@ -7692,9 +8780,15 @@ impl Game<'_> {
                  self.creative || self.projectile_slot("minecraft:crossbow").is_some()
              }
              // TridentItem.use: not about to break, Riptide only in water or rain.
@@ -112547,7 +112700,7 @@ index ade68e8..35b131e 100644
              }
              // SpyglassItem.use (its sound is the server's).
              "minecraft:spyglass" => true,
-@@ -7718,7 +8807,12 @@ impl Game<'_> {
+@@ -7718,7 +8812,12 @@ impl Game<'_> {
          if start {
              self.start_using_item();
          }
@@ -112561,7 +112714,7 @@ index ade68e8..35b131e 100644
      }
      /// `InstrumentItem.use` on this client: unless the horn is on cooldown,
      /// it is held up, plays its sound at the player and starts its cooldown.
-@@ -7777,25 +8871,35 @@ impl Game<'_> {
+@@ -7777,25 +8876,35 @@ impl Game<'_> {
              };
              if self.remote_use_item(hand) {
                  self.heights.item_used(hand);
@@ -112598,7 +112751,7 @@ index ade68e8..35b131e 100644
          }
      }
      /// `LivingEntity.updatingUsingItem` on a server client: an item held in
-@@ -7949,6 +9053,9 @@ impl Game<'_> {
+@@ -7949,6 +9058,9 @@ impl Game<'_> {
                  self.toggles
                      .button(3, pressed, false, self.settings.toggle_use);
                  self.right = self.toggles.is_down(3);
@@ -112608,7 +112761,7 @@ index ade68e8..35b131e 100644
                  Some(Button::Use)
              }
              MouseButton::Middle => Some(Button::Pick),
-@@ -8305,6 +9412,16 @@ impl Game<'_> {
+@@ -8305,6 +9417,16 @@ impl Game<'_> {
      /// runs the client half of `Item.releaseUsing` (a Riptide launch moves the
      /// player itself). Vanilla reaches it both when the use key is let go and,
      /// in the same tick, when a keybind opens a screen.
@@ -112625,7 +112778,7 @@ index ade68e8..35b131e 100644
      fn release_remote_use(&mut self) {
          self.send(S::PlayerAction(play::PlayerAction {
              action: 6,
-@@ -9542,6 +10659,425 @@ fn synced_local_use(
+@@ -9542,6 +10664,425 @@ fn synced_local_use(
  
  struct RemoteInputWorld<'g, 'a>(&'g mut Game<'a>);
  
@@ -113051,7 +113204,7 @@ index ade68e8..35b131e 100644
  struct RemoteUseWorld<'g, 'a>(&'g mut Game<'a>);
  
  impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_> {
-@@ -9550,7 +11086,18 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
+@@ -9550,7 +11091,18 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
          if self.0.pad.touch_shield {
              return false;
          }
@@ -113071,7 +113224,7 @@ index ade68e8..35b131e 100644
      }
      fn use_block(&mut self) -> bool {
          #[cfg(target_os = "android")]
-@@ -9570,7 +11117,11 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
+@@ -9570,7 +11122,11 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
                  return false;
              }
          }
@@ -113084,7 +113237,7 @@ index ade68e8..35b131e 100644
      }
      fn use_item(&mut self) {
          self.0.remote_use_hands();
-@@ -10422,3 +11973,40 @@ mod tests {
+@@ -10422,3 +11978,40 @@ mod tests {
          }
      }
  }
@@ -151008,10 +151161,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..87a143d
+index 0000000..0922bae
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,38777 @@
+@@ -0,0 +1,38790 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/ControlEditor.kt b/LayerController/src/main/java/com/movtery/layer_controller/ControlEditor.kt
 +index 48e9ce1..54e5219 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/ControlEditor.kt
@@ -161513,10 +161666,10 @@ index 0000000..87a143d
 +             //FIXME: 依赖的是一个原版ID的版本，但这个版本可能是用户自行安装的，只是版本名称与ID一致，不保证客户端真的是对应版本
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameProcessWarmUp.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameProcessWarmUp.kt
 +new file mode 100644
-+index 0000000..09c6fdc
++index 0000000..4a1ccd0
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/launch/GameProcessWarmUp.kt
-+@@ -0,0 +1,174 @@
++@@ -0,0 +1,180 @@
 ++package com.movtery.zalithlauncher.game.launch
 ++
 ++import android.app.Application
@@ -161623,7 +161776,11 @@ index 0000000..87a143d
 ++            "android.view.SurfaceView",
 ++            "android.view.TextureView",
 ++            "com.movtery.zalithlauncher.ui.screens.game.MojangBootState",
-++            "com.movtery.zalithlauncher.ui.activities.VMActivity"
+++            "com.movtery.zalithlauncher.ui.activities.VMActivity",
+++            "org.lwjgl.glfw.CallbackBridge",
+++            "com.movtery.zalithlauncher.bridge.LoggerBridge",
+++            "com.movtery.zalithlauncher.ui.screens.game.MojangBootScreenKt",
+++            "com.movtery.zalithlauncher.ui.screens.game.GameScreenKt"
 ++        )) {
 ++            runCatching { Class.forName(name, false, loader) }
 ++        }
@@ -161646,6 +161803,8 @@ index 0000000..87a143d
 ++        runCatching {
 ++            val begin = SystemClock.uptimeMillis()
 ++            System.loadLibrary(ENGINE_LIBRARY)
+++            // r125: session creation loads this on the Play path otherwise.
+++            runCatching { System.loadLibrary("pojavexec") }
 ++            GameStartTrace.mark("game process: engine library loaded ahead (took ${SystemClock.uptimeMillis() - begin} ms)")
 ++        }
 ++    }, "engine-preload").start()
@@ -164476,7 +164635,7 @@ index 0000000..87a143d
 + 
 + 
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
-+index f97b65f..5caeb16 100644
++index f97b65f..d376e47 100644
 +--- a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/ui/activities/VMActivity.kt
 +@@ -26,15 +26,21 @@ import android.content.res.Configuration
@@ -164948,14 +165107,16 @@ index 0000000..87a143d
 +     }
 + 
 +     private fun startInitialization() {
-+@@ -644,12 +853,18 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -644,12 +853,19 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +             val (session, logFile) = withContext(Dispatchers.IO) {
 +                 val bundle = intent.extras ?: throw IllegalStateException("Unknown VM launch state!")
 +                 vmInitializationMutex.withLock {
 ++                    GameStartTrace.mark("session: preparation begins on its worker thread")
 +                     // 以下顺序存在依赖，不能并行或提前发布 Session
 +                     // 加载渲染器
-+                     Renderers.init()
++-                    Renderers.init()
+++                    // r125: renderer list only serves the JVM game.
+++                    if (!vmViewModel.rustBoot) Renderers.init()
 +                     // 加载插件
 +-                    PluginLoader.loadAllPlugins(this@VMActivity, false)
 ++                    // Rust engine: renderer, driver and native plugins only serve the JVM game;
@@ -164968,7 +165129,7 @@ index 0000000..87a143d
 + 
 +                     val session = vmViewModel.createSession(
 +                         activity = this@VMActivity,
-+@@ -660,14 +875,17 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -660,14 +876,17 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +                         exitListener = ::onLauncherExit
 +                     )
 + 
@@ -164986,7 +165147,7 @@ index 0000000..87a143d
 +                     session to logFile
 +                 }
 +             }
-+@@ -676,7 +894,31 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -676,7 +895,31 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 + 
 +             // LoggerBridge 的初始化必须保持在主线程
 +             withContext(Dispatchers.Main) {
@@ -165018,7 +165179,7 @@ index 0000000..87a143d
 +             }
 + 
 +             val layout = vmViewModel.publishSession(session)
-+@@ -684,8 +926,45 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -684,8 +927,45 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         }
 +     }
 + 
@@ -165064,7 +165225,7 @@ index 0000000..87a143d
 +             session.handler.onGraphicOutput()
 +         }
 +         CallbackBridge.setDirectGamepadEnableHandler {
-+@@ -695,7 +974,26 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -695,7 +975,26 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         }
 +     }
 + 
@@ -165091,7 +165252,7 @@ index 0000000..87a143d
 +         refreshTaskDescription()
 +         applyNativeWindowState()
 +         //首次 onResume 可能发生在 Loading 期间，此时需要补齐 Handler 的恢复回调
-+@@ -709,10 +1007,171 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -709,10 +1008,171 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         if (vmViewModel.currentLayout == null) return
 +         CallbackBridge.nativeSetWindowAttrib(LwjglGlfwKeycode.GLFW_FOCUSED, nativeWindowFocused)
 +         CallbackBridge.nativeSetWindowAttrib(LwjglGlfwKeycode.GLFW_HOVERED, nativeWindowHovered)
@@ -165263,7 +165424,7 @@ index 0000000..87a143d
 +         if (exitCode != 0) {
 +             val session = vmViewModel.currentLayout?.session
 +                 ?: error("LaunchSession not initialized")
-+@@ -722,7 +1181,18 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -722,7 +1182,18 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +                 isSignal,
 +                 session.launcher.getLogFile().absolutePath
 +             )
@@ -165282,7 +165443,7 @@ index 0000000..87a143d
 +             //重启启动器
 +             ProcessPhoenix.triggerRebirth(this@VMActivity)
 +         }
-+@@ -732,17 +1202,55 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -732,17 +1203,55 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         return vmViewModel.currentLayout?.session?.activityTitle
 +     }
 + 
@@ -165338,7 +165499,7 @@ index 0000000..87a143d
 +         cancelPendingSurfaceLaunch()
 +         nativeWindowFocused = 0
 +         nativeWindowHovered = 0
-+@@ -761,12 +1269,20 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -761,12 +1270,20 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 + 
 +     override fun onStop() {
 +         super.onStop()
@@ -165359,7 +165520,7 @@ index 0000000..87a143d
 +         nativeWindowFocused = if (hasFocus) 1 else 0
 +         if (!hasFocus && vmViewModel.currentLayout != null) {
 +             CallbackBridge.resetInputState()
-+@@ -832,7 +1348,8 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -832,7 +1349,8 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +             // 在确认仍满足条件后，将启动视为已开始
 +             // 后续 Surface 重建走复用路径
 +             vmViewModel.isRunning = true
@@ -165369,7 +165530,7 @@ index 0000000..87a143d
 +             lifecycleScope.launch(Dispatchers.Default) {
 +                 layout.session.handler.execute(
 +                     surface = surface,
-+@@ -845,7 +1362,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -845,7 +1363,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 + 
 +     private fun canStartGame(
 +         layout: VMOperation.Layout,
@@ -165378,7 +165539,7 @@ index 0000000..87a143d
 +         generation: Long
 +     ): Boolean {
 +         return !vmViewModel.isRunning &&
-+@@ -892,7 +1409,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -892,7 +1410,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         }
 +         lastWindowSize = newSize
 + 
@@ -165391,7 +165552,7 @@ index 0000000..87a143d
 +         ZLBridgeStates.onWindowChange()
 +         CallbackBridge.sendUpdateWindowSize(newSize.width, newSize.height)
 +         if (SdlBridge.sdlEnabled) {
-+@@ -906,15 +1427,24 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -906,15 +1428,24 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +     }
 + 
 +     override fun onDestroy() {
@@ -165416,7 +165577,7 @@ index 0000000..87a143d
 +     }
 + 
 +     private fun stopAllService() {
-+@@ -927,6 +1457,10 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -927,6 +1458,10 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 + 
 +     @SuppressLint("RestrictedApi")
 +     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -165427,7 +165588,7 @@ index 0000000..87a143d
 +         val layout = vmViewModel.currentLayout ?: return super.dispatchKeyEvent(event)
 +         if (noteWeaverViewModel.operation != NoteWeaverOperation.None || !vmViewModel.keyHandle) {
 +             return super.dispatchKeyEvent(event)
-+@@ -938,6 +1472,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -938,6 +1473,7 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +         if (isPressed && code != null && event.keyCode == code) {
 +             //用户按下了绑定呼出输入法的按键
 +             //开启或关闭输入法
@@ -165435,7 +165596,7 @@ index 0000000..87a143d
 +             vmViewModel.textInputMode = vmViewModel.textInputMode.switch()
 +             return true
 +         }
-+@@ -1063,16 +1598,25 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1063,16 +1599,29 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +     }
 + 
 +     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
@@ -165448,8 +165609,13 @@ index 0000000..87a143d
 ++        if (!vmViewModel.isRunning) GameStartTrace.mark("game screen: game surface available")
 + 
 +-        val nativeSurface = Surface(surface)
++-        SdlBridge.prepareSurface(this, nativeSurface, gameTextureView?.parent as? ViewGroup, surface)
 ++        val nativeSurface = nativeSurfaceOf(surface)
-+         SdlBridge.prepareSurface(this, nativeSurface, gameTextureView?.parent as? ViewGroup, surface)
+++        // r125: SDL never enables for the Rust engine; preparing its surface
+++        // (SDL.initialize + externalInitialize on Main) only delays Play.
+++        if (!vmViewModel.rustBoot) {
+++            SdlBridge.prepareSurface(this, nativeSurface, gameTextureView?.parent as? ViewGroup, surface)
+++        }
 + 
 +         val layout = vmViewModel.currentLayout
 +         if (vmViewModel.isRunning) {
@@ -165463,7 +165629,7 @@ index 0000000..87a143d
 +             // surface 重建后新 SurfaceTexture 的渲染 buffer 回落视图尺寸，须重新恢复渲染状态；
 +             // 复用分支若不重置销毁标记，后续尺寸回调会被持续阻塞，错位状态将无法自愈
 +             runningLayout.session.handler.mIsSurfaceDestroyed = false
-+@@ -1085,12 +1629,21 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1085,12 +1634,21 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +     }
 + 
 +     override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
@@ -165485,7 +165651,7 @@ index 0000000..87a143d
 +         surfaceGeneration++
 +         if (availableSurfaceTexture === surface) availableSurfaceTexture = null
 +         cancelPendingSurfaceLaunch()
-+@@ -1103,11 +1656,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1103,11 +1661,11 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +             SdlBridge.unregisterSurface(nativeSurface)
 +         }
 +         vmViewModel.currentLayout?.session?.handler?.mIsSurfaceDestroyed = true
@@ -165499,7 +165665,7 @@ index 0000000..87a143d
 +     }
 + 
 +     @Composable
-+@@ -1130,6 +1683,14 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1130,6 +1688,14 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +             val changed by vmViewModel.onConfigurationChanged.collectAsStateWithLifecycle()
 +             LaunchedEffect(screenSize, changed) {
 +                 vmViewModel.updateScreenSize(screenSize)
@@ -165514,7 +165680,7 @@ index 0000000..87a143d
 +                 if (changed) {
 +                     requestRefreshWindowSize(screenSize = screenSize)
 +                     vmViewModel.onConfigurationChanged(false)
-+@@ -1161,132 +1722,116 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
++@@ -1161,132 +1727,116 @@ class VMActivity : BaseAppCompatActivity(), SurfaceTextureListener {
 +                         IntOffset(0, -bottomPadding)
 +                     },
 +                 factory = { context ->
@@ -165735,7 +165901,7 @@ index 0000000..87a143d
 + }
 + 
 + /**
-+@@ -1297,11 +1842,68 @@ fun runGame(
++@@ -1297,11 +1847,68 @@ fun runGame(
 +     context: Context,
 +     version: Version,
 +     account: Account,
@@ -191335,22 +191501,3 @@ index 0000000..04f7918
 +    annotate('notice', 'ZaRust.apk layout', layout)
 +    summary('### ZaRust.apk built\n\n' + message + '\n\n' + removed + '\n\n' + layout)
 +    return output
-diff --git a/crates/horizon-client-render/src/terrain.wgsl b/crates/horizon-client-render/src/terrain.wgsl
-index 8d6bea6..f7b380b 100644
---- a/crates/horizon-client-render/src/terrain.wgsl
-+++ b/crates/horizon-client-render/src/terrain.wgsl
-@@ -107,6 +107,14 @@ fn sample_nearest(uv: vec2<f32>, layer: u32, pixel: vec2<f32>, du: vec2<f32>, dv
-         offset = (offset - 0.5) * pixel / max(texel_screen, vec2(1e-12)) + 0.5;
-     }
-     offset = clamp(offset, vec2(0.0), vec2(1.0));
-+    // Magnification fast path (128x packs): when a screen pixel covers at most
-+    // one texel, mip selection is level 0 and anisotropy has nothing to do, so
-+    // an explicit level-0 sample returns the identical texels without the
-+    // gradient/aniso machinery. No quality change at any distance: minified
-+    // pixels keep the full gradient sample below.
-+    if max(length(du), length(dv)) * globals.filtering.y <= 1.0 {
-+        return sprite_level((center + offset) * pixel, layer, 0.0);
-+    }
-     let du_safe = clamp(du, vec2(-0.5), vec2(0.5));
-     let dv_safe = clamp(dv, vec2(-0.5), vec2(0.5));
-     return sprite_grad((center + offset) * pixel, layer, du_safe, dv_safe);

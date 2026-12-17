@@ -38409,10 +38409,10 @@ index 5468d97..8f8ab77 100644
      /// A profile's `texture` names a pack texture, never a file outside the
 diff --git a/crates/horizon-client-render/src/skins/custom_cape.rs b/crates/horizon-client-render/src/skins/custom_cape.rs
 new file mode 100644
-index 0000000..331c522
+index 0000000..3314b65
 --- /dev/null
 +++ b/crates/horizon-client-render/src/skins/custom_cape.rs
-@@ -0,0 +1,907 @@
+@@ -0,0 +1,946 @@
 +//! ZaRust R74: custom cape, static image or animated, seen by other ZaRust players.
 +//!
 +//! The launcher's "Custom jubah" row (below "Ganti jubah" in Lemari Pakaian) takes any
@@ -38711,12 +38711,35 @@ index 0000000..331c522
 +    } else {
 +        decode_png(sheet)?
 +    };
-+    if w != frame_w || h != frame_h * frames as u32 || rgba.len() < (w * h * 4) as usize {
++    // r98: frames sit in a row-major grid, not one tall column.
++    // JPEG dimensions cap at 65535; r95's 480-frame face sheet was
++    // 130560 rows, Android compress() failed silently, and the
++    // container carried no sheet at all — cape gone in game while
++    // the per-frame preview still showed. Old single-column sheets
++    // are the cols == 1 case. Sheet sides stay <= 16384.
++    if frame_w == 0 || frame_h == 0 || w % frame_w != 0 || h % frame_h != 0 {
 +        return None;
 +    }
-+    let frame_bytes = (frame_w * frame_h * 4) as usize;
++    let cols = (w / frame_w) as usize;
++    let rows = (h / frame_h) as usize;
++    if cols == 0 || rows != frames.div_ceil(cols) || w > 16384 || h > 16384 {
++        return None;
++    }
++    if rgba.len() < (w * h * 4) as usize {
++        return None;
++    }
++    let row_bytes = (frame_w * 4) as usize;
 +    let frames_rgba: Vec<std::sync::Arc<[u8]>> = (0..frames)
-+        .map(|i| rgba[i * frame_bytes..(i + 1) * frame_bytes].into())
++        .map(|i| {
++            let (cx, cy) = ((i % cols) as u32 * frame_w, (i / cols) as u32 * frame_h);
++            let mut frame = vec![0u8; (frame_w * frame_h * 4) as usize];
++            for row in 0..frame_h {
++                let src = (((cy + row) * w + cx) * 4) as usize;
++                let dst = (row as usize) * row_bytes;
++                frame[dst..dst + row_bytes].copy_from_slice(&rgba[src..src + row_bytes]);
++            }
++            frame.into()
++        })
 +        .collect();
 +    let mut starts_ms = Vec::with_capacity(frames);
 +    let mut total_ms = 0u32;
@@ -38752,8 +38775,8 @@ index 0000000..331c522
 +    // container caps already bound the sheet; allow exactly that.
 +    let options = DecoderOptions::default()
 +        .jpeg_set_out_colorspace(ColorSpace::RGBA)
-+        .set_max_width(MAX_FACE_W as usize)
-+        .set_max_height(MAX_FRAMES * (MAX_FACE_W as usize * 8 / 5));
++        .set_max_width(16384)
++        .set_max_height(16384);
 +    options
 +}
 +
@@ -39051,6 +39074,21 @@ index 0000000..331c522
 +    }
 +
 +    #[test]
++    fn grid_sheet_parses_row_major() {
++        // r98: 480 frames at face 170 in a 9-column grid (sheet
++        // 1530x14688) instead of a 130560-row JPEG-illegal column.
++        // The fake decoder fills uniform bytes, so assert shape +
++        // count; a 3-frame 2-column layout sheet checks slicing.
++        let container = build(false, 256, &[100, 100, 100], &fake_png(512, 256)).unwrap();
++        let cape = parse(&container, fake_decode).unwrap();
++        assert_eq!(cape.frames.len(), 3);
++        assert_eq!(cape.frames[0].len(), 256 * 128 * 4);
++        // Wrong grid (rows do not match frame count) is refused.
++        let bad = build(false, 256, &[100, 100, 100], &fake_png(512, 128)).unwrap();
++        assert!(parse(&bad, fake_decode).is_none(), "grid rows");
++    }
++
++    #[test]
 +    fn bad_containers_are_refused_not_crashes() {
 +        assert!(parse(b"", fake_decode).is_none());
 +        assert!(parse(b"ZCAP", fake_decode).is_none());
@@ -39186,12 +39224,13 @@ index 0000000..331c522
 +
 +    #[test]
 +    fn tall_video_face_sheet_is_within_jpeg_limits() {
-+        // r87 regression: 240 frames at face 160 is a 61440-row sheet,
-+        // past zune-jpeg's default 16384 height limit; decode_jpeg must
-+        // raise it or every long MP4/WebP cape is refused in game.
++        // r98: sheets are grids with both sides <=16384 (JPEG itself
++        // caps dimensions at 65535; the old 480-frame column was
++        // 130560 rows and Android encode failed silently). Decoder
++        // limits must cover the grid, not the old column.
 +        let options = jpeg_options();
-+        assert!(options.max_width() >= MAX_FACE_W as usize);
-+        assert!(options.max_height() >= MAX_FRAMES * 512);
++        assert!(options.max_width() >= 16384);
++        assert!(options.max_height() >= 16384);
 +    }
 +
 +    fn cape_with_delays(delays: &[u16]) -> CustomCape {
@@ -141245,10 +141284,10 @@ index b394fe1..9eafbb7 100644
              throws FileNotFoundException {
 diff --git a/packaging/zalith-host/zalith-host.patch b/packaging/zalith-host/zalith-host.patch
 new file mode 100644
-index 0000000..699c7c8
+index 0000000..7b90765
 --- /dev/null
 +++ b/packaging/zalith-host/zalith-host.patch
-@@ -0,0 +1,38174 @@
+@@ -0,0 +1,38207 @@
 +diff --git a/LayerController/src/main/java/com/movtery/layer_controller/ControlEditor.kt b/LayerController/src/main/java/com/movtery/layer_controller/ControlEditor.kt
 +index 48e9ce1..54e5219 100644
 +--- a/LayerController/src/main/java/com/movtery/layer_controller/ControlEditor.kt
@@ -147499,10 +147538,10 @@ index 0000000..699c7c8
 ++}
 +diff --git a/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCustomCape.kt b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCustomCape.kt
 +new file mode 100644
-+index 0000000..e41c625
++index 0000000..4ef4d40
 +--- /dev/null
 ++++ b/ZalithLauncher/src/main/java/com/movtery/zalithlauncher/game/account/wardrobe/ZaRustCustomCape.kt
-+@@ -0,0 +1,2327 @@
++@@ -0,0 +1,2360 @@
 ++/*
 ++ * ZaRust R74/R79: custom cape ("Custom jubah", below "Ganti jubah" in Lemari Pakaian).
 ++ *
@@ -147628,6 +147667,20 @@ index 0000000..699c7c8
 ++    /** Stored preview sidecar cap; face JPEGs fit whole far under it,
 ++     *  stride is only a backstop for layout PNG previews. */
 ++    private const val MAX_PREVIEW_BYTES = 24L * 1024 * 1024
+++    /** r98: sheet frames go in a grid, never one tall column. JPEG
+++     *  dimensions cap at 65535 and Android compress() fails silently
+++     *  past it (return value was ignored): r95's 480-frame/170-face
+++     *  sheet was 130560 rows, so the container held no JPEG, the
+++     *  engine refused it, and the cape vanished in game while the
+++     *  per-frame preview still showed. Columns keep both sheet
+++     *  sides <=16384; the engine slices row-major by sheet width. */
+++    private fun sheetCols(frames: Int, frameW: Int, frameH: Int): Int {
+++        var cols = 1
+++        while ((frames + cols - 1) / cols * frameH > 16384 &&
+++            (cols + 1) * frameW <= 16384
+++        ) cols++
+++        return cols
+++    }
 ++
 ++    /**
 ++     * The manual crop: which part of the source fills the cape face (10:16).
@@ -147763,7 +147816,10 @@ index 0000000..699c7c8
 ++                if (pngAt >= bytes.size) return null
 ++                val sheet = BitmapFactory.decodeByteArray(bytes, pngAt, bytes.size - pngAt)
 ++                    ?: return null
-++                if (sheet.width != frameW || sheet.height != frameH * frames) return null
+++                val cols = if (frameW > 0) sheet.width / frameW else 0
+++                if (cols < 1 || sheet.width != cols * frameW ||
+++                    sheet.height != (frames + cols - 1) / cols * frameH
+++                ) return null
 ++                val sliced = if (faceOnly) {
 ++                    facePreviewPngs(sheet, frames, frameW, delays)
 ++                } else {
@@ -148274,9 +148330,12 @@ index 0000000..699c7c8
 ++        while (true) {
 ++            if (pastDeadline(deadlineMs)) return null
 ++            val sheet = composeSheet(frames, frameW, crop, decoded.layout)
-++            val png = ByteArrayOutputStream().also {
-++                sheet.compress(Bitmap.CompressFormat.PNG, 100, it)
-++            }.toByteArray()
+++            val pngOut = ByteArrayOutputStream()
+++            if (!sheet.compress(Bitmap.CompressFormat.PNG, 100, pngOut)) {
+++                sheet.recycle()
+++                return null
+++            }
+++            val png = pngOut.toByteArray()
 ++            val container = container(frameW, frameDelays, png)
 ++            if (container.size <= MAX_CONTAINER) {
 ++                return finishMade(
@@ -148346,11 +148405,15 @@ index 0000000..699c7c8
 ++        while (true) {
 ++            if (pastDeadline(deadlineMs)) return null
 ++            val sheet = composeFaceSheet(frames, faceW, crop)
-++            val jpeg = ByteArrayOutputStream().also {
-++                sheet.compress(
-++                    Bitmap.CompressFormat.JPEG, jpegQuality(frames.size), it
+++            val jpegOut = ByteArrayOutputStream()
+++            if (!sheet.compress(
+++                    Bitmap.CompressFormat.JPEG, jpegQuality(frames.size), jpegOut
 ++                )
-++            }.toByteArray()
+++            ) {
+++                sheet.recycle()
+++                return null
+++            }
+++            val jpeg = jpegOut.toByteArray()
 ++            val container = container(faceW, frameDelays, jpeg, version = 2)
 ++            if (container.size <= MAX_CONTAINER) {
 ++                return FaceFit(container, frames.size, frameDelays, sheet, faceW)
@@ -148494,8 +148557,10 @@ index 0000000..699c7c8
 ++        val indices = ZaRustCapeTiming.previewIndices(frames, MAX_PREVIEW_FRAMES)
 ++        val pngs = arrayOfNulls<ByteArray>(indices.size)
 ++        parallelSlots(indices.size) { slot ->
+++            val cols = maxOf(1, sheet.width / faceW)
 ++            val face = Bitmap.createBitmap(
-++                sheet, 0, indices[slot] * faceH, faceW, faceH
+++                sheet, indices[slot] % cols * faceW,
+++                indices[slot] / cols * faceH, faceW, faceH
 ++            )
 ++            pngs[slot] = faceJpeg(face)
 ++            face.recycle()
@@ -148606,7 +148671,10 @@ index 0000000..699c7c8
 ++        frameW: Int,
 ++        frameH: Int
 ++    ): ByteArray {
-++        val row = Bitmap.createBitmap(sheet, 0, frame * frameH, frameW, frameH)
+++        val cols = maxOf(1, sheet.width / frameW)
+++        val row = Bitmap.createBitmap(
+++            sheet, frame % cols * frameW, frame / cols * frameH, frameW, frameH
+++        )
 ++        val png = ByteArrayOutputStream().also {
 ++            row.compress(Bitmap.CompressFormat.PNG, 100, it)
 ++        }.toByteArray()
@@ -149758,8 +149826,10 @@ index 0000000..699c7c8
 ++        crop: Crop
 ++    ): Bitmap {
 ++        val faceH = faceW * 8 / 5
+++        val cols = sheetCols(sources.size, faceW, faceH)
+++        val rows = (sources.size + cols - 1) / cols
 ++        val sheet = Bitmap.createBitmap(
-++            faceW, faceH * sources.size, Bitmap.Config.ARGB_8888
+++            faceW * cols, faceH * rows, Bitmap.Config.ARGB_8888
 ++        )
 ++        val composed = arrayOfNulls<Bitmap>(sources.size)
 ++        parallelSlots(sources.size) { i ->
@@ -149768,7 +149838,7 @@ index 0000000..699c7c8
 ++        val canvas = Canvas(sheet)
 ++        composed.forEachIndexed { i, frame ->
 ++            if (frame != null) {
-++                canvas.drawBitmap(frame, 0f, (i * faceH).toFloat(), null)
+++                canvas.drawBitmap(frame, (i % cols * faceW).toFloat(), (i / cols * faceH).toFloat(), null)
 ++                frame.recycle()
 ++            }
 ++        }
@@ -149782,7 +149852,9 @@ index 0000000..699c7c8
 ++        layout: Boolean = false
 ++    ): Bitmap {
 ++        val frameH = frameW / 2
-++        val sheet = Bitmap.createBitmap(frameW, frameH * sources.size, Bitmap.Config.ARGB_8888)
+++        val cols = sheetCols(sources.size, frameW, frameH)
+++        val rows = (sources.size + cols - 1) / cols
+++        val sheet = Bitmap.createBitmap(frameW * cols, frameH * rows, Bitmap.Config.ARGB_8888)
 ++        // Frames compose independently; a 240-frame sheet one after another
 ++        // was a visible slice of the apply spinner.
 ++        val composed = arrayOfNulls<Bitmap>(sources.size)
@@ -149792,7 +149864,7 @@ index 0000000..699c7c8
 ++        val canvas = Canvas(sheet)
 ++        composed.forEachIndexed { i, frame ->
 ++            if (frame != null) {
-++                canvas.drawBitmap(frame, 0f, (i * frameH).toFloat(), null)
+++                canvas.drawBitmap(frame, (i % cols * frameW).toFloat(), (i / cols * frameH).toFloat(), null)
 ++                frame.recycle()
 ++            }
 ++        }

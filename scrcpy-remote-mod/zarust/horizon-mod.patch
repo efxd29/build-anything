@@ -4762,7 +4762,7 @@ index 1733251..56895d0 100644
      fn item_luminance() {
          let l = Luminance::from_pairs(&[("minecraft:torch", 14)]);
 diff --git a/crates/horizon-client-render/src/entity.wgsl b/crates/horizon-client-render/src/entity.wgsl
-index 7d75156..59a86de 100644
+index 7d75156..7ee7a7b 100644
 --- a/crates/horizon-client-render/src/entity.wgsl
 +++ b/crates/horizon-client-render/src/entity.wgsl
 @@ -90,7 +90,9 @@ fn dynamic_block_light(pos: vec3<f32>) -> f32 {
@@ -4802,18 +4802,29 @@ index 7d75156..59a86de 100644
  fn entity_color(in: Out, front: bool) -> vec4<f32> {
      var uv = in.uv;
      if in.overlay == 6u { uv.y = in.wrap.x + fract(in.uv.y) * in.wrap.y; }
-@@ -261,7 +282,9 @@ fn entity_color(in: Out, front: bool) -> vec4<f32> {
+@@ -261,7 +282,20 @@ fn entity_color(in: Out, front: bool) -> vec4<f32> {
          // Each crack's stage sprite origin comes in its light bytes (breaking::stage_light).
          uv = crumbling_uv(in.uv, in.wrap, globals.crumbling_sprite.zw, textureDimensions(atlas));
      }
 -    var color = textureSample(atlas, atlas_sampler, uv) * select(in.back_color, in.color, front);
 +    var sampled = textureSample(atlas, atlas_sampler, uv);
-+    if in.overlay == 37u { sampled = atlas_bilinear(uv); }
++    if in.overlay == 37u || in.overlay == 38u { sampled = atlas_bilinear(uv); }
++    if in.overlay == 38u {
++        // Custom cape on elytra: glint_uv addresses the vanilla elytra
++        // texture at the wing model UV. Its alpha is the wing
++        // silhouette (tapered tip, cut corners); without it the opaque
++        // cape face turns each wing into a solid rectangular plane.
++        // Its luminance keeps the wing's border/shading over the cape.
++        let mask = textureSample(atlas, atlas_sampler, in.glint_uv);
++        let lum = dot(mask.rgb, vec3(0.299, 0.587, 0.114));
++        let shade = clamp(0.45 + lum * 1.4, 0.45, 1.1);
++        sampled = vec4(sampled.rgb * shade, mask.a);
++    }
 +    var color = sampled * select(in.back_color, in.color, front);
      if in.overlay == 9u || in.overlay == 10u {
          // rendertype_end_portal: end_sky and PORTAL_LAYERS (15 for portals, 16
          // for gateways) layers of end_portal.png projected from the screen.
-@@ -511,3 +534,82 @@ fn weather_color(in: Out) -> vec4<f32> {
+@@ -511,3 +545,82 @@ fn weather_color(in: Out) -> vec4<f32> {
                  linear_fog(in.cylindrical, globals.fog.z, globals.fog.w));
      return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
  }
@@ -108336,7 +108347,7 @@ index 720d96e..780213c 100644
      /// its mob. A server's client places them itself too, as the server sends
      /// no passenger's position.
 diff --git a/crates/horizon-client/src/game/perspective.rs b/crates/horizon-client/src/game/perspective.rs
-index fbb1287..fc62cfd 100644
+index fbb1287..0cd59e5 100644
 --- a/crates/horizon-client/src/game/perspective.rs
 +++ b/crates/horizon-client/src/game/perspective.rs
 @@ -422,6 +422,14 @@ impl Game<'_> {
@@ -108415,7 +108426,7 @@ index fbb1287..fc62cfd 100644
          let (Some(model), Some(rect)) = (
              assets
                  .player
-@@ -873,7 +901,15 @@ impl Game<'_> {
+@@ -873,13 +901,28 @@ impl Game<'_> {
              return;
          };
          let base = base * glam::Mat4::from_translation(glam::Vec3::new(0.0, 0.0, 0.125));
@@ -108424,7 +108435,7 @@ index fbb1287..fc62cfd 100644
 +            && cape.is_some_and(|c| c.starts_with("capes/custom/"))
 +            && cape_rect.is_some()
 +        {
-+            horizon_client::mobs::render::HD_CAPE
++            horizon_client::mobs::render::HD_CAPE_ELYTRA
 +        } else {
 +            overlay
 +        };
@@ -108432,7 +108443,22 @@ index fbb1287..fc62cfd 100644
              model,
              base,
              &|part| {
-@@ -888,6 +924,16 @@ impl Game<'_> {
+                 let mut p = part.pose;
+-                if part.name == "left_wing" || part.name == "right_wing" {
+-                    let invert = if part.name == "left_wing" { 1.0 } else { -1.0 };
++                if matches!(
++                    part.name.as_str(),
++                    "left_wing" | "right_wing" | "leftWing" | "rightWing"
++                ) {
++                    let invert = if part.name.starts_with("left") {
++                        1.0
++                    } else {
++                        -1.0
++                    };
+                     p[1] = if crouching { 3.0 } else { 0.0 };
+                     p[3] = angles[0];
+                     p[4] = invert * angles[1];
+@@ -888,6 +931,31 @@ impl Game<'_> {
                  p
              },
              [rect.u0, rect.v0, rect.u1, rect.v1],
@@ -108446,10 +108472,25 @@ index fbb1287..fc62cfd 100644
 +                    uv
 +                }
 +            },
++            // Vanilla elytra texture at the same model UV: entity.wgsl
++            // overlay 38 uses its alpha as the wing silhouette and its
++            // luminance as wing shading, so a custom cape keeps the
++            // elytra shape instead of becoming a solid cape plane.
++            &|uv| {
++                if cape.is_some_and(|c| c.starts_with("capes/custom/")) {
++                    if let Some(mask) = sprites.get(texture) {
++                        return [
++                            mask.u0 + (mask.u1 - mask.u0) * uv[0],
++                            mask.v0 + (mask.v1 - mask.v0) * uv[1],
++                        ];
++                    }
++                }
++                uv
++            },
              light,
              overlay,
              out,
-@@ -904,6 +950,10 @@ impl Game<'_> {
+@@ -904,6 +972,10 @@ impl Game<'_> {
          light: u32,
          out: &mut Vec<horizon_client::mesher::Vertex>,
      ) {
@@ -108460,7 +108501,7 @@ index fbb1287..fc62cfd 100644
          let Some(rect) = m
              .cape
              .as_deref()
-@@ -925,12 +975,22 @@ impl Game<'_> {
+@@ -925,12 +997,22 @@ impl Game<'_> {
          if layers.is_some_and(|k| k.contains_key("humanoid")) {
              base *= glam::Mat4::from_translation(glam::Vec3::new(0.0, -0.053125, 0.06875));
          }
@@ -128622,7 +128663,7 @@ index 0a1cc5e..70881b1 100644
          {
              out.insert(
 diff --git a/crates/horizon-client/src/mobs.rs b/crates/horizon-client/src/mobs.rs
-index 9950663..c7d3433 100644
+index 9950663..1f60408 100644
 --- a/crates/horizon-client/src/mobs.rs
 +++ b/crates/horizon-client/src/mobs.rs
 @@ -412,10 +412,10 @@ pub struct MobTypes {
@@ -128670,12 +128711,12 @@ index 9950663..c7d3433 100644
              root.join("entity-models.json"),
          )?)?))
      }
-@@ -3155,6 +3162,23 @@ pub fn render_model(
+@@ -3155,6 +3162,24 @@ pub fn render_model(
      light: u32,
      overlay: u32,
      out: &mut Vec<Vertex>,
 +) {
-+    render_model_uv(part, base, pose_for, uv, &|uv| uv, light, overlay, out)
++    render_model_uv(part, base, pose_for, uv, &|uv| uv, &|uv| uv, light, overlay, out)
 +}
 +/// `render_model` with a per-vertex model-UV remap (normalised over
 +/// the texture layout) before the atlas rect is applied: the elytra
@@ -128688,29 +128729,32 @@ index 9950663..c7d3433 100644
 +    pose_for: &dyn Fn(&Part) -> [f32; 9],
 +    uv: [f32; 4],
 +    uv_map: &dyn Fn([f32; 2]) -> [f32; 2],
++    glint_map: &dyn Fn([f32; 2]) -> [f32; 2],
 +    light: u32,
 +    overlay: u32,
 +    out: &mut Vec<Vertex>,
  ) {
      visit(
          part,
-@@ -3162,6 +3186,7 @@ pub fn render_model(
+@@ -3162,6 +3187,8 @@ pub fn render_model(
          ModelNormals::new(base),
          pose_for,
          uv,
 +        uv_map,
++        glint_map,
          light,
          overlay,
          out,
-@@ -3172,6 +3197,7 @@ pub fn render_model(
+@@ -3172,6 +3199,8 @@ pub fn render_model(
          normals: ModelNormals,
          pose_for: &dyn Fn(&Part) -> [f32; 9],
          uv: [f32; 4],
 +        uv_map: &dyn Fn([f32; 2]) -> [f32; 2],
++        glint_map: &dyn Fn([f32; 2]) -> [f32; 2],
          light: u32,
          overlay: u32,
          out: &mut Vec<Vertex>,
-@@ -3194,10 +3220,13 @@ pub fn render_model(
+@@ -3194,16 +3223,21 @@ pub fn render_model(
                  out.push(Vertex {
                      normal,
                      pos: pos.to_array(),
@@ -128728,16 +128772,49 @@ index 9950663..c7d3433 100644
                      layer: overlay,
                      color: 0xFFFF_FFFF,
                      light,
-@@ -3211,7 +3240,7 @@ pub fn render_model(
+                     // The armour glint scrolls the model UV in the shader.
+-                    glint_uv: if overlay == render::ARMOR_GLINT {
+-                        [v[3], v[4]]
++                    glint_uv: if overlay == render::ARMOR_GLINT
++                        || overlay == render::HD_CAPE_ELYTRA
++                    {
++                        glint_map([v[3], v[4]])
+                     } else {
+                         [0.0, 0.0]
+                     },
+@@ -3211,7 +3245,7 @@ pub fn render_model(
              }
          }
          for c in &part.children {
 -            visit(c, m, normals, pose_for, uv, light, overlay, out);
-+            visit(c, m, normals, pose_for, uv, uv_map, light, overlay, out);
++            visit(c, m, normals, pose_for, uv, uv_map, glint_map, light, overlay, out);
          }
      }
  }
-@@ -3438,8 +3467,15 @@ impl Mob {
+@@ -3351,11 +3385,21 @@ mod lighting_tests {
+ }
+ 
+ /// `LivingEntity.elytraAnimationState`: eased wing angles and render interpolation.
+-#[derive(Clone, Copy, Debug, Default)]
++#[derive(Clone, Copy, Debug)]
+ pub struct ElytraAnimation {
+     pub old: [f32; 3],
+     pub angles: [f32; 3],
+ }
++impl Default for ElytraAnimation {
++    fn default() -> Self {
++        // ElytraAnimationState starts at the resting angles, not flat:
++        // a freshly spawned wearer already has folded wings.
++        Self {
++            old: Self::RESTING,
++            angles: Self::RESTING,
++        }
++    }
++}
+ impl ElytraAnimation {
+     /// The angles `ElytraAnimationState` eases to when not gliding or crouching.
+     pub const RESTING: [f32; 3] = [
+@@ -3438,8 +3482,15 @@ impl Mob {
          };
          // LivingEntity.isVisuallySwimming: the swimming pose, or the gliding
          // pose after the glide ended.
@@ -128755,6 +128832,19 @@ index 9950663..c7d3433 100644
          e.swim.tick(visually, in_water);
          // AbstractClientPlayer.tick's ClientAvatarState.tick (from where the
          // player was before this tick's move), RemotePlayer.aiStep's
+@@ -3459,6 +3510,12 @@ impl Mob {
+ mod elytra_tests {
+     use super::*;
+     #[test]
++    fn wings_start_folded_at_rest() {
++        let wings = ElytraAnimation::default();
++        assert_eq!(wings.angles, ElytraAnimation::RESTING);
++        assert_eq!(wings.angles(0.5), ElytraAnimation::RESTING);
++    }
++    #[test]
+     fn wings_ease_between_ground_flight_and_crouch() {
+         let mut wings = ElytraAnimation::default();
+         wings.tick(false, false, Vec3::ZERO);
 diff --git a/crates/horizon-client/src/mobs/ai.rs b/crates/horizon-client/src/mobs/ai.rs
 index 6392e9c..0c356f7 100644
 --- a/crates/horizon-client/src/mobs/ai.rs
@@ -128906,10 +128996,10 @@ index 04ac93e..568c6a5 100644
 +    }
  }
 diff --git a/crates/horizon-client/src/mobs/render.rs b/crates/horizon-client/src/mobs/render.rs
-index 9f8ec65..7091fd7 100644
+index 9f8ec65..cd27d3b 100644
 --- a/crates/horizon-client/src/mobs/render.rs
 +++ b/crates/horizon-client/src/mobs/render.rs
-@@ -21,6 +21,14 @@ pub type Atlas<'a> = &'a dyn Fn(&str) -> Option<[f32; 4]>;
+@@ -21,6 +21,17 @@ pub type Atlas<'a> = &'a dyn Fn(&str) -> Option<[f32; 4]>;
  /// transforms the model UV and reads `enchanted_glint_armor`.
  pub const ARMOR_GLINT: u32 = 36;
  
@@ -128920,11 +129010,14 @@ index 9f8ec65..7091fd7 100644
 +/// the cape swayed. Vanilla/gallery capes keep overlay 0 (nearest,
 +/// original look).
 +pub const HD_CAPE: u32 = 37;
++/// Custom cape on elytra wings: bilinear cape colour masked/shaded by
++/// the vanilla elytra texture (its alpha is the wing silhouette).
++pub const HD_CAPE_ELYTRA: u32 = 38;
 +
  /// `RenderTypes.breezeWind`: the texture of the breeze's wind layer scrolls
  /// by 0.02 of the texture per tick.
  pub const BREEZE_WIND_SCROLL: f32 = 0.02;
-@@ -1060,7 +1068,8 @@ pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4
+@@ -1060,7 +1071,8 @@ pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4
          }
      }
      // AvatarRenderer.setupRotations, after LivingEntityRenderer's.
@@ -128934,7 +129027,7 @@ index 9f8ec65..7091fd7 100644
          let ticks = m.extra.fall_fly_ticks as f32 + alpha;
          let scale = (ticks * ticks / 100.0).min(1.0);
          let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * alpha;
-@@ -1391,6 +1400,7 @@ pub fn cape(
+@@ -1391,6 +1403,7 @@ pub fn cape(
      base: glam::Mat4,
      uv: [f32; 4],
      light: u32,
@@ -128942,7 +129035,7 @@ index 9f8ec65..7091fd7 100644
      data: &MobData,
      out: &mut Vec<Vertex>,
  ) {
-@@ -1419,8 +1429,9 @@ pub fn cape(
+@@ -1419,8 +1432,9 @@ pub fn cape(
      let now = glam::Quat::from_euler(glam::EulerRot::ZYX, pose[5], pose[4], pose[3]);
      let (z, y, x) = (now * by).to_euler(glam::EulerRot::ZYX);
      (pose[3], pose[4], pose[5]) = (x, y, z);

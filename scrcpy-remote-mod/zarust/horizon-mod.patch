@@ -110910,7 +110910,7 @@ index 417fbc1..6b601c9 100644
              .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
              .and_then(|v| {
 diff --git a/crates/horizon-client/src/game/startup_menu.rs b/crates/horizon-client/src/game/startup_menu.rs
-index 79d4a50..595e2d7 100644
+index 79d4a50..db38f45 100644
 --- a/crates/horizon-client/src/game/startup_menu.rs
 +++ b/crates/horizon-client/src/game/startup_menu.rs
 @@ -74,7 +74,13 @@ impl StartupMenu {
@@ -111055,7 +111055,7 @@ index 79d4a50..595e2d7 100644
              let result = load_resources(
                  root,
                  world.as_deref(),
-@@ -461,14 +498,81 @@ pub(super) fn spawn_loader(
+@@ -461,14 +498,87 @@ pub(super) fn spawn_loader(
  }
  
  impl Loading {
@@ -111133,12 +111133,18 @@ index 79d4a50..595e2d7 100644
 +                    }
                      Ok(LoaderMsg::Done(result)) => {
 +                        self.menu.last_frame = None;
++                        // r103: a failed core load cancels any queued
++                        // entry, so no stale connecting state survives
++                        // back on the menu / server list.
++                        if result.is_err() && self.menu.pending.take().is_some() {
++                            self.menu.perf.cancel_world_opening();
++                        }
 +                        #[cfg(target_os = "android")]
 +                        super::boot_reach("renderer preparation");
                          self.loaded = Some(result);
                          self.delivered = true;
                          break;
-@@ -491,12 +595,22 @@ impl Loading {
+@@ -491,12 +601,22 @@ impl Loading {
          self.restart_menu_resources()
      }
      pub(super) fn apply_menu_settings(&mut self) {
@@ -111161,7 +111167,7 @@ index 79d4a50..595e2d7 100644
              renderer.set_present_mode(self.settings.vsync, self.settings.horizon.present_mode);
          }
          horizon_client::hud::GUI_SCALE.store(self.settings.gui_scale, Ordering::Relaxed);
-@@ -608,6 +722,11 @@ impl Loading {
+@@ -608,6 +728,11 @@ impl Loading {
              match event {
                  #[cfg(target_os = "android")]
                  Event::TouchControls => {
@@ -111173,7 +111179,7 @@ index 79d4a50..595e2d7 100644
                      let size = self.menu_size();
                      self.menu.controls.viewport(size[0], size[1]);
                      self.menu.controls.open_editor();
-@@ -656,6 +775,12 @@ impl Loading {
+@@ -656,6 +781,12 @@ impl Loading {
                      let _ = std::fs::create_dir_all(&dir);
                      packs::open_folder(&dir);
                  }
@@ -111186,7 +111192,7 @@ index 79d4a50..595e2d7 100644
                  Event::ListShaderPacks => {
                      self.settings.shader_packs =
                          horizon_client::shader_pack_list::scan(&Game::shader_packs_dir());
-@@ -703,7 +828,11 @@ impl Loading {
+@@ -703,7 +834,11 @@ impl Loading {
                      &mut self.menu.narrator_toast,
                  ),
                  // Mods' settings pages open only in a running game.
@@ -111199,7 +111205,7 @@ index 79d4a50..595e2d7 100644
                  // The startup menu runs before the game opens a control socket.
                  Event::ButtonClick => {
                      #[cfg(target_os = "android")]
-@@ -772,6 +901,18 @@ impl Loading {
+@@ -772,6 +907,18 @@ impl Loading {
          self.menu_option_events(events);
      }
  
@@ -111218,7 +111224,7 @@ index 79d4a50..595e2d7 100644
      fn menu_action(&mut self, event_loop: &dyn EventLoopCtl, action: Action) {
          #[cfg(target_os = "android")]
          if !matches!(action, Action::None) {
-@@ -811,7 +952,9 @@ impl Loading {
+@@ -811,7 +958,9 @@ impl Loading {
          if let Some(ed) = self.menu.controls.editor.as_mut()
              && std::mem::take(&mut ed.keyboard_request)
          {
@@ -111229,7 +111235,7 @@ index 79d4a50..595e2d7 100644
                  ed.save_desc_input.clone()
              } else {
                  ed.save_name_input.clone()
-@@ -864,6 +1007,16 @@ impl Loading {
+@@ -864,6 +1013,16 @@ impl Loading {
                      continue;
                  }
              }
@@ -111246,7 +111252,7 @@ index 79d4a50..595e2d7 100644
              if horizon_client::touch_ui::apply_editor_or_preset_output(
                  self.menu.controls.editor.as_mut(),
                  self.menu.touch.preset_dialog.as_mut(),
-@@ -1635,13 +1788,15 @@ impl Loading {
+@@ -1635,13 +1794,15 @@ impl Loading {
                          description,
                      } => {
                          let cur_style = self.menu.controls.settings.control_style;
@@ -111269,7 +111275,7 @@ index 79d4a50..595e2d7 100644
                              self.menu.controls.settings.select_preset(
                                  std::path::Path::new("."),
                                  cur_style,
-@@ -2348,6 +2503,25 @@ impl Loading {
+@@ -2348,6 +2509,25 @@ impl Loading {
          let Some(gui) = &self.gui else {
              // The pack's screens do not exist yet: the boot screen holds the
              // window, the wordmark and the console's lines while they load.
@@ -111295,7 +111301,7 @@ index 79d4a50..595e2d7 100644
              let logs = horizon_client::logging::recent_lines();
              horizon_client::ui_theme::draw_boot(&self.boot, batch, &logs);
              return;
-@@ -2374,33 +2548,17 @@ impl Loading {
+@@ -2374,33 +2554,21 @@ impl Loading {
              );
              return;
          }
@@ -111332,15 +111338,19 @@ index 79d4a50..595e2d7 100644
 +        // r93 (WORKLIST 86): a queued world/server entry must NOT bring
 +        // the Mojang loading screen back over the shown menu (Ben: it
 +        // appeared a second time for 2-3 s on the way to Multiplayer /
-+        // anywhere). The menu stays drawn and navigable; the entry's
-+        // progress is a small bar over it (below), and the entry itself
-+        // starts at the hand-over as before. The Mojang overlay is the
-+        // initial load only (the `gui` None branch above).
++        // anywhere). The menu stays drawn and navigable and the entry
++        // itself starts at the hand-over as before. The Mojang overlay
++        // is the initial load only (the `gui` None branch above).
++        // r103 (WORKLIST 103): no "Connecting to the server..." text or
++        // green progress bar over the menu either — a queued entry is
++        // not an actual join yet, and the overlay sat over the
++        // multiplayer list while it was still pinging. The connecting
++        // screen belongs to the real join after hand-over only.
 +        if let Some((win, frame)) = &mut self.menu.win {
              let now = Instant::now();
              // 20 ticks a second: the startup menu runs no tick rate.
              let delta_ticks = now.duration_since(*frame).as_secs_f32() * 20.0;
-@@ -2439,6 +2597,52 @@ impl Loading {
+@@ -2439,6 +2607,32 @@ impl Loading {
                  self.menu.cursor,
                  self.settings.file.bool("hideSplashTexts"),
              );
@@ -111370,30 +111380,10 @@ index 79d4a50..595e2d7 100644
 +                    crate::host::boot_fade_finish();
 +                }
 +            }
-+        }
-+        // r93 (WORKLIST 86): a queued entry waiting for the core/rest
-+        // shows its progress as a small bar over the still-usable menu,
-+        // never the full Mojang loading screen again.
-+        if let Some(pending) = &self.menu.pending {
-+            let line = match pending {
-+                PendingWorldEntry::Server { .. } => {
-+                    horizon_client::lang::get_or("connect.connecting", "Connecting to the server...")
-+                }
-+                PendingWorldEntry::Local { .. } => horizon_client::lang::get_or(
-+                    "horizon.loading.opening_world",
-+                    "Opening world",
-+                ),
-+            };
-+            #[cfg(target_os = "android")]
-+            let fraction = horizon_core::boot_progress::fraction()
-+                .unwrap_or_else(|| self.progress.fraction());
-+            #[cfg(not(target_os = "android"))]
-+            let fraction = self.progress.fraction();
-+            horizon_client::level_loading::draw_progress(batch, &gui.atlas, &line, fraction);
          }
          if let Some(focus) = self.menu.key_focus
              && self.menu.pending.is_none()
-@@ -2608,6 +2812,8 @@ mod tests {
+@@ -2608,6 +2802,8 @@ mod tests {
                  pixels: [96, 110, 111, 255].repeat(6),
              }),
              sounds: None,
@@ -111402,7 +111392,7 @@ index 79d4a50..595e2d7 100644
          }
      }
  
-@@ -2630,6 +2836,7 @@ mod tests {
+@@ -2630,6 +2826,7 @@ mod tests {
              loaded: None,
              renderer_job: None,
              prepared_renderer: None,
@@ -111410,6 +111400,32 @@ index 79d4a50..595e2d7 100644
              delivered: false,
              handle: None,
              shown: false,
+@@ -2719,11 +2916,22 @@ mod tests {
+             name: Some(name), seed: Some(42), creative: true, create: Some(_), ..
+         }) if name == "My world")
+         );
++        // r103: a queued entry draws NO connecting text / green bar
++        // over the menu (it sat over the multiplayer list while
++        // pinging); the frame is the plain menu frame.
++        let mut plain = HudBatch::new([1280, 720]);
++        loading.menu.pending = None;
++        loading.draw_menu(&mut plain);
++        loading.menu.queue_entry(
++            loading.menu.title.as_ref().unwrap().create_action(),
++            "Player".into(),
++        );
+         let mut batch = HudBatch::new([1280, 720]);
+         loading.draw_menu(&mut batch);
+-        assert!(
+-            !batch.vertices.is_empty(),
+-            "queued entry draws loading progress"
++        assert_eq!(
++            batch.vertices.len(),
++            plain.vertices.len(),
++            "queued entry adds no overlay vertices over the menu"
+         );
+         release.send(()).unwrap();
+         worker.join().unwrap();
 diff --git a/crates/horizon-client/src/game/stations.rs b/crates/horizon-client/src/game/stations.rs
 index 0c2026e..1bd0d19 100644
 --- a/crates/horizon-client/src/game/stations.rs

@@ -40936,10 +40936,10 @@ index 0f246c7..4ef5a17 100644
              self.deferred.push(done);
          }
 diff --git a/crates/horizon-client-render/src/tab_list.rs b/crates/horizon-client-render/src/tab_list.rs
-index 6e5b580..2268f94 100644
+index 6e5b580..ff70909 100644
 --- a/crates/horizon-client-render/src/tab_list.rs
 +++ b/crates/horizon-client-render/src/tab_list.rs
-@@ -130,6 +130,114 @@ pub fn visible(key_down: bool, local_server: bool, listed: usize, objective: boo
+@@ -130,6 +130,144 @@ pub fn visible(key_down: bool, local_server: bool, listed: usize, objective: boo
      key_down && !(local_server && listed <= 1 && !objective)
  }
  
@@ -40950,17 +40950,27 @@ index 6e5b580..2268f94 100644
 +pub const ALWAYS_TOP: i32 = 10;
 +/// The four MCPE buttons that sit at the top centre in the factory layout
 +/// (Debug/F3, Chat, Pause, Perspective, in `touch::Control` order) and
-+/// their factory centres as fractions of the surface. The Settings/pick
-+/// slot between Pause and Perspective is not one of Ben's four.
++/// their factory centres as fractions of the surface. These are the host
++/// MCPE layout's factory places (`McpeLayoutStore.defaultPlacement`:
++/// perspective, F3, chat, pause left to right, size 0.0667 of the height),
++/// which is what `Settings::placement` returns in host MCPE mode — not
++/// the engine touch layout's own top row, whose wider spacing made every
++/// button count as moved and kept the block at the default top, name row
++/// behind the buttons (WORKLIST 130). The Settings/pick slot is not one
++/// of Ben's four.
 +pub const MCPE_TOP_BUTTONS: [([f32; 2], usize); 4] = [
-+    ([0.42, 0.055], 10),
-+    ([0.46, 0.055], 6),
-+    ([0.50, 0.055], 7),
-+    ([0.58, 0.055], 11),
++    ([0.4842, 0.037], 10),
++    ([0.5158, 0.037], 6),
++    ([0.5475, 0.037], 7),
++    ([0.4525, 0.037], 11),
 +];
-+/// How far a centre must move from its factory place, as a surface
-+/// fraction on either axis, to count as moved away from the top row.
-+const MCPE_MOVED_EPSILON: f32 = 0.01;
++/// A top button still covers the block's default place while its centre
++/// stays in the top-centre zone: at most this fraction of the height
++/// down, and within this horizontal band around the centre. A button the
++/// player nudged or shifted along the row still covers the name, so it
++/// is not "moved away"; one taken down or out to a side is.
++const MCPE_TOP_ZONE_Y: f32 = 0.10;
++const MCPE_TOP_ZONE_X: [f32; 2] = [0.35, 0.65];
 +
 +/// ZaRust (WORKLIST 127): where the always-on block sits. Default controls
 +/// (or no MCPE): the list's top. MCPE: below the top button row while at
@@ -40971,36 +40981,46 @@ index 6e5b580..2268f94 100644
 +/// lowered top clears the lowest bottom edge of the buttons still in the
 +/// row. Returns the top in GUI pixels and how many buttons moved.
 +pub fn always_top(mcpe: bool, buttons: &[([f32; 2], f32); 4], screen_height: i32) -> (i32, usize) {
++    // Still at the top: the button's own rect sits in the top-centre zone
++    // where the block's name row would be. Judged on the effective
++    // placement rect, not on distance from a factory centre, so a row
++    // the player shifted or resized together still counts as covering.
++    let still_at_top = |centre: &[f32; 2]| {
++        centre[1] <= MCPE_TOP_ZONE_Y
++            && (MCPE_TOP_ZONE_X[0]..=MCPE_TOP_ZONE_X[1]).contains(&centre[0])
++    };
 +    let moved = buttons
 +        .iter()
-+        .zip(MCPE_TOP_BUTTONS)
-+        .filter(|((centre, _), (factory, _))| {
-+            (centre[0] - factory[0]).abs() > MCPE_MOVED_EPSILON
-+                || (centre[1] - factory[1]).abs() > MCPE_MOVED_EPSILON
-+        })
++        .filter(|(centre, _)| !still_at_top(centre))
 +        .count();
 +    if !mcpe || moved >= 3 {
 +        return (ALWAYS_TOP, moved);
 +    }
++    // The name row starts below the lowest bottom edge of the buttons
++    // still at the top, from their actual rects, at any GUI height.
 +    let bottom = buttons
 +        .iter()
-+        .zip(MCPE_TOP_BUTTONS)
-+        .filter(|((centre, _), (factory, _))| {
-+            (centre[0] - factory[0]).abs() <= MCPE_MOVED_EPSILON
-+                && (centre[1] - factory[1]).abs() <= MCPE_MOVED_EPSILON
-+        })
-+        .map(|((centre, size), _)| centre[1] + size / 2.0)
++        .filter(|(centre, _)| still_at_top(centre))
++        .map(|(centre, size)| centre[1] + size / 2.0)
 +        .fold(0.0f32, f32::max);
 +    let lowered = (bottom * screen_height as f32).ceil() as i32 + 2;
 +    (lowered.max(ALWAYS_TOP), moved)
 +}
 +
++/// The player list's band behind its rows (and header/footer): black at
++/// half alpha. The always-on name row draws the same band so its colour
++/// matches the tab list's name row exactly (WORKLIST 130): the row fill
++/// alone (`row_background`, white at 0x20 alpha) over the sky read as a
++/// light grey box, while the tab row is that fill over this band.
++const ROW_BAND: u32 = 0x8000_0000;
++
 +/// ZaRust (WORKLIST 127): the always-on block, drawn directly with no
-+/// player-list key involved: the player's name and signal bars in the
-+/// list row's small fitted grey box, and the TPS/MSPT line under it as
-+/// text only, with no black band behind it (the list's footer band is
-+/// gone here; the name row keeps its fitted box). Whole GUI pixels, the
-+/// list's own font size, so the text stays crisp at every scale.
++/// player-list key involved: the player's name and signal bars rendered
++/// exactly as a player-list row — the list's band behind the row's
++/// fitted fill, white shadowed text at the row's 1-pixel inset — and
++/// the TPS/MSPT line under it as text only, with no band behind that
++/// line. Whole GUI pixels, the list's own font size, so the text stays
++/// crisp at every scale.
 +pub fn always_layout(
 +    font: &Font,
 +    screen_width: i32,
@@ -41018,6 +41038,16 @@ index 6e5b580..2268f94 100644
 +    let box_width = name_width + 16;
 +    let box_x = screen_width / 2 - box_width / 2;
 +    let mut out = vec![
++        // The list's band, one pixel proud of the row on every side the
++        // way `layout` draws it (`band(top - 1, top + rows * 9)` for one
++        // row), then the row fill over it: same colours, same alpha.
++        GuiDraw::Fill {
++            x0: box_x - 1,
++            y0: top - 1,
++            x1: box_x + box_width + 1,
++            y1: top + 9,
++            color: ROW_BAND,
++        },
 +        GuiDraw::Fill {
 +            x0: box_x,
 +            y0: top,
@@ -41054,7 +41084,7 @@ index 6e5b580..2268f94 100644
  /// `Options.getBackgroundColor(553648127)`: the row background.
  pub fn row_background(background_for_chat_only: bool, text_background_opacity: f64) -> u32 {
      if background_for_chat_only {
-@@ -319,6 +427,9 @@ pub struct TabInputs<'a> {
+@@ -319,6 +457,9 @@ pub struct TabInputs<'a> {
      /// The objective in the `list` display slot.
      pub objective: Option<&'a Objective>,
      pub screen_width: i32,
@@ -41064,7 +41094,7 @@ index 6e5b580..2268f94 100644
      /// `ClientPacketListener.onlineMode`: heads are shown.
      pub online_mode: bool,
      /// `Hud.getGuiTicks`.
-@@ -427,7 +538,7 @@ impl TabList {
+@@ -427,7 +568,7 @@ impl TabList {
          let head = if show_head { 9 } else { 0 };
          let slot_width = (cols * (head + max_name + width_for_score + 13)).min(sw - 50) / cols;
          let xxo = sw / 2 - (slot_width * cols + (cols - 1) * 5) / 2;
@@ -41073,31 +41103,54 @@ index 6e5b580..2268f94 100644
          let mut max_line = slot_width * cols + (cols - 1) * 5;
          let split = |t: &Option<Text>| {
              t.as_ref().map(|t| {
-@@ -663,6 +774,36 @@ mod tests {
+@@ -448,7 +589,7 @@ impl TabList {
+             y0,
+             x1: sw / 2 + max_line / 2 + 1,
+             y1,
+-            color: 0x8000_0000,
++            color: ROW_BAND,
+         };
+         if let Some(lines) = &header {
+             out.push(band(yyo - 1, yyo + lines.len() as i32 * 9));
+@@ -663,6 +804,57 @@ mod tests {
          assert!(list.set_visible(true));
      }
  
 +    #[test]
 +    fn always_block_top_follows_the_mcpe_top_buttons() {
++        // The host MCPE factory row (McpeLayoutStore.defaultPlacement),
++        // in MCPE_TOP_BUTTONS order: Debug, Chat, Pause, Perspective.
 +        let factory = [
-+            ([0.42, 0.055], 0.075),
-+            ([0.46, 0.055], 0.075),
-+            ([0.50, 0.055], 0.075),
-+            ([0.58, 0.055], 0.075),
++            ([0.4842, 0.037], 0.0667),
++            ([0.5158, 0.037], 0.0667),
++            ([0.5475, 0.037], 0.0667),
++            ([0.4525, 0.037], 0.0667),
 +        ];
 +        // Default controls: always the list's top, whatever the layout.
 +        assert_eq!(always_top(false, &factory, 270), (10, 0));
-+        // MCPE, none or two moved: below the button row. The row's bottom
-+        // is (0.055 + 0.075/2) of 270 = 24.975, so the block starts at 27.
-+        assert_eq!(always_top(true, &factory, 270), (27, 0));
++        // MCPE, none moved: the name row starts below the buttons' real
++        // bottom edge, (0.037 + 0.0667/2) of 270 = 18.99, so top 21 —
++        // at or below the button bottom at every GUI height.
++        for (height, top) in [(180, 15), (270, 21), (360, 28)] {
++            let (got, moved) = always_top(true, &factory, height);
++            assert_eq!((got, moved), (top, 0));
++            assert!(got as f32 >= (0.037 + 0.0667 / 2.0) * height as f32);
++        }
++        // Two moved away: still lowered below the two that remain.
 +        let mut two = factory;
 +        two[0].0 = [0.10, 0.80];
 +        two[3].0 = [0.90, 0.80];
-+        assert_eq!(always_top(true, &two, 270), (27, 2));
-+        // A nudge inside the row is not a move.
++        assert_eq!(always_top(true, &two, 270), (21, 2));
++        // A nudge, or the whole row shifted together, still covers the
++        // name: not moved away, and the top follows the shifted rects.
 +        let mut nudged = factory;
-+        nudged[1].0 = [0.465, 0.06];
-+        assert_eq!(always_top(true, &nudged, 270), (27, 0));
++        nudged[1].0 = [0.52, 0.045];
++        assert_eq!(always_top(true, &nudged, 270), (24, 0));
++        let shifted = factory.map(|([x, y], size)| ([x + 0.03, y + 0.02], size));
++        assert_eq!(always_top(true, &shifted, 270), (27, 0));
++        // Enlarged buttons push the name row below their bigger bottom.
++        let big = factory.map(|(centre, _)| (centre, 0.12));
++        assert_eq!(always_top(true, &big, 270), (29, 0));
 +        // Three moved: back to the default top, like Default controls.
 +        let mut three = two;
 +        three[1].0 = [0.10, 0.60];
@@ -41105,6 +41158,13 @@ index 6e5b580..2268f94 100644
 +        let mut four = three;
 +        four[2].0 = [0.90, 0.60];
 +        assert_eq!(always_top(true, &four, 270), (10, 4));
++        // Taken to a top corner is moved away too: it no longer covers
++        // the centre name row.
++        let mut corner = factory;
++        corner[0].0 = [0.08, 0.037];
++        corner[1].0 = [0.92, 0.037];
++        corner[2].0 = [0.08, 0.20];
++        assert_eq!(always_top(true, &corner, 270), (10, 3));
 +    }
 +
      #[test]

@@ -150548,6 +150548,24 @@ index aa94e96..3a01673 100644
  }
  
  fn load_from(dir: &Path, registry: &BlockRegistry, root: &Path) -> Option<Behaviours> {
+diff --git a/crates/horizon-world/src/level/hooks.rs b/crates/horizon-world/src/level/hooks.rs
+index c2cda56..963ad02 100644
+--- a/crates/horizon-world/src/level/hooks.rs
++++ b/crates/horizon-world/src/level/hooks.rs
+@@ -265,6 +265,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
+                         self.tripwire_update_source(pos, state);
+                     }
+                 }
++                // TripWireHookBlock.onPlace: calculate on any placement
++                // (hand, piston, setblock), not only setPlacedBy.
++                Class::TripWireHook => {
++                    if !same {
++                        self.tripwire_hook_calculate(pos, state, false, false, -1, None);
++                    }
++                }
+                 Class::TurtleEgg => {
+                     if b.in_set(self.below_state(pos), &b.tags.sand) {
+                         self.level_event(2012, pos, 15);
 diff --git a/crates/horizon-world/src/level/interact.rs b/crates/horizon-world/src/level/interact.rs
 index d007641..5cd462c 100644
 --- a/crates/horizon-world/src/level/interact.rs
@@ -150610,10 +150628,19 @@ index fd6a6f0..6b15553 100644
          &self.facts[state.0 as usize]
      }
 diff --git a/crates/horizon-world/src/level/place.rs b/crates/horizon-world/src/level/place.rs
-index 9e8eae6..50b3a22 100644
+index 9e8eae6..7e18c8b 100644
 --- a/crates/horizon-world/src/level/place.rs
 +++ b/crates/horizon-world/src/level/place.rs
-@@ -1774,6 +1774,34 @@ impl Behaviours {
+@@ -1527,8 +1527,6 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
+             self.set_block_and_update(above_pos, upper);
+         } else if data.is(Class::PistonBase) {
+             self.piston_check_if_extend(pos, state);
+-        } else if data.is(Class::TripWireHook) {
+-            self.tripwire_hook_calculate(pos, state, false, false, -1, None);
+         } else if data.is(Class::MossyCarpet) {
+             let topper = self.mossy_carpet_topper(pos);
+             if !b.is_air(topper) {
+@@ -1774,6 +1772,34 @@ impl Behaviours {
          };
          sim.can_be_replaced(sim.state(ctx.clicked_pos), &inner)
      }
@@ -150648,6 +150675,149 @@ index 9e8eae6..50b3a22 100644
      /// The position and state `BlockItem.place` would place for `ctx`, without
      /// writing anything (None when vanilla's placement fails).
      pub fn placement_state<L: LevelAccess + ?Sized>(
+diff --git a/crates/horizon-world/src/level/rails.rs b/crates/horizon-world/src/level/rails.rs
+index 7487197..9506e40 100644
+--- a/crates/horizon-world/src/level/rails.rs
++++ b/crates/horizon-world/src/level/rails.rs
+@@ -725,16 +725,17 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
+             for i in 1..receiver {
+                 let test = pos.offset(dx * i, dy * i, dz * i);
+                 if let Some(wire) = wires[i as usize] {
+-                    let current = self.state(test);
+-                    if b.is_block(current, b.named.tripwire)
+-                        || b.is_block(current, b.named.tripwire_hook)
+-                    {
+-                        let next = b
+-                            .table
+-                            .with_bool(wire, p.attached, attached)
+-                            .unwrap_or(wire);
+-                        self.set_block_and_update(test, next);
+-                    }
++                    // String Duper Fix Remover (ticua07, AGPL-3.0-or-later):
++                    // the upstream mixin makes this `is(TRIPWIRE_HOOK)` check
++                    // (ordinal 3 in calculateState) always return true, so
++                    // the stored wire state is written back even where water
++                    // or air has since replaced the tripwire. That restores
++                    // the pre-1.21.2 string duper (MC-59471 / MC-129055).
++                    let next = b
++                        .table
++                        .with_bool(wire, p.attached, attached)
++                        .unwrap_or(wire);
++                    self.set_block_and_update(test, next);
+                 }
+             }
+         }
+diff --git a/crates/horizon-world/src/level/tests.rs b/crates/horizon-world/src/level/tests.rs
+index f549279..30b5daf 100644
+--- a/crates/horizon-world/src/level/tests.rs
++++ b/crates/horizon-world/src/level/tests.rs
+@@ -1332,6 +1332,106 @@ fn placement_orients_blocks() {
+     assert_eq!(w.prop(BlockPos::new(-3, 1, 0), "facing"), "south");
+ }
+ 
++#[test]
++fn string_duper_dual_edge_cycle_repeats_under_water() {
++    // Dual-edge string duper, end to end at behaviour level: a disarmed and
++    // an armed wire between two hooks, water flushing both from above.
++    // The disarmed break toggles attached off and writes both wires back
++    // (the String Duper Fix Remover write-back); the armed break toggles
++    // attached back on and writes both back again. Each flush drops the
++    // wire's string, and the shape updates from the write-backs reschedule
++    // the water, so the cycle repeats instead of dying after one flush.
++    let mut w = world!();
++    w.floor(0, 6, "stone");
++    let hook_w = BlockPos::new(0, 1, 0);
++    let disarmed_pos = BlockPos::new(1, 1, 0);
++    let armed_pos = BlockPos::new(2, 1, 0);
++    let hook_e = BlockPos::new(3, 1, 0);
++    // Walls the hooks hang on, and a stone ring keeping water off them.
++    for pos in [BlockPos::new(-1, 1, 0), BlockPos::new(4, 1, 0)] {
++        w.put(pos, w.id("stone", &[]));
++    }
++    for x in 0..=3 {
++        for z in [-1, 1] {
++            w.put(BlockPos::new(x, 2, z), w.id("stone", &[]));
++        }
++    }
++    for pos in [BlockPos::new(0, 2, 0), BlockPos::new(3, 2, 0)] {
++        w.put(pos, w.id("stone", &[]));
++    }
++    w.put(
++        hook_w,
++        w.id(
++            "tripwire_hook",
++            &[("facing", "east"), ("attached", "true"), ("powered", "false")],
++        ),
++    );
++    w.put(
++        disarmed_pos,
++        w.id(
++            "tripwire",
++            &[
++                ("attached", "true"),
++                ("disarmed", "true"),
++                ("powered", "false"),
++                ("east", "true"),
++                ("west", "true"),
++                ("north", "false"),
++                ("south", "false"),
++            ],
++        ),
++    );
++    w.put(
++        armed_pos,
++        w.id(
++            "tripwire",
++            &[
++                ("attached", "true"),
++                ("disarmed", "false"),
++                ("powered", "false"),
++                ("east", "true"),
++                ("west", "true"),
++                ("north", "false"),
++                ("south", "false"),
++            ],
++        ),
++    );
++    w.put(
++        hook_e,
++        w.id(
++            "tripwire_hook",
++            &[("facing", "west"), ("attached", "true"), ("powered", "false")],
++        ),
++    );
++    // Water over the disarmed wire first, so its fluid tick is scheduled
++    // first and it flushes before the armed wire in the same tick: the
++    // starting update order a dual-edge duper is built for.
++    let water = w.id("water", &[("level", "0")]);
++    w.set(BlockPos::new(1, 2, 0), water);
++    w.set(BlockPos::new(2, 2, 0), water);
++    for _ in 0..21 {
++        w.tick();
++    }
++    let drops = w
++        .level
++        .events
++        .iter()
++        .filter(|e| matches!(e, LevelEvent::DropResources { .. }))
++        .count();
++    assert!(drops >= 6, "expected repeated string drops, got {drops}");
++    assert!(
++        w.name(disarmed_pos).starts_with("tripwire["),
++        "disarmed wire restored, got {}",
++        w.name(disarmed_pos)
++    );
++    assert!(
++        w.name(armed_pos).starts_with("tripwire["),
++        "armed wire restored, got {}",
++        w.name(armed_pos)
++    );
++    assert_eq!(w.prop(hook_w, "attached"), "true");
++}
++
+ #[test]
+ fn placement_merges_slabs_and_stacks() {
+     let mut w = world!();
 diff --git a/crates/horizon-world/src/loot.rs b/crates/horizon-world/src/loot.rs
 index 8bf28fe..a3e5ed6 100644
 --- a/crates/horizon-world/src/loot.rs

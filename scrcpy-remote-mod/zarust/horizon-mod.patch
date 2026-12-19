@@ -18539,7 +18539,7 @@ index 5c13bc7..a6b0f07 100644
  /// ((width - 200) / 2, height / 2 + 100), 200 x 20.
  pub fn file_fixer_cancel(w: f32, h: f32) -> (f32, f32) {
 diff --git a/crates/horizon-client-render/src/lib.rs b/crates/horizon-client-render/src/lib.rs
-index 446dcfa..409faff 100644
+index 446dcfa..3c22d7a 100644
 --- a/crates/horizon-client-render/src/lib.rs
 +++ b/crates/horizon-client-render/src/lib.rs
 @@ -17,8 +17,10 @@ pub mod border_render;
@@ -18571,15 +18571,16 @@ index 446dcfa..409faff 100644
  pub mod graphics;
  pub mod graphics_style;
  pub mod graphics_ui;
-@@ -56,6 +61,7 @@ pub mod minimap;
+@@ -56,6 +61,8 @@ pub mod minimap;
  pub mod mipmap;
  pub mod mod_browser;
  pub mod mod_list;
++pub mod mobplaques;
 +pub mod modmenu;
  pub mod model_library;
  pub mod models;
  pub mod multiline_edit;
-@@ -94,6 +100,7 @@ pub mod sprites;
+@@ -94,6 +101,7 @@ pub mod sprites;
  pub mod streaming;
  pub mod structure_block;
  pub mod tab_list;
@@ -18587,7 +18588,7 @@ index 446dcfa..409faff 100644
  pub mod telemetry;
  pub mod test_block;
  pub mod test_instance_block;
-@@ -104,6 +111,7 @@ pub mod trims;
+@@ -104,6 +112,7 @@ pub mod trims;
  pub mod ui;
  pub mod vault;
  pub mod weather;
@@ -19951,12 +19952,984 @@ index 734a697..de07102 100644
      fn world_with(chunks: Vec<Chunk>) -> World {
          let mut w = World::new(horizon_world::registry::BlockStateId(0), 0);
          for c in chunks {
+diff --git a/crates/horizon-client-render/src/mobplaques.rs b/crates/horizon-client-render/src/mobplaques.rs
+new file mode 100644
+index 0000000..95afdc2
+--- /dev/null
++++ b/crates/horizon-client-render/src/mobplaques.rs
+@@ -0,0 +1,956 @@
++//! Mob Plaques (Fuzs, MPL-2.0) embedded client mod core: config,
++//! plaque values/colours/layout, ported from upstream v26.3.1
++//! (Minecraft 26.3, branch `26.3.x`). Client-only upstream
++//! (`environments: client required, server unsupported`); the glue
++//! in `game/android_bundled/mobplaques.rs` wires Mod Menu, the
++//! config page, the toggle keybind and the plaque draw.
++//!
++//! Upstream assets (heart/toughness sprites, mod icon) are
++//! All Rights Reserved (`LICENSE-ASSETS.md`) and were not copied:
++//! plaques draw the vanilla GUI sprites upstream itself references
++//! (`hud/heart/*`, `hud/air`, `hud/armor_full`); the custom
++//! vehicle/toughness sprites fall back to the vanilla full heart /
++//! armor sprite, and the Mod Menu row uses Mod Menu's unknown icon
++//! until the original icon is approved for copying.
++
++use crate::mod_list::{NativePageKind, NativeRow};
++
++pub const ID: &str = "mobplaques";
++pub const NAME: &str = "Mob Plaques";
++pub const VERSION: &str = "26.3.1";
++pub const DESCRIPTION: &str =
++    "Neat, tiny attribute displays for all mobs with great customization!";
++/// `key.mobplaques.toggle_plaques`, unbound upstream.
++pub const KEYS: [[&str; 3]; 1] = [[
++    "toggle_plaques",
++    "Toggle Mob Plaques",
++    "key.keyboard.unknown",
++]];
++
++/// `TransitionPlaqueRenderer.PlaqueValue`, upstream cycle order.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum PlaqueValue {
++    Absolute,
++    AbsoluteWithMax,
++    #[default]
++    Relative,
++}
++impl PlaqueValue {
++    pub const ALL: [Self; 3] = [Self::Absolute, Self::AbsoluteWithMax, Self::Relative];
++    pub fn label(self) -> &'static str {
++        match self {
++            Self::Absolute => "ABSOLUTE",
++            Self::AbsoluteWithMax => "ABSOLUTE_WITH_MAX",
++            Self::Relative => "RELATIVE",
++        }
++    }
++    fn parse(raw: &str) -> Self {
++        Self::ALL
++            .into_iter()
++            .find(|v| v.label() == raw.trim())
++            .unwrap_or_default()
++    }
++    fn next(self) -> Self {
++        match self {
++            Self::Absolute => Self::AbsoluteWithMax,
++            Self::AbsoluteWithMax => Self::Relative,
++            Self::Relative => Self::Absolute,
++        }
++    }
++    /// `TransitionPlaqueRenderer.getTextComponent`.
++    pub fn text(self, value: i32, max: i32) -> String {
++        match self {
++            Self::Absolute => format!("{value}x"),
++            Self::AbsoluteWithMax => format!("{value}/{max}"),
++            Self::Relative => format!("{}%", (percentage(value, max) * 100.0) as i32),
++        }
++    }
++}
++
++/// `TransitionPlaqueRenderer.getValuePercentage`.
++pub fn percentage(value: i32, max: i32) -> f32 {
++    if max <= 0 {
++        return 0.0;
++    }
++    (value as f32 / max as f32).clamp(0.0, 1.0)
++}
++
++/// `TransitionPlaqueRenderer.packTransitionedColor` (RGB, alpha 0
++/// upstream; the caller applies its own alpha).
++pub fn transition_color(high: u32, low: u32, transition: f32) -> u32 {
++    let channel = |shift: u32| {
++        let start = ((high >> shift) & 0xFF) as i32;
++        let end = ((low >> shift) & 0xFF) as i32;
++        (end + ((start - end) as f32 * transition) as i32) as u32
++    };
++    channel(16) << 16 | channel(8) << 8 | channel(0)
++}
++
++/// One plaque type's config (`MobPlaqueRenderer.setupConfig` plus
++/// the transition options for health/air).
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct PlaqueConfig {
++    pub allow_rendering: bool,
++    pub shift_colors: bool,
++    pub plaque_value: PlaqueValue,
++}
++impl Default for PlaqueConfig {
++    fn default() -> Self {
++        Self {
++            allow_rendering: true,
++            shift_colors: false,
++            plaque_value: PlaqueValue::Relative,
++        }
++    }
++}
++
++/// `ClientConfig` with upstream defaults, in upstream order.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Config {
++    pub allow_rendering: bool,
++    pub hide_at_full_health: bool,
++    pub picked_entity: bool,
++    pub picked_entity_interaction_range: i32,
++    pub picked_entity_delay: i32,
++    pub plaque_scale: f64,
++    pub max_plaque_row_width: i32,
++    pub render_below_name_tag: bool,
++    pub render_background: bool,
++    pub render_text_shadow: bool,
++    pub full_brightness: bool,
++    pub offset_height: i32,
++    pub max_render_distance: i32,
++    pub behind_walls: bool,
++    pub scale_with_distance: bool,
++    pub no_plaque_mobs: Vec<String>,
++    pub all_mobs: bool,
++    pub tamed_animals: bool,
++    pub owned_animals: bool,
++    pub players: bool,
++    pub monsters: bool,
++    pub bosses: bool,
++    pub mounts: bool,
++    pub health: PlaqueConfig,
++    pub air: PlaqueConfig,
++    pub armor: PlaqueConfig,
++    pub toughness: PlaqueConfig,
++}
++impl Default for Config {
++    fn default() -> Self {
++        Self {
++            allow_rendering: true,
++            hide_at_full_health: false,
++            picked_entity: false,
++            picked_entity_interaction_range: -1,
++            picked_entity_delay: 2,
++            plaque_scale: 0.5,
++            max_plaque_row_width: 108,
++            render_below_name_tag: false,
++            render_background: true,
++            render_text_shadow: false,
++            full_brightness: true,
++            offset_height: 0,
++            max_render_distance: 96,
++            behind_walls: true,
++            scale_with_distance: true,
++            no_plaque_mobs: vec!["minecraft:armor_stand".into()],
++            all_mobs: true,
++            tamed_animals: true,
++            owned_animals: true,
++            players: true,
++            monsters: true,
++            bosses: true,
++            mounts: true,
++            health: PlaqueConfig::default(),
++            air: PlaqueConfig::default(),
++            armor: PlaqueConfig::default(),
++            toughness: PlaqueConfig::default(),
++        }
++    }
++}
++
++// Setting indices (rows/click/value share them).
++pub const I_ALLOW: usize = 0;
++pub const I_HIDE_FULL: usize = 1;
++pub const I_PICKED: usize = 2;
++pub const I_PICKED_RANGE: usize = 3;
++pub const I_PICKED_DELAY: usize = 4;
++pub const I_SCALE: usize = 5;
++pub const I_ROW_WIDTH: usize = 6;
++pub const I_BELOW: usize = 7;
++pub const I_BACKGROUND: usize = 8;
++pub const I_SHADOW: usize = 9;
++pub const I_BRIGHT: usize = 10;
++pub const I_OFFSET: usize = 11;
++pub const I_DISTANCE: usize = 12;
++pub const I_BEHIND_WALLS: usize = 13;
++pub const I_SCALE_DISTANCE: usize = 14;
++pub const I_NO_PLAQUE: usize = 15;
++pub const I_ALL: usize = 16;
++pub const I_TAMED: usize = 17;
++pub const I_OWNED: usize = 18;
++pub const I_PLAYERS: usize = 19;
++pub const I_MONSTERS: usize = 20;
++pub const I_BOSSES: usize = 21;
++pub const I_MOUNTS: usize = 22;
++pub const I_HEALTH: usize = 23;
++pub const I_HEALTH_SHIFT: usize = 24;
++pub const I_HEALTH_VALUE: usize = 25;
++pub const I_AIR: usize = 26;
++pub const I_AIR_SHIFT: usize = 27;
++pub const I_AIR_VALUE: usize = 28;
++pub const I_ARMOR: usize = 29;
++pub const I_TOUGHNESS: usize = 30;
++
++impl Config {
++    pub fn read(get: impl Fn(&str) -> Option<String>) -> Self {
++        let d = Self::default();
++        let boolean = |key: &str, fallback: bool| match get(key).as_deref() {
++            Some("true") => true,
++            Some("false") => false,
++            _ => fallback,
++        };
++        let int = |key: &str, fallback: i32| {
++            get(key)
++                .and_then(|v| v.trim().parse().ok())
++                .unwrap_or(fallback)
++        };
++        let plaque = |prefix: &str| PlaqueConfig {
++            allow_rendering: boolean(&format!("{prefix}.allow_rendering"), true),
++            shift_colors: boolean(&format!("{prefix}.shift_colors"), false),
++            plaque_value: get(&format!("{prefix}.plaque_value"))
++                .map(|v| PlaqueValue::parse(&v))
++                .unwrap_or_default(),
++        };
++        Self {
++            allow_rendering: boolean("allow_rendering", d.allow_rendering),
++            hide_at_full_health: boolean("hide_at_full_health", d.hide_at_full_health),
++            picked_entity: boolean("picked_entity", d.picked_entity),
++            picked_entity_interaction_range: int(
++                "picked_entity_interaction_range",
++                d.picked_entity_interaction_range,
++            )
++            .clamp(-1, 128),
++            picked_entity_delay: int("picked_entity_delay", d.picked_entity_delay).max(-1),
++            plaque_scale: get("plaque_scale")
++                .and_then(|v| v.trim().parse().ok())
++                .unwrap_or(d.plaque_scale)
++                .clamp(0.05, 2.0),
++            max_plaque_row_width: int("max_plaque_row_width", d.max_plaque_row_width).max(0),
++            render_below_name_tag: boolean("render_below_name_tag", d.render_below_name_tag),
++            render_background: boolean("render_background", d.render_background),
++            render_text_shadow: boolean("render_text_shadow", d.render_text_shadow),
++            full_brightness: boolean("full_brightness", d.full_brightness),
++            offset_height: int("offset_height", d.offset_height),
++            max_render_distance: int("max_render_distance", d.max_render_distance).max(0),
++            behind_walls: boolean("behind_walls", d.behind_walls),
++            scale_with_distance: boolean("scale_with_distance", d.scale_with_distance),
++            no_plaque_mobs: get("no_plaque_mobs")
++                .map(|v| {
++                    v.lines()
++                        .map(str::trim)
++                        .filter(|s| !s.is_empty())
++                        .map(str::to_owned)
++                        .collect()
++                })
++                .unwrap_or(d.no_plaque_mobs),
++            all_mobs: boolean("mob_selectors.all_mobs", d.all_mobs),
++            tamed_animals: boolean("mob_selectors.tamed_animals", d.tamed_animals),
++            owned_animals: boolean("mob_selectors.owned_animals", d.owned_animals),
++            players: boolean("mob_selectors.players", d.players),
++            monsters: boolean("mob_selectors.monsters", d.monsters),
++            bosses: boolean("mob_selectors.bosses", d.bosses),
++            mounts: boolean("mob_selectors.mounts", d.mounts),
++            health: plaque("health"),
++            air: plaque("air"),
++            armor: plaque("armor"),
++            toughness: plaque("toughness"),
++        }
++    }
++
++    pub fn stored(&self) -> Vec<(&'static str, String)> {
++        let b = |v: bool| v.to_string();
++        let mut out: Vec<(&'static str, String)> = vec![
++            ("allow_rendering", b(self.allow_rendering)),
++            ("hide_at_full_health", b(self.hide_at_full_health)),
++            ("picked_entity", b(self.picked_entity)),
++            (
++                "picked_entity_interaction_range",
++                self.picked_entity_interaction_range.to_string(),
++            ),
++            ("picked_entity_delay", self.picked_entity_delay.to_string()),
++            ("plaque_scale", self.plaque_scale.to_string()),
++            (
++                "max_plaque_row_width",
++                self.max_plaque_row_width.to_string(),
++            ),
++            ("render_below_name_tag", b(self.render_below_name_tag)),
++            ("render_background", b(self.render_background)),
++            ("render_text_shadow", b(self.render_text_shadow)),
++            ("full_brightness", b(self.full_brightness)),
++            ("offset_height", self.offset_height.to_string()),
++            ("max_render_distance", self.max_render_distance.to_string()),
++            ("behind_walls", b(self.behind_walls)),
++            ("scale_with_distance", b(self.scale_with_distance)),
++            ("no_plaque_mobs", self.no_plaque_mobs.join("\n")),
++            ("mob_selectors.all_mobs", b(self.all_mobs)),
++            ("mob_selectors.tamed_animals", b(self.tamed_animals)),
++            ("mob_selectors.owned_animals", b(self.owned_animals)),
++            ("mob_selectors.players", b(self.players)),
++            ("mob_selectors.monsters", b(self.monsters)),
++            ("mob_selectors.bosses", b(self.bosses)),
++            ("mob_selectors.mounts", b(self.mounts)),
++        ];
++        for (prefix, p) in [
++            ("health", &self.health),
++            ("air", &self.air),
++            ("armor", &self.armor),
++            ("toughness", &self.toughness),
++        ] {
++            // Keys are &'static str in the settings store; leak-free
++            // fixed set via match on the prefix.
++            let (allow, shift, value) = match prefix {
++                "health" => (
++                    "health.allow_rendering",
++                    "health.shift_colors",
++                    "health.plaque_value",
++                ),
++                "air" => (
++                    "air.allow_rendering",
++                    "air.shift_colors",
++                    "air.plaque_value",
++                ),
++                "armor" => (
++                    "armor.allow_rendering",
++                    "armor.shift_colors",
++                    "armor.plaque_value",
++                ),
++                _ => (
++                    "toughness.allow_rendering",
++                    "toughness.shift_colors",
++                    "toughness.plaque_value",
++                ),
++            };
++            out.push((allow, b(p.allow_rendering)));
++            out.push((shift, b(p.shift_colors)));
++            out.push((value, p.plaque_value.label().into()));
++        }
++        out
++    }
++
++    fn toggle(&mut self, index: usize) {
++        let slot = match index {
++            I_ALLOW => &mut self.allow_rendering,
++            I_HIDE_FULL => &mut self.hide_at_full_health,
++            I_PICKED => &mut self.picked_entity,
++            I_BELOW => &mut self.render_below_name_tag,
++            I_BACKGROUND => &mut self.render_background,
++            I_SHADOW => &mut self.render_text_shadow,
++            I_BRIGHT => &mut self.full_brightness,
++            I_BEHIND_WALLS => &mut self.behind_walls,
++            I_SCALE_DISTANCE => &mut self.scale_with_distance,
++            I_ALL => &mut self.all_mobs,
++            I_TAMED => &mut self.tamed_animals,
++            I_OWNED => &mut self.owned_animals,
++            I_PLAYERS => &mut self.players,
++            I_MONSTERS => &mut self.monsters,
++            I_BOSSES => &mut self.bosses,
++            I_MOUNTS => &mut self.mounts,
++            I_HEALTH => &mut self.health.allow_rendering,
++            I_HEALTH_SHIFT => &mut self.health.shift_colors,
++            I_AIR => &mut self.air.allow_rendering,
++            I_AIR_SHIFT => &mut self.air.shift_colors,
++            I_ARMOR => &mut self.armor.allow_rendering,
++            I_TOUGHNESS => &mut self.toughness.allow_rendering,
++            _ => return,
++        };
++        *slot = !*slot;
++    }
++
++    pub fn click(&mut self, index: usize) {
++        match index {
++            I_HEALTH_VALUE => self.health.plaque_value = self.health.plaque_value.next(),
++            I_AIR_VALUE => self.air.plaque_value = self.air.plaque_value.next(),
++            _ => self.toggle(index),
++        }
++    }
++
++    pub fn value(&mut self, index: usize, raw: &str) {
++        let raw = raw.trim();
++        match index {
++            I_PICKED_RANGE => {
++                if let Ok(v) = raw.parse::<f32>() {
++                    self.picked_entity_interaction_range = (v.round() as i32).clamp(-1, 128);
++                }
++            }
++            I_PICKED_DELAY => {
++                if let Ok(v) = raw.parse::<f32>() {
++                    self.picked_entity_delay = (v.round() as i32).max(-1);
++                }
++            }
++            I_SCALE => {
++                if let Ok(v) = raw.parse::<f64>() {
++                    self.plaque_scale = v.clamp(0.05, 2.0);
++                }
++            }
++            I_ROW_WIDTH => {
++                if let Ok(v) = raw.parse::<f32>() {
++                    self.max_plaque_row_width = (v.round() as i32).max(0);
++                }
++            }
++            I_OFFSET => {
++                if let Ok(v) = raw.parse::<f32>() {
++                    self.offset_height = v.round() as i32;
++                }
++            }
++            I_DISTANCE => {
++                if let Ok(v) = raw.parse::<f32>() {
++                    self.max_render_distance = (v.round() as i32).max(0);
++                }
++            }
++            I_NO_PLAQUE => {
++                self.no_plaque_mobs = raw
++                    .lines()
++                    .map(str::trim)
++                    .filter(|s| !s.is_empty())
++                    .map(str::to_owned)
++                    .collect();
++            }
++            I_HEALTH_VALUE => self.health.plaque_value = PlaqueValue::parse(raw),
++            I_AIR_VALUE => self.air.plaque_value = PlaqueValue::parse(raw),
++            // Staged boolean commits arrive as values on Save & Quit.
++            _ => match raw {
++                "true" => self.set_bool(index, true),
++                "false" => self.set_bool(index, false),
++                _ => {}
++            },
++        }
++    }
++
++    fn set_bool(&mut self, index: usize, want: bool) {
++        let slot = match index {
++            I_ALLOW => &mut self.allow_rendering,
++            I_HIDE_FULL => &mut self.hide_at_full_health,
++            I_PICKED => &mut self.picked_entity,
++            I_BELOW => &mut self.render_below_name_tag,
++            I_BACKGROUND => &mut self.render_background,
++            I_SHADOW => &mut self.render_text_shadow,
++            I_BRIGHT => &mut self.full_brightness,
++            I_BEHIND_WALLS => &mut self.behind_walls,
++            I_SCALE_DISTANCE => &mut self.scale_with_distance,
++            I_ALL => &mut self.all_mobs,
++            I_TAMED => &mut self.tamed_animals,
++            I_OWNED => &mut self.owned_animals,
++            I_PLAYERS => &mut self.players,
++            I_MONSTERS => &mut self.monsters,
++            I_BOSSES => &mut self.bosses,
++            I_MOUNTS => &mut self.mounts,
++            I_HEALTH => &mut self.health.allow_rendering,
++            I_HEALTH_SHIFT => &mut self.health.shift_colors,
++            I_AIR => &mut self.air.allow_rendering,
++            I_AIR_SHIFT => &mut self.air.shift_colors,
++            I_ARMOR => &mut self.armor.allow_rendering,
++            I_TOUGHNESS => &mut self.toughness.allow_rendering,
++            _ => return,
++        };
++        *slot = want;
++    }
++
++    /// Legacy button labels (settings fallback list).
++    pub fn labels(&self) -> Vec<String> {
++        self.rows()
++            .into_iter()
++            .filter_map(|row| match row {
++                NativeRow::Toggle { label, value, .. } => {
++                    Some(format!("{label}: {}", if value { "ON" } else { "OFF" }))
++                }
++                NativeRow::Enum { label, value, .. } => Some(format!("{label}: {value}")),
++                NativeRow::Entry { row, .. } => match *row {
++                    NativeRow::Toggle { label, value, .. } => {
++                        Some(format!("{label}: {}", if value { "ON" } else { "OFF" }))
++                    }
++                    NativeRow::Enum { label, value, .. } => Some(format!("{label}: {value}")),
++                    NativeRow::Slider { label, display, .. } => {
++                        Some(format!("{label}: {display}"))
++                    }
++                    _ => None,
++                },
++                _ => None,
++            })
++            .collect()
++    }
++
++    /// The config page: upstream categories (general, then one per
++    /// plaque type) as Cloth tabs, upstream order, labels from the
++    /// config keys, tooltips the upstream descriptions.
++    pub fn rows(&self) -> Vec<NativeRow> {
++        let toggle = |label: &str, value: bool, index: usize, tip: &str, default: bool| {
++            NativeRow::toggle(label, value, index)
++                .with_tooltip(tip)
++                .with_default(default.to_string())
++        };
++        let slider = |label: &str,
++                      display: String,
++                      value: f32,
++                      min: f32,
++                      max: f32,
++                      step: f32,
++                      index: usize,
++                      tip: &str,
++                      default: &str| {
++            NativeRow::slider(label, display, value, min, max, step, false, index)
++                .with_tooltip(tip)
++                .with_default(default)
++        };
++        let plaque_rows = |p: &PlaqueConfig,
++                           allow: usize,
++                           shift: Option<usize>,
++                           value: Option<usize>|
++         -> Vec<NativeRow> {
++            let mut rows = vec![toggle(
++                "Allow Rendering",
++                p.allow_rendering,
++                allow,
++                "Allow for rendering this type of plaque.",
++                true,
++            )];
++            if let (Some(shift), Some(value)) = (shift, value) {
++                rows.push(toggle(
++                    "Shift Colors",
++                    p.shift_colors,
++                    shift,
++                    "Transition text colors depending on current percentage.",
++                    false,
++                ));
++                rows.push(
++                    NativeRow::enumeration("Plaque Value", p.plaque_value.label(), value)
++                        .with_tooltip(
++                            "Show current amount either as percentage or as absolute value.",
++                        )
++                        .with_default("RELATIVE")
++                        .with_options(&["ABSOLUTE", "ABSOLUTE_WITH_MAX", "RELATIVE"]),
++                );
++            }
++            rows
++        };
++        let mut rows = vec![
++            NativeRow::page(NAME, NativePageKind::Cloth),
++            NativeRow::header("General"),
++            toggle(
++                "Allow Rendering",
++                self.allow_rendering,
++                I_ALLOW,
++                "Are mob plaques enabled, toggleable in-game via the dedicated keybinding.",
++                true,
++            ),
++            toggle(
++                "Hide At Full Health",
++                self.hide_at_full_health,
++                I_HIDE_FULL,
++                "Hide all plaques when mob has full health.",
++                false,
++            ),
++            toggle(
++                "Picked Entity",
++                self.picked_entity,
++                I_PICKED,
++                "Show plaques for the entity picked by the crosshair only.",
++                false,
++            ),
++            slider(
++                "Picked Entity Interaction Range",
++                self.picked_entity_interaction_range.to_string(),
++                self.picked_entity_interaction_range as f32,
++                -1.0,
++                128.0,
++                1.0,
++                I_PICKED_RANGE,
++                "The raytrace range for finding a picked entity. Setting this to -1 will make it use the player entity interaction range, which is 3 in survival.",
++                "-1",
++            ),
++            slider(
++                "Picked Entity Delay",
++                self.picked_entity_delay.to_string(),
++                self.picked_entity_delay as f32,
++                -1.0,
++                60.0,
++                1.0,
++                I_PICKED_DELAY,
++                "Coyote time in seconds after which a no longer picked entity will still show the plaques. Set to -1 to keep the old entity until a new one is picked by the crosshair.",
++                "2",
++            ),
++            slider(
++                "Plaque Scale",
++                format!("{:.2}", self.plaque_scale),
++                self.plaque_scale as f32,
++                0.05,
++                2.0,
++                0.05,
++                I_SCALE,
++                "Custom scale for rendering plaques.",
++                "0.5",
++            ),
++            slider(
++                "Max Plaque Row Width",
++                self.max_plaque_row_width.to_string(),
++                self.max_plaque_row_width as f32,
++                0.0,
++                512.0,
++                1.0,
++                I_ROW_WIDTH,
++                "Amount of pixels a row of plaques may take up, when exceeding this value a new row will be started.",
++                "108",
++            ),
++            toggle(
++                "Render Below Name Tag",
++                self.render_below_name_tag,
++                I_BELOW,
++                "Render mob plaques below the mob's name tag instead of above.",
++                false,
++            ),
++            toggle(
++                "Render Background",
++                self.render_background,
++                I_BACKGROUND,
++                "Show a black background box behind plaques. Disabled with shaders when causing issues.",
++                true,
++            ),
++            toggle(
++                "Render Text Shadow",
++                self.render_text_shadow,
++                I_SHADOW,
++                "Show a dark text shadow behind plaque text.",
++                false,
++            ),
++            toggle(
++                "Full Brightness",
++                self.full_brightness,
++                I_BRIGHT,
++                "Always render plaques with full brightness to be most visible, ignoring local lighting conditions.",
++                true,
++            ),
++            slider(
++                "Offset Height",
++                self.offset_height.to_string(),
++                self.offset_height as f32,
++                -100.0,
++                100.0,
++                1.0,
++                I_OFFSET,
++                "Height offset from default position.",
++                "0",
++            ),
++            slider(
++                "Max Render Distance",
++                self.max_render_distance.to_string(),
++                self.max_render_distance as f32,
++                0.0,
++                256.0,
++                1.0,
++                I_DISTANCE,
++                "Distance to the mob at which plaques will still be visible. The distance is halved when the mob is crouching.",
++                "96",
++            ),
++            toggle(
++                "Behind Walls",
++                self.behind_walls,
++                I_BEHIND_WALLS,
++                "Show plaques from mobs obstructed by walls the player cannot see through, similar to the nameplates of other players.",
++                true,
++            ),
++            toggle(
++                "Scale With Distance",
++                self.scale_with_distance,
++                I_SCALE_DISTANCE,
++                "Dynamically increase plaque size the further away the camera is to simplify readability.",
++                true,
++            ),
++            NativeRow::string_list(
++                "No Plaque Mobs",
++                self.no_plaque_mobs.clone(),
++                "minecraft:",
++                false,
++                I_NO_PLAQUE,
++            )
++            .with_tooltip("Entities blacklisted from showing any plaques."),
++            NativeRow::subcategory(
++                "Mob Selectors",
++                true,
++                vec![
++                    toggle("All Mobs", self.all_mobs, I_ALL, "Show plaques on all mobs.", true),
++                    toggle(
++                        "Tamed Animals",
++                        self.tamed_animals,
++                        I_TAMED,
++                        "Show plaques on tamed animals.",
++                        true,
++                    ),
++                    toggle(
++                        "Owned Animals",
++                        self.owned_animals,
++                        I_OWNED,
++                        "Show plaques on tamed animals owned by you.",
++                        true,
++                    ),
++                    toggle(
++                        "Players",
++                        self.players,
++                        I_PLAYERS,
++                        "Show plaques on players.",
++                        true,
++                    ),
++                    toggle(
++                        "Monsters",
++                        self.monsters,
++                        I_MONSTERS,
++                        "Show plaques on monsters.",
++                        true,
++                    ),
++                    toggle(
++                        "Bosses",
++                        self.bosses,
++                        I_BOSSES,
++                        "Show plaques on bosses.",
++                        true,
++                    ),
++                    toggle(
++                        "Mounts",
++                        self.mounts,
++                        I_MOUNTS,
++                        "Show plaques on mobs that can equipt a saddle.",
++                        true,
++                    ),
++                ],
++            ),
++            NativeRow::header("Health"),
++        ];
++        rows.extend(plaque_rows(
++            &self.health,
++            I_HEALTH,
++            Some(I_HEALTH_SHIFT),
++            Some(I_HEALTH_VALUE),
++        ));
++        rows.push(NativeRow::header("Air"));
++        rows.extend(plaque_rows(
++            &self.air,
++            I_AIR,
++            Some(I_AIR_SHIFT),
++            Some(I_AIR_VALUE),
++        ));
++        rows.push(NativeRow::header("Armor"));
++        rows.extend(plaque_rows(&self.armor, I_ARMOR, None, None));
++        rows.push(NativeRow::header("Toughness"));
++        rows.extend(plaque_rows(&self.toughness, I_TOUGHNESS, None, None));
++        rows
++    }
++}
++
++/// One plaque to draw: text, sprite, text colour (RGB).
++#[derive(Clone, Debug, PartialEq)]
++pub struct Plaque {
++    pub text: String,
++    pub sprite: &'static str,
++    pub color: u32,
++}
++
++/// The values extracted from one living entity
++/// (`MobPlaquesRenderState`).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Values {
++    pub health: i32,
++    pub max_health: i32,
++    pub absorption: i32,
++    pub air: i32,
++    pub max_air: i32,
++    pub armor: i32,
++    pub toughness: i32,
++}
++
++/// Health heart sprite by state (`HealthPlaqueRenderer.forEntity`):
++/// poison, wither, frozen, absorbing, normal; saddled mounts use
++/// the vehicle heart upstream (custom sprite, vanilla fallback).
++pub fn heart_sprite(
++    poison: bool,
++    wither: bool,
++    frozen: bool,
++    absorbing: bool,
++    saddled_mount: bool,
++    hardcore: bool,
++) -> &'static str {
++    if saddled_mount {
++        return "hud/heart/full";
++    }
++    match (poison, wither, frozen, absorbing, hardcore) {
++        (true, _, _, _, true) => "hud/heart/poisoned_hardcore_full",
++        (true, _, _, _, false) => "hud/heart/poisoned_full",
++        (_, true, _, _, true) => "hud/heart/withered_hardcore_full",
++        (_, true, _, _, false) => "hud/heart/withered_full",
++        (_, _, true, _, true) => "hud/heart/frozen_hardcore_full",
++        (_, _, true, _, false) => "hud/heart/frozen_full",
++        (_, _, _, true, true) => "hud/heart/absorbing_hardcore_full",
++        (_, _, _, true, false) => "hud/heart/absorbing_full",
++        (_, _, _, _, true) => "hud/heart/hardcore_full",
++        _ => "hud/heart/full",
++    }
++}
++
++/// The plaques for one entity, upstream order health, air, armor,
++/// toughness (`MobPlaqueHandler.PLAQUE_RENDERERS`), each shown only
++/// when allowed and its value is above zero (air: below max).
++pub fn plaques(config: &Config, values: &Values, heart: &'static str) -> Vec<Plaque> {
++    let mut out = Vec::new();
++    let health_value = values.health.min(values.max_health) + values.absorption;
++    let health_max = values.max_health + values.absorption;
++    if config.health.allow_rendering && health_value > 0 {
++        out.push(Plaque {
++            text: config.health.plaque_value.text(health_value, health_max),
++            sprite: heart,
++            color: if config.health.shift_colors {
++                transition_color(0x1EB100, 0xED230D, percentage(health_value, health_max))
++            } else {
++                0xFF_FFFF
++            },
++        });
++    }
++    if config.air.allow_rendering && values.air < values.max_air {
++        out.push(Plaque {
++            text: config.air.plaque_value.text(values.air, values.max_air),
++            sprite: "hud/air",
++            color: if config.air.shift_colors {
++                transition_color(0x0376BB, 0xED230D, percentage(values.air, values.max_air))
++            } else {
++                0xFF_FFFF
++            },
++        });
++    }
++    if config.armor.allow_rendering && values.armor > 0 {
++        out.push(Plaque {
++            text: format!("{}x", values.armor),
++            sprite: "hud/armor_full",
++            color: 0xFF_FFFF,
++        });
++    }
++    if config.toughness.allow_rendering && values.toughness > 0 {
++        out.push(Plaque {
++            text: format!("{}x", values.toughness),
++            // Upstream custom `hud/toughness_full` (ARR asset, not
++            // copied): vanilla armor sprite stands in.
++            sprite: "hud/armor_full",
++            color: 0xFF_FFFF,
++        });
++    }
++    out
++}
++
++/// `MobPlaqueHandler.getPlaqueScale`.
++pub fn plaque_scale(config: &Config, distance_sq: f64, interaction_range: f64) -> f32 {
++    let mut scale = config.plaque_scale as f32;
++    if config.scale_with_distance {
++        let ratio = ((distance_sq - (interaction_range / 2.0).powi(2))
++            / ((interaction_range * 2.0).powi(2) / 2.0))
++            .clamp(0.0, 2.0);
++        scale *= (1.0 + ratio) as f32;
++    }
++    scale
++}
++
++/// Row wrapping (`getPlaquesWidths`): widths include the 2px
++/// horizontal distance between plaques in a row.
++pub fn row_widths(widths: &[i32], max_row_width: i32) -> Vec<Vec<usize>> {
++    let mut rows: Vec<Vec<usize>> = Vec::new();
++    let mut row_width = 0;
++    for (index, width) in widths.iter().enumerate() {
++        if rows.is_empty() || max_row_width < row_width + 2 + width {
++            rows.push(vec![index]);
++            row_width = *width;
++        } else {
++            rows.last_mut().expect("row").push(index);
++            row_width += 2 + width;
++        }
++    }
++    rows
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn upstream_defaults() {
++        let c = Config::default();
++        assert!(c.allow_rendering && c.render_background && c.full_brightness);
++        assert!(c.behind_walls && c.scale_with_distance);
++        assert!(!c.hide_at_full_health && !c.picked_entity && !c.render_below_name_tag);
++        assert_eq!(c.plaque_scale, 0.5);
++        assert_eq!(c.max_plaque_row_width, 108);
++        assert_eq!(c.max_render_distance, 96);
++        assert_eq!(c.picked_entity_delay, 2);
++        assert_eq!(c.picked_entity_interaction_range, -1);
++        assert_eq!(c.no_plaque_mobs, ["minecraft:armor_stand"]);
++        assert_eq!(c.health.plaque_value, PlaqueValue::Relative);
++        assert!(!c.health.shift_colors);
++    }
++
++    #[test]
++    fn plaque_values_and_visibility() {
++        let c = Config::default();
++        let v = Values {
++            health: 10,
++            max_health: 20,
++            absorption: 0,
++            air: 15,
++            max_air: 15,
++            armor: 7,
++            toughness: 2,
++        };
++        let p = plaques(&c, &v, "hud/heart/full");
++        // Air at max is hidden; health relative 50%.
++        assert_eq!(
++            p.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
++            ["50%", "7x", "2x"]
++        );
++        let mut c = c;
++        c.health.plaque_value = PlaqueValue::AbsoluteWithMax;
++        c.air.plaque_value = PlaqueValue::Absolute;
++        let v = Values { air: 3, ..v };
++        let p = plaques(&c, &v, "hud/heart/full");
++        assert_eq!(p[0].text, "10/20");
++        assert_eq!(p[1].text, "3x");
++        assert_eq!(p[1].sprite, "hud/air");
++    }
++
++    #[test]
++    fn transition_colours_match_upstream() {
++        // Full health: high colour; empty: low colour.
++        assert_eq!(transition_color(0x1EB100, 0xED230D, 1.0), 0x1EB100);
++        assert_eq!(transition_color(0x1EB100, 0xED230D, 0.0), 0xED230D);
++        assert_eq!(percentage(30, 20), 1.0);
++        assert_eq!(percentage(1, 0), 0.0);
++    }
++
++    #[test]
++    fn scale_and_rows() {
++        let c = Config::default();
++        assert_eq!(plaque_scale(&c, 0.0, 3.0), 0.5);
++        // Far away the scale triples at most (1 + clamped 2).
++        assert_eq!(plaque_scale(&c, 10_000.0, 3.0), 1.5);
++        assert_eq!(row_widths(&[40, 40, 40], 108), vec![vec![0, 1], vec![2]]);
++        assert_eq!(row_widths(&[200], 108), vec![vec![0]]);
++        assert!(row_widths(&[], 108).is_empty());
++    }
++
++    #[test]
++    fn config_round_trip_and_clicks() {
++        let mut c = Config::default();
++        c.click(I_HIDE_FULL);
++        c.click(I_HEALTH_VALUE);
++        c.value(I_SCALE, "1.25");
++        c.value(I_NO_PLAQUE, "minecraft:armor_stand\nminecraft:bat");
++        let stored: std::collections::BTreeMap<&str, String> =
++            c.stored().into_iter().collect();
++        let back = Config::read(|key| stored.get(key).cloned());
++        assert_eq!(back, c);
++        assert!(back.hide_at_full_health);
++        assert_eq!(back.health.plaque_value, PlaqueValue::Absolute);
++    }
++}
 diff --git a/crates/horizon-client-render/src/mod_list.rs b/crates/horizon-client-render/src/mod_list.rs
-index 5b1cff4..f48eed0 100644
+index 5b1cff4..51d8d41 100644
 --- a/crates/horizon-client-render/src/mod_list.rs
 +++ b/crates/horizon-client-render/src/mod_list.rs
-@@ -5,13 +5,101 @@
- //! only the native mods whose line is `true`.
+@@ -1,17 +1,107 @@
+ //! Which of the installed Horizon mods are on (`docs/mods.md`), kept in
+-//! `horizon-mods.txt` beside `options.txt` as `mod.<id>:true` lines. Every
+-//! mod is off until the player turns it on in Options > Mods. A native mod is
+-//! built in, so on until turned off (`mod.<id>:false`); the launcher builds
+-//! only the native mods whose line is `true`.
++//! `horizon-mods.txt` beside `options.txt` as `mod.<id>:true/false` lines.
++//! Like Fabric, an installed file/content mod is ON by default: no line
++//! means on, `mod.<id>:false` is the player's explicit off (and wins over
++//! a stale `true`), and turning it back on removes the `false` line. A
++//! native mod is built in, so likewise on until turned off; the launcher
++//! builds only the native mods whose line is `true`.
  use std::{
      collections::{BTreeMap, BTreeSet},
 -    fs,
@@ -20040,7 +21013,7 @@ index 5b1cff4..f48eed0 100644
 +/// carries the old opt-in default, so its "off" lines for these are
 +/// not the player's choice. A marked file has no `mod.zoomify` line
 +/// yet, so Zoomify turns on once; a later explicit off sticks.
-+pub const ZARUST_HORIZON_DEFAULT_ON: [&str; 1] = ["zoomify"];
++pub const ZARUST_HORIZON_DEFAULT_ON: [&str; 2] = ["zoomify", "mobplaques"];
 +pub const ZARUST_HORIZON_MARK: &str = "horizonDefaultOn:true";
 +pub fn zarust_horizon_default_on(
 +    enabled: &mut BTreeSet<String>,
@@ -20058,12 +21031,30 @@ index 5b1cff4..f48eed0 100644
  static LIVE_MOD_STATE: OnceLock<Mutex<(BTreeSet<String>, BTreeSet<String>)>> = OnceLock::new();
  
  fn live_state() -> &'static Mutex<(BTreeSet<String>, BTreeSet<String>)> {
-@@ -40,26 +128,38 @@ pub fn is_live_disabled(mod_id: &str) -> Option<bool> {
+@@ -30,36 +120,53 @@ pub fn sync_live_state(enabled: &BTreeSet<String>, disabled: &BTreeSet<String>)
+ /// Checks if `mod_id` has an authoritative live state (`Some(true)` = disabled, `Some(false)` = enabled).
+ pub fn is_live_disabled(mod_id: &str) -> Option<bool> {
+     let guard = live_state().lock().ok()?;
+-    if guard.0.contains(mod_id) {
+-        Some(false)
+-    } else if guard.1.contains(mod_id) {
++    if guard.1.contains(mod_id) {
+         Some(true)
++    } else if guard.0.contains(mod_id) {
++        Some(false)
+     } else {
+         None
+     }
  }
  
  /// Fixed native modules compiled into Android APKs, all opt-in.
 -pub const ANDROID_BUNDLED: [(&str, &str, &str); 4] = [
-+pub const ANDROID_BUNDLED: [(&str, &str, &str); 6] = [
++pub const ANDROID_BUNDLED: [(&str, &str, &str); 7] = [
++    (
++        "mobplaques",
++        "Mob Plaques",
++        "Neat, tiny attribute displays for all mobs with great customization!",
++    ),
 +    (
 +        "zoomify",
 +        "Zoomify",
@@ -20110,7 +21101,25 @@ index 5b1cff4..f48eed0 100644
      ),
  ];
  
-@@ -109,29 +209,764 @@ pub struct Installed {
+@@ -77,10 +184,14 @@ pub const NOT_BUILT: &str =
+ 
+ #[derive(Clone, Debug, Default, PartialEq)]
+ pub struct ModList {
+-    /// Ids of the mods the player turned on.
++    /// Ids the player explicitly turned on (`mod.<id>:true`). An
++    /// installed mod with no line at all is on too (default-on), so
++    /// absence here is NOT off.
+     pub enabled: BTreeSet<String>,
+-    /// Ids of the native mods the player turned off: they rest
+-    /// (`native_on`) until the launcher's next build leaves them out.
++    /// Ids the player explicitly turned off (`mod.<id>:false`): the
++    /// only off state, for native and file/content mods alike. A
++    /// native mod also rests (`native_on`) until the launcher's next
++    /// build leaves it out.
+     pub disabled: BTreeSet<String>,
+     /// The keys the player chose for mods' keys, mod id → key name → key
+     /// (`key.<id>.<name>:key.keyboard.x` lines).
+@@ -109,29 +220,764 @@ pub struct Installed {
  }
  
  /// A native mod's settings page: its keys as Key Binds rows, then its
@@ -20880,7 +21889,7 @@ index 5b1cff4..f48eed0 100644
                          enabled.insert(id.to_owned());
                      } else if v == "false" {
                          disabled.insert(id.to_owned());
-@@ -139,10 +974,21 @@ impl ModList {
+@@ -139,10 +985,21 @@ impl ModList {
                  }
              } else {
                  let id = line.strip_prefix("mod.").unwrap_or(line);
@@ -20903,7 +21912,7 @@ index 5b1cff4..f48eed0 100644
          let disabled = {
              let mut disabled = disabled;
              for (id, _, _) in ANDROID_BUNDLED {
-@@ -150,6 +996,10 @@ impl ModList {
+@@ -150,6 +1007,10 @@ impl ModList {
                      disabled.insert(id.to_owned());
                  }
              }
@@ -20914,7 +21923,7 @@ index 5b1cff4..f48eed0 100644
              disabled
          };
          let mut keys: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-@@ -160,6 +1010,9 @@ impl ModList {
+@@ -160,6 +1021,9 @@ impl ModList {
                  .strip_prefix("key.")
                  .and_then(|r| r.split_once('.'))
              {
@@ -20924,7 +21933,7 @@ index 5b1cff4..f48eed0 100644
                  let entry = keys.entry(id.to_owned()).or_default();
                  entry.insert(name.to_owned(), v.trim().to_owned());
              }
-@@ -172,13 +1025,30 @@ impl ModList {
+@@ -172,13 +1036,30 @@ impl ModList {
          }
      }
      pub fn serialize(&self) -> String {
@@ -20962,7 +21971,7 @@ index 5b1cff4..f48eed0 100644
      }
      /// Mod `id`'s chosen keys, for `Mods::set_bindings`.
      pub fn keys_of(&self, id: &str) -> Vec<(&str, &str)> {
-@@ -196,7 +1066,10 @@ impl ModList {
+@@ -196,45 +1077,67 @@ impl ModList {
          {
              return;
          }
@@ -20973,11 +21982,20 @@ index 5b1cff4..f48eed0 100644
 +        }
      }
      pub fn is_on(&self, i: usize) -> bool {
-         self.installed.get(i).is_some_and(|m| {
-@@ -208,6 +1081,30 @@ impl ModList {
-                 }
-         })
-     }
+-        self.installed.get(i).is_some_and(|m| {
+-            m.dev
+-                || if m.native.is_some() {
+-                    !self.disabled.contains(&m.id)
+-                } else {
+-                    self.enabled.contains(&m.id)
+-                }
+-        })
++        // Installed = on (Fabric-like), native and file/content alike;
++        // only an explicit `mod.<id>:false` turns a mod off.
++        self.installed
++            .get(i)
++            .is_some_and(|m| m.dev || !self.disabled.contains(&m.id))
++    }
 +    /// Ids of the content/WASM mods that should be running: installed
 +    /// non-native rows that are on. Native (built-in) mods are NOT in
 +    /// this set -- they never appear in the WASM runtime's entries, so
@@ -21001,11 +22019,51 @@ index 5b1cff4..f48eed0 100644
 +            })
 +            .map(|(_, m)| m.id.as_str())
 +            .collect()
-+    }
-     /// Turns installed mod `i` on or off (a dev mod stays on). A native mod's
-     /// line says `false` when off, so that the launcher's next build leaves
-     /// it out, and `true` when on again.
-@@ -252,12 +1149,133 @@ mod tests {
+     }
+-    /// Turns installed mod `i` on or off (a dev mod stays on). A native mod's
+-    /// line says `false` when off, so that the launcher's next build leaves
+-    /// it out, and `true` when on again.
+-    /// Turn the installed mod `id` on (nothing when it isn't installed).
++    /// Turn the installed mod `id` on (nothing when it isn't installed):
++    /// the explicit-off line goes, an explicit-on line is kept.
+     pub fn turn_on(&mut self, id: &str) {
+         let Some(m) = self.installed.iter().find(|m| m.id == id && !m.dev) else {
+             return;
+         };
+-        if m.native.is_some() {
+-            self.disabled.remove(&m.id);
+-        }
++        self.disabled.remove(&m.id);
+         self.enabled.insert(m.id.clone());
+         sync_live_state(&self.enabled, &self.disabled);
+     }
++    /// Turns installed mod `i` on or off (a dev mod stays on), native
++    /// and file/content alike: off persists as `mod.<id>:false` (so a
++    /// native mod is also left out of the launcher's next build), on
++    /// removes that line and records `mod.<id>:true`. The two sets
++    /// stay disjoint, so `wanted_content_ids` flips with the toggle
++    /// and `sync_mods` restarts exactly once per change.
+     pub fn toggle(&mut self, i: usize) {
+         let Some(m) = self.installed.get(i).filter(|m| !m.dev) else {
+             return;
+         };
+-        if m.native.is_some() {
+-            if self.disabled.remove(&m.id) {
+-                self.enabled.insert(m.id.clone());
+-            } else {
+-                self.enabled.remove(&m.id);
+-                self.disabled.insert(m.id.clone());
+-            }
+-        } else if !self.enabled.remove(&m.id) {
++        if self.disabled.remove(&m.id) {
+             self.enabled.insert(m.id.clone());
++        } else {
++            self.enabled.remove(&m.id);
++            self.disabled.insert(m.id.clone());
+         }
+         sync_live_state(&self.enabled, &self.disabled);
+     }
+@@ -252,12 +1155,133 @@ mod tests {
          assert_eq!(ModList::default().serialize(), "");
      }
  
@@ -21141,10 +22199,58 @@ index 5b1cff4..f48eed0 100644
              [("out", "key.keyboard.x"), ("zoom.in", "key.mouse.4")]
          );
          assert!(list.keys_of("other").is_empty());
-@@ -300,4 +1318,55 @@ mod tests {
+@@ -279,13 +1303,31 @@ mod tests {
+             installed: vec![installed("a", false), installed("b", true)],
+             ..Default::default()
+         };
++        // Installed file mod with no line: ON by default (Fabric-like),
++        // and nothing is written for it until the player toggles it.
++        assert!(list.is_on(0) && list.is_on(1));
++        assert_eq!(list.serialize(), "");
++        // Explicit off persists as `mod.a:false` and survives a reparse.
++        list.toggle(0);
++        list.toggle(1); // dev: stays on, writes nothing
+         assert!(!list.is_on(0) && list.is_on(1));
++        assert_eq!(list.serialize(), "mod.a:false\n");
++        let reparsed = ModList {
++            installed: list.installed.clone(),
++            ..ModList::parse(&list.serialize())
++        };
++        assert!(!reparsed.is_on(0));
++        // Explicit on removes the false line.
+         list.toggle(0);
+-        list.toggle(1);
+-        assert!(list.is_on(0) && list.is_on(1));
++        assert!(list.is_on(0));
+         assert_eq!(list.serialize(), "mod.a:true\n");
++        // turn_on (Configure while off) does the same by id.
+         list.toggle(0);
+         assert!(!list.is_on(0));
++        list.turn_on("a");
++        assert!(list.is_on(0) && !list.disabled.contains("a"));
++        assert_eq!(list.serialize(), "mod.a:true\n");
++        list.toggle(0);
+         list.installed.push(Installed {
+             native: Some(NativePage::default()),
+             ..installed("c", false)
+@@ -294,10 +1336,69 @@ mod tests {
          assert!(list.is_on(2));
-         assert_eq!(list.serialize(), "mod.c:true\n");
-     }
+         list.toggle(2);
+         assert!(!list.is_on(2));
+-        assert_eq!(list.serialize(), "mod.c:false\n");
++        assert_eq!(list.serialize(), "mod.a:false\nmod.c:false\n");
+         assert_eq!(ModList::parse(&list.serialize()).disabled, list.disabled);
+         list.toggle(2);
+         assert!(list.is_on(2));
+-        assert_eq!(list.serialize(), "mod.c:true\n");
++        assert_eq!(list.serialize(), "mod.c:true\nmod.a:false\n");
++        // A stale file with both lines: the explicit off wins.
++        let both = ModList {
++            installed: vec![installed("a", false)],
++            ..ModList::parse("mod.a:true\nmod.a:false\n")
++        };
++        assert!(!both.is_on(0));
++    }
 +
 +    #[test]
 +    fn wanted_content_ids_exclude_native_and_shadowed_rows() {
@@ -21173,7 +22279,9 @@ index 5b1cff4..f48eed0 100644
 +            ],
 +            ..Default::default()
 +        };
-+        list.enabled.insert("content_on".into());
++        // content_on has no line at all (default-on); content_off has
++        // the player's explicit off.
++        list.disabled.insert("content_off".into());
 +        list.enabled.insert("shadowed".into());
 +        list.enabled.insert(String::new());
 +        // Native rows are on by default but never run as WASM entries:
@@ -21195,7 +22303,7 @@ index 5b1cff4..f48eed0 100644
 +        assert!(list.wanted_content_ids().contains("content_off"));
 +        list.toggle(0);
 +        assert!(!list.wanted_content_ids().contains("content_on"));
-+    }
+     }
  }
 diff --git a/crates/horizon-client-render/src/model_library.rs b/crates/horizon-client-render/src/model_library.rs
 index 065f6c8..fc435a1 100644
@@ -21315,10 +22423,10 @@ index db249cd..4be4cab 100644
              .map_err(|e| e.to_string())
 diff --git a/crates/horizon-client-render/src/modmenu.rs b/crates/horizon-client-render/src/modmenu.rs
 new file mode 100644
-index 0000000..a9fc7c7
+index 0000000..7600a5f
 --- /dev/null
 +++ b/crates/horizon-client-render/src/modmenu.rs
-@@ -0,0 +1,1532 @@
+@@ -0,0 +1,1541 @@
 +//! Mod Menu (TerraformersMC, MIT): pure port of the original mods screen
 +//! behaviour for ZaRust/Horizon. The original is client-only; there is no
 +//! server component. Server mods are shown from the list the connected
@@ -22134,6 +23242,11 @@ index 0000000..a9fc7c7
 +          &["Prospector", "TerraformersMC"], "MIT", &[Client], true),
 +        e("zoomify", "Zoomify", "2.17.0", "A zoom mod with infinite customizability.",
 +          &["isXander"], "LGPL-3.0-or-later", &[Client], true),
++        // Mob Plaques (Fuzs, MPL-2.0 code; assets ARR, icon not
++        // copied, unknown fallback). Client-only upstream.
++        e("mobplaques", "Mob Plaques", "26.3.1",
++          "Neat, tiny attribute displays for all mobs with great customization!",
++          &["Fuzs"], "MPL-2.0", &[Client], true),
 +        e("appleskin", "AppleSkin", "3.0.10",
 +          "Food and saturation on the HUD and in item tooltips",
 +          &["squeek502"], "Public Domain", &[Client], true),
@@ -22194,6 +23307,10 @@ index 0000000..a9fc7c7
 +            "zoomify" => vec![
 +                ("Homepage".into(), "https://modrinth.com/mod/zoomify".into()),
 +                ("Sources".into(), "https://github.com/isXander/Zoomify".into()),
++            ],
++            "mobplaques" => vec![
++                ("Homepage".into(), "https://modrinth.com/mod/mob-plaques".into()),
++                ("Sources".into(), "https://github.com/Fuzss/mobplaques".into()),
 +            ],
 +            _ => Vec::new(),
 +        };
@@ -27455,7 +28572,7 @@ index 2ed843e..75fd101 100644
          }
      }
 diff --git a/crates/horizon-client-render/src/options_ui.rs b/crates/horizon-client-render/src/options_ui.rs
-index 1b409ff..71a600a 100644
+index 1b409ff..4d2da4e 100644
 --- a/crates/horizon-client-render/src/options_ui.rs
 +++ b/crates/horizon-client-render/src/options_ui.rs
 @@ -144,8 +144,8 @@ impl Opt {
@@ -28883,7 +30000,7 @@ index 1b409ff..71a600a 100644
          let Some(page) = &m.native else {
              return rows;
          };
-@@ -2511,267 +3669,3529 @@ impl OptionsUi {
+@@ -2511,267 +3669,3539 @@ impl OptionsUi {
              let change = button(0.0, 0.0, 150.0, message, Act::NativeKey(i, k));
              rows.push(Row::Buttons(inactive(caption), Some(change)));
          }
@@ -29510,7 +30627,7 @@ index 1b409ff..71a600a 100644
 +    /// Mod Menu Configure for mod `i`: Mod Menu's own options, a
 +    /// redirect screen over Mod Menu (parent stays Mod Menu), the
 +    /// native page, or the mod's own screen via `Event::ModSettings`.
-+    fn open_mod_settings(&mut self, s: &Settings, i: usize, events: &mut Vec<Event>) {
++    fn open_mod_settings(&mut self, s: &mut Settings, i: usize, events: &mut Vec<Event>) {
 +        if s.mods.installed.get(i).is_some_and(|m| m.id == "modmenu") {
 +            self.push(Page::ModMenuOptions);
 +        } else if let Some(screen) = self.native_page_redirect(s, i) {
@@ -29519,6 +30636,16 @@ index 1b409ff..71a600a 100644
 +            self.push(Page::NativeMod(i));
 +            events.push(Event::NativeSettings(i));
 +        } else {
++            // Configure on an OFF file mod turns it on first
++            // (WORKLIST 138): Changed is processed before ModSettings,
++            // so the game saves, sync_mods restarts the mods with this
++            // one running, and only then opens its settings page.
++            if !s.mods.is_on(i)
++                && let Some(id) = s.mods.installed.get(i).map(|m| m.id.clone())
++            {
++                s.mods.turn_on(&id);
++                events.push(Event::Changed);
++            }
 +            events.push(Event::ModSettings(i));
 +        }
 +    }
@@ -32650,7 +33777,7 @@ index 1b409ff..71a600a 100644
                  rows.extend(pairs(&[
                      Opt::TouchCrosshairGestures,
                      Opt::TouchAttackButtonLook,
-@@ -2880,15 +7300,64 @@ impl OptionsUi {
+@@ -2880,15 +7310,64 @@ impl OptionsUi {
              }
              Page::Font => pairs(&[Opt::ForceUnicode, Opt::JapaneseGlyphs]),
              Page::Mods => {
@@ -32719,7 +33846,7 @@ index 1b409ff..71a600a 100644
                              .append(on_off(s.mods.is_on(i)));
                          if installed.problem.as_deref() == Some(crate::mod_list::NOT_BUILT) {
                              label = label.append(tr("horizon.mods.not_built"));
-@@ -2900,16 +7369,17 @@ impl OptionsUi {
+@@ -2900,16 +7379,17 @@ impl OptionsUi {
                          let dead = installed.dev || installed.id.is_empty();
                          // Only native mods with actual settings need a second button.
                          if installed.has_settings
@@ -32742,7 +33869,7 @@ index 1b409ff..71a600a 100644
                                  Act::ModSettings(i),
                              );
                              Row::Buttons(
-@@ -2917,13 +7387,34 @@ impl OptionsUi {
+@@ -2917,13 +7397,34 @@ impl OptionsUi {
                                  Some(settings),
                              )
                          } else {
@@ -32779,7 +33906,7 @@ index 1b409ff..71a600a 100644
              Page::ShaderPacks => {
                  if s.shader_packs.is_empty() {
                      return vec![Row::Header("horizon.shader_packs.empty")];
-@@ -2965,12 +7456,441 @@ impl OptionsUi {
+@@ -2965,12 +7466,448 @@ impl OptionsUi {
              }
          }
      }
@@ -33092,9 +34219,16 @@ index 1b409ff..71a600a 100644
 +                });
 +            }
 +            dy = 108.0; // description list y = RIGHT_PANE_Y + 60
++            // A failure is visible in the pane, red and first: a mod
++            // that stopped must say why where Configure would be.
++            let problem = installed
++                .problem
++                .iter()
++                .map(|problem| (problem.clone(), 0xFFFF_5555));
 +            // Badges, update, description, links, credits, license.
 +            let wrap = ((right_w / 6.0) as usize).max(16);
-+            for (line, color) in crate::modmenu::details_lines(entry).into_iter().skip(3) {
++            let details = crate::modmenu::details_lines(entry).into_iter().skip(3);
++            for (line, color) in problem.chain(details) {
 +                let mut rest = line.as_str();
 +                loop {
 +                    let cut = if rest.len() > wrap {
@@ -33221,7 +34355,7 @@ index 1b409ff..71a600a 100644
          if matches!(page, Page::Video | Page::Controls | Page::KeyBinds) {
              self.settings_search.x = cx - 100.0;
              self.settings_search.y = 17.0;
-@@ -2992,6 +7912,8 @@ impl OptionsUi {
+@@ -2992,6 +7929,8 @@ impl OptionsUi {
                      },
                      list: false,
                      row: 0,
@@ -33230,7 +34364,7 @@ index 1b409ff..71a600a 100644
                  });
                  out.push(option_widget(s, Opt::Fov, cx - 154.0, 29.0, 150.0));
                  out.push(button(
-@@ -3031,6 +7953,22 @@ impl OptionsUi {
+@@ -3031,6 +7970,22 @@ impl OptionsUi {
                      let b = button(x, y, 150.0, tr(key), page.map_or(Act::None, Act::Push));
                      out.push(if page.is_some() { b } else { inactive(b) });
                  }
@@ -33253,7 +34387,7 @@ index 1b409ff..71a600a 100644
                  out.push(done(h - 27.0));
                  top = 0.0;
                  bottom = 0.0;
-@@ -3051,6 +7989,8 @@ impl OptionsUi {
+@@ -3051,6 +8006,8 @@ impl OptionsUi {
                      },
                      list: false,
                      row: 0,
@@ -33262,7 +34396,7 @@ index 1b409ff..71a600a 100644
                  });
                  let y = (33.0 + 30.0f32).min(h - 33.0 - 76.0);
                  let x = cx - 105.0;
-@@ -3090,6 +8030,8 @@ impl OptionsUi {
+@@ -3090,6 +8047,8 @@ impl OptionsUi {
                      },
                      list: false,
                      row: 0,
@@ -33271,7 +34405,7 @@ index 1b409ff..71a600a 100644
                  });
                  let keypad = s.keypad.enabled;
                  if cfg!(target_os = "android") || keypad {
-@@ -3145,6 +8087,8 @@ impl OptionsUi {
+@@ -3145,6 +8104,8 @@ impl OptionsUi {
                          },
                          list: false,
                          row: 0,
@@ -33280,7 +34414,7 @@ index 1b409ff..71a600a 100644
                      });
                  }
                  let list_start = out.len();
-@@ -3173,6 +8117,8 @@ impl OptionsUi {
+@@ -3173,6 +8134,8 @@ impl OptionsUi {
                              },
                              list: false,
                              row: 0,
@@ -33289,7 +34423,7 @@ index 1b409ff..71a600a 100644
                          });
                          y += 20.0;
                          rows.end(&mut out, y);
-@@ -3194,6 +8140,8 @@ impl OptionsUi {
+@@ -3194,6 +8157,8 @@ impl OptionsUi {
                          },
                          list: false,
                          row: 0,
@@ -33298,7 +34432,7 @@ index 1b409ff..71a600a 100644
                      });
                      let key = if keypad {
                          s.keypad
-@@ -3258,6 +8206,8 @@ impl OptionsUi {
+@@ -3258,6 +8223,8 @@ impl OptionsUi {
                              },
                              list: false,
                              row: 0,
@@ -33307,7 +34441,7 @@ index 1b409ff..71a600a 100644
                          });
                      }
                      let reset = button(
-@@ -3279,6 +8229,102 @@ impl OptionsUi {
+@@ -3279,6 +8246,102 @@ impl OptionsUi {
                      y += 20.0;
                      rows.end(&mut out, y);
                  }
@@ -33410,7 +34544,7 @@ index 1b409ff..71a600a 100644
                  content = y + self.scroll - top + 2.0;
                  out[list_start..].iter_mut().for_each(|w| w.list = true);
                  out.push(button(
-@@ -3303,6 +8349,8 @@ impl OptionsUi {
+@@ -3303,6 +8366,8 @@ impl OptionsUi {
                      },
                      list: false,
                      row: 0,
@@ -33419,7 +34553,7 @@ index 1b409ff..71a600a 100644
                  });
                  let row_left = cx - 170.0;
                  let scrollbar_x = row_left + 340.0 + 6.0 + 2.0;
-@@ -3323,6 +8371,8 @@ impl OptionsUi {
+@@ -3323,6 +8388,8 @@ impl OptionsUi {
                          },
                          list: false,
                          row: 0,
@@ -33428,7 +34562,7 @@ index 1b409ff..71a600a 100644
                      });
                      let mut message = match pad.binding(action) {
                          Some(b) => {
-@@ -3391,6 +8441,8 @@ impl OptionsUi {
+@@ -3391,6 +8458,8 @@ impl OptionsUi {
                      },
                      list: false,
                      row: 0,
@@ -33437,7 +34571,7 @@ index 1b409ff..71a600a 100644
                  });
                  self.language_search.x = cx - 100.0;
                  self.language_search.y = 17.0;
-@@ -3427,6 +8479,8 @@ impl OptionsUi {
+@@ -3427,6 +8496,8 @@ impl OptionsUi {
                          },
                          list: false,
                          row: 0,
@@ -33446,7 +34580,7 @@ index 1b409ff..71a600a 100644
                      });
                      y += 18.0;
                      rows.end(&mut out, y);
-@@ -3445,6 +8499,8 @@ impl OptionsUi {
+@@ -3445,6 +8516,8 @@ impl OptionsUi {
                      },
                      list: false,
                      row: 0,
@@ -33455,7 +34589,7 @@ index 1b409ff..71a600a 100644
                  });
                  out.push(button(
                      cx - 154.0,
-@@ -3478,6 +8534,8 @@ impl OptionsUi {
+@@ -3478,6 +8551,8 @@ impl OptionsUi {
                      },
                      list: false,
                      row: 0,
@@ -33464,7 +34598,7 @@ index 1b409ff..71a600a 100644
                  });
                  let list_start = out.len();
                  let mut y = top + 2.0 - self.scroll;
-@@ -3507,6 +8565,8 @@ impl OptionsUi {
+@@ -3507,6 +8582,8 @@ impl OptionsUi {
                                  },
                                  list: false,
                                  row: 0,
@@ -33473,7 +34607,7 @@ index 1b409ff..71a600a 100644
                              });
                              y += padding + 18.0;
                          }
-@@ -3523,6 +8583,8 @@ impl OptionsUi {
+@@ -3523,6 +8600,8 @@ impl OptionsUi {
                                  },
                                  list: false,
                                  row: 0,
@@ -33482,10 +34616,18 @@ index 1b409ff..71a600a 100644
                              });
                              y += 16.0;
                          }
-@@ -3553,6 +8615,98 @@ impl OptionsUi {
-                 }
-                 content = y + self.scroll - top + 2.0;
-                 out[list_start..].iter_mut().for_each(|w| w.list = true);
+@@ -3546,13 +8625,105 @@ impl OptionsUi {
+                                 b.y = y + 2.0;
+                                 out.push(b);
+                             }
+-                            y += 25.0;
++                            y += 25.0;
++                        }
++                    }
++                    rows.end(&mut out, y);
++                }
++                content = y + self.scroll - top + 2.0;
++                out[list_start..].iter_mut().for_each(|w| w.list = true);
 +                // Mod Menu two-pane (original): list left, details right.
 +                if page == Page::Mods && w >= 640.0 {
 +                    for wd in out.iter_mut().filter(|wd| wd.list) {
@@ -33575,13 +34717,16 @@ index 1b409ff..71a600a 100644
 +                                Act::OpenModLink(url.clone()),
 +                            ));
 +                            dy += 24.0;
-+                        }
-+                    }
-+                }
+                         }
+                     }
+-                    rows.end(&mut out, y);
+                 }
+-                content = y + self.scroll - top + 2.0;
+-                out[list_start..].iter_mut().for_each(|w| w.list = true);
                  let folder = match page {
                      Page::Mods => Some(("horizon.mods.open_folder", Act::OpenModFolder)),
                      Page::ShaderPacks => Some(("pack.openFolder", Act::OpenShaderPackFolder)),
-@@ -3562,7 +8716,30 @@ impl OptionsUi {
+@@ -3562,7 +8733,30 @@ impl OptionsUi {
                      }
                      _ => None,
                  };
@@ -33613,7 +34758,7 @@ index 1b409ff..71a600a 100644
                      out.push(button(cx - 154.0, h - 27.0, 150.0, tr(label), act));
                      out.push(button(cx + 4.0, h - 27.0, 150.0, tr("gui.done"), Act::Done));
                  } else {
-@@ -3662,6 +8839,7 @@ impl OptionsUi {
+@@ -3662,6 +8856,7 @@ impl OptionsUi {
          cursor: (f32, f32),
      ) {
          let (w, h) = (batch.width, batch.height);
@@ -33621,7 +34766,7 @@ index 1b409ff..71a600a 100644
          if let Some(error) = &self.resource_error {
              ui::menu_background(batch, atlas, 0.0, 0.0, w, h, self.in_world);
              let title = tr("resourcePack.load_fail");
-@@ -3742,12 +8920,52 @@ impl OptionsUi {
+@@ -3742,12 +8937,52 @@ impl OptionsUi {
              crate::screen_draw::paint(batch, atlas, &draws);
              return;
          }
@@ -33675,7 +34820,7 @@ index 1b409ff..71a600a 100644
              ui::list_background(batch, atlas, top, bottom, in_world);
          }
          let visible = |wd: &Widget| !wd.list || (wd.y < bottom && wd.y + wd.h > top);
-@@ -3760,6 +8978,9 @@ impl OptionsUi {
+@@ -3760,6 +8995,9 @@ impl OptionsUi {
              self.narrate_list(&widgets, list_key, (top, bottom), w, cursor);
          }
          let mut tooltip = None;
@@ -33685,7 +34830,7 @@ index 1b409ff..71a600a 100644
          for (wd_idx, wd) in widgets.iter().enumerate() {
              if !visible(wd) {
                  continue;
-@@ -3830,7 +9051,76 @@ impl OptionsUi {
+@@ -3830,7 +9068,76 @@ impl OptionsUi {
                      _ => atlas.font.split(&tip, 170.0),
                  });
              }
@@ -33762,18 +34907,21 @@ index 1b409ff..71a600a 100644
                  WKind::Button { label, active, .. } => {
                      let label = fitted.as_ref().map_or(label, |f| &f.0);
                      ui::button(batch, atlas, wd.x, wd.y, wd.w, wd.h, label, *active, hover);
-@@ -3844,71 +9134,594 @@ impl OptionsUi {
-                     ui::slider_ext(
-                         batch,
-                         atlas,
--                        wd.x,
--                        wd.y,
--                        wd.w,
--                        label,
--                        shown,
--                        hover || dragging,
--                        is_focused,
--                        self.can_change_value && is_focused,
+@@ -3838,78 +9145,608 @@ impl OptionsUi {
+                         narrate_widget(n, s, wd, hover, list_key, framebuffer);
+                     });
+                 }
+-                WKind::Slider { label, value, opt } => {
+-                    let dragging = self.dragging == Some(*opt);
+-                    let shown = self.slider_shown(*opt, *value);
+-                    ui::slider_ext(
+-                        batch,
++                WKind::Slider { label, value, opt } => {
++                    let dragging = self.dragging == Some(*opt);
++                    let shown = self.slider_shown(*opt, *value);
++                    ui::slider_ext(
++                        batch,
++                        atlas,
 +                        wd.x,
 +                        wd.y,
 +                        wd.w,
@@ -34138,12 +35286,8 @@ index 1b409ff..71a600a 100644
 +                        wd.x + 5.0,
 +                        wd.y + 6.0,
 +                        label_color,
-                         true,
--                        dragging,
-                     );
--                    crate::widgets::last_narratable(|n| {
--                        narrate_widget(n, s, wd, hover, list_key, framebuffer);
--                    });
++                        true,
++                    );
 +                    match control {
 +                        YaclControl::Tick(on) => {
 +                            // 10x10 outline box ending xLimit-5, with
@@ -34209,13 +35353,7 @@ index 1b409ff..71a600a 100644
 +                            );
 +                        }
 +                    }
-                 }
--                WKind::ShaderSlider { label, value, name } => {
--                    let label = fitted.as_ref().map_or(label, |f| &f.0);
--                    let held = self.shader_dragging.as_ref().filter(|(n, _)| n == name);
--                    let dragging = held.is_some();
--                    ui::slider(
--                        batch,
++                }
 +                WKind::YaclReset { active, .. } => {
 +                    draw_yacl_reset(batch, atlas, wd.x, wd.y, *active, hover);
 +                }
@@ -34321,15 +35459,35 @@ index 1b409ff..71a600a 100644
                          wd.y,
 -                        wd.w,
 -                        label,
--                        held.map_or(*value, |h| h.1),
+-                        shown,
 -                        hover || dragging,
+-                        is_focused,
+-                        self.can_change_value && is_focused,
+-                        true,
+-                        dragging,
 +                        32.0,
 +                        32.0,
 +                        u32::MAX,
-+                    );
+                     );
+-                    crate::widgets::last_narratable(|n| {
+-                        narrate_widget(n, s, wd, hover, list_key, framebuffer);
+-                    });
+-                }
+-                WKind::ShaderSlider { label, value, name } => {
+-                    let label = fitted.as_ref().map_or(label, |f| &f.0);
+-                    let held = self.shader_dragging.as_ref().filter(|(n, _)| n == name);
+-                    let dragging = held.is_some();
+-                    ui::slider(
+-                        batch,
 +                    let name_color = if *active && *on { u32::MAX } else { 0xFFA0A0A0 };
 +                    batch.text_styled(
-+                        atlas,
+                         atlas,
+-                        wd.x,
+-                        wd.y,
+-                        wd.w,
+-                        label,
+-                        held.map_or(*value, |h| h.1),
+-                        hover || dragging,
 +                        &Text::literal(name.clone()),
 +                        wd.x + 35.0,
 +                        wd.y + 1.0,
@@ -34382,7 +35540,7 @@ index 1b409ff..71a600a 100644
 -                    } else {
 -                        batch.text_styled(atlas, text, wd.x, wd.y, *color, true);
 +                        bx += bw + 3.0;
-+                    }
+                     }
 +                    if *update {
 +                        batch.fill(atlas, wd.x + wd.w - 8.0, wd.y + 4.0, 5.0, 5.0, 0xFF55_FFFF);
 +                    }
@@ -34396,19 +35554,27 @@ index 1b409ff..71a600a 100644
 +                        0xFF808080,
 +                        true,
 +                    );
-+                    if !on {
-+                        batch.text_styled(
-+                            atlas,
-+                            &Text::literal("OFF"),
-+                            wd.x + wd.w - 24.0,
-+                            wd.y + 24.0,
-+                            0xFFFF_5555,
-+                            true,
-+                        );
-                     }
++                    // ON/OFF at the row's right edge: tapping this
++                    // zone toggles (touch has no right-click), the
++                    // rest of the row selects.
++                    let (label, color) = if *on {
++                        ("ON", 0xFF55_FF55)
++                    } else {
++                        ("OFF", 0xFFFF_5555)
++                    };
++                    let label_w = atlas.font.width_text(&Text::literal(label));
++                    batch.text_styled(
++                        atlas,
++                        &Text::literal(label),
++                        wd.x + wd.w - 6.0 - label_w,
++                        wd.y + wd.h - 12.0,
++                        color,
++                        true,
++                    );
                  }
                  WKind::LanguageRow {
-@@ -3947,9 +9760,21 @@ impl OptionsUi {
+                     label, selected, ..
+@@ -3947,9 +9784,21 @@ impl OptionsUi {
              if wd.list && (wd.y < top || wd.y + wd.h > bottom) {
                  batch.clip_since(start, 0.0, top, w, bottom);
              }
@@ -34431,7 +35597,7 @@ index 1b409ff..71a600a 100644
              let sx = self.scrollbar_x(w);
              ui::scrollbar(batch, atlas, sx, top, bottom, content, self.scroll);
          }
-@@ -3974,7 +9799,10 @@ impl OptionsUi {
+@@ -3974,7 +9823,10 @@ impl OptionsUi {
              }
              self.language_search = search;
          }
@@ -34443,7 +35609,7 @@ index 1b409ff..71a600a 100644
              let mut search = self.settings_search.clone();
              if self.focus == Some(FocusId::Search) {
                  search.focused = true;
-@@ -3988,9 +9816,16 @@ impl OptionsUi {
+@@ -3988,9 +9840,16 @@ impl OptionsUi {
                  }
              });
              if search.value.is_empty() && !search.focused {
@@ -34461,7 +35627,7 @@ index 1b409ff..71a600a 100644
                      search.text_x(),
                      search.text_y(),
                      u32::MAX,
-@@ -4015,6 +9850,7 @@ impl OptionsUi {
+@@ -4015,6 +9874,7 @@ impl OptionsUi {
          drag: bool,
          right: bool,
      ) -> Vec<Event> {
@@ -34469,7 +35635,7 @@ index 1b409ff..71a600a 100644
          if self.resource_error.is_some() {
              if !drag
                  && !right
-@@ -4124,7 +9960,12 @@ impl OptionsUi {
+@@ -4124,7 +9984,12 @@ impl OptionsUi {
          self.size = size;
          self.framebuffer = framebuffer;
          let mut events = Vec::new();
@@ -34483,7 +35649,7 @@ index 1b409ff..71a600a 100644
              let search = &mut self.settings_search;
              search.focused = ui::hovered((x, y), search.x, search.y, search.width, search.height);
              if search.focused {
-@@ -4183,6 +10024,45 @@ impl OptionsUi {
+@@ -4183,6 +10048,45 @@ impl OptionsUi {
                  self.slider_value = Some((opt, v, Instant::now()));
                  drag_slider(opt, s, v, &mut events);
              }
@@ -34529,7 +35695,7 @@ index 1b409ff..71a600a 100644
              return events;
          }
          // Controller Binds: a click cancels the wait.
-@@ -4202,6 +10082,29 @@ impl OptionsUi {
+@@ -4202,6 +10106,29 @@ impl OptionsUi {
          // accepts other mouse buttons, but is not a widget activation. A pack's option steps
          // back with the other one.
          if right {
@@ -34559,7 +35725,7 @@ index 1b409ff..71a600a 100644
              let name = widgets.iter().find_map(|wd| match &wd.kind {
                  WKind::Button {
                      active: true,
-@@ -4239,6 +10142,25 @@ impl OptionsUi {
+@@ -4239,6 +10166,25 @@ impl OptionsUi {
                  events.push(Event::ButtonClick);
                  events.push(Event::NativePackOptions(pack));
              }
@@ -34585,7 +35751,7 @@ index 1b409ff..71a600a 100644
              return events;
          }
          if ui::scrollbar_thumb(top, bottom, content, self.scroll).is_some()
-@@ -4247,6 +10169,31 @@ impl OptionsUi {
+@@ -4247,6 +10193,31 @@ impl OptionsUi {
              self.scrollbar_drag_y = Some(y);
              return events;
          }
@@ -34617,7 +35783,7 @@ index 1b409ff..71a600a 100644
          for (wd_idx, wd) in widgets.into_iter().enumerate() {
              if !ui::hovered((x, y), wd.x, wd.y, wd.w, wd.h) {
                  continue;
-@@ -4254,146 +10201,241 @@ impl OptionsUi {
+@@ -4254,146 +10225,253 @@ impl OptionsUi {
              if wd.list && (y < top || y >= bottom) {
                  continue;
              }
@@ -34655,6 +35821,18 @@ index 1b409ff..71a600a 100644
 +                if active {
 +                    self.selected_mod = s.mods.installed.get(index).map(|m| m.id.clone());
 +                    events.push(Event::ButtonClick);
++                    // The ON/OFF zone at the row's right edge toggles
++                    // on a plain tap/click; the rest only selects.
++                    // (Right-click anywhere on the row still toggles.)
++                    if x >= wd.x + wd.w - 36.0
++                        && s.mods
++                            .installed
++                            .get(index)
++                            .is_some_and(|m| m.id != "modmenu")
++                    {
++                        s.mods.toggle(index);
++                        events.push(Event::Changed);
++                    }
 +                }
 +                return events;
 +            }
@@ -34674,7 +35852,16 @@ index 1b409ff..71a600a 100644
 -                        Act::Push(p) => {
 -                            if p == Page::ShaderPacks {
 -                                events.push(Event::ListShaderPacks);
--                            }
++                    if let Some(handled) = self.cloth_act(s, &act) {
++                        events.extend(handled);
++                    } else {
++                        match act {
++                            Act::Push(p) => {
++                                if p == Page::ShaderPacks {
++                                    events.push(Event::ListShaderPacks);
++                                }
++                                self.push(p)
+                             }
 -                            self.push(p)
 -                        }
 -                        Act::Done => events.extend(self.back(s)),
@@ -34687,7 +35874,10 @@ index 1b409ff..71a600a 100644
 -                            } else {
 -                                item.cycle(&mut s.extras, right);
 -                                events.push(Event::Changed);
--                            }
++                            Act::Done => events.extend(self.back(s)),
++                            Act::Cycle(opt) => {
++                                events.extend(self.cycle_option(s, opt, right, framebuffer));
+                             }
 -                        }
 -                        Act::Key(name) => self.selected_key = Some(name),
 -                        Act::KeyboardProfile => {
@@ -34701,7 +35891,14 @@ index 1b409ff..71a600a 100644
 -                                s.keypad.bindings.remove(name);
 -                            } else {
 -                                s.keys.set(name, KeyBinds::default_of(name));
--                            }
++                            Act::Extra(item) => {
++                                if let Some(name) = item.key_name() {
++                                    self.selected_key = Some(name);
++                                } else {
++                                    item.cycle(&mut s.extras, right);
++                                    events.push(Event::Changed);
++                                }
+                             }
 -                            events.push(Event::Changed);
 -                        }
 -                        Act::ResetKeys => {
@@ -34709,7 +35906,13 @@ index 1b409ff..71a600a 100644
 -                                s.keypad.bindings.clear();
 -                            } else {
 -                                s.keys.reset_all();
--                            }
++                            Act::Key(name) => self.selected_key = Some(name),
++                            Act::KeyboardProfile => {
++                                s.keypad.enabled = !s.keypad.enabled;
++                                self.scroll = 0.0;
++                                self.selected_key = None;
++                                events.push(Event::Changed);
+                             }
 -                            events.push(Event::Changed);
 -                        }
 -                        Act::PadKey(action) => self.selected_pad_action = Some(action),
@@ -34733,7 +35936,14 @@ index 1b409ff..71a600a 100644
 -                                events.push(Event::NativeSettings(i));
 -                            } else {
 -                                events.push(Event::ModSettings(i));
--                            }
++                            Act::ResetKey(name) => {
++                                if name.starts_with("key.keypad.") {
++                                    s.keypad.bindings.remove(name);
++                                } else {
++                                    s.keys.set(name, KeyBinds::default_of(name));
++                                }
++                                events.push(Event::Changed);
+                             }
 -                        }
 -                        Act::NativeKey(i, k) => {
 -                            self.selected_key = Some(NATIVE_KEY);
@@ -34745,100 +35955,23 @@ index 1b409ff..71a600a 100644
 -                            if let Some(pack) = s.shader_packs.get(i) {
 -                                s.horizon.shader_pack = if s.horizon.shader_pack == pack.file {
 -                                    String::new()
--                                } else {
--                                    pack.file.clone()
--                                };
--                                events.push(Event::ShaderPack);
--                            }
--                        }
--                        Act::OpenShaderPackFolder => events.push(Event::OpenShaderPackFolder),
--                        Act::ShaderOptions => {
--                            s.shader_options = None;
--                            self.push(Page::ShaderOptions);
--                            events.push(Event::OpenShaderOptions);
--                        }
--                        Act::ShaderOption(name) => {
--                            if let Some(options) = &mut s.shader_options {
--                                if self.shift {
--                                    options.reset_option(&name);
-+                    if let Some(handled) = self.cloth_act(s, &act) {
-+                        events.extend(handled);
-+                    } else {
-+                        match act {
-+                            Act::Push(p) => {
-+                                if p == Page::ShaderPacks {
-+                                    events.push(Event::ListShaderPacks);
-+                                }
-+                                self.push(p)
-+                            }
-+                            Act::Done => events.extend(self.back(s)),
-+                            Act::Cycle(opt) => {
-+                                events.extend(self.cycle_option(s, opt, right, framebuffer));
-+                            }
-+                            Act::Extra(item) => {
-+                                if let Some(name) = item.key_name() {
-+                                    self.selected_key = Some(name);
-                                 } else {
--                                    options.cycle(&name, false);
-+                                    item.cycle(&mut s.extras, right);
-+                                    events.push(Event::Changed);
-                                 }
-                             }
--                        }
--                        Act::ShaderScreen(screen) => {
--                            if let Some(options) = &mut s.shader_options {
--                                options.path.push(screen);
-+                            Act::Key(name) => self.selected_key = Some(name),
-+                            Act::KeyboardProfile => {
-+                                s.keypad.enabled = !s.keypad.enabled;
-                                 self.scroll = 0.0;
-+                                self.selected_key = None;
-+                                events.push(Event::Changed);
-                             }
--                        }
--                        Act::ShaderProfile => {
--                            if let Some(options) = &mut s.shader_options {
--                                options.next_profile();
-+                            Act::ResetKey(name) => {
-+                                if name.starts_with("key.keypad.") {
-+                                    s.keypad.bindings.remove(name);
-+                                } else {
-+                                    s.keys.set(name, KeyBinds::default_of(name));
-+                                }
-+                                events.push(Event::Changed);
-                             }
--                        }
--                        Act::ShaderReset => {
--                            if let Some(options) = &mut s.shader_options {
--                                options.reset();
 +                            Act::ResetKeys => {
 +                                if s.keypad.enabled {
 +                                    s.keypad.bindings.clear();
-+                                } else {
+                                 } else {
+-                                    pack.file.clone()
+-                                };
+-                                events.push(Event::ShaderPack);
 +                                    s.keys.reset_all();
 +                                }
 +                                events.push(Event::Changed);
-                             }
--                        }
--                        Act::NativePackOptions(i) => {
--                            self.push(Page::NativePackOptions(i, 0));
--                        }
--                        Act::NativePackOption(pack, option) => {
--                            if let Some(entry) = s.shader_packs.get_mut(pack)
--                                && entry.step_option(option, false, self.shift)
--                            {
--                                events.push(Event::NativePackOptions(pack));
++                            }
 +                            Act::PadKey(action) => self.selected_pad_action = Some(action),
 +                            Act::ResetPadKey(action) => {
 +                                s.controller
 +                                    .bind(action, gamepad::PadSettings::default_of(action));
 +                                events.push(Event::Changed);
-                             }
--                        }
--                        Act::NativePackReset(pack) => {
--                            if let Some(entry) = s.shader_packs.get_mut(pack) {
--                                entry.reset_options();
--                                events.push(Event::NativePackOptions(pack));
++                            }
 +                            Act::ResetPadKeys => {
 +                                s.controller.reset_bindings();
 +                                events.push(Event::Changed);
@@ -34920,39 +36053,79 @@ index 1b409ff..71a600a 100644
 +                                        options.cycle(&name, false);
 +                                    }
 +                                }
-+                            }
+                             }
+-                        }
+-                        Act::OpenShaderPackFolder => events.push(Event::OpenShaderPackFolder),
+-                        Act::ShaderOptions => {
+-                            s.shader_options = None;
+-                            self.push(Page::ShaderOptions);
+-                            events.push(Event::OpenShaderOptions);
+-                        }
+-                        Act::ShaderOption(name) => {
+-                            if let Some(options) = &mut s.shader_options {
+-                                if self.shift {
+-                                    options.reset_option(&name);
+-                                } else {
+-                                    options.cycle(&name, false);
 +                            Act::ShaderScreen(screen) => {
 +                                if let Some(options) = &mut s.shader_options {
 +                                    options.path.push(screen);
 +                                    self.scroll = 0.0;
-+                                }
-+                            }
+                                 }
+                             }
+-                        }
+-                        Act::ShaderScreen(screen) => {
+-                            if let Some(options) = &mut s.shader_options {
+-                                options.path.push(screen);
+-                                self.scroll = 0.0;
 +                            Act::ShaderProfile => {
 +                                if let Some(options) = &mut s.shader_options {
 +                                    options.next_profile();
 +                                }
                              }
+-                        }
+-                        Act::ShaderProfile => {
+-                            if let Some(options) = &mut s.shader_options {
+-                                options.next_profile();
 +                            Act::ShaderReset => {
 +                                if let Some(options) = &mut s.shader_options {
 +                                    options.reset();
 +                                }
-+                            }
+                             }
+-                        }
+-                        Act::ShaderReset => {
+-                            if let Some(options) = &mut s.shader_options {
+-                                options.reset();
 +                            Act::NativePackOptions(i) => {
 +                                self.push(Page::NativePackOptions(i, 0));
-+                            }
+                             }
+-                        }
+-                        Act::NativePackOptions(i) => {
+-                            self.push(Page::NativePackOptions(i, 0));
+-                        }
+-                        Act::NativePackOption(pack, option) => {
+-                            if let Some(entry) = s.shader_packs.get_mut(pack)
+-                                && entry.step_option(option, false, self.shift)
+-                            {
+-                                events.push(Event::NativePackOptions(pack));
 +                            Act::NativePackOption(pack, option) => {
 +                                if let Some(entry) = s.shader_packs.get_mut(pack)
 +                                    && entry.step_option(option, false, self.shift)
 +                                {
 +                                    events.push(Event::NativePackOptions(pack));
 +                                }
-+                            }
+                             }
+-                        }
+-                        Act::NativePackReset(pack) => {
+-                            if let Some(entry) = s.shader_packs.get_mut(pack) {
+-                                entry.reset_options();
+-                                events.push(Event::NativePackOptions(pack));
 +                            Act::NativePackReset(pack) => {
 +                                if let Some(entry) = s.shader_packs.get_mut(pack) {
 +                                    entry.reset_options();
 +                                    events.push(Event::NativePackOptions(pack));
 +                                }
-+                            }
+                             }
 +                            Act::Credits => events.push(Event::Credits),
 +                            Act::CopyAgentDetails => events.push(Event::CopyAgentDetails),
 +                            #[cfg(target_os = "android")]
@@ -34983,7 +36156,7 @@ index 1b409ff..71a600a 100644
                      }
                  }
                  WKind::ShaderSlider { name, .. } => {
-@@ -4416,6 +10458,166 @@ impl OptionsUi {
+@@ -4416,6 +10494,166 @@ impl OptionsUi {
                      self.slider_value = Some((opt, v, Instant::now()));
                      drag_slider(opt, s, v, &mut events);
                  }
@@ -35150,7 +36323,7 @@ index 1b409ff..71a600a 100644
                  WKind::LanguageRow { code, .. } => {
                      self.can_change_value = false;
                      if self.language_choice.as_deref() == Some(code.as_str()) {
-@@ -4424,10 +10626,15 @@ impl OptionsUi {
+@@ -4424,10 +10662,15 @@ impl OptionsUi {
                          self.language_choice = Some(code);
                      }
                  }
@@ -35167,7 +36340,7 @@ index 1b409ff..71a600a 100644
          events
      }
      /// Where a slider's handle sits: its own position while held (or until
-@@ -4445,7 +10652,9 @@ impl OptionsUi {
+@@ -4445,7 +10688,9 @@ impl OptionsUi {
          }
          // AbstractSliderButton suppresses the press sound and plays once on
          // release, even if the pointer has left the widget or its value stayed.
@@ -35178,7 +36351,7 @@ index 1b409ff..71a600a 100644
          let graphics_slider = self.graphics.release();
          let calibration_slider = self.calibration.as_mut().is_some_and(|c| c.release());
          if slider || graphics_slider || calibration_slider {
-@@ -4546,6 +10755,50 @@ impl OptionsUi {
+@@ -4546,6 +10791,50 @@ impl OptionsUi {
              }
              return events;
          }
@@ -35229,7 +36402,7 @@ index 1b409ff..71a600a 100644
          let plain = self.resource_error.is_none()
              && !(self.pack_screen.is_some() && self.stack.last() == Some(&Page::Packs));
          if !plain {
-@@ -4642,6 +10895,21 @@ impl OptionsUi {
+@@ -4642,6 +10931,21 @@ impl OptionsUi {
              self.graphics.scroll(level, s, size.1, amount);
              return;
          }
@@ -35251,7 +36424,7 @@ index 1b409ff..71a600a 100644
          match &mut self.pack_screen {
              Some(p) if self.stack.last() == Some(&Page::Packs) => {
                  p.scroll(cursor.0 as f64, cursor.1 as f64, amount as f64)
-@@ -4741,7 +11009,43 @@ impl OptionsUi {
+@@ -4741,7 +11045,43 @@ impl OptionsUi {
              .map(|c| c.picture(h))
      }
      pub fn back(&mut self, s: &mut Settings) -> Vec<Event> {
@@ -35296,7 +36469,7 @@ index 1b409ff..71a600a 100644
          // A pack's screen goes back to the one that opened it.
          if self.page() == Page::ShaderOptions
              && let Some(options) = &mut s.shader_options
-@@ -4815,7 +11119,12 @@ impl OptionsUi {
+@@ -4815,7 +11155,12 @@ impl OptionsUi {
              p.type_text(&crate::screen_draw::Measure(&atlas.font), text);
              return;
          }
@@ -35310,7 +36483,7 @@ index 1b409ff..71a600a 100644
              self.language_search.insert_text(text);
              self.scroll = 0.0;
          } else if self.page() == Page::SplitProfiles {
-@@ -4842,6 +11151,15 @@ impl OptionsUi {
+@@ -4842,6 +11187,15 @@ impl OptionsUi {
              let m = crate::screen_draw::Measure(&atlas.font);
              return p.shortcut(&m, shortcut, clipboard);
          }
@@ -35326,7 +36499,7 @@ index 1b409ff..71a600a 100644
          if self.page() == Page::Language {
              if self.language_search.shortcut(shortcut, clipboard) {
                  self.scroll = 0.0;
-@@ -5005,10 +11323,134 @@ impl OptionsUi {
+@@ -5005,10 +11359,134 @@ impl OptionsUi {
              return events;
          }
  
@@ -35461,7 +36634,7 @@ index 1b409ff..71a600a 100644
          // Search field text entry when search box is focused
          if self.focus == Some(FocusId::Search) {
              if key != K::Tab && key != K::ArrowDown {
-@@ -5069,7 +11511,16 @@ impl OptionsUi {
+@@ -5069,7 +11547,16 @@ impl OptionsUi {
          for (i, wd) in widgets.iter().enumerate() {
              match wd.kind {
                  WKind::Button { active: true, .. }
@@ -35478,7 +36651,7 @@ index 1b409ff..71a600a 100644
                  | WKind::LanguageRow { .. } => {
                      focusables.push((focus_id(i, wd), [wd.x, wd.y, wd.w, wd.h], wd.list));
                  }
-@@ -5104,7 +11555,7 @@ impl OptionsUi {
+@@ -5104,7 +11591,7 @@ impl OptionsUi {
              };
              let (next_id, rect, in_list) = &focusables[next_idx];
              self.focus = Some(next_id.clone());
@@ -35487,7 +36660,7 @@ index 1b409ff..71a600a 100644
              if *in_list {
                  if rect[1] < top {
                      self.scroll -= (top - rect[1]) + 4.0;
-@@ -5129,6 +11580,45 @@ impl OptionsUi {
+@@ -5129,6 +11616,45 @@ impl OptionsUi {
                      .map_or(150.0, |wd| wd.w);
                  return self.step_slider_option(s, opt, forward, width);
              }
@@ -35533,7 +36706,7 @@ index 1b409ff..71a600a 100644
              // Otherwise, navigate horizontally using 2D focus stepping
              if let Some(fid) = &self.focus {
                  if let Some(cur_pos) = focusables.iter().position(|(id, ..)| id == fid) {
-@@ -5211,9 +11701,39 @@ impl OptionsUi {
+@@ -5211,9 +11737,39 @@ impl OptionsUi {
                      events.extend(self.cycle_option(s, *opt, shift, self.framebuffer));
                      return events;
                  }
@@ -35573,7 +36746,7 @@ index 1b409ff..71a600a 100644
                      match act {
                          Act::Push(p) => {
                              self.focus = None;
-@@ -5265,15 +11785,45 @@ impl OptionsUi {
+@@ -5265,15 +11821,45 @@ impl OptionsUi {
                          Act::ModSettings(i) => {
                              self.focus = None;
                              self.can_change_value = false;
@@ -35621,7 +36794,7 @@ index 1b409ff..71a600a 100644
                          Act::PickShaderPack(i) => {
                              if let Some(pack) = s.shader_packs.get(i) {
                                  s.horizon.shader_pack = if s.horizon.shader_pack == pack.file {
-@@ -5345,7 +11895,23 @@ impl OptionsUi {
+@@ -5345,7 +11931,23 @@ impl OptionsUi {
                          Act::TouchControls => events.push(Event::TouchControls),
                          Act::Credits => events.push(Event::Credits),
                          Act::CopyAgentDetails => events.push(Event::CopyAgentDetails),
@@ -35646,7 +36819,7 @@ index 1b409ff..71a600a 100644
                      }
                      return events;
                  }
-@@ -5822,18 +12388,14 @@ mod tests {
+@@ -5822,18 +12424,14 @@ mod tests {
          let (widgets, ..) = ui.layout(&s, size.0, size.1);
          let rows: Vec<_> = widgets
              .iter()
@@ -35671,7 +36844,7 @@ index 1b409ff..71a600a 100644
              let events = ui.click(
                  &mut s,
                  &atlas,
-@@ -5844,29 +12406,37 @@ mod tests {
+@@ -5844,33 +12442,112 @@ mod tests {
                  false,
                  false,
              );
@@ -35684,22 +36857,6 @@ index 1b409ff..71a600a 100644
                  assert!(events.is_empty());
              }
          }
--        assert!(s.mods.is_on(0));
--        assert!(s.mods.is_on(1));
--        assert!(!s.mods.is_on(2));
--        assert_eq!(s.mods.serialize(), "mod.normal:true\n");
--        let row = rows[0];
--        ui.click(
--            &mut s,
--            &atlas,
--            row.x + 1.0,
--            row.y + 1.0,
--            size,
--            [480, 240],
--            false,
--            false,
--        );
--        assert!(!s.mods.is_on(0));
 +        assert_eq!(ui.selected_mod.as_deref(), Some("normal"));
 +        // r83: no Enabled button in the details pane; right-clicking
 +        // the row toggles (row context), as does the config header.
@@ -35717,16 +36874,105 @@ index 1b409ff..71a600a 100644
 +                ..
 +            }
 +        )));
-+        for want_on in [true, false] {
++        // Installed = on by default; right-click toggles off, then on.
+         assert!(s.mods.is_on(0));
+-        assert!(s.mods.is_on(1));
+-        assert!(!s.mods.is_on(2));
++        for want_on in [false, true] {
 +            let events = ui.click(&mut s, &atlas, rx, ry, size, [480, 240], false, true);
 +            assert!(events.contains(&Event::Changed));
 +            assert_eq!(s.mods.is_on(0), want_on);
 +        }
-+        assert_eq!(s.mods.serialize(), "");
+         assert_eq!(s.mods.serialize(), "mod.normal:true\n");
+-        let row = rows[0];
+-        ui.click(
+-            &mut s,
+-            &atlas,
+-            row.x + 1.0,
+-            row.y + 1.0,
+-            size,
+-            [480, 240],
+-            false,
+-            false,
+-        );
+-        assert!(!s.mods.is_on(0));
          assert!(!ui.back(&mut s).contains(&Event::Close));
          assert_eq!(ui.page(), Page::Main);
      }
-@@ -5919,7 +12489,7 @@ mod tests {
+ 
++    #[test]
++    fn file_mod_tap_toggle_configure_when_off_and_problem_in_details() {
++        let atlas = atlas();
++        let mut s = Settings::default();
++        let mut ui = OptionsUi::default();
++        let size = (640.0, 360.0);
++        s.mods.installed.push(crate::mod_list::Installed {
++            id: "printer".into(),
++            title: "Printer 1.0".into(),
++            description: "Prints schematics. May add blocks.".into(),
++            problem: Some("Stopped: boom".into()),
++            dev: false,
++            has_settings: true,
++            native: None,
++        });
++        // The player's explicit off: Configure still shows (has_settings
++        // from the ui/gui capability), and the failure is in the pane.
++        s.mods.disabled.insert("printer".into());
++        assert!(!s.mods.is_on(0));
++        ui.show(Page::Mods);
++        let (widgets, ..) = ui.layout(&s, size.0, size.1);
++        assert!(widgets.iter().any(|w| matches!(
++            &w.kind,
++            WKind::Text { text, color, .. }
++                if text.plain().contains("Stopped: boom") && *color == 0xFFFF_5555
++        )));
++        let configure = widgets
++            .iter()
++            .find(|w| {
++                !w.list
++                    && matches!(
++                        w.kind,
++                        WKind::Button {
++                            act: Act::ModSettings(0),
++                            ..
++                        }
++                    )
++            })
++            .expect("Configure visible while the file mod is off");
++        let (cx, cy) = (configure.x + 1.0, configure.y + 1.0);
++        let events = ui.click(&mut s, &atlas, cx, cy, size, [640, 360], false, false);
++        // Changed (save + sync_mods restart) strictly before
++        // ModSettings (open), and the mod is on with no false line.
++        let changed = events.iter().position(|e| *e == Event::Changed).unwrap();
++        let open = events
++            .iter()
++            .position(|e| *e == Event::ModSettings(0))
++            .unwrap();
++        assert!(changed < open, "{events:?}");
++        assert!(s.mods.is_on(0) && !s.mods.disabled.contains("printer"));
++        // Tapping the ON/OFF zone (row's right edge) toggles; tapping
++        // the rest of the row only selects.
++        let (widgets, ..) = ui.layout(&s, size.0, size.1);
++        let row = widgets
++            .iter()
++            .find(|w| matches!(w.kind, WKind::ModRow { index: 0, .. }))
++            .unwrap();
++        let (zx, zy) = (row.x + row.w - 10.0, row.y + row.h - 2.0);
++        let (lx, ly) = (row.x + 40.0, row.y + 2.0);
++        let events = ui.click(&mut s, &atlas, zx, zy, size, [640, 360], false, false);
++        assert!(events.contains(&Event::Changed) && !s.mods.is_on(0));
++        assert_eq!(s.mods.serialize(), "mod.printer:false\n");
++        let events = ui.click(&mut s, &atlas, lx, ly, size, [640, 360], false, false);
++        assert!(!events.contains(&Event::Changed) && !s.mods.is_on(0));
++        assert_eq!(ui.selected_mod.as_deref(), Some("printer"));
++        let events = ui.click(&mut s, &atlas, zx, zy, size, [640, 360], false, false);
++        assert!(events.contains(&Event::Changed) && s.mods.is_on(0));
++    }
++
+     #[test]
+     fn opening_a_native_mods_page_asks_the_game_for_its_labels_again() {
+         let atlas = atlas();
+@@ -5919,7 +12596,7 @@ mod tests {
      }
  
      #[test]
@@ -35735,7 +36981,7 @@ index 1b409ff..71a600a 100644
          let atlas = atlas();
          let mut s = Settings::default();
          let mut ui = OptionsUi::default();
-@@ -5941,51 +12511,246 @@ mod tests {
+@@ -5941,51 +12618,246 @@ mod tests {
                  ..
              }
          )));
@@ -35995,7 +37241,7 @@ index 1b409ff..71a600a 100644
              }),
          });
          ui.show(Page::NativeMod(0));
-@@ -6001,7 +12766,7 @@ mod tests {
+@@ -6001,7 +12873,7 @@ mod tests {
              })
          };
          let (label, x, y) = key_label(&mut ui, &s).expect("the key's row");
@@ -36004,7 +37250,7 @@ index 1b409ff..71a600a 100644
          ui.click(
              &mut s,
              &atlas,
-@@ -6018,7 +12783,7 @@ mod tests {
+@@ -6018,7 +12890,7 @@ mod tests {
          );
          assert_eq!(key_label(&mut ui, &s).unwrap().0, "R");
          let saved = crate::mod_list::ModList::parse(&s.mods.serialize());
@@ -36013,7 +37259,7 @@ index 1b409ff..71a600a 100644
      }
  
      fn mode(width: i32, rate: f32) -> crate::window::VideoMode {
-@@ -6943,741 +13708,1739 @@ mod tests {
+@@ -6943,741 +13815,1739 @@ mod tests {
                  ui.click(
                      &mut s,
                      &atlas,
@@ -37405,7 +38651,7 @@ index 1b409ff..71a600a 100644
 +        let (mut s, mut ui) = cloth_ui(rows.clone());
 +        ui.show(Page::Mods);
 +        let mut events = Vec::new();
-+        ui.open_mod_settings(&s, 0, &mut events);
++        ui.open_mod_settings(&mut s, 0, &mut events);
 +        assert_eq!(
 +            events,
 +            vec![Event::NativeScreen(0, "onboarding".into())]
@@ -79643,7 +80889,7 @@ index 29c0861..0d5607f 100644
          env.call_method(activity, "firstFrame", "()V", &[])?;
          Ok(())
 diff --git a/crates/horizon-client/src/android/catalog.rs b/crates/horizon-client/src/android/catalog.rs
-index e17085a..bee6016 100644
+index e17085a..2be1a25 100644
 --- a/crates/horizon-client/src/android/catalog.rs
 +++ b/crates/horizon-client/src/android/catalog.rs
 @@ -72,6 +72,9 @@ pub struct Config {
@@ -79690,6 +80936,42 @@ index e17085a..bee6016 100644
          settings.horizon.resolution_scale = self.render_scale.percent().clamp(25, 100);
          match self.renderer {
              RendererMode::OpenGl => {
+@@ -865,7 +877,7 @@ impl Catalog {
+                         && entry.path().join("horizon-mod.toml").is_file()
+                     {
+                         let rel = format!("horizon-mods/{name}");
+-                        let enabled = on.enabled.contains(&name) && !on.disabled.contains(&name);
++                        let enabled = !on.disabled.contains(&name); // installed = on by default
+                         self.local.push(LocalItem {
+                             kind,
+                             file: rel,
+@@ -900,7 +912,7 @@ impl Catalog {
+                         .strip_suffix(".hmod")
+                         .or_else(|| name.strip_suffix(".hnmod"))
+                         .or_else(|| name.strip_suffix(".jar"))
+-                        .is_some_and(|id| on.enabled.contains(id) && !on.disabled.contains(id)),
++                        .is_some_and(|id| !on.disabled.contains(id)),
+                 };
+                 let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                 let badge = match kind {
+@@ -982,7 +994,7 @@ impl Catalog {
+                 kind: horizon_client::content_files::Kind::Mods,
+                 file: e.file.clone(),
+                 title: format!("{} ({})", e.title, e.version),
+-                enabled: on.enabled.contains(mod_id) && !on.disabled.contains(mod_id),
++                enabled: !on.disabled.contains(mod_id),
+                 size_bytes,
+                 badge: "MOD",
+                 subtitle,
+@@ -1026,7 +1038,7 @@ impl Catalog {
+                     }
+                     !on.disabled.contains(mod_id)
+                 } else {
+-                    on.enabled.contains(mod_id) && !on.disabled.contains(mod_id)
++                    !on.disabled.contains(mod_id)
+                 };
+                 let display_title = horizon_client::jar_transpiler::canonical_horizon_mod_meta(mod_id)
+                     .map(|(t, _)| t.to_owned())
 diff --git a/crates/horizon-client/src/android/chooser.rs b/crates/horizon-client/src/android/chooser.rs
 index 60f580c..d05ca61 100644
 --- a/crates/horizon-client/src/android/chooser.rs
@@ -88428,7 +89710,7 @@ index 995a041..dcfca7e 100644
                  json!({ "mode": "multiplayer-warning", "check": check })
              }
 diff --git a/crates/horizon-client/src/game/android_bundled.rs b/crates/horizon-client/src/game/android_bundled.rs
-index 19c3a0a..e8f2aaa 100644
+index 19c3a0a..dabf419 100644
 --- a/crates/horizon-client/src/game/android_bundled.rs
 +++ b/crates/horizon-client/src/game/android_bundled.rs
 @@ -10,8 +10,8 @@
@@ -88441,7 +89723,7 @@ index 19c3a0a..e8f2aaa 100644
  use horizon_core::position::BlockPos;
  use horizon_world::chunk::BlockState;
  use std::collections::{BTreeMap, BTreeSet, VecDeque};
-@@ -21,105 +21,28 @@ use std::path::PathBuf;
+@@ -21,105 +21,31 @@ use std::path::PathBuf;
  use std::sync::{Mutex, OnceLock};
  use std::time::{Duration, Instant};
  
@@ -88566,10 +89848,13 @@ index 19c3a0a..e8f2aaa 100644
 +// the host check covers it; client-only at runtime.
 +#[path = "android_bundled/zoomify.rs"]
 +pub(super) mod zoomify;
++// ZaRust r134: Mob Plaques (Fuzs, MPL-2.0) embedded, client-only.
++#[path = "android_bundled/mobplaques.rs"]
++pub(super) mod mobplaques;
  
  #[derive(Clone, Debug)]
  pub(crate) struct DynamicHnmod {
-@@ -204,7 +127,12 @@ pub(super) fn parse_dynamic_hnmod(path: &std::path::Path) -> Option<DynamicHnmod
+@@ -204,7 +130,12 @@ pub(super) fn parse_dynamic_hnmod(path: &std::path::Path) -> Option<DynamicHnmod
          .unwrap_or("native_mod");
      let clean_stem = raw_stem
          .find('-')
@@ -88583,7 +89868,7 @@ index 19c3a0a..e8f2aaa 100644
          .map(|i| &raw_stem[..i])
          .unwrap_or(raw_stem);
      let mut mod_id = horizon_client::jar_transpiler::sanitize_mod_id(clean_stem);
-@@ -294,12 +222,15 @@ pub(super) fn parse_dynamic_hnmod(path: &std::path::Path) -> Option<DynamicHnmod
+@@ -294,12 +225,15 @@ pub(super) fn parse_dynamic_hnmod(path: &std::path::Path) -> Option<DynamicHnmod
                          title = t;
                      }
                  }
@@ -88601,7 +89886,7 @@ index 19c3a0a..e8f2aaa 100644
                      if description.is_empty() {
                          description = d;
                      }
-@@ -505,7 +436,9 @@ fn ensure_dynamic_mods_loaded(game: &Game<'_>, force: bool) {
+@@ -505,7 +439,9 @@ fn ensure_dynamic_mods_loaded(game: &Game<'_>, force: bool) {
              };
              for entry in rd.flatten() {
                  let p = entry.path();
@@ -88612,7 +89897,7 @@ index 19c3a0a..e8f2aaa 100644
                      hnmod_paths.push((root.clone(), p));
                  }
              }
-@@ -515,6 +448,13 @@ fn ensure_dynamic_mods_loaded(game: &Game<'_>, force: bool) {
+@@ -515,6 +451,13 @@ fn ensure_dynamic_mods_loaded(game: &Game<'_>, force: bool) {
  
      let mut discovered = BTreeMap::new();
      for (root, path) in hnmod_paths {
@@ -88626,7 +89911,7 @@ index 19c3a0a..e8f2aaa 100644
          let meta = fs::metadata(&path).ok();
          let file_len = meta.as_ref().map_or(0, std::fs::Metadata::len);
          let file_mtime = meta.as_ref().and_then(|m| m.modified().ok());
-@@ -547,7 +487,27 @@ fn ensure_dynamic_mods_loaded(game: &Game<'_>, force: bool) {
+@@ -547,7 +490,28 @@ fn ensure_dynamic_mods_loaded(game: &Game<'_>, force: bool) {
          if let Some(mut parsed) = parsed_opt {
              if matches!(
                  parsed.id.as_str(),
@@ -88638,6 +89923,7 @@ index 19c3a0a..e8f2aaa 100644
 +                    | "minimap"
 +                    | "recipes"
 +                    | "zoomify"
++                    | "mobplaques"
 +                    | "smartf3"
 +                    | "appleskin"
 +                    | "mousetweaks"
@@ -88655,7 +89941,7 @@ index 19c3a0a..e8f2aaa 100644
              ) {
                  continue;
              }
-@@ -589,10 +549,7 @@ fn wr_direction(name: &str) -> Option<[i32; 3]> {
+@@ -589,10 +553,7 @@ fn wr_direction(name: &str) -> Option<[i32; 3]> {
          .map(|(_, d)| *d)
  }
  fn wr_direction_name(d: [i32; 3]) -> Option<&'static str> {
@@ -88667,7 +89953,7 @@ index 19c3a0a..e8f2aaa 100644
  }
  fn wr_axis(name: &str) -> Option<[i32; 3]> {
      WR_AXES.iter().find(|(n, _)| *n == name).map(|(_, d)| *d)
-@@ -860,7 +817,9 @@ fn enchantment_description(ench_id: &str) -> Option<&'static str> {
+@@ -860,7 +821,9 @@ fn enchantment_description(ench_id: &str) -> Option<&'static str> {
      match short {
          "sharpness" => Some("Increases melee attack damage dealt to all targets."),
          "smite" => Some("Increases melee damage against undead mobs (zombies, skeletons, wither)."),
@@ -88678,7 +89964,7 @@ index 19c3a0a..e8f2aaa 100644
          "knockback" => Some("Increases knockback distance when hitting mobs."),
          "fire_aspect" => Some("Sets targets on fire when hit with a melee attack."),
          "looting" => Some("Mobs drop more items and have a higher rare drop chance."),
-@@ -909,11 +868,7 @@ fn enchantment_description(ench_id: &str) -> Option<&'static str> {
+@@ -909,11 +872,8 @@ fn enchantment_description(ench_id: &str) -> Option<&'static str> {
  // ============================================================================
  
  pub(super) fn native_key(game: &mut Game<'_>, key: &str, pressed: bool) {
@@ -88688,10 +89974,11 @@ index 19c3a0a..e8f2aaa 100644
 -        zoom_key::run(&mut *game, key, pressed);
 -    }
 +    zoomify::key(&mut *game, key, pressed);
++    mobplaques::key(&mut *game, key, pressed);
  
      ensure_dynamic_mods_loaded(game, false);
      let mut chat_msg: Option<String> = None;
-@@ -970,19 +925,11 @@ pub(super) fn native_key(game: &mut Game<'_>, key: &str, pressed: bool) {
+@@ -970,19 +930,11 @@ pub(super) fn native_key(game: &mut Game<'_>, key: &str, pressed: bool) {
  }
  
  pub(super) fn native_wheel(game: &mut Game<'_>, steps: f32, claimed: &mut bool) {
@@ -88713,12 +90000,13 @@ index 19c3a0a..e8f2aaa 100644
      if zoom.is_some() {
          return;
      }
-@@ -1003,16 +950,15 @@ pub(super) fn native_zoom(game: &Game<'_>, zoom: &mut Option<NativeZoom>) {
+@@ -1003,16 +955,16 @@ pub(super) fn native_zoom(game: &Game<'_>, zoom: &mut Option<NativeZoom>) {
  }
  
  pub(super) fn native_mods(game: &mut Game<'_>, mods: &mut Vec<NativeMod>) {
 -    let _ = (&game, &mods);
 +    zoomify::list(game, &mut *mods);
++    mobplaques::list(game, &mut *mods);
      #[cfg(target_os = "android")]
 -    {
 -        zoom_list::run(&mut *mods);
@@ -88737,12 +90025,13 @@ index 19c3a0a..e8f2aaa 100644
      if let Ok(guard) = runtime().lock() {
          for m in guard.mods.values() {
              if mods.iter().any(|existing| existing.id == m.id) {
-@@ -1029,14 +975,9 @@ pub(super) fn native_mods(game: &mut Game<'_>, mods: &mut Vec<NativeMod>) {
+@@ -1029,14 +981,10 @@ pub(super) fn native_mods(game: &mut Game<'_>, mods: &mut Vec<NativeMod>) {
  }
  
  pub(super) fn native_settings(game: &mut Game<'_>, mod_id: &str, buttons: &mut Vec<String>) {
 -    let _ = (&game, &mod_id, &buttons);
 +    zoomify::settings(&*game, mod_id, &mut *buttons);
++    mobplaques::settings(&*game, mod_id, &mut *buttons);
      #[cfg(target_os = "android")]
 -    {
 -        zoom_settings::run(&mut *game, mod_id, &mut *buttons);
@@ -88754,7 +90043,7 @@ index 19c3a0a..e8f2aaa 100644
      if !buttons.is_empty() {
          return;
      }
-@@ -1113,8 +1054,14 @@ pub(super) fn native_settings(game: &mut Game<'_>, mod_id: &str, buttons: &mut V
+@@ -1113,8 +1061,14 @@ pub(super) fn native_settings(game: &mut Game<'_>, mod_id: &str, buttons: &mut V
          let show_rim = setting_bool(game, mod_id, "show_rim", true);
          let reach = setting_u32(game, mod_id, "reach", 6);
          buttons.push(format!("Target info HUD: {}", on_off(show_hud)));
@@ -88771,7 +90060,7 @@ index 19c3a0a..e8f2aaa 100644
          buttons.push(format!("Inspection reach: {reach} blocks"));
          return;
      }
-@@ -1132,7 +1079,11 @@ pub(super) fn native_settings(game: &mut Game<'_>, mod_id: &str, buttons: &mut V
+@@ -1132,7 +1086,11 @@ pub(super) fn native_settings(game: &mut Game<'_>, mod_id: &str, buttons: &mut V
      if m.features.contains("rightclickharvest") {
          let enabled = setting_bool(game, mod_id, "enabled", true);
          let radius = setting_u32(game, mod_id, "radius", 1);
@@ -88784,7 +90073,7 @@ index 19c3a0a..e8f2aaa 100644
          buttons.push(format!("Right-click crop harvest: {}", on_off(enabled)));
          buttons.push(format!("Harvest area: {rad_lbl}"));
          return;
-@@ -1205,7 +1156,10 @@ pub(super) fn native_settings(game: &mut Game<'_>, mod_id: &str, buttons: &mut V
+@@ -1205,7 +1163,10 @@ pub(super) fn native_settings(game: &mut Game<'_>, mod_id: &str, buttons: &mut V
              "Sprint mode: {}",
              if sprint_on { "Toggled ON" } else { "Vanilla" }
          ));
@@ -88796,7 +90085,7 @@ index 19c3a0a..e8f2aaa 100644
          return;
      }
  
-@@ -1214,7 +1168,10 @@ pub(super) fn native_settings(game: &mut Game<'_>, mod_id: &str, buttons: &mut V
+@@ -1214,7 +1175,10 @@ pub(super) fn native_settings(game: &mut Game<'_>, mod_id: &str, buttons: &mut V
          let wp = game
              .native_setting(mod_id, "last_waypoint")
              .unwrap_or_else(|| "0,64,0".to_owned());
@@ -88808,7 +90097,7 @@ index 19c3a0a..e8f2aaa 100644
          buttons.push(format!("Set waypoint to current position ({wp})"));
          return;
      }
-@@ -1260,20 +1217,34 @@ pub(super) fn native_settings(game: &mut Game<'_>, mod_id: &str, buttons: &mut V
+@@ -1260,20 +1224,37 @@ pub(super) fn native_settings(game: &mut Game<'_>, mod_id: &str, buttons: &mut V
      buttons.push(format!("Show status on HUD: {}", on_off(show_hud)));
  }
  
@@ -88819,6 +90108,7 @@ index 19c3a0a..e8f2aaa 100644
 +    rows: &mut Vec<horizon_client::mod_list::NativeRow>,
 +) {
 +    zoomify::rows(&*game, mod_id, rows);
++    mobplaques::rows(&*game, mod_id, rows);
 +    #[cfg(target_os = "android")]
 +    r25_settings::rows(game, mod_id, rows);
 +}
@@ -88826,6 +90116,7 @@ index 19c3a0a..e8f2aaa 100644
 +/// A slider/text/color commit on a typed r25/r37 row.
 +pub(super) fn native_settings_value(game: &mut Game<'_>, mod_id: &str, index: usize, value: &str) {
 +    zoomify::value(&*game, mod_id, index, value);
++    mobplaques::value(&*game, mod_id, index, value);
 +    #[cfg(target_os = "android")]
 +    r25_settings::value(game, mod_id, index, value);
 +}
@@ -88833,6 +90124,7 @@ index 19c3a0a..e8f2aaa 100644
  pub(super) fn native_settings_click(game: &mut Game<'_>, mod_id: &str, button: usize) {
 -    let _ = (&game, &mod_id, &button);
 +    zoomify::click(game, mod_id, button);
++    mobplaques::click(game, mod_id, button);
      #[cfg(target_os = "android")]
 -    {
 -        zoom_click::run(&mut *game, mod_id, button);
@@ -88854,7 +90146,7 @@ index 19c3a0a..e8f2aaa 100644
      let Some((features, custom_buttons)) = features_and_custom else {
          return;
      };
-@@ -1581,36 +1552,25 @@ pub(super) fn native_settings_click(game: &mut Game<'_>, mod_id: &str, button: u
+@@ -1581,36 +1562,25 @@ pub(super) fn native_settings_click(game: &mut Game<'_>, mod_id: &str, button: u
      }
  }
  
@@ -88903,7 +90195,7 @@ index 19c3a0a..e8f2aaa 100644
      if *ran {
          return;
      }
-@@ -1628,7 +1588,8 @@ pub(super) fn native_command(game: &mut Game<'_>, command: &str, ran: &mut bool)
+@@ -1628,7 +1598,8 @@ pub(super) fn native_command(game: &mut Game<'_>, command: &str, ran: &mut bool)
                  .map(|m| m.title.clone())
                  .collect();
              if active.is_empty() {
@@ -88913,7 +90205,7 @@ index 19c3a0a..e8f2aaa 100644
              } else {
                  chat_out = Some(format!(
                      "§d[Horizon Native Mods]§r {} active: §a{}",
-@@ -1683,8 +1644,7 @@ pub(super) fn native_tick(game: &mut Game<'_>) {
+@@ -1683,8 +1654,7 @@ pub(super) fn native_tick(game: &mut Game<'_>) {
                  let pct = setting_u32(game, &m.id, "gamma_pct", 1000);
                  want_fullbright = Some((pct as f32 / 100.0).clamp(2.0, 16.0));
              }
@@ -88923,7 +90215,7 @@ index 19c3a0a..e8f2aaa 100644
              {
                  want_toggle_sprint = true;
              }
-@@ -1707,7 +1667,8 @@ pub(super) fn native_tick(game: &mut Game<'_>) {
+@@ -1707,7 +1677,8 @@ pub(super) fn native_tick(game: &mut Game<'_>) {
  
          let has_eat_anim = guard.mods.values().any(|m| {
              game.native_on(&m.id)
@@ -88933,7 +90225,7 @@ index 19c3a0a..e8f2aaa 100644
                  && setting_bool(game, &m.id, "enabled", true)
          });
          if has_eat_anim && game.using.is_some() {
-@@ -1748,7 +1709,11 @@ pub(super) fn native_tick(game: &mut Game<'_>) {
+@@ -1748,7 +1719,11 @@ pub(super) fn native_tick(game: &mut Game<'_>) {
                      guard.last_thunder_sound_tick = game_time;
                      guard.thunder_rumble_ticks = if thunder > 0.15 { 36 } else { 18 };
                      let vol = if thunder > 0.15 { 3.5 } else { 1.6 };
@@ -88946,7 +90238,7 @@ index 19c3a0a..e8f2aaa 100644
                      play_thunder = Some(([p.x + 12.0, p.y + 18.0, p.z - 10.0], vol, pitch, 4));
                  }
              }
-@@ -1829,15 +1794,34 @@ pub(super) fn native_hud(
+@@ -1829,15 +1804,34 @@ pub(super) fn native_hud(
      use horizon_client::extras::Corner;
  
      let [screen_w, screen_h] = [batch.width, batch.height];
@@ -88987,7 +90279,7 @@ index 19c3a0a..e8f2aaa 100644
  
      let active_mods: Vec<DynamicHnmod> = runtime()
          .lock()
-@@ -1856,7 +1840,10 @@ pub(super) fn native_hud(
+@@ -1856,7 +1850,10 @@ pub(super) fn native_hud(
          .ok()
          .and_then(|g| g.carried_block_name.clone());
      if let Some(cname) = carried_name {
@@ -88999,7 +90291,7 @@ index 19c3a0a..e8f2aaa 100644
          let tw = game.native_text_width(&text) + 12.0;
          let bx = (screen_w - tw) * 0.5;
          let by = screen_h - 58.0;
-@@ -1878,16 +1865,16 @@ pub(super) fn native_hud(
+@@ -1878,16 +1875,16 @@ pub(super) fn native_hud(
                          let pretty = horizon_client::jar_transpiler::title_case_id(raw_id);
                          let mut prop_parts = Vec::new();
                          if setting_bool(game, &m.id, "show_states", true) {
@@ -89021,7 +90313,7 @@ index 19c3a0a..e8f2aaa 100644
                          let line2 = if prop_parts.is_empty() {
                              horizon_client::jar_transpiler::title_case_id(ns)
                          } else {
-@@ -1915,7 +1902,8 @@ pub(super) fn native_hud(
+@@ -1915,7 +1912,8 @@ pub(super) fn native_hud(
          }
  
          // 2. AppleSkin Saturation & Held Food Restoration HUD
@@ -89031,7 +90323,7 @@ index 19c3a0a..e8f2aaa 100644
              if let Some(p) = &game.player {
                  let food = p.health.food.food.max(0);
                  let sat = p.health.food.saturation.max(0.0);
-@@ -2166,7 +2154,10 @@ pub(super) fn native_tooltip(
+@@ -2166,7 +2164,10 @@ pub(super) fn native_tooltip(
              && setting_bool(game, &m.id, "show_container_items", true)
      });
      let container_items = stack.extra.as_ref().map(|d| d.container.as_slice());
@@ -89043,7 +90335,7 @@ index 19c3a0a..e8f2aaa 100644
          let mut counts: BTreeMap<String, u32> = BTreeMap::new();
          for (_, st) in container {
              if st.count > 0 && &*st.item != "minecraft:air" {
-@@ -2335,8 +2326,20 @@ pub(super) fn native_right_click_block(
+@@ -2335,8 +2336,20 @@ pub(super) fn native_right_click_block(
                      && short != "end_portal_frame"
                      && !short.contains("portal")
                      && !short.contains("command_block")
@@ -89066,7 +90358,7 @@ index 19c3a0a..e8f2aaa 100644
                      if let Some(air) = game.pack.assets.registry.default_state("minecraft:air") {
                          let at = BlockPos::new(pos[0], pos[1], pos[2]);
                          let removed = game.with_level(|b, level, ticks| {
-@@ -2385,9 +2388,8 @@ fn game_wrench_turn(game: &mut Game<'_>, pos: [i32; 3], face: [i32; 3]) -> bool
+@@ -2385,9 +2398,8 @@ fn game_wrench_turn(game: &mut Game<'_>, pos: [i32; 3], face: [i32; 3]) -> bool
          let Some(shaped) = shaped.filter(|s| *s != state && !game.world.is_air(*s)) else {
              continue;
          };
@@ -89078,7 +90370,7 @@ index 19c3a0a..e8f2aaa 100644
          if placed {
              let _ = game.process_level_events();
              return true;
-@@ -2745,9 +2747,10 @@ pub(super) fn native_visuals(
+@@ -2745,9 +2757,10 @@ pub(super) fn native_visuals(
      };
  
      // 1. Dynamic Lights when holding light-emitting items
@@ -89092,7 +90384,7 @@ index 19c3a0a..e8f2aaa 100644
      if has_dyn_lights {
          if let (Some(p), Some(held)) = (game.native_player(), game.mod_held_item_id()) {
              let short = held.strip_prefix("minecraft:").unwrap_or(&held);
-@@ -2824,8 +2827,6 @@ impl Game<'_> {
+@@ -2824,8 +2837,6 @@ impl Game<'_> {
  
  #[cfg(target_os = "android")]
  pub(super) fn reset() {
@@ -93298,6 +94590,146 @@ index ece5ec4..0000000
 -pub(super) fn reset() {
 -    SETTINGS.set(None);
 -}
+diff --git a/crates/horizon-client/src/game/android_bundled/mobplaques.rs b/crates/horizon-client/src/game/android_bundled/mobplaques.rs
+new file mode 100644
+index 0000000..aa21e7f
+--- /dev/null
++++ b/crates/horizon-client/src/game/android_bundled/mobplaques.rs
+@@ -0,0 +1,134 @@
++// Mob Plaques (Fuzs, MPL-2.0) embedded client mod glue. Core
++// config/plaque logic lives in `horizon_client::mobplaques`
++// (host-tested); this file wires Mod Menu list row + Configure
++// page, the unbound Toggle Mob Plaques keybind (overlay message
++// `Render Mob Plaques: ON/OFF`, upstream KeyBindingHandler), and
++// the picked-entity state. Plaque drawing is in `game/names.rs`
++// beside the name tags it hangs from. Client-only upstream: a
++// dedicated server (`native_window` false) is a no-op.
++use super::super::Game;
++use super::native_hooks::NativeMod;
++use horizon_client::mobplaques::{self as mp, Config};
++use horizon_client::mod_list::NativeRow;
++use horizon_client::text::{Style, Text};
++use std::sync::Mutex;
++
++static STATE: Mutex<Option<Config>> = Mutex::new(None);
++/// Picked entity (`PickEntityHandler`): entity id + the game tick
++/// the coyote delay runs out (-1 delay keeps it until a new pick).
++static PICKED: Mutex<Option<(u32, i64)>> = Mutex::new(None);
++
++fn with_config<R>(game: &Game<'_>, f: impl FnOnce(&mut Config) -> R) -> R {
++    let mut guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
++    let config = guard.get_or_insert_with(|| Config::read(|key| game.native_setting(mp::ID, key)));
++    f(config)
++}
++
++fn save(game: &Game<'_>, config: &Config) {
++    for (key, value) in config.stored() {
++        game.native_set_setting(mp::ID, key, &value);
++    }
++}
++
++pub(crate) fn active(game: &Game<'_>) -> bool {
++    game.native_window() && game.native_on(mp::ID)
++}
++
++pub(crate) fn config(game: &Game<'_>) -> Config {
++    with_config(game, |c| c.clone())
++}
++
++pub(super) fn list(_game: &Game<'_>, mods: &mut Vec<NativeMod>) {
++    mods.push(NativeMod {
++        id: mp::ID.into(),
++        title: format!("{} {}", mp::NAME, mp::VERSION),
++        description: mp::DESCRIPTION.into(),
++        keys: mp::KEYS.iter().map(|k| k.map(String::from)).collect(),
++    });
++}
++
++pub(super) fn settings(game: &Game<'_>, mod_id: &str, buttons: &mut Vec<String>) {
++    if mod_id == mp::ID {
++        buttons.extend(with_config(game, |c| c.labels()));
++    }
++}
++
++pub(super) fn rows(game: &Game<'_>, mod_id: &str, out: &mut Vec<NativeRow>) {
++    if mod_id == mp::ID {
++        out.extend(with_config(game, |c| c.rows()));
++    }
++}
++
++pub(super) fn click(game: &mut Game<'_>, mod_id: &str, button: usize) {
++    if mod_id != mp::ID {
++        return;
++    }
++    let config = with_config(game, |c| {
++        c.click(button);
++        c.clone()
++    });
++    save(game, &config);
++}
++
++pub(super) fn value(game: &Game<'_>, mod_id: &str, index: usize, raw: &str) {
++    if mod_id != mp::ID {
++        return;
++    }
++    let config = with_config(game, |c| {
++        c.value(index, raw);
++        c.clone()
++    });
++    save(game, &config);
++}
++
++/// `KeyBindingHandler`: toggle `allow_rendering`, save, overlay
++/// message `Render Mob Plaques: ON` (green) / `OFF` (red).
++pub(super) fn key(game: &mut Game<'_>, key: &str, pressed: bool) {
++    if !pressed || !active(game) {
++        return;
++    }
++    let bound = game.native_mod_key(mp::ID, mp::KEYS[0][0], mp::KEYS[0][2]);
++    if bound != key {
++        return;
++    }
++    let config = with_config(game, |c| {
++        c.allow_rendering = !c.allow_rendering;
++        c.clone()
++    });
++    save(game, &config);
++    let mut text = Text::literal("Render Mob Plaques: ");
++    text.push(Text::styled(
++        if config.allow_rendering { "ON" } else { "OFF" },
++        Style::color(if config.allow_rendering {
++            0x55FF55
++        } else {
++            0xFF5555
++        }),
++    ));
++    game.titles.overlay = Some(text);
++    game.titles.overlay_time = 60;
++    game.titles.overlay_animated = false;
++}
++
++/// `PickEntityHandler`: remember the crosshair mob (the caller
++/// passes this frame's pick, if any) for `picked_entity_delay`
++/// seconds; -1 keeps it until a new pick. Returns the picked id
++/// still in its coyote window at `now` (game ticks).
++pub(crate) fn picked(config: &Config, pick: Option<u32>, now: i64) -> Option<u32> {
++    let mut guard = PICKED.lock().unwrap_or_else(|p| p.into_inner());
++    if let Some(id) = pick {
++        let until = if config.picked_entity_delay < 0 {
++            i64::MAX
++        } else {
++            now + i64::from(config.picked_entity_delay) * 20
++        };
++        *guard = Some((id, until));
++    }
++    match *guard {
++        Some((id, until)) if now <= until => Some(id),
++        _ => {
++            *guard = None;
++            None
++        }
++    }
++}
 diff --git a/crates/horizon-client/src/game/android_bundled/mousetweaks/LICENSE b/crates/horizon-client/src/game/android_bundled/mousetweaks/LICENSE
 new file mode 100644
 index 0000000..a5eadb9
@@ -104912,7 +106344,7 @@ index 7ef8923..709433e 100644
          self.mods.playing = playing;
      }
 diff --git a/crates/horizon-client/src/game/mods.rs b/crates/horizon-client/src/game/mods.rs
-index f019d1c..2775489 100644
+index f019d1c..e84538d 100644
 --- a/crates/horizon-client/src/game/mods.rs
 +++ b/crates/horizon-client/src/game/mods.rs
 @@ -29,8 +29,10 @@ use {
@@ -104995,26 +106427,38 @@ index f019d1c..2775489 100644
      ] {
          for found in horizon_mods::find(&extra_dir) {
              if !paths.contains(&found) {
-@@ -319,11 +354,15 @@ pub(super) fn content_root(
+@@ -306,6 +341,9 @@ pub(super) fn content_root(
+     }
+     paths.retain(|p| !dev.contains(p));
+     paths.extend(dev.iter().cloned());
++    let mut preferred = native.clone();
++    preferred.extend(dev.iter().cloned());
++    let paths = dedupe_mod_paths(paths, &preferred);
+     let mut known = None;
+     let mut mods: Vec<ContentMod> = Vec::new();
+     let announce = !horizon_protocol::mod_list::is_set();
+@@ -319,12 +357,14 @@ pub(super) fn content_root(
          if !native.contains(path) && native_ids.contains(&m.id) && !dev.contains(path) {
              continue;
          }
 -        let on = if native.contains(path) {
-+        let on = if native.contains(path) || m.id == "chunkloaders" {
-+            // ZaRust: Chunk Loaders content is embedded in the engine
-+            // (written above), so it is on by default on every side —
-+            // a dedicated server has no Android default-on and no
-+            // enabled list, and without the content its recipes, loot
-+            // and menu never load there.
-             !disabled.contains(&m.id)
-         } else {
+-            !disabled.contains(&m.id)
+-        } else {
 -            enabled.contains(&m.id)
 -                || (!disabled.contains(&m.id) && cfg!(target_os = "android"))
-+            enabled.contains(&m.id) || (!disabled.contains(&m.id) && cfg!(target_os = "android"))
-         } || dev.contains(path);
+-        } || dev.contains(path);
++        // Installed = on by default (WORKLIST 138), content included,
++        // on every side: only the player's explicit `mod.<id>:false`
++        // (the disabled set) turns it off. Chunk Loaders' embedded
++        // content and native content follow the same rule, so a
++        // dedicated server with no enabled list still loads them.
++        // `enabled` (explicit-on lines) no longer gates anything.
++        let _ = enabled;
++        let on = !disabled.contains(&m.id) || dev.contains(path);
          if !on
              || !m.capabilities.contains(&Capability::Registries)
-@@ -381,7 +420,7 @@ pub(super) fn content_root(
+             || mods.iter().any(|c| c.id == m.id)
+@@ -381,7 +421,7 @@ pub(super) fn content_root(
              }
          }
      }
@@ -105023,7 +106467,7 @@ index f019d1c..2775489 100644
          Ok(out) => {
              if announce {
                  horizon_protocol::mod_list::set_local(announced);
-@@ -556,7 +595,11 @@ fn native_mods_detail(built: &str) -> Option<String> {
+@@ -556,7 +596,11 @@ fn native_mods_detail(built: &str) -> Option<String> {
      (!list.is_empty()).then_some(list)
  }
  
@@ -105036,7 +106480,138 @@ index f019d1c..2775489 100644
      let info: serde_json::Value = serde_json::from_str(built).unwrap_or_default();
      let in_build = |id: &str| {
          info["mods"]
-@@ -709,10 +752,13 @@ impl Game<'_> {
+@@ -590,6 +634,95 @@ fn not_built(dir: &std::path::Path, built: &str, rows: &[mod_list::Installed]) -
+     out
+ }
+ 
++/// A file mod that declares a settings surface (`ui` widgets page or
++/// `gui` canvas screen): Configure shows even while it is off, and
++/// clicking it turns the mod on first (WORKLIST 138).
++fn manifest_has_settings(m: &horizon_mods::Manifest) -> bool {
++    m.capabilities
++        .iter()
++        .any(|c| matches!(c, horizon_mods::Capability::Ui | horizon_mods::Capability::Gui))
++}
++
++/// The manifest id at `path`, reading only `horizon-mod.toml` (never
++/// the wasm): dedupe must not double the startup read of every mod.
++fn manifest_id(path: &std::path::Path) -> Option<String> {
++    let text = if path.is_dir() {
++        std::fs::read_to_string(path.join(horizon_mods::manifest::MANIFEST)).ok()?
++    } else {
++        use std::io::Read;
++        let file = std::fs::File::open(path).ok()?;
++        let mut zip = zip::ZipArchive::new(file).ok()?;
++        let mut entry = zip.by_name(horizon_mods::manifest::MANIFEST).ok()?;
++        let mut text = String::new();
++        entry.read_to_string(&mut text).ok()?;
++        text
++    };
++    horizon_mods::Manifest::parse(&text).ok().map(|m| m.id)
++}
++
++/// One path per mod id across every scan root (WORKLIST 138): the
++/// same `.hmod` dropped in `mods/`, `horizon-mods/` and a profile
++/// root used to load (and list) once per copy, so an old copy could
++/// shadow the new one's icon/settings. `preferred` paths (dev mods,
++/// native content) always win; otherwise the newest mtime wins, a
++/// tie goes to the package that ships an icon, then to the first
++/// found. Unreadable packages keep their row (it says why). Kept
++/// paths stay in scan order.
++fn dedupe_mod_paths(paths: Vec<PathBuf>, preferred: &[PathBuf]) -> Vec<PathBuf> {
++    let ids: Vec<Option<String>> = paths.iter().map(|p| manifest_id(p)).collect();
++    let mut groups: std::collections::BTreeMap<&str, Vec<usize>> = Default::default();
++    for (i, id) in ids.iter().enumerate() {
++        if let Some(id) = id {
++            groups.entry(id.as_str()).or_default().push(i);
++        }
++    }
++    let rank = |i: usize, id: &str| {
++        let path = &paths[i];
++        let mtime = std::fs::metadata(if path.is_dir() {
++            path.join(horizon_mods::manifest::MANIFEST)
++        } else {
++            path.clone()
++        })
++        .and_then(|m| m.modified())
++        .ok();
++        (
++            preferred.contains(path),
++            mtime,
++            horizon_mods::Package::icon_png(path, id).is_some(),
++        )
++    };
++    let mut keep = vec![true; paths.len()];
++    for (id, group) in groups {
++        if group.len() < 2 {
++            continue;
++        }
++        let mut best = group[0];
++        let mut best_rank = rank(best, id);
++        for &i in &group[1..] {
++            let r = rank(i, id);
++            if r > best_rank {
++                best = i;
++                best_rank = r;
++            }
++        }
++        for &i in &group {
++            if i != best {
++                keep[i] = false;
++                log::warn!(
++                    "mods: duplicate mod {id}: ignoring {} in favour of {}",
++                    paths[i].display(),
++                    paths[best].display()
++                );
++            }
++        }
++    }
++    paths
++        .into_iter()
++        .zip(keep)
++        .filter_map(|(path, keep)| keep.then_some(path))
++        .collect()
++}
++
+ impl Game<'_> {
+     pub(super) fn sync_native_switches(&self) {
+         for id in horizon_client::mod_api::mod_ids() {
+@@ -616,7 +749,25 @@ impl Game<'_> {
+         let Some(applied) = self.mods.applied.clone() else {
+             return;
+         };
+-        let wanted = self.settings.mods.enabled.clone();
++        // Default-on: a content mod with no line is wanted too, not
++        // only the explicit-on set, or toggling it off would compare
++        // equal and never live-switch. Dev mods are always wanted.
++        let mut wanted = self.settings.mods.enabled.clone();
++        wanted.extend(
++            self.mods
++                .content_ids
++                .iter()
++                .filter(|id| !self.settings.mods.disabled.contains(*id))
++                .cloned(),
++        );
++        wanted.extend(
++            self.settings
++                .mods
++                .installed
++                .iter()
++                .filter(|row| row.dev && !row.id.is_empty())
++                .map(|row| row.id.clone()),
++        );
+         if applied == wanted {
+             return;
+         }
+@@ -689,6 +840,7 @@ impl Game<'_> {
+         }
+         paths.retain(|p| !self.mods.dev.contains(p));
+         paths.extend(self.mods.dev.iter().cloned());
++        let paths = dedupe_mod_paths(paths, &self.mods.dev);
+         let (mut content_ids, mut live_ids): (
+             std::collections::BTreeSet<String>,
+             std::collections::BTreeSet<String>,
+@@ -709,10 +861,13 @@ impl Game<'_> {
                                  problem: None,
                                  dev: false,
                                  has_settings: false,
@@ -105054,7 +106629,43 @@ index f019d1c..2775489 100644
                              };
                          }
                          return mod_list::Installed {
-@@ -802,6 +848,9 @@ impl Game<'_> {
+@@ -736,20 +891,33 @@ impl Game<'_> {
+                     live_ids.insert(m.id.clone());
+                 }
+                 let dev = self.mods.dev.contains(path);
++                if let Some(png) = horizon_mods::Package::icon_png(path, &m.id) {
++                    horizon_client::modmenu::register_external_icon(&m.id, &png);
++                }
+                 mod_list::Installed {
+                     id: m.id.clone(),
+                     title: format!("{} {}", m.name, m.version),
+                     description: m.description.clone(),
+                     problem: None,
+                     dev,
+-                    has_settings: false,
++                    // Configure shows for a ui/gui file mod even
++                    // while off; clicking it turns it on first.
++                    has_settings: manifest_has_settings(m),
+                     native: None,
+                 }
+             })
+             .collect();
+         (self.mods.content_ids, self.mods.live_ids) = (content_ids, live_ids);
+         if self.mods.applied.is_none() {
+-            self.mods.applied = Some(self.settings.mods.enabled.clone());
++            // What content_root actually loaded: explicit-on plus
++            // every default-on file row (dev included).
++            let mut applied = self.settings.mods.enabled.clone();
++            for (i, row) in self.settings.mods.installed.iter().enumerate() {
++                if row.native.is_none() && !row.id.is_empty() && self.settings.mods.is_on(i) {
++                    applied.insert(row.id.clone());
++                }
++            }
++            self.mods.applied = Some(applied);
+         }
+         self.list_native_mods();
+         self.sync_native_switches();
+@@ -802,6 +970,9 @@ impl Game<'_> {
      pub(super) fn mods_chat(&mut self, _line: &str) {}
      pub(super) fn draw_mod_panels(&self, _batch: &mut HudBatch, _corners: &mut Corners) {}
      pub(super) fn open_mod_screen(&mut self, _owner: usize, _settings: bool) {}
@@ -105064,7 +106675,7 @@ index f019d1c..2775489 100644
      pub(super) fn close_mod_screen(&mut self, _tell: bool) {}
      pub(super) fn draw_mod_screen(&mut self, _batch: &mut HudBatch) {}
      pub(super) fn mod_screen_click(&mut self, _button: winit::event::MouseButton) {}
-@@ -824,6 +873,20 @@ impl Game<'_> {
+@@ -824,8 +995,23 @@ impl Game<'_> {
                  paths.push(found);
              }
          }
@@ -105084,19 +106695,65 @@ index f019d1c..2775489 100644
 +        }
          paths.retain(|p| !dev.contains(p));
          paths.extend(dev.iter().cloned());
++        let paths = dedupe_mod_paths(paths, dev);
          // A dev mod is on whatever the list says.
-@@ -888,6 +951,10 @@ impl Game<'_> {
+         let dev_ids: Vec<String> = dev
+             .iter()
+@@ -835,9 +1021,13 @@ impl Game<'_> {
+         // A native mod of the same id (one built into this game) takes over.
+         let mut native = Vec::new();
+         self.native_mods(&mut native);
+-        let enabled = &self.settings.mods.enabled;
++        // Installed = on by default (WORKLIST 138): only the
++        // player's explicit `mod.<id>:false` keeps a file mod off.
++        // A dev mod is on regardless; a native mod of the same id
++        // still shadows the file copy.
++        let disabled = &self.settings.mods.disabled;
+         let on = |id: &str| {
+-            (enabled.contains(id) || dev_ids.iter().any(|d| d == id))
++            (!disabled.contains(id) || dev_ids.iter().any(|d| d == id))
+                 && !native.iter().any(|n| n.id == id)
+         };
+         let mods = Mods::load_for(self.mod_runs(), &paths, on, vanilla_command);
+@@ -888,20 +1078,34 @@ impl Game<'_> {
                          native: None,
                      };
                  };
+-                // What it may do first: the row cuts long descriptions.
 +                // The package's own original icon for Mod Menu.
 +                if let Some(png) = horizon_mods::Package::icon_png(&e.path, &m.id) {
 +                    horizon_client::modmenu::register_external_icon(&m.id, &png);
 +                }
-                 // What it may do first: the row cuts long descriptions.
++                // The mod's own description first (the row cuts long
++                // text, so the generic capability line must not push
++                // the original summary off it); what it may do follows
++                // for the details pane.
                  let may: Vec<&str> = m.capabilities.iter().map(|c| c.describe()).collect();
                  let may = if may.is_empty() {
-@@ -933,9 +1000,15 @@ impl Game<'_> {
+                     "Asks for nothing.".to_owned()
+                 } else {
+                     format!("May {}.", may.join(", "))
+                 };
++                let description = if m.description.trim().is_empty() {
++                    may
++                } else {
++                    format!("{} {may}", m.description.trim())
++                };
+                 Installed {
+                     id: m.id.clone(),
+                     title: format!("{} {}", m.name, m.version),
+-                    description: format!("{may} {}", m.description).trim().to_owned(),
++                    description,
+                     problem,
+                     dev: dev.contains(&e.path),
+-                    has_settings: e.has_ui_settings(),
++                    // Running settings widgets, or a declared ui/gui
++                    // surface while off (Configure turns it on first).
++                    has_settings: e.has_ui_settings() || manifest_has_settings(m),
+                     native: None,
+                 }
+             })
+@@ -933,9 +1137,15 @@ impl Game<'_> {
      }
  
      /// After the options changed: restart the mods if the list of the ones
@@ -105114,7 +106771,7 @@ index f019d1c..2775489 100644
              .mods
              .mods
              .entries()
-@@ -943,16 +1016,7 @@ impl Game<'_> {
+@@ -943,16 +1153,7 @@ impl Game<'_> {
              .filter(|e| e.status != Status::Off)
              .filter_map(|e| Some(e.manifest.as_ref()?.id.as_str()))
              .collect();
@@ -105132,7 +106789,7 @@ index f019d1c..2775489 100644
              self.start_mods();
          }
      }
-@@ -1018,8 +1082,158 @@ impl Game<'_> {
+@@ -1018,8 +1219,158 @@ impl Game<'_> {
              known_recipes,
              placing: self.mod_recipe_screen(),
              creative: self.creative,
@@ -105212,8 +106869,8 @@ index f019d1c..2775489 100644
 +            Screen::Inventory => "minecraft:inventory".into(),
 +            Screen::Creative => "minecraft:creative_inventory".into(),
 +            _ => String::new(),
-         }
-     }
++        }
++    }
 +    fn mod_player_state(&self) -> Option<PlayerState> {
 +        use horizon_client::command::args::GameMode as Mode;
 +        let p = self.player.as_ref()?;
@@ -105269,8 +106926,8 @@ index f019d1c..2775489 100644
 +        let view: Box<dyn std::any::Any> = view;
 +        if let Ok(lent) = view.downcast::<LentClient>() {
 +            self.world.chunks = lent.chunks;
-+        }
-+    }
+         }
+     }
 +    /// Entities for `client-world.entities-in-box`, as of now.
 +    fn mod_entities(&self) -> Vec<EntityInfo> {
 +        self.mobs
@@ -105291,7 +106948,7 @@ index f019d1c..2775489 100644
      /// The first block along the player's view within
      /// [`horizon_mods::RAYCAST_MAX`] and its distance from the eye
      /// (`game.raycast`): through the loaded chunks as the crosshair's ray
-@@ -1136,7 +1350,9 @@ impl Game<'_> {
+@@ -1136,7 +1487,9 @@ impl Game<'_> {
          self.tick_sandbox_mod_use();
          let snapshot = self.mod_snapshot();
          self.mods.mods.set_snapshot(snapshot);
@@ -105301,7 +106958,7 @@ index f019d1c..2775489 100644
          self.show_mod_output();
      }
      /// Restarts the dev mods rebuilt since the last check, once a second.
-@@ -1173,7 +1389,9 @@ impl Game<'_> {
+@@ -1173,7 +1526,9 @@ impl Game<'_> {
              let snapshot = self.mod_snapshot();
              self.mods.mods.set_snapshot(snapshot);
          }
@@ -105311,7 +106968,7 @@ index f019d1c..2775489 100644
          self.show_mod_output();
      }
      /// `/command` typed in chat: true when a mod owns it.
-@@ -1184,7 +1402,10 @@ impl Game<'_> {
+@@ -1184,7 +1539,10 @@ impl Game<'_> {
          // The command may follow a teleport in the same tick.
          let snapshot = self.mod_snapshot();
          self.mods.mods.set_snapshot(snapshot);
@@ -105323,7 +106980,7 @@ index f019d1c..2775489 100644
              return false;
          }
          self.show_mod_output();
-@@ -1192,7 +1413,9 @@ impl Game<'_> {
+@@ -1192,7 +1550,9 @@ impl Game<'_> {
      }
      /// A chat line the player received.
      pub(super) fn mods_chat(&mut self, line: &str) {
@@ -105333,7 +106990,7 @@ index f019d1c..2775489 100644
          self.show_mod_output();
      }
      /// What mods showed: client mods' lines into the chat, server mods'
-@@ -1272,14 +1495,49 @@ impl Game<'_> {
+@@ -1272,14 +1632,50 @@ impl Game<'_> {
                      }
                      continue;
                  }
@@ -105380,13 +107037,14 @@ index f019d1c..2775489 100644
 +                    .iter()
 +                    .find(|e| e.manifest.as_ref().is_some_and(|m| m.id == row.id))
 +                {
-+                    row.has_settings = e.has_ui_settings();
++                    row.has_settings = e.has_ui_settings()
++                        || e.manifest.as_ref().is_some_and(manifest_has_settings);
 +                }
 +            }
          }
      }
      /// A mod's line in the window's chat; not through system_message: a mod
-@@ -1296,6 +1554,199 @@ impl Game<'_> {
+@@ -1296,6 +1692,199 @@ impl Game<'_> {
              focused,
          );
      }
@@ -105586,7 +107244,7 @@ index f019d1c..2775489 100644
      /// The mods' HUD panels, stacked with the extras in their corners.
      pub(super) fn draw_mod_panels(&self, batch: &mut HudBatch, corners: &mut Corners) {
          for panel in self.mods.mods.panels() {
-@@ -1404,6 +1855,9 @@ impl Game<'_> {
+@@ -1404,6 +1993,9 @@ impl Game<'_> {
      /// A key while a mod screen is up: true when a key row waited for
      /// it (Key Binds: Escape binds none).
      pub(super) fn mod_screen_key(&mut self, key: KeyCode) -> bool {
@@ -105596,7 +107254,7 @@ index f019d1c..2775489 100644
          if self
              .mods
              .screen
-@@ -1441,6 +1895,15 @@ impl Game<'_> {
+@@ -1441,6 +2033,15 @@ impl Game<'_> {
      }
      /// A mod pushes its screen (`ui.open-screen`), or Options > Mods opens
      /// its settings page (`settings`, the mod's `installed` index).
@@ -105612,7 +107270,7 @@ index f019d1c..2775489 100644
      pub(super) fn open_mod_screen(&mut self, owner: usize, settings: bool) {
          // Only the settings page is drawn at the title (Options > Mods); a
          // mod's own screen waits for a world.
-@@ -1457,6 +1920,9 @@ impl Game<'_> {
+@@ -1457,6 +2058,9 @@ impl Game<'_> {
          }
          self.mods.screen = Some(ModScreen {
              owner,
@@ -105622,7 +107280,7 @@ index f019d1c..2775489 100644
              settings,
              under: self.screen,
              scrolls: Vec::new(),
-@@ -1474,7 +1940,9 @@ impl Game<'_> {
+@@ -1474,7 +2078,9 @@ impl Game<'_> {
          let Some(ms) = self.mods.screen.take() else {
              return;
          };
@@ -105633,7 +107291,7 @@ index f019d1c..2775489 100644
              self.open_options_at(self.options_from_title, Page::Mods);
          } else {
              self.screen = ms.under;
-@@ -1490,6 +1958,10 @@ impl Game<'_> {
+@@ -1490,6 +2096,10 @@ impl Game<'_> {
      /// The mod's screen or settings page: its title over widgets stacked
      /// down the middle, a Done button, Esc to leave (vanilla's menus).
      pub(super) fn draw_mod_screen(&mut self, batch: &mut HudBatch) {
@@ -105644,7 +107302,7 @@ index f019d1c..2775489 100644
          let Some(ms) = self.mods.screen.as_mut() else {
              // The screen was dropped while it was up: back to the world,
              // mouse held again like any return to Playing.
-@@ -1652,6 +2124,10 @@ impl Game<'_> {
+@@ -1652,6 +2262,10 @@ impl Game<'_> {
      /// A click on the mod screen: Done leaves it, a `list` row is the mod's
      /// `ui-events::select`.
      pub(super) fn mod_screen_click(&mut self, button: MouseButton) {
@@ -105655,7 +107313,7 @@ index f019d1c..2775489 100644
          // Key Binds: a mouse button pressed while waiting binds it.
          if self
              .mods
-@@ -1730,6 +2206,10 @@ impl Game<'_> {
+@@ -1730,6 +2344,10 @@ impl Game<'_> {
      }
      /// The wheel over a `list` scrolls it.
      pub(super) fn mod_screen_scroll(&mut self, delta: f32) {
@@ -105666,7 +107324,7 @@ index f019d1c..2775489 100644
          let (w, h) = self.gui_size();
          let cursor = self.cursor;
          let Some(ms) = self.mods.screen.as_mut() else {
-@@ -1755,6 +2235,411 @@ impl Game<'_> {
+@@ -1755,6 +2373,411 @@ impl Game<'_> {
              list_i += 1;
          }
      }
@@ -106078,7 +107736,7 @@ index f019d1c..2775489 100644
  }
  
  /// A mod screen's `list` rows in its frame at (`x`, `wy`), `wh` high, scrolled by `scroll`: the
-@@ -1852,45 +2737,6 @@ mod tests {
+@@ -1852,45 +2875,6 @@ mod tests {
      }
  }
  
@@ -106124,7 +107782,62 @@ index f019d1c..2775489 100644
  /// A mod gave `block` block entity `id`, but the block's template has none,
  /// so breaking it would never remove it: the block gets none.
  pub(super) fn warn_no_block_entity(block: &str, id: &str) {
-@@ -1956,3 +2802,535 @@ mod tests {
+@@ -1924,6 +2908,54 @@ mod tests {
+         zip.finish().unwrap();
+     }
+ 
++    #[test]
++    fn duplicate_mod_ids_dedupe_to_newest_then_icon_then_preferred() {
++        let dir = std::env::temp_dir().join(format!("horizon-dedupe-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let write = |name: &str, icon: bool, secs: u64| {
++            let text = "id = \"printer\"\nname = \"Printer\"\nversion = \"1\"\n"
++                .to_owned()
++                + "api = \"0.1\"\ncapabilities = []\n";
++            let files: &[(&str, &[u8])] = if icon {
++                &[("assets/litematica_printer/icon.png", b"PNG")]
++            } else {
++                &[]
++            };
++            let path = dir.join(name);
++            std::fs::write(
++                &path,
++                horizon_mods::Package::write_files(&text, Some(b"\0asm"), files).unwrap(),
++            )
++            .unwrap();
++            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
++            file.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
++                .unwrap();
++            path
++        };
++        let old_icon = write("old.hmod", true, 100);
++        let new_plain = write("new.hmod", false, 200);
++        let broken = dir.join("broken.hmod");
++        std::fs::write(&broken, "not a zip").unwrap();
++        // Newest wins even without an icon; the unreadable row stays.
++        assert_eq!(
++            dedupe_mod_paths(vec![old_icon.clone(), broken.clone(), new_plain.clone()], &[]),
++            vec![broken.clone(), new_plain.clone()]
++        );
++        // Same mtime: the package with an icon wins.
++        let tie_plain = write("tie.hmod", false, 100);
++        assert_eq!(
++            dedupe_mod_paths(vec![tie_plain, old_icon.clone()], &[]),
++            vec![old_icon.clone()]
++        );
++        // A preferred (dev/native) copy wins whatever its mtime.
++        assert_eq!(
++            dedupe_mod_paths(vec![new_plain, old_icon.clone()], std::slice::from_ref(&old_icon)),
++            vec![old_icon]
++        );
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++
+     #[test]
+     fn native_mods_installed_but_not_built_get_a_row_saying_so() {
+         let dir = std::env::temp_dir().join(format!("horizon-not-built-{}", std::process::id()));
+@@ -1956,3 +2988,535 @@ mod tests {
          std::fs::remove_dir_all(&dir).unwrap();
      }
  }
@@ -106660,6 +108373,384 @@ index f019d1c..2775489 100644
 +        0
 +    }
 +}
+diff --git a/crates/horizon-client/src/game/names.rs b/crates/horizon-client/src/game/names.rs
+index 0045f9f..7c0c38f 100644
+--- a/crates/horizon-client/src/game/names.rs
++++ b/crates/horizon-client/src/game/names.rs
+@@ -398,6 +398,9 @@ impl Game<'_> {
+                 see_through,
+             ));
+         }
++        // Mob Plaques (r134): attribute plaques above living mobs,
++        // hanging from the same name-tag attachment.
++        patches.extend(self.mob_plaque_geometry(camera, alpha, out, see_through));
+         self.map_patches.extend(patches);
+     }
+     /// The lines of one name tag, `o` from the camera: the text at
+@@ -476,6 +479,363 @@ impl Game<'_> {
+     }
+ }
+ 
++impl Game<'_> {
++    /// Mob Plaques `MobPlaqueHandler.onSubmitNameTag`: health/air/
++    /// armor/toughness plaques above (or below) the name tag, at
++    /// `0.025 * plaqueScale` world units per plaque pixel.
++    fn mob_plaque_geometry(
++        &mut self,
++        camera: glam::DVec3,
++        alpha: f64,
++        out: &mut Vec<Vertex>,
++        see_through: &mut Vec<Vertex>,
++    ) -> Vec<horizon_client::font::Patch> {
++        use horizon_client::mobplaques as mp;
++        let mut patches = Vec::new();
++        if !super::android_bundled::mobplaques::active(self) || self.ui.hide_gui {
++            return patches;
++        }
++        let config = super::android_bundled::mobplaques::config(self);
++        if !config.allow_rendering {
++            return patches;
++        }
++        let picked = if config.picked_entity {
++            let pick = self.mob_hit().and_then(|(i, distance)| {
++                let range = config.picked_entity_interaction_range;
++                (range < 0 || distance <= f64::from(range)).then(|| self.mobs[i].id)
++            });
++            super::android_bundled::mobplaques::picked(
++                &config,
++                pick,
++                self.world.game_time,
++            )
++        } else {
++            None
++        };
++        let players: std::collections::HashSet<u32> =
++            self.other_players().iter().map(|(m, _)| m.id).collect();
++        let own_uuid = self.level.player_uuid;
++        // Collect first: drawing needs &self atlas while iterating.
++        struct Draw {
++            at: glam::DVec3,
++            plaques: Vec<mp::Plaque>,
++            distance_sq: f64,
++            light: u8,
++            discrete: bool,
++        }
++        let mut draws = Vec::new();
++        for m in &self.mobs {
++            if !m.alive() || m.removed {
++                continue;
++            }
++            let is_player = players.contains(&m.id) || &*m.kind.id == "minecraft:player";
++            if is_player && !players.contains(&m.id) {
++                continue; // the camera entity never shows plaques
++            }
++            if config.no_plaque_mobs.iter().any(|id| id == &*m.kind.id) {
++                continue;
++            }
++            let max_health = if m.attrs.max_health > 0.0 {
++                m.attrs.max_health
++            } else {
++                m.kind.max_health
++            };
++            if config.hide_at_full_health && m.health >= max_health {
++                continue;
++            }
++            let owner = m.extra.owner.or(m.extra.synced_owner);
++            let tamed = m.extra.tame && owner.is_some();
++            let boss = matches!(
++                &*m.kind.id,
++                "minecraft:ender_dragon"
++                    | "minecraft:wither"
++                    | "minecraft:warden"
++                    | "minecraft:elder_guardian"
++            );
++            let mount = matches!(
++                &*m.kind.id,
++                "minecraft:horse"
++                    | "minecraft:donkey"
++                    | "minecraft:mule"
++                    | "minecraft:zombie_horse"
++                    | "minecraft:skeleton_horse"
++                    | "minecraft:pig"
++                    | "minecraft:strider"
++                    | "minecraft:camel"
++                    | "minecraft:camel_husk"
++                    | "minecraft:happy_ghast"
++                    | "minecraft:nautilus"
++                    | "minecraft:zombie_nautilus"
++            );
++            let selected = config.all_mobs
++                || (config.tamed_animals && tamed)
++                || (config.owned_animals
++                    && tamed
++                    && owner.is_some()
++                    && owner == own_uuid)
++                || (config.players && is_player)
++                || (config.monsters
++                    && (m.hostile() || m.kind.category != "creature"
++                        && m.kind.category != "ambient"
++                        && m.kind.category != "water_creature"
++                        && m.kind.category != "water_ambient"
++                        && m.kind.category != "misc"))
++                || (config.bosses && boss)
++                || (config.mounts && mount);
++            if !selected {
++                continue;
++            }
++            if config.picked_entity && picked != Some(m.id) {
++                continue;
++            }
++            // EntityVisibilityHelper.shouldShowName, simplified to
++            // what the client tracks: invisible (unless glowing, on
++            // fire, powered creeper, or wearing equipment) hides.
++            let invisible = m.invisible || m.has_effect("minecraft:invisibility");
++            if invisible && !m.glowing && m.fire_ticks <= 0 {
++                let equipped = m.extra.main_hand.is_some()
++                    || m.extra.off_hand.is_some()
++                    || m.extra.head.is_some()
++                    || m.extra.chest.is_some()
++                    || m.extra.legs.is_some()
++                    || m.extra.feet.is_some();
++                if !equipped {
++                    continue;
++                }
++            }
++            let at = name_tag_at(m, alpha);
++            let distance_sq =
++                glam::DVec3::new(m.position.x, m.position.y, m.position.z)
++                    .distance_squared(camera);
++            let discrete = is_player && m.extra.crouching;
++            let max_distance = if discrete {
++                config.max_render_distance / 2
++            } else {
++                config.max_render_distance
++            };
++            if distance_sq >= f64::from(max_distance).powi(2) {
++                continue;
++            }
++            // Beyond a quarter of the range, line of sight to the
++            // mob's eyes is required (pickVisual).
++            let obstructed = max_distance / 4;
++            if distance_sq >= f64::from(obstructed).powi(2) {
++                // pickVisual: eye to eye, visual blocks only.
++                let eye = glam::DVec3::new(m.position.x, m.eye_y(), m.position.z);
++                let delta = eye - camera;
++                let distance = delta.length();
++                if distance > 0.0 {
++                    let dir = delta / distance;
++                    if self
++                        .clip_ray(camera.to_array(), dir.to_array(), distance)
++                        .is_some()
++                    {
++                        continue;
++                    }
++                }
++            }
++            let (worn_armor, worn_toughness) = m.worn_armor();
++            let values = mp::Values {
++                health: m.health.ceil() as i32,
++                max_health: max_health.ceil() as i32,
++                // Mob absorption amount is not tracked client-side
++                // (only the player's); plaques show health alone.
++                absorption: 0,
++                air: (m.air.max(0)) / 20,
++                max_air: 300 / 20,
++                armor: (m.kind.armor + worn_armor).floor() as i32,
++                toughness: (m.kind.armor_toughness + worn_toughness).floor() as i32,
++            };
++            let heart = mp::heart_sprite(
++                m.has_effect("minecraft:poison"),
++                m.has_effect("minecraft:wither"),
++                m.ticks_frozen >= 140,
++                m.has_effect("minecraft:absorption"),
++                m.extra.saddled && mount,
++                false,
++            );
++            let plaques = mp::plaques(&config, &values, heart);
++            if plaques.is_empty() {
++                continue;
++            }
++            let light = self.world.light(
++                m.position.x.floor() as i32,
++                (m.position.y + f64::from(m.height())).floor() as i32,
++                m.position.z.floor() as i32,
++            );
++            draws.push(Draw {
++                at,
++                plaques,
++                distance_sq,
++                light,
++                discrete,
++            });
++        }
++        for draw in draws {
++            let scale = mp::plaque_scale(&config, draw.distance_sq, 3.0);
++            let unit = NAME_TAG_UNIT * scale;
++            // Plaque box height 11px (font line 9 + 2), rows wrap
++            // at max_plaque_row_width, 2px gaps (upstream).
++            let texts: Vec<Text> = draw
++                .plaques
++                .iter()
++                .map(|plaque| {
++                    let mut text = Text::styled(
++                        plaque.text.clone(),
++                        horizon_client::text::Style::color(plaque.color),
++                    );
++                    let mut sprite_style = horizon_client::text::Style::color(0xFF_FFFF);
++                    sprite_style.inline_object =
++                        Some(horizon_client::text::InlineObject::Atlas {
++                            atlas: "minecraft:gui".into(),
++                            sprite: plaque.sprite.into(),
++                            fallback: String::new(),
++                        });
++                    text.push(Text::styled("\u{fffc}", sprite_style));
++                    text
++                })
++                .collect();
++            let widths: Vec<i32> = texts
++                .iter()
++                .map(|t| self.gui.atlas.font.width_text(t).ceil() as i32 + 2)
++                .collect();
++            let rows = mp::row_widths(&widths, config.max_plaque_row_width);
++            let total_height = rows.len() as f32 * 11.0 + (rows.len() - 1) as f32 * 2.0;
++            // Above the name tag (name text occupies y 0..10 name
++            // units below the attachment; upstream heightOffset
++            // -3 - (height + 2) * 0.5/scale plaque units), or below
++            // it (+23 * 0.5/scale). Converted to plaque pixels
++            // above the attachment point, y down.
++            let top = if config.render_below_name_tag {
++                23.0 * (0.5 / scale) - 3.0
++                    - config.offset_height as f32 * (0.5 / scale)
++            } else {
++                -3.0 - (total_height + 2.0) * (0.5 / scale)
++                    - config.offset_height as f32 * (0.5 / scale)
++            };
++            let o = draw.at - camera;
++            let light = if config.full_brightness {
++                vertex_light(0xFF)
++            } else {
++                vertex_light((draw.light >> 4).max(2) << 4 | (draw.light & 15).max(2))
++            };
++            self.mark_entity(out.len(), "mobplaques:plaque");
++            let mut y = top;
++            for row in &rows {
++                let row_width: i32 =
++                    row.iter().map(|i| widths[*i]).sum::<i32>() + (row.len() - 1) as i32 * 2;
++                let mut x = -row_width as f32 / 2.0;
++                for index in row {
++                    let width = widths[*index] as f32;
++                    // Normal pass, plus the see-through pass when
++                    // behind_walls (upstream submitTextComponent).
++                    patches.extend(self.plaque_quads(
++                        o,
++                        &texts[*index],
++                        x,
++                        y,
++                        width,
++                        0xFF,
++                        config.render_background,
++                        config.render_text_shadow,
++                        0,
++                        light,
++                        unit,
++                        out,
++                    ));
++                    if config.behind_walls && !draw.discrete {
++                        let alpha = if config.full_brightness { 0x80 } else { 0x20 };
++                        patches.extend(self.plaque_quads(
++                            o,
++                            &texts[*index],
++                            x,
++                            y,
++                            width,
++                            alpha,
++                            config.render_background,
++                            config.render_text_shadow,
++                            2,
++                            0,
++                            unit,
++                            see_through,
++                        ));
++                    }
++                    x += width + 2.0;
++                }
++                y += 13.0;
++            }
++        }
++        patches
++    }
++
++    /// One plaque box in plaque pixels (x right, y down from the
++    /// name-tag attachment): background `getBackgroundColor(0.25)`,
++    /// text inset (1, 2), like `MobPlaqueRenderer.submit`.
++    #[allow(clippy::too_many_arguments)]
++    fn plaque_quads(
++        &self,
++        o: glam::DVec3,
++        text: &Text,
++        x: f32,
++        y: f32,
++        width: f32,
++        text_alpha: u32,
++        background: bool,
++        shadow: bool,
++        text_layer: u32,
++        light: u32,
++        unit: f32,
++        out: &mut Vec<Vertex>,
++    ) -> Vec<horizon_client::font::Patch> {
++        const BACKGROUND: u32 = 0x3F00_0000;
++        let (view_yaw, view_pitch) =
++            if self.camera_type == super::perspective::CameraType::ThirdPersonFront {
++                (self.yaw + 180.0, -self.pitch)
++            } else {
++                (self.yaw, self.pitch)
++            };
++        let forward = glam::DVec3::from_array(view_vector(view_yaw, view_pitch));
++        let right = forward.cross(glam::DVec3::Y).normalize_or_zero();
++        let up = right.cross(forward).normalize_or_zero();
++        let away = forward.as_vec3() * 0.002;
++        let o = o.as_vec3();
++        let (r, u) = (right.as_vec3() * unit, up.as_vec3() * unit);
++        let at = |x: f32, y: f32| o + r * x - u * y;
++        let mut batch = HudBatch::new([1, 1]);
++        if background {
++            batch.fill(&self.gui.atlas, x, y, width, 11.0, BACKGROUND);
++        }
++        let behind = batch.vertices.len();
++        batch.text_styled(
++            &self.gui.atlas,
++            text,
++            x + 1.0,
++            y + 2.0,
++            text_alpha << 24 | 0xFF_FFFF,
++            shadow,
++        );
++        for (i, quad) in batch.vertices.as_chunks::<6>().0.iter().enumerate() {
++            let shift = if i * 6 < behind {
++                away
++            } else {
++                glam::Vec3::ZERO
++            };
++            for v in [quad[5], quad[2], quad[1], quad[0]] {
++                out.push(Vertex {
++                    normal: [0; 4],
++                    pos: (at(v.pos[0], v.pos[1]) + shift).to_array(),
++                    uv: v.uv,
++                    layer: text_layer,
++                    color: v.color,
++                    light,
++                    glint_uv: [0.0, 0.0],
++                });
++            }
++        }
++        batch.patches
++    }
++}
++
+ /// `EntityAttachment.NAME_TAG`: `(0, bbHeight, 0)` of the box of the entity's
+ /// current pose, which the submitter lifts 0.5 more, between the last two tick
+ /// positions. The player box is `Pose::dimensions(1.0)`.
 diff --git a/crates/horizon-client/src/game/native_hooks.rs b/crates/horizon-client/src/game/native_hooks.rs
 index f9886ae..d22702b 100644
 --- a/crates/horizon-client/src/game/native_hooks.rs
@@ -108467,7 +110558,7 @@ index 51c4781..eca8b47 100644
          screen: NoResources::new(looked_in),
          pointer: (0.0, 0.0),
 diff --git a/crates/horizon-client/src/game/options.rs b/crates/horizon-client/src/game/options.rs
-index 25f791d..069f17c 100644
+index 25f791d..ba94e95 100644
 --- a/crates/horizon-client/src/game/options.rs
 +++ b/crates/horizon-client/src/game/options.rs
 @@ -180,6 +180,19 @@ impl Game<'_> {
@@ -108540,7 +110631,7 @@ index 25f791d..069f17c 100644
                  Event::ListShaderPacks => {
                      self.settings.shader_packs =
                          horizon_client::shader_pack_list::scan(&Self::shader_packs_dir());
-@@ -430,9 +463,27 @@ impl Game<'_> {
+@@ -430,9 +463,40 @@ impl Game<'_> {
                      let _ = std::fs::create_dir_all(&dir);
                      super::packs::open_folder(&dir);
                  }
@@ -108548,16 +110639,29 @@ index 25f791d..069f17c 100644
 +                Event::ModSettings(i) => {
 +                    // `i` is the installed-row index; the runtime
 +                    // entry index differs once native rows are mixed
-+                    // in, so resolve by mod id.
-+                    let owner = self
-+                        .settings
-+                        .mods
-+                        .installed
-+                        .get(i)
-+                        .and_then(|row| {
-+                            self.mods_entry_index(&row.id)
-+                        })
-+                        .unwrap_or(i);
++                    // in, so resolve by mod id. Configure on an OFF
++                    // file mod turns it on first (WORKLIST 138):
++                    // options_ui already emits Changed before this
++                    // event, and this guard covers any other route.
++                    // sync_mods restarts synchronously, so by the
++                    // time we resolve the entry the mod is running
++                    // and its settings page can open in this handler;
++                    // no pending-open mechanism is needed.
++                    let row = self.settings.mods.installed.get(i).map(|row| {
++                        (
++                            row.id.clone(),
++                            row.native.is_none() && !row.dev && !self.settings.mods.is_on(i),
++                        )
++                    });
++                    let Some((id, turn_on)) = row else {
++                        continue;
++                    };
++                    if turn_on {
++                        self.settings.mods.turn_on(&id);
++                        self.settings.save(&Self::options_path());
++                        self.sync_mods();
++                    }
++                    let owner = self.mods_entry_index(&id).unwrap_or(i);
 +                    self.open_mod_screen(owner, true);
 +                }
                  Event::NativeSettings(i) => self.native_settings_refresh(i),
@@ -108570,7 +110674,7 @@ index 25f791d..069f17c 100644
                  Event::Credits => self.open_win_screen(false, super::win::Finish::Options),
                  Event::Narrator => self.narrator_status_changed(),
              }
-@@ -483,16 +534,39 @@ impl Game<'_> {
+@@ -483,16 +547,39 @@ impl Game<'_> {
      }
      /// Settings that Horizon applies beyond render distance, volume and GUI scale.
      pub(super) fn apply_ui_settings(&mut self) {
@@ -108611,7 +110715,7 @@ index 25f791d..069f17c 100644
              r.improved_transparency = s.improved_transparency;
              let effective_present = if !s.vsync
                  && s.horizon.present_mode == horizon_client::graphics::PresentMode::Fifo
-@@ -590,6 +664,20 @@ impl Game<'_> {
+@@ -590,6 +677,20 @@ impl Game<'_> {
          self.settings.save(&Self::options_path());
          self.apply_ui_settings();
      }
@@ -108632,7 +110736,7 @@ index 25f791d..069f17c 100644
      /// `FramerateLimitTracker.getFramerateLimit`: the Max Framerate option,
      /// throttled when minimised, idle, or in a menu without a world.
      pub(super) fn framerate_limit(&self) -> i32 {
-@@ -618,6 +706,14 @@ impl Game<'_> {
+@@ -618,6 +719,14 @@ impl Game<'_> {
          #[cfg(target_os = "android")]
          let limit = if !self.settings.vsync || self.settings.max_fps >= 260 {
              self.settings.max_fps.max(260) as i32
@@ -108647,7 +110751,7 @@ index 25f791d..069f17c 100644
          } else {
              framerate_limit(self.settings.max_fps as i32, context)
          };
-@@ -644,6 +740,33 @@ impl Game<'_> {
+@@ -644,6 +753,33 @@ impl Game<'_> {
          if (!self.settings.vsync || self.settings.max_fps >= 260)
              && !self.settings.horizon.battery
          {
@@ -110256,10 +112360,10 @@ index 92c0b7a..855ff24 100644
              [origin.0 as i32, origin.1 as i32],
 diff --git a/crates/horizon-client/src/game/r25_inventory.rs b/crates/horizon-client/src/game/r25_inventory.rs
 new file mode 100644
-index 0000000..ba60a8f
+index 0000000..a69ebd8
 --- /dev/null
 +++ b/crates/horizon-client/src/game/r25_inventory.rs
-@@ -0,0 +1,1054 @@
+@@ -0,0 +1,1150 @@
 +//! ZaRust Round 25: the game side of the built-in Mouse Tweaks and Inventory Sorter
 +//! ports (`android_bundled/mousetweaks`, `android_bundled/inventorysorter`; licence
 +//! notes there). A child of `tweaks.rs`, whose hooks the screen already calls: each
@@ -110744,6 +112848,27 @@ index 0000000..ba60a8f
 +    target: sorter::Target,
 +}
 +
++/// Whether a station screen draws an experience cost, mirroring the
++/// drawing in `game/stations.rs` exactly: the anvil draws its cost line
++/// only for a positive cost with a result, or "Too Expensive!" at 40+ in
++/// survival even without one; the enchanting table draws a cost number
++/// for every non-zero offer. Every other station (grindstone, beacon,
++/// smithing, ...) draws no cost label at all.
++fn exp_cost_shown(
++    kind: super::super::stations::Kind,
++    anvil_cost: i32,
++    anvil_result: bool,
++    creative: bool,
++    enchant_costs: [i32; 3],
++) -> bool {
++    use super::super::stations::Kind;
++    match kind {
++        Kind::Anvil => anvil_cost > 0 && (anvil_result || (anvil_cost >= 40 && !creative)),
++        Kind::Enchanting => enchant_costs.iter().any(|cost| *cost != 0),
++        _ => false,
++    }
++}
++
 +impl Game<'_> {
 +    pub(super) fn r25_sorter_on(&self) -> bool {
 +        self.r25_screen() && self.native_on(sorter::ID)
@@ -110882,9 +113007,37 @@ index 0000000..ba60a8f
 +                .is_some_and(|code| self.physical_keys.contains(&code)),
 +        }
 +    }
++    /// Whether the open station screen is showing an experience cost right
++    /// now, by the same condition its drawing uses (`game/stations.rs`):
++    /// the anvil's "Enchantment Cost: N" / "Too Expensive!" line, and the
++    /// enchanting table's per-offer cost numbers. No other station draws a
++    /// cost label (the grindstone and beacon draw none), so they never hide
++    /// the button.
++    fn r25_exp_cost_shown(&self) -> bool {
++        let Some(s) = &self.station else {
++            return false;
++        };
++        exp_cost_shown(
++            s.kind,
++            s.anvil.cost,
++            s.result.is_some(),
++            self.creative,
++            s.offers.costs,
++        )
++    }
 +    fn r25_buttons(&self) -> Vec<Button> {
 +        let s = r25_settings::sorter_settings(self);
 +        if !s.show_sort_button || !self.r25_sort_screen() {
++            return Vec::new();
++        }
++        // Ben, 2026-12-19 (WORKLIST 137): while an experience cost is
++        // shown, the sort button hides temporarily — it sat over the
++        // anvil's cost line — and reappears when no cost is shown. Every
++        // button path (draw, hover/tooltip, press, wheel) goes through
++        // here, so a hidden button is neither drawn nor clickable, in
++        // MCPE and Default alike; positions and the close cross are
++        // untouched.
++        if self.r25_exp_cost_shown() {
 +            return Vec::new();
 +        }
 +        let (hide, _) = self.r25_compat(&s);
@@ -111311,6 +113464,53 @@ index 0000000..ba60a8f
 +            && s.allow_player_inventory_sorting
 +        {
 +            self.r25_sort(sorter::Target::PlayerInventory, false);
++        }
++    }
++}
++
++#[cfg(test)]
++mod exp_cost_tests {
++    use super::exp_cost_shown;
++    use super::super::super::stations::Kind;
++
++    /// WORKLIST 137: the sort button hides exactly while a cost label is
++    /// drawn, and shows again as soon as none is.
++    #[test]
++    fn anvil_cost_label_hides_the_sort_button() {
++        // "Enchantment Cost: 11" with a result (Ben's screenshot).
++        assert!(exp_cost_shown(Kind::Anvil, 11, true, false, [0; 3]));
++        // No cost, or a cost with no result and no line drawn: shown.
++        assert!(!exp_cost_shown(Kind::Anvil, 0, true, false, [0; 3]));
++        assert!(!exp_cost_shown(Kind::Anvil, 0, false, false, [0; 3]));
++        assert!(!exp_cost_shown(Kind::Anvil, 11, false, false, [0; 3]));
++        // "Too Expensive!" at 40+ in survival draws even without a result;
++        // in creative it does not, and the plain cost line needs a result.
++        assert!(exp_cost_shown(Kind::Anvil, 40, false, false, [0; 3]));
++        assert!(!exp_cost_shown(Kind::Anvil, 40, false, true, [0; 3]));
++        assert!(exp_cost_shown(Kind::Anvil, 40, true, true, [0; 3]));
++    }
++
++    #[test]
++    fn enchanting_offer_costs_hide_the_sort_button() {
++        assert!(exp_cost_shown(Kind::Enchanting, 0, false, false, [3, 10, 30]));
++        assert!(exp_cost_shown(Kind::Enchanting, 0, false, false, [0, 0, 30]));
++        assert!(!exp_cost_shown(Kind::Enchanting, 0, false, false, [0; 3]));
++    }
++
++    #[test]
++    fn stations_without_a_cost_label_never_hide_the_sort_button() {
++        // The grindstone and beacon draw no experience cost label, and
++        // neither do the other stations, whatever their inputs hold.
++        for kind in [
++            Kind::Grindstone,
++            Kind::Beacon,
++            Kind::Smithing,
++            Kind::Stonecutter,
++            Kind::Merchant,
++            Kind::Cartography,
++            Kind::Loom,
++        ] {
++            assert!(!exp_cost_shown(kind, 11, true, false, [3, 10, 30]));
 +        }
 +    }
 +}
@@ -130267,7 +132467,7 @@ index fa4540f..b126a61 100644
      for (name, d) in raw {
          let float = |key: &str| -> Result<f32> {
 diff --git a/crates/horizon-client/src/lib.rs b/crates/horizon-client/src/lib.rs
-index 0cccc7a..ba9626c 100644
+index 0cccc7a..477c52b 100644
 --- a/crates/horizon-client/src/lib.rs
 +++ b/crates/horizon-client/src/lib.rs
 @@ -11,17 +11,17 @@ pub mod breathing;
@@ -130281,7 +132481,7 @@ index 0cccc7a..ba9626c 100644
 +    extras, far_rd, fast_hash, fog, font, gfx, ghost_render, graphics, graphics_style, graphics_ui, hdr_calibration, hud,
      hud_layout, hud_overlays, inventory_effects, java_text, jigsaw_block, level_loading, light,
 -    lod, logging, menu_blur, mesher, minimap, mipmap, mod_browser, mod_list, model_library, models,
-+    lod, logging, menu_blur, mesher, minimap, mipmap, mod_browser, mod_list, modmenu, model_library, models,
++    lod, logging, menu_blur, mesher, minimap, mipmap, mod_browser, mobplaques, mod_list, modmenu, model_library, models,
      multiline_edit, native_emissive, options_file, options_fixes, options_ui, overlay, pack_screen,
      packs, par, particles, poi_sections, post_chain, potent_sulfur, preedit, providers,
      screen_draw, screen_effects, sculk, section_mask, settings, shader_options, shader_pack_list,
@@ -148922,7 +151122,7 @@ index 983df73..78259dc 100644
  #[cfg(feature = "runtime")]
  pub use runtime::*;
 diff --git a/crates/horizon-mods/src/manifest.rs b/crates/horizon-mods/src/manifest.rs
-index 432dca2..7d32ccf 100644
+index 432dca2..cf125ad 100644
 --- a/crates/horizon-mods/src/manifest.rs
 +++ b/crates/horizon-mods/src/manifest.rs
 @@ -58,6 +58,77 @@ pub struct Manifest {
@@ -149170,39 +151370,66 @@ index 432dca2..7d32ccf 100644
          Ok(m)
      }
      /// The namespaces the mod's content owns: its id, then `namespaces`.
-@@ -362,6 +545,42 @@ impl Package {
+@@ -362,6 +545,69 @@ impl Package {
          }
          Ok(Package { manifest, wasm })
      }
 +    /// The mod's own Mod Menu icon (`assets/<id>/icon.png`, the
-+    /// Fabric `icon` convention; `<id>` with `-` for `_` and a bare
-+    /// `icon.png` also count), capped at 1 MiB. None when the package
-+    /// ships no icon: Mod Menu then shows its unknown fallback.
++    /// Fabric `icon` convention; `<id>` with `-` for `_`, a bare
++    /// `icon.png`, and finally `assets/<any namespace>/icon.png` --
++    /// e.g. Printer ships `assets/litematica_printer/icon.png` --
++    /// also count), capped at 1 MiB. None when the package ships no
++    /// icon: Mod Menu then shows its unknown fallback.
 +    pub fn icon_png(path: &Path, id: &str) -> Option<Vec<u8>> {
 +        let names = [
 +            format!("assets/{id}/icon.png"),
 +            format!("assets/{}/icon.png", id.replace('_', "-")),
 +            "icon.png".to_owned(),
 +        ];
++        let capped = |bytes: Vec<u8>| (bytes.len() <= 1 << 20).then_some(bytes);
 +        if path.is_dir() {
-+            return names.iter().find_map(|n| {
-+                let bytes = std::fs::read(path.join(n)).ok()?;
-+                (bytes.len() <= 1 << 20).then_some(bytes)
-+            });
++            if let Some(bytes) = names
++                .iter()
++                .find_map(|n| capped(std::fs::read(path.join(n)).ok()?))
++            {
++                return Some(bytes);
++            }
++            // Any namespace, in name order so the pick is stable.
++            let mut dirs: Vec<_> = std::fs::read_dir(path.join("assets"))
++                .ok()?
++                .flatten()
++                .map(|e| e.path())
++                .filter(|d| d.is_dir())
++                .collect();
++            dirs.sort();
++            return dirs
++                .iter()
++                .find_map(|d| capped(std::fs::read(d.join("icon.png")).ok()?));
 +        }
 +        let file = std::fs::File::open(path).ok()?;
 +        let mut zip = zip::ZipArchive::new(file).ok()?;
++        let read = |zip: &mut zip::ZipArchive<std::fs::File>, name: &str| {
++            let f = zip.by_name(name).ok()?;
++            let mut out = Vec::new();
++            (f.take((1 << 20) + 1).read_to_end(&mut out).is_ok())
++                .then(|| capped(out))
++                .flatten()
++        };
 +        for name in &names {
-+            if let Ok(f) = zip.by_name(name) {
-+                let mut out = Vec::new();
-+                if f.take((1 << 20) + 1).read_to_end(&mut out).is_ok()
-+                    && out.len() <= 1 << 20
-+                {
-+                    return Some(out);
-+                }
++            if let Some(bytes) = read(&mut zip, name) {
++                return Some(bytes);
 +            }
 +        }
-+        None
++        let mut any: Vec<String> = zip
++            .file_names()
++            .filter_map(|n| n.ok().map(|n| n.into_owned()))
++            .filter(|n| {
++                let parts: Vec<&str> = n.split('/').collect();
++                parts.len() == 3 && parts[0] == "assets" && parts[2] == "icon.png"
++            })
++            .collect();
++        any.sort();
++        any.iter().find_map(|name| read(&mut zip, name))
 +    }
 +    /// Whether `path` is a code `.hmod` the WASM runtime loads (a
 +    /// readable manifest plus `mod.wasm`): such a file is never a
@@ -149213,7 +151440,49 @@ index 432dca2..7d32ccf 100644
      /// Whether the mod at `path` (a `.hmod` or a folder) has a [`MANIFEST`]: content, or a legacy
      /// WebAssembly mod. A `.hmod` holding only native code has none.
      pub fn has_manifest(path: &Path) -> bool {
-@@ -571,4 +790,57 @@ capabilities = ["game-read", "hud"]
+@@ -555,6 +801,41 @@ capabilities = ["game-read", "hud"]
+         std::fs::remove_dir_all(&dir).unwrap();
+     }
+ 
++    #[test]
++    fn icon_png_falls_back_to_any_namespace() {
++        let dir = std::env::temp_dir().join(format!("horizon-mods-icon-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        // Printer's shape: id `printer`, icon under another namespace.
++        let bytes = Package::write_files(
++            &EXAMPLE.replace("coords_hud", "printer"),
++            Some(b"\0asm"),
++            &[("assets/litematica_printer/icon.png", b"PNGDATA")],
++        )
++        .unwrap();
++        let path = dir.join("printer.hmod");
++        std::fs::write(&path, bytes).unwrap();
++        assert_eq!(Package::icon_png(&path, "printer").as_deref(), Some(&b"PNGDATA"[..]));
++        // The id's own namespace still wins over another namespace.
++        let bytes = Package::write_files(
++            EXAMPLE,
++            Some(b"\0asm"),
++            &[
++                ("assets/aaa/icon.png", b"OTHER"),
++                ("assets/coords_hud/icon.png", b"OWN"),
++            ],
++        )
++        .unwrap();
++        std::fs::write(&path, bytes).unwrap();
++        assert_eq!(Package::icon_png(&path, "coords_hud").as_deref(), Some(&b"OWN"[..]));
++        // Folder form, any namespace.
++        let folder = dir.join("folder-mod");
++        std::fs::create_dir_all(folder.join("assets/some_ns")).unwrap();
++        std::fs::write(folder.join("assets/some_ns/icon.png"), b"FOLDER").unwrap();
++        assert_eq!(Package::icon_png(&folder, "printer").as_deref(), Some(&b"FOLDER"[..]));
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++
+     #[test]
+     fn experimental_capabilities_need_the_opt_in() {
+         let base = "id = \"m\"\nname = \"M\"\nversion = \"1\"\napi = \"0.1\"\n";
+@@ -571,4 +852,57 @@ capabilities = ["game-read", "hud"]
          ))
          .unwrap();
      }

@@ -99060,7 +99060,7 @@ index d96d1a5..f7d3510 100644
      }
  }
 diff --git a/crates/horizon-client/src/game/armor_stands.rs b/crates/horizon-client/src/game/armor_stands.rs
-index b06a096..0542fa5 100644
+index b06a096..56c09cc 100644
 --- a/crates/horizon-client/src/game/armor_stands.rs
 +++ b/crates/horizon-client/src/game/armor_stands.rs
 @@ -89,7 +89,7 @@ impl ArmorStandAssets {
@@ -99072,6 +99072,19 @@ index b06a096..0542fa5 100644
                  else {
                      continue;
                  };
+@@ -693,7 +693,12 @@ impl Game<'_> {
+         }
+         if time - self.armor_stands[i].last_hit > 5 {
+             // First hit: entity event 32, the wobble and the hit sound.
++            // The event is what clients wobble from (`ArmorStand`'s
++            // handleEntityEvent sets lastHit); without broadcasting it
++            // a server stand stood still when hit.
+             self.armor_stands[i].last_hit = time;
++            let id = self.armor_stands[i].id as i32;
++            self.lan_entity_event(id, 32, at);
+             self.audio
+                 .play("minecraft:entity.armor_stand.hit", Some(at), 0.3, 1.0);
+             return true;
 diff --git a/crates/horizon-client/src/game/beacon.rs b/crates/horizon-client/src/game/beacon.rs
 index a148181..db132a5 100644
 --- a/crates/horizon-client/src/game/beacon.rs
@@ -104155,7 +104168,7 @@ index 108dcba..338e355 100644
      /// blocks that also ask that (`BigDripleafBlock.canEntityTilt`).
      pub(super) fn lan_guest_feet(&self) -> Vec<([f64; 3], bool)> {
 diff --git a/crates/horizon-client/src/game/lan_particles.rs b/crates/horizon-client/src/game/lan_particles.rs
-index 93f2e38..965189a 100644
+index 93f2e38..e2d9d93 100644
 --- a/crates/horizon-client/src/game/lan_particles.rs
 +++ b/crates/horizon-client/src/game/lan_particles.rs
 @@ -414,7 +414,9 @@ impl Game<'_> {
@@ -104169,6 +104182,21 @@ index 93f2e38..965189a 100644
              let (world, facts) = (&self.world, self.res.facts());
              self.particles.explosion_blocks(
                  p.center,
+@@ -675,10 +677,10 @@ impl Game<'_> {
+             block_count: block_count as i32,
+             knockback: None,
+             particle: particle(emitter)?,
+-            sound: match hub.registry_id("minecraft:sound_event", sound) {
+-                Some(id) => (id, None),
+-                None => (-1, Some((sound.into(), None))),
+-            },
++            // Inline by name, like `sound_packet`: a registry id can
++            // resolve to a neighbouring event on a client whose
++            // registries differ from the sender's.
++            sound: (-1, Some((sound.into(), None))),
+             block_particles,
+             play_sound: false,
+         })
 diff --git a/crates/horizon-client/src/game/lan_vehicles.rs b/crates/horizon-client/src/game/lan_vehicles.rs
 index 0271c07..98027ad 100644
 --- a/crates/horizon-client/src/game/lan_vehicles.rs
@@ -112504,7 +112532,7 @@ index 470799b..76be1b6 100644
      pub(super) fn recipe_search_value(&mut self) -> String {
          if let Some(edit) = self.recipe_ui.search.as_mut() {
 diff --git a/crates/horizon-client/src/game/remote.rs b/crates/horizon-client/src/game/remote.rs
-index ade68e8..d057b8c 100644
+index ade68e8..ab7d1e5 100644
 --- a/crates/horizon-client/src/game/remote.rs
 +++ b/crates/horizon-client/src/game/remote.rs
 @@ -6,6 +6,9 @@
@@ -113046,7 +113074,24 @@ index ade68e8..d057b8c 100644
                  }));
              }
              C::BlockUpdate(p) => self.server_block(p.pos, p.state),
-@@ -3462,6 +3734,7 @@ impl Game<'_> {
+@@ -3170,9 +3442,14 @@ impl Game<'_> {
+                     horizon_client::lan::playerdata::uuid_ints(p.uuid),
+                 );
+                 self.spawn_entity(p.id, &kind, p.position, rotation);
+-                // Entity.recreateFromPacket: setDeltaMovement(packet.getMovement()).
++                let spawned_object =
++                    self.spawn_remote_object(p.id, &kind, p.position, rotation[0], p.data);
++                // Entity.recreateFromPacket: setDeltaMovement(packet.getMovement()),
++                // after the entity exists (a cart or boat spawned above
++                // would otherwise drop its first velocity, and a cart's
++                // rolling sound reads it).
+                 self.remote_motion(p.id, p.velocity);
+-                if !self.spawn_remote_object(p.id, &kind, p.position, rotation[0], p.data) {
++                if !spawned_object {
+                     self.spawn_remote_projectile(
+                         p.id,
+                         &kind,
+@@ -3462,6 +3739,7 @@ impl Game<'_> {
                                      pl.sprinting = flags & 0x08 != 0;
                                  }
                                  if let Some(r) = self.remote.as_mut() {
@@ -113054,7 +113099,21 @@ index ade68e8..d057b8c 100644
                                      r.own_invisible = flags & 0x20 != 0;
                                  }
                              }
-@@ -3924,7 +4197,16 @@ impl Game<'_> {
+@@ -3777,6 +4055,13 @@ impl Game<'_> {
+                     self.ui.registries.permission = (p.event - 24) as u8;
+                     self.remote_world_options_permission(p.event >= 26);
+                 }
++                // ArmorStand.handleEntityEvent 32: the hurt wobble
++                // (`setupRotations` shakes it for 5 ticks from lastHit).
++                if p.event == 32
++                    && let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == p.id as u32)
++                {
++                    a.last_hit = self.world.game_time;
++                }
+                 // Ravager.handleEntityEvent 69: the roar's puff and push.
+                 if p.event == 69 {
+                     self.remote_ravager_roar(p.id);
+@@ -3924,7 +4209,16 @@ impl Game<'_> {
                      duration: p.duration,
                  };
                  if self.remote.as_ref().is_some_and(|r| r.entity_id == p.id) {
@@ -113072,7 +113131,7 @@ index ade68e8..d057b8c 100644
                  } else if let Some(m) = self.mobs.iter_mut().find(|m| m.id == p.id as u32) {
                      m.swing_hand_modified(hand == Hand::Off, animation);
                  }
-@@ -4014,6 +4296,7 @@ impl Game<'_> {
+@@ -4014,6 +4308,7 @@ impl Game<'_> {
              // another clock (the End's) must not overwrite day_time, or the
              // sky follows game_time and looks inverted vs the server's day.
              C::SetTime(p) => {
@@ -113080,7 +113139,7 @@ index ade68e8..d057b8c 100644
                  self.world.game_time = p.game_time;
                  self.remote_clock_tick();
                  let clock = {
-@@ -4037,6 +4320,16 @@ impl Game<'_> {
+@@ -4037,6 +4332,16 @@ impl Game<'_> {
                          .cloned()
                  };
                  if let Some(c) = clock {
@@ -113097,7 +113156,7 @@ index ade68e8..d057b8c 100644
                      self.world.day_time = c.total_ticks;
                      if let Some(r) = self.remote.as_mut() {
                          r.clock = Some(c.clock);
-@@ -4283,12 +4576,22 @@ impl Game<'_> {
+@@ -4283,12 +4588,22 @@ impl Game<'_> {
                  // The component as sent, translated in the client's own
                  // language. ChatListener.handleOverlay for the action bar.
                  let text = remote_text(&p.content);
@@ -113124,7 +113183,7 @@ index ade68e8..d057b8c 100644
                  }
              }
              C::PlayerChat(p) => {
-@@ -4364,6 +4667,22 @@ impl Game<'_> {
+@@ -4364,6 +4679,22 @@ impl Game<'_> {
                      return Ok(());
                  };
                  let signature = signature.filter(|_| validated == secure_chat::Validated::Signed);
@@ -113147,7 +113206,7 @@ index ade68e8..d057b8c 100644
                  // ChatListener.handlePlayerChatMessage: Only Show Secure Chat
                  // shows the signed content, never the server's replacement.
                  // The narrator says the message's own decorated content
-@@ -4389,14 +4708,30 @@ impl Game<'_> {
+@@ -4389,14 +4720,30 @@ impl Game<'_> {
                      p.unsigned_content.as_ref(),
                      &line,
                  );
@@ -113178,7 +113237,7 @@ index ade68e8..d057b8c 100644
                  self.handle_player_chat(line, None, ChatTrust::Secure, narration);
              }
              C::DeleteChat(p) => self.handle_delete_chat(&p.signature)?,
-@@ -4418,6 +4753,10 @@ impl Game<'_> {
+@@ -4418,6 +4765,10 @@ impl Game<'_> {
                                  r.tab_players.entry(e.uuid).or_insert_with(|| {
                                      horizon_client::tab_list::TabPlayer::new(e.uuid, name.clone())
                                  });
@@ -113189,7 +113248,7 @@ index ade68e8..d057b8c 100644
                                  if let Some(t) = e.properties.iter().find(|p| p.name == "textures")
                                  {
                                      // Without the services' profile property keys a
-@@ -4474,10 +4813,18 @@ impl Game<'_> {
+@@ -4474,10 +4825,18 @@ impl Game<'_> {
                  if let Some(r) = self.remote.as_mut() {
                      for u in p.uuids {
                          r.players.remove(&u);
@@ -113208,7 +113267,7 @@ index ade68e8..d057b8c 100644
                          r.listed.remove(&u);
                      }
                  }
-@@ -4730,6 +5077,29 @@ impl Game<'_> {
+@@ -4730,6 +5089,29 @@ impl Game<'_> {
      /// The player list's view of the connection: the listed players (with
      /// their downloaded skins once ready), online mode, and which players
      /// are in the level with an upside-down name.
@@ -113238,7 +113297,7 @@ index ade68e8..d057b8c 100644
      pub(super) fn remote_tab_players(
          &mut self,
      ) -> Option<(Vec<horizon_client::tab_list::TabPlayer>, bool, Vec<u128>)> {
-@@ -4772,6 +5142,10 @@ impl Game<'_> {
+@@ -4772,6 +5154,10 @@ impl Game<'_> {
      pub(super) fn resolve_inline_profiles(&mut self, profiles: &[serde_json::Value]) {
          use horizon_client::skins;
          for profile in profiles {
@@ -113249,7 +113308,7 @@ index ade68e8..d057b8c 100644
              let skin = skins::head_skin(
                  profile,
                  &mut self.skin_profiles.borrow_mut(),
-@@ -4805,6 +5179,362 @@ impl Game<'_> {
+@@ -4805,6 +5191,362 @@ impl Game<'_> {
              }
          }
      }
@@ -113612,7 +113671,7 @@ index ade68e8..d057b8c 100644
      fn poll_own_profile(&mut self) {
          let Some(r) = self.remote.as_mut() else {
              return;
-@@ -4842,6 +5572,36 @@ impl Game<'_> {
+@@ -4842,6 +5584,36 @@ impl Game<'_> {
              return;
          };
          let local = local.unwrap_or(r.profile);
@@ -113649,7 +113708,7 @@ index ade68e8..d057b8c 100644
          let mut entries = skin_entries(
              &r.level_players,
              &r.skin_textures,
-@@ -4944,6 +5704,70 @@ impl Game<'_> {
+@@ -4944,6 +5716,70 @@ impl Game<'_> {
              }
              capes.insert(local, OFFLINE.into());
          }
@@ -113720,7 +113779,7 @@ index ade68e8..d057b8c 100644
          // PlayerInfo.getSkin: the downloaded skin and its model, else the
          // profile's default skin (DefaultPlayerSkin.get), slim or wide.
          let skin_of = |skins: &HashMap<u128, String>, uuid: u128| match skins.get(&uuid) {
-@@ -5104,6 +5928,22 @@ impl Game<'_> {
+@@ -5104,6 +5940,22 @@ impl Game<'_> {
      /// drawn; if not (new, or its slot taken), its image is queued for upload
      /// again and it is drawn from the next frame.
      fn again_skin(&mut self, location: &str) -> bool {
@@ -113743,7 +113802,7 @@ index ade68e8..d057b8c 100644
          let mut downloads = self.skin_downloads.borrow_mut();
          // A slot without its sprite (the atlas was rebuilt, or the upload
          // never happened) counts as missing, so the skin is stored again.
-@@ -5134,6 +5974,34 @@ impl Game<'_> {
+@@ -5134,6 +5986,34 @@ impl Game<'_> {
      pub(super) fn face_skin(&mut self, uuid: u128, skin: &str) -> String {
          self.drawn_skin(uuid, (skin.to_owned(), false)).0
      }
@@ -113778,7 +113837,22 @@ index ade68e8..d057b8c 100644
      /// ChatType.Bound.decorate (`Decoration::Chat`) and `decorateNarration`
      /// (`Decoration::Narration`): the chat type's decoration from the
      /// server's registry, applied to `content`.
-@@ -5226,6 +6094,16 @@ impl Game<'_> {
+@@ -5194,6 +6074,14 @@ impl Game<'_> {
+         if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id as u32) {
+             // Squid.aiStep derives its body pitch and roll from network motion.
+             m.velocity = v;
++        } else if let Some(c) = self.carts.iter_mut().find(|c| c.id == id as u32) {
++            // The cart's rolling/inside sound volume reads its speed
++            // (`MinecartSoundInstance`); without this a server cart's
++            // velocity stayed zero and it rolled silently. Its steps
++            // (`remote_move_minecart`) carry the same movement.
++            c.velocity = v;
++        } else if let Some(b) = self.boats.iter_mut().find(|b| b.id == id as u32) {
++            b.velocity = v;
+         } else if let Some(d) = self.dropped.iter_mut().find(|d| d.id == id as u32) {
+             d.velocity = v;
+         } else if let Some(f) = self.falling.iter_mut().find(|f| f.id == id as u32) {
+@@ -5226,6 +6114,16 @@ impl Game<'_> {
              self.end.remote_eye_motion(id as u32, velocity);
          }
      }
@@ -113795,7 +113869,7 @@ index ade68e8..d057b8c 100644
      fn apply_remote_health(&mut self) {
          let Some((health, food, saturation)) = self.remote.as_ref().map(|r| r.health) else {
              return;
-@@ -5391,7 +6269,7 @@ impl Game<'_> {
+@@ -5391,7 +6289,7 @@ impl Game<'_> {
      /// player's section is shown once its column is lit; when the level is
      /// ready the loading screen closes and the server hears `PlayerLoaded`
      /// (`notifyPlayerLoaded`).
@@ -113804,7 +113878,7 @@ index ade68e8..d057b8c 100644
          let Some(player) = self.player.as_ref() else {
              return;
          };
-@@ -5430,6 +6308,8 @@ impl Game<'_> {
+@@ -5430,6 +6328,8 @@ impl Game<'_> {
              return;
          }
          r.level_load.finish();
@@ -113813,7 +113887,7 @@ index ade68e8..d057b8c 100644
          if !r.loaded_sent {
              r.loaded_sent = true;
              self.send(S::PlayerLoaded(Empty));
-@@ -5448,13 +6328,21 @@ impl Game<'_> {
+@@ -5448,13 +6348,21 @@ impl Game<'_> {
          // Client mods tick on any server, single player's own included.
          self.tick_mods();
          self.native_net.to_server = 0;
@@ -113835,7 +113909,7 @@ index ade68e8..d057b8c 100644
          Ok(())
      }
  
-@@ -5541,13 +6429,14 @@ impl Game<'_> {
+@@ -5541,13 +6449,14 @@ impl Game<'_> {
          self.tick_client_effects();
          // Player.tick's sleep counter (the darkening and the wake-up fade).
          self.sleep_timer = super::tick_sleep_timer(self.sleep_timer, self.sleeping.is_some());
@@ -113851,7 +113925,7 @@ index ade68e8..d057b8c 100644
          let Some(player) = self.player.as_mut() else {
              return Ok(());
          };
-@@ -5616,6 +6505,7 @@ impl Game<'_> {
+@@ -5616,6 +6525,7 @@ impl Game<'_> {
          // The server sends no passenger's position: they sit where their
          // vehicles are now.
          self.position_riders();
@@ -113859,7 +113933,7 @@ index ade68e8..d057b8c 100644
          // Entity.getFluidInteractionBox asks the vehicle: a boat afloat shelters
          // its passenger's eyes (AbstractBoat.modifyPassengerFluidInteractionBox).
          let boat = self
-@@ -5978,6 +6868,7 @@ impl Game<'_> {
+@@ -5978,6 +6888,7 @@ impl Game<'_> {
          }
      }
      fn tick_remote_entities(&mut self, running: bool) {
@@ -113867,7 +113941,7 @@ index ade68e8..d057b8c 100644
          if running {
              self.tick_text_displays();
              self.tick_remote_ominous_item_spawners();
-@@ -6524,7 +7415,17 @@ impl Game<'_> {
+@@ -6524,7 +7435,17 @@ impl Game<'_> {
          }
      }
      /// LocalPlayer.sendPosition plus input, sprint and held-slot updates.
@@ -113886,7 +113960,7 @@ index ade68e8..d057b8c 100644
          let Some(p) = self.player.as_ref() else {
              return;
          };
-@@ -6917,10 +7818,65 @@ impl Game<'_> {
+@@ -6917,10 +7838,65 @@ impl Game<'_> {
          if self.hands_busy() {
              return;
          }
@@ -113952,7 +114026,7 @@ index ade68e8..d057b8c 100644
      }
  
      /// `Minecraft.startUseItem`'s entity turn for `hand`: Interact goes to
-@@ -6973,7 +7929,18 @@ impl Game<'_> {
+@@ -6973,7 +7949,18 @@ impl Game<'_> {
              }) {
                  self.open_cart_command_block(hit.id as u32);
              }
@@ -113972,7 +114046,7 @@ index ade68e8..d057b8c 100644
                  self.swing_arm();
              }
              return true;
-@@ -6996,7 +7963,11 @@ impl Game<'_> {
+@@ -6996,7 +7983,11 @@ impl Game<'_> {
                  .is_some_and(|r| r.level_players.contains_key(&id));
              if !player && self.remote_mob_takes(i, hand) {
                  self.remote_feed_particles(i, hand);
@@ -113985,7 +114059,7 @@ index ade68e8..d057b8c 100644
                  return true;
              }
          }
-@@ -7006,7 +7977,7 @@ impl Game<'_> {
+@@ -7006,7 +7997,7 @@ impl Game<'_> {
      /// `Minecraft.startUseItem`'s block turn for `hand`: a use that swung drops
      /// the hand (`LocalPlayer.itemUsed`) when it spent the held item or the
      /// player has infinite materials.
@@ -113994,7 +114068,7 @@ index ade68e8..d057b8c 100644
          let before = self.with_hand(hand, |g| g.held().map(|s| s.count));
          let swings = self.swings_started;
          let done = self.remote_use_item_on(hand);
-@@ -7040,22 +8011,13 @@ impl Game<'_> {
+@@ -7040,22 +8031,13 @@ impl Game<'_> {
                      && (self.stack_in(self.selected).is_some() || self.offhand.is_some()))
                  && self.shelf_hit(&hit).is_some();
              let spectator = self.spectator();
@@ -114023,7 +114097,7 @@ index ade68e8..d057b8c 100644
              };
              // DebugStickItem.useOn once the block passed: SUCCESS on the client
              // too (the hand swings below); only the server changes the block.
-@@ -7097,6 +8059,87 @@ impl Game<'_> {
+@@ -7097,6 +8079,87 @@ impl Game<'_> {
                  && held
                      .as_ref()
                      .is_some_and(|s| self.armor_stand_spawn(&hit, s).is_some());
@@ -114111,7 +114185,7 @@ index ade68e8..d057b8c 100644
              let seq = self.next_sequence();
              let cursor = [
                  (hit.point[0] - f64::from(hit.pos[0])) as f32,
-@@ -7166,6 +8209,17 @@ impl Game<'_> {
+@@ -7166,6 +8229,17 @@ impl Game<'_> {
                  // and the click ends.
                  self.with_hand(hand, Game::swing_arm);
                  return true;
@@ -114129,7 +114203,7 @@ index ade68e8..d057b8c 100644
              } else if let Some(stack) = held.as_ref()
                  && (self.predict_item_on_block(stack, &hit)
                      || self.predict_map_on_banner(stack, &hit))
-@@ -7338,19 +8392,39 @@ impl Game<'_> {
+@@ -7338,19 +8412,39 @@ impl Game<'_> {
          &mut self,
          hit: &super::Hit,
          held: Option<&ItemStack>,
@@ -114170,7 +114244,7 @@ index ade68e8..d057b8c 100644
              return (InteractionResult::Pass, DryUse::default());
          }
          // BeehiveBlock.useItemOn: shears or a glass bottle on a full hive
-@@ -7381,15 +8455,16 @@ impl Game<'_> {
+@@ -7381,15 +8475,16 @@ impl Game<'_> {
          let player = self.use_context();
          self.with_level(|b, level, _| {
              let mut level = DryLevel::new(level);
@@ -114196,7 +114270,7 @@ index ade68e8..d057b8c 100644
              (result, (level.changed.into_iter().collect(), level.sounds))
          })
      }
-@@ -7523,6 +8598,23 @@ impl Game<'_> {
+@@ -7523,6 +8618,23 @@ impl Game<'_> {
          let Some(held) = self.with_hand(hand, |g| g.held().cloned()) else {
              return false;
          };
@@ -114220,7 +114294,7 @@ index ade68e8..d057b8c 100644
          let seq = self.next_sequence();
          self.send(S::UseItem(play::UseItem {
              hand: hand_id(hand),
-@@ -7543,6 +8635,13 @@ impl Game<'_> {
+@@ -7543,6 +8655,13 @@ impl Game<'_> {
          if self.with_hand(hand, |g| g.start_mod_use(&held)) {
              return true;
          }
@@ -114234,7 +114308,7 @@ index ade68e8..d057b8c 100644
          // Item.use: Equippable.swapWithEquipmentSlot runs on this client too, so
          // the armor slot and the hand change at once (the server confirms).
          if info.equip_slot.is_some() && self.with_hand(hand, |g| g.equip_from_hand(&held)) {
-@@ -7692,9 +8791,15 @@ impl Game<'_> {
+@@ -7692,9 +8811,15 @@ impl Game<'_> {
                  self.creative || self.projectile_slot("minecraft:crossbow").is_some()
              }
              // TridentItem.use: not about to break, Riptide only in water or rain.
@@ -114251,7 +114325,7 @@ index ade68e8..d057b8c 100644
              }
              // SpyglassItem.use (its sound is the server's).
              "minecraft:spyglass" => true,
-@@ -7718,7 +8823,12 @@ impl Game<'_> {
+@@ -7718,7 +8843,12 @@ impl Game<'_> {
          if start {
              self.start_using_item();
          }
@@ -114265,7 +114339,7 @@ index ade68e8..d057b8c 100644
      }
      /// `InstrumentItem.use` on this client: unless the horn is on cooldown,
      /// it is held up, plays its sound at the player and starts its cooldown.
-@@ -7777,25 +8887,35 @@ impl Game<'_> {
+@@ -7777,25 +8907,35 @@ impl Game<'_> {
              };
              if self.remote_use_item(hand) {
                  self.heights.item_used(hand);
@@ -114302,7 +114376,7 @@ index ade68e8..d057b8c 100644
          }
      }
      /// `LivingEntity.updatingUsingItem` on a server client: an item held in
-@@ -7949,6 +9069,9 @@ impl Game<'_> {
+@@ -7949,6 +9089,9 @@ impl Game<'_> {
                  self.toggles
                      .button(3, pressed, false, self.settings.toggle_use);
                  self.right = self.toggles.is_down(3);
@@ -114312,7 +114386,7 @@ index ade68e8..d057b8c 100644
                  Some(Button::Use)
              }
              MouseButton::Middle => Some(Button::Pick),
-@@ -8305,6 +9428,16 @@ impl Game<'_> {
+@@ -8305,6 +9448,16 @@ impl Game<'_> {
      /// runs the client half of `Item.releaseUsing` (a Riptide launch moves the
      /// player itself). Vanilla reaches it both when the use key is let go and,
      /// in the same tick, when a keybind opens a screen.
@@ -114329,7 +114403,7 @@ index ade68e8..d057b8c 100644
      fn release_remote_use(&mut self) {
          self.send(S::PlayerAction(play::PlayerAction {
              action: 6,
-@@ -9542,6 +10675,425 @@ fn synced_local_use(
+@@ -9542,6 +10695,425 @@ fn synced_local_use(
  
  struct RemoteInputWorld<'g, 'a>(&'g mut Game<'a>);
  
@@ -114755,7 +114829,7 @@ index ade68e8..d057b8c 100644
  struct RemoteUseWorld<'g, 'a>(&'g mut Game<'a>);
  
  impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_> {
-@@ -9550,7 +11102,18 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
+@@ -9550,7 +11122,18 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
          if self.0.pad.touch_shield {
              return false;
          }
@@ -114775,7 +114849,7 @@ index ade68e8..d057b8c 100644
      }
      fn use_block(&mut self) -> bool {
          #[cfg(target_os = "android")]
-@@ -9570,7 +11133,11 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
+@@ -9570,7 +11153,11 @@ impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_
                  return false;
              }
          }
@@ -114788,7 +114862,7 @@ index ade68e8..d057b8c 100644
      }
      fn use_item(&mut self) {
          self.0.remote_use_hands();
-@@ -10422,3 +11989,40 @@ mod tests {
+@@ -10422,3 +12009,40 @@ mod tests {
          }
      }
  }
@@ -129777,6 +129851,39 @@ index 1be5ed8..517edff 100644
          Ok(Some(profile)) => {
              log(
                  "INFO",
+diff --git a/crates/horizon-client/src/lan/containers.rs b/crates/horizon-client/src/lan/containers.rs
+index f3f8ca0..92f1984 100644
+--- a/crates/horizon-client/src/lan/containers.rs
++++ b/crates/horizon-client/src/lan/containers.rs
+@@ -48,8 +48,14 @@ impl Hub {
+         }
+     }
+ 
+-    /// ClientboundSoundPacket for a sound event name (an inline event when
+-    /// the registry does not know it).
++    /// ClientboundSoundPacket for a sound event name. Always sent as an
++    /// inline event by name, never as a registry id: the id is only
++    /// meaningful against the exact `registries.json` the sender read,
++    /// and a client whose prepared resources differ by even one entry
++    /// (another prepare, a modded/custom sound) resolves the id to a
++    /// neighbouring event — a hurt mob then plays some other mob's hurt
++    /// sound (reported as guardian/elder guardian). The name cannot
++    /// shift.
+     pub fn sound_packet(
+         &self,
+         name: &str,
+@@ -59,10 +65,7 @@ impl Hub {
+         source: i32,
+         seed: i64,
+     ) -> C {
+-        let sound = match self.sync.id("minecraft:sound_event", name) {
+-            Some(id) => (id, None),
+-            None => (-1, Some((name.to_owned(), None))),
+-        };
++        let sound = (-1, Some((name.to_owned(), None)));
+         C::Sound(play::Sound {
+             sound,
+             source,
 diff --git a/crates/horizon-client/src/lan/data.rs b/crates/horizon-client/src/lan/data.rs
 index fe14bee..1a4fe16 100644
 --- a/crates/horizon-client/src/lan/data.rs
@@ -129811,6 +129918,145 @@ index fe14bee..1a4fe16 100644
                  continue;
              }
              let mut files = BTreeMap::new();
+diff --git a/crates/horizon-client/src/lan/entity.rs b/crates/horizon-client/src/lan/entity.rs
+index c81b0e3..6dc9581 100644
+--- a/crates/horizon-client/src/lan/entity.rs
++++ b/crates/horizon-client/src/lan/entity.rs
+@@ -11,9 +11,10 @@ use horizon_protocol::{
+     entity_data::{Value, serializer},
+     item::Stack,
+     packets::play::{
+-        self, AddEntity, AttributeSnapshot, EntityPositionSync, MoveEntity, MoveEntityPos,
+-        MoveEntityPosRot, MoveEntityRot, PositionPath, RotateHead, SetEntityData, SetEntityLink,
+-        SetEntityMotion, SetEquipment, SetPassengers, UpdateAttributes, VecDelta,
++        self, AddEntity, AttributeSnapshot, EntityPositionSync, MinecartStep, MoveEntity,
++        MoveEntityPos, MoveEntityPosRot, MoveEntityRot, MoveMinecartAlongTrack, PositionPath,
++        RotateHead, SetEntityData, SetEntityLink, SetEntityMotion, SetEquipment, SetPassengers,
++        UpdateAttributes, VecDelta,
+     },
+ };
+ 
+@@ -214,6 +215,13 @@ struct ServerEntity {
+     track_deltas: bool,
+     arrow: bool,
+     power: Option<f64>,
++    /// A minecart (`AbstractMinecart` on `NewMinecartBehavior`): its moves
++    /// go as the steps it took along the track, played back over the
++    /// update interval, not as a generic move to one position.
++    cart: bool,
++    /// The steps taken since the last update (`NewMinecartBehavior`'s
++    /// queued `MinecartStep`s), one a tick.
++    cart_steps: Vec<MinecartStep>,
+     /// VecDeltaCodec's base: the last position sent.
+     base: [f64; 3],
+     /// lastSentYRot / lastSentXRot / lastSentYHeadRot.
+@@ -271,6 +279,8 @@ impl ServerEntity {
+             track_deltas,
+             arrow: is_arrow(&e.kind),
+             power: acceleration_power(&e.kind),
++            cart: e.kind == "minecraft:minecart" || e.kind.ends_with("_minecart"),
++            cart_steps: Vec::new(),
+             base: e.position,
+             rotation: (pack_degrees(e.pitch), pack_degrees(e.yaw)),
+             head: pack_degrees(e.head_yaw),
+@@ -366,6 +376,20 @@ impl ServerEntity {
+             }));
+             self.leash = e.leash;
+         }
++        // NewMinecartBehavior records one step a tick; the update sends
++        // the queued steps and the client plays them over the interval,
++        // which is what keeps a cart (and its rider's camera, and the
++        // rolling sound's speed) moving evenly between updates instead
++        // of easing toward one position sent every interval.
++        if self.cart {
++            self.cart_steps.push(MinecartStep {
++                position: e.position,
++                movement: e.velocity,
++                yaw: pack_degrees(e.yaw),
++                pitch: pack_degrees(e.pitch),
++                weight: 1.0,
++            });
++        }
+         // SynchedEntityData.isDirty: once for every client.
+         let dirty = e.meta != self.meta;
+         let due = self.interval != 0 && self.tick.is_multiple_of(self.interval);
+@@ -389,6 +413,7 @@ impl ServerEntity {
+                     self.rotation = rotation;
+                 }
+                 self.base = e.position;
++                self.cart_steps.clear();
+                 self.was_riding = true;
+                 self.send_dirty(e, dirty, out);
+                 self.send_head(e, out);
+@@ -406,6 +431,19 @@ impl ServerEntity {
+                 pitch: e.pitch,
+                 on_ground: e.on_ground,
+             };
++            // A minecart's move is its steps (sent on the interval, so
++            // the client always has a full interval of them to play);
++            // only a position sync below replaces them.
++            if self.cart && due && !self.cart_steps.is_empty() {
++                out.push(play::Clientbound::MoveMinecartAlongTrack(
++                    MoveMinecartAlongTrack {
++                        id: e.id,
++                        steps: std::mem::take(&mut self.cart_steps),
++                    },
++                ));
++                self.base = e.position;
++                self.rotation = rotation;
++            }
+             // ServerEntity.createMovePacket.
+             let packet = if e.precise
+                 || self.teleport_delay > 400
+@@ -415,7 +453,12 @@ impl ServerEntity {
+                 self.was_on_ground = e.on_ground;
+                 self.teleport_delay = 0;
+                 self.was_riding = false;
++                self.cart_steps.clear();
+                 Some(play::Clientbound::EntityPositionSync(sync))
++            } else if self.cart {
++                // The steps above carry the move; a generic move as well
++                // would fight their playback on the client.
++                None
+             } else if send_position {
+                 let delta = [0, 1, 2].map(|k| encode(e.position[k]) - encode(self.base[k]));
+                 if delta.iter().any(|v| i16::try_from(*v).is_err()) {
+@@ -1055,6 +1098,35 @@ mod tests {
+         assert!(matches!(jump[0], play::Clientbound::EntityPositionSync(_)));
+     }
+ 
++
++    #[test]
++    fn a_minecart_sends_its_steps_along_the_track() {
++        let mut cart = state(0.0);
++        cart.kind = "minecraft:minecart".into();
++        cart.velocity = [0.4, 0.0, 0.0];
++        let mut s = added(&cart);
++        // One step a tick, sent on the 3-tick update interval for the
++        // client to play back; no generic move packet fights it, and the
++        // steps carry the movement the rolling sound reads.
++        let mut sent = Vec::new();
++        for tick in 1..=7 {
++            cart.position[0] = f64::from(tick) * 0.4;
++            for packet in changes(&mut s, &cart) {
++                match packet {
++                    play::Clientbound::MoveMinecartAlongTrack(p) => sent.push(p),
++                    play::Clientbound::SetEntityMotion(_) => {}
++                    other => panic!("generic move for a cart: {other:?}"),
++                }
++            }
++        }
++        let steps: Vec<_> = sent.iter().flat_map(|p| &p.steps).collect();
++        assert_eq!(sent.len(), 3);
++        assert_eq!(steps.len(), 7);
++        assert_eq!(steps[6].position[0], 2.8);
++        assert_eq!(steps[6].movement, [0.4, 0.0, 0.0]);
++        assert!(steps.iter().all(|step| step.weight == 1.0));
++    }
++
+     #[test]
+     fn a_knocked_back_mob_is_sent_at_once() {
+         let mut s = added(&state(0.0));
 diff --git a/crates/horizon-client/src/lan/hub.rs b/crates/horizon-client/src/lan/hub.rs
 index 3367687..34299ec 100644
 --- a/crates/horizon-client/src/lan/hub.rs
@@ -131078,6 +131324,78 @@ index 6691f3f..f66ee8d 100644
                  .ok()
                  .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
              else {
+diff --git a/crates/horizon-client/src/mobs/species.rs b/crates/horizon-client/src/mobs/species.rs
+index cc2379c..def5f2d 100644
+--- a/crates/horizon-client/src/mobs/species.rs
++++ b/crates/horizon-client/src/mobs/species.rs
+@@ -1716,3 +1716,67 @@ pub fn body_slot(s: Species) -> bool {
+             | Species::Wolf
+     )
+ }
++
++#[cfg(test)]
++mod sound_table_tests {
++    use super::*;
++
++    /// Every species' ambient/hurt/death sounds name its own mob (the
++    /// vanilla aliases aside), and no other species borrows the
++    /// guardian/elder guardian sounds: a swapped table entry would make
++    /// hitting one mob play another mob's hurt sound.
++    #[test]
++    fn voice_sounds_are_not_swapped_between_species() {
++        assert_eq!(
++            def(Species::Guardian).sounds,
++            [
++                "entity.guardian.ambient",
++                "entity.guardian.hurt",
++                "entity.guardian.death"
++            ]
++        );
++        assert_eq!(
++            def(Species::ElderGuardian).sounds,
++            [
++                "entity.elder_guardian.ambient",
++                "entity.elder_guardian.hurt",
++                "entity.elder_guardian.death"
++            ]
++        );
++        // Vanilla aliases: the sound really is another mob's.
++        let alias = |name: &str| match name {
++            "mooshroom" => "cow",
++            "trader_llama" => "llama",
++            "cave_spider" => "spider",
++            _ => name,
++        };
++        for d in ALL {
++            for (slot, kind) in ["ambient", "hurt", "death"].iter().enumerate() {
++                let sound = d.sounds[slot];
++                if sound.is_empty() {
++                    continue;
++                }
++                assert!(
++                    !sound.contains("guardian")
++                        || matches!(d.species, Species::Guardian | Species::ElderGuardian),
++                    "{} borrows a guardian sound: {sound}",
++                    d.name
++                );
++                // `entity.<mob>.<kind>...`, the mob being this species
++                // (or its vanilla alias / baby/variant form).
++                let Some(rest) = sound.strip_prefix("entity.") else {
++                    continue;
++                };
++                let mob = rest.split('.').next().unwrap_or_default();
++                let own = alias(d.name);
++                assert!(
++                    mob == own
++                        || mob == format!("baby_{own}")
++                        || mob.starts_with(&format!("{own}_")),
++                    "{} {kind} sound names another mob: {sound}",
++                    d.name
++                );
++            }
++        }
++    }
++}
 diff --git a/crates/horizon-client/src/mobs/trial_spawner.rs b/crates/horizon-client/src/mobs/trial_spawner.rs
 index d210178..cced434 100644
 --- a/crates/horizon-client/src/mobs/trial_spawner.rs

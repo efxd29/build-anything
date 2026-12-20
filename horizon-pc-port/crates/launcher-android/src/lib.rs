@@ -26,6 +26,17 @@ pub(crate) use ui::{
 /// sampai activity dihancurkan / aplikasi quit.
 #[no_mangle]
 fn android_main(app: gpui_android::AndroidApp) {
+    // Log + panic hook ke folder data eksternal aplikasi
+    // (Android/data/dev.playhorizon.launcher.personal/files/), yang bisa
+    // dibuka dari file manager HP tanpa ADB. Tes M1 pertama force close
+    // sesudah splash tanpa catatan apa pun; iterasi ini tidak boleh buta.
+    let log_dir = app
+        .external_data_path()
+        .or_else(|| app.internal_data_path());
+    if let Some(log_dir) = log_dir {
+        gpui_android::crash_log::install(log_dir);
+    }
+    gpui_android::crash_log::milestone("android_main mulai");
     // Padanan Android untuk direktori rumah desktop: folder data internal
     // aplikasi. Kode launcher membaca rumah lewat `dirs`/`$HOME`, jadi
     // arahkan ke sana sebelum UI membaca setting/data apa pun.
@@ -36,5 +47,9 @@ fn android_main(app: gpui_android::AndroidApp) {
         std::env::set_var("XDG_CACHE_HOME", home.join(".cache"));
     }
     gpui_android::set_android_app(app);
-    ui::run(gpui_android::application());
+    gpui_android::crash_log::milestone("membuat gpui::Application");
+    let application = gpui_android::application();
+    gpui_android::crash_log::milestone("masuk ui::run (event loop)");
+    ui::run(application);
+    gpui_android::crash_log::milestone("ui::run kembali (aplikasi berhenti)");
 }

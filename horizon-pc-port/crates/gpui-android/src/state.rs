@@ -206,8 +206,12 @@ impl Shared {
         // CosmicTextSystem::new memuat font sistem (fontdb membaca
         // /system/fonts di Android); fallback "Roboto" adalah font sistem
         // Android. Font launcher sendiri ditambahkan GPUI lewat add_fonts.
+        // Pemindaian font sistem ini salah satu tersangka layar hitam
+        // ±5 detik di tes M1 pertama; milestone mengukurnya di log.
+        crate::crash_log::milestone("memuat font sistem (CosmicTextSystem)");
         let text_system: std::sync::Arc<dyn PlatformTextSystem> =
             std::sync::Arc::new(CosmicTextSystem::new("Roboto"));
+        crate::crash_log::milestone("font sistem selesai dimuat");
         Rc::new(RefCell::new(Self {
             app,
             dispatcher,
@@ -280,11 +284,36 @@ impl Shared {
             }
         } else if let Some(dpi) = config.density() {
             // 160 dpi = mdpi = scale 1.0 (definisi dp Android).
-            let scale = (dpi as f32 / 160.0).clamp(0.5, 4.0);
+            let density_scale = (dpi as f32 / 160.0).clamp(0.5, 4.0);
+            // UI launcher PC dirancang untuk jendela minimum 960x600
+            // piksel logis. Di HP landscape 2400x1080 dengan density
+            // ~440dpi, scale dp murni (2,75) memberi tinggi logis hanya
+            // ~393 — jauh di bawah minimum PC, layout-nya sesak/terpotong
+            // walau density-nya sendiri benar (terbukti di tes M1 pertama:
+            // wordmark splash terpotong di portrait, bukan karena density
+            // salah). Jadi scale dibatasi agar tinggi logis landscape
+            // tidak di bawah 600, seperti jendela PC minimum; lebar logis
+            // ikut membesar. Di layar yang memang cukup tinggi, scale dp
+            // murni tetap dipakai.
+            let height_px = self.surface_size.height.0 as f32;
+            let width_px = self.surface_size.width.0 as f32;
+            let scale = if height_px > 0.0 && width_px >= height_px {
+                density_scale.min(height_px / 600.0).max(0.5)
+            } else {
+                density_scale
+            };
             if (self.scale_factor - scale).abs() > 0.001 {
                 self.scale_factor = scale;
                 changed = true;
             }
+            log::info!(
+                "gpui-android: density {dpi}dpi, surface {}x{}, scale_factor {:.3}, logis {:.0}x{:.0}",
+                self.surface_size.width.0,
+                self.surface_size.height.0,
+                self.scale_factor,
+                f32::from(self.logical_size().width),
+                f32::from(self.logical_size().height),
+            );
         }
         let appearance = match config.ui_mode_night() {
             ndk::configuration::UiModeNight::Yes => WindowAppearance::Dark,

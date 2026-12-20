@@ -58,6 +58,8 @@
 //! restart/hide (Intent relaunch/moveTaskToBack), thermal state.
 
 #[cfg(target_os = "android")]
+pub mod crash_log;
+#[cfg(target_os = "android")]
 mod dispatcher;
 #[cfg(target_os = "android")]
 mod event_loop;

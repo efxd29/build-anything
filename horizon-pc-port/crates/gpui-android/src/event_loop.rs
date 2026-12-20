@@ -50,15 +50,19 @@ fn handle_init_window(shared: &SharedRef) {
     {
         let mut state = shared.borrow_mut();
         state.native_window = Some(native_window);
-        state.refresh_config();
         if let Some(hz) = jni_bridge::display_refresh_rate_hz(&app) {
             state.refresh_interval = gpui::refresh_interval_from_hz(hz as f64);
         }
     }
+    // Ukuran surface dulu, baru density: scale factor dibatasi berdasarkan
+    // tinggi surface (lihat refresh_config), jadi urutannya penting.
     sync_surface_size(shared);
+    shared.borrow_mut().refresh_config();
+    crate::crash_log::milestone("InitWindow: surface diketahui, membuat renderer wgpu");
     let attach_result = shared.borrow_mut().attach_surface();
     match attach_result {
         Ok(()) => {
+            crate::crash_log::milestone("renderer wgpu siap");
             fire_visibility(shared, WindowVisibility::Visible);
             if shared.borrow().launched {
                 fire_resize(shared);
@@ -103,11 +107,17 @@ fn handle_config_changed(shared: &SharedRef) {
 
 fn handle_main_event(shared: &SharedRef, event: MainEvent) {
     match event {
-        MainEvent::InputAvailable => input::process_input(shared),
+        MainEvent::InputAvailable => {
+            guard(shared, "input", || input::process_input(shared));
+        }
         MainEvent::InitWindow { .. } => handle_init_window(shared),
         MainEvent::TerminateWindow { .. } => handle_terminate_window(shared),
         MainEvent::WindowResized { .. } | MainEvent::ContentRectChanged { .. } => {
-            if sync_surface_size(shared) && shared.borrow().launched {
+            let size_changed = sync_surface_size(shared);
+            // Scale factor bergantung tinggi surface; hitung ulang tiap
+            // ukuran berubah (rotate ke landscape termasuk).
+            let config_changed = shared.borrow_mut().refresh_config();
+            if (size_changed || config_changed) && shared.borrow().launched {
                 fire_resize(shared);
             }
             request_frame(shared);
@@ -184,6 +194,32 @@ fn handle_main_event(shared: &SharedRef, event: MainEvent) {
     }
 }
 
+/// Jalankan callback GPUI dengan catch_unwind: panic sudah dicatat panic
+/// hook ke file log; di sini proses tidak langsung mati tanpa jejak.
+/// Panic beruntun (>= 3) dianggap fatal: aplikasi quit rapi lewat jalur
+/// finish activity, bukan force close misterius.
+fn guard(shared: &SharedRef, name: &str, f: impl FnOnce()) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CONSECUTIVE_PANICS: AtomicUsize = AtomicUsize::new(0);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(()) => {
+            CONSECUTIVE_PANICS.store(0, Ordering::SeqCst);
+        }
+        Err(_) => {
+            let count = CONSECUTIVE_PANICS.fetch_add(1, Ordering::SeqCst) + 1;
+            crate::crash_log::write_line(&format!(
+                "panic tertangkap di {name} (beruntun ke-{count}); detail di baris PANIC di atas"
+            ));
+            if count >= 3 {
+                crate::crash_log::write_line(
+                    "panic beruntun mencapai 3: aplikasi berhenti rapi, lihat log ini",
+                );
+                shared.borrow_mut().quit_requested = true;
+            }
+        }
+    }
+}
+
 /// Launching GPUI sekali, setelah surface + renderer siap.
 fn maybe_launch(shared: &SharedRef) {
     let callback = {
@@ -199,7 +235,9 @@ fn maybe_launch(shared: &SharedRef) {
         state.on_finish_launching.take()
     };
     if let Some(callback) = callback {
-        callback();
+        crate::crash_log::milestone("launching GPUI (membuka window + Launcher::new)");
+        guard(shared, "launching", callback);
+        crate::crash_log::milestone("launching selesai, meminta frame pertama");
         request_frame(shared);
     }
 }
@@ -255,12 +293,23 @@ fn maybe_frame(shared: &SharedRef) {
     };
     let callback = inner.borrow_mut().request_frame_callback.take();
     if let Some(mut callback) = callback {
-        callback(RequestFrameOptions {
-            require_presentation: true,
-            force_render: false,
-            signal_at: None,
-            signal_source: gpui::FrameRequestSource::NativeCallback,
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static FIRST_FRAME: AtomicBool = AtomicBool::new(true);
+        let first = FIRST_FRAME.swap(false, Ordering::SeqCst);
+        if first {
+            crate::crash_log::milestone("frame pertama mulai digambar");
+        }
+        guard(shared, "frame", || {
+            callback(RequestFrameOptions {
+                require_presentation: true,
+                force_render: false,
+                signal_at: None,
+                signal_source: gpui::FrameRequestSource::NativeCallback,
+            });
         });
+        if first {
+            crate::crash_log::milestone("frame pertama selesai digambar");
+        }
         inner.borrow_mut().request_frame_callback = Some(callback);
     }
 }
@@ -316,7 +365,11 @@ pub fn run_event_loop(shared: &SharedRef) {
         // Pompa tugas foreground sampai habis (dengan batas agar input
         // Android tidak kelaparan bila tugas terus dispatch tugas baru).
         for _ in 0..64 {
-            if shared.borrow().dispatcher.drain_main_queue() == 0 {
+            let mut drained = 0;
+            guard(shared, "tugas foreground", || {
+                drained = shared.borrow().dispatcher.drain_main_queue();
+            });
+            if drained == 0 {
                 break;
             }
         }

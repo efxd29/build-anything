@@ -16,6 +16,8 @@
 #[path = "../../../basis/launcher/src/main.rs"]
 mod ui;
 
+mod public_data;
+
 // Nama root main.rs yang dirujuk modul halaman sebagai `crate::<nama>`.
 pub(crate) use ui::{
     art, backend, blocks, cli, cli_tools, game_tools, hover_fade, i18n, keyboard, mcp,
@@ -26,25 +28,47 @@ pub(crate) use ui::{
 /// sampai activity dihancurkan / aplikasi quit.
 #[no_mangle]
 fn android_main(app: gpui_android::AndroidApp) {
-    // Log + panic hook ke folder data eksternal aplikasi
-    // (Android/data/dev.playhorizon.launcher.personal/files/), yang bisa
-    // dibuka dari file manager HP tanpa ADB. Tes M1 pertama force close
-    // sesudah splash tanpa catatan apa pun; iterasi ini tidak boleh buta.
-    let log_dir = app
-        .external_data_path()
-        .or_else(|| app.internal_data_path());
-    if let Some(log_dir) = log_dir {
-        gpui_android::crash_log::install(log_dir);
-    }
+    // Folder privat aplikasi: fallback bila izin folder publik ditolak,
+    // dan tempat log sementara sebelum akar data final ditentukan.
+    let private_root = app
+        .internal_data_path()
+        .map(|dir| dir.join("Horizon"))
+        .unwrap_or_else(|| std::path::PathBuf::from("/data/local/tmp/Horizon"));
+    let _ = std::fs::create_dir_all(private_root.join("logs"));
+    gpui_android::crash_log::install(private_root.join("logs"));
     gpui_android::crash_log::milestone("android_main mulai");
-    // Padanan Android untuk direktori rumah desktop: folder data internal
-    // aplikasi. Kode launcher membaca rumah lewat `dirs`/`$HOME`, jadi
-    // arahkan ke sana sebelum UI membaca setting/data apa pun.
-    if let Some(home) = app.internal_data_path() {
-        std::env::set_var("HOME", &home);
-        std::env::set_var("XDG_DATA_HOME", home.join(".local/share"));
-        std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
-        std::env::set_var("XDG_CACHE_HOME", home.join(".cache"));
+
+    // Keputusan Ben: data di folder publik /storage/emulated/0/Horizon/
+    // (gampang ditembus file manager), bukan Android/data. Bila izin
+    // All files access belum ada, layar izin Settings dibuka sekali dan
+    // ditunggu; bila ditolak, run ini memakai struktur yang sama di
+    // folder privat dan alasannya tercatat di log. Lihat public_data.rs.
+    gpui_android::crash_log::milestone("menentukan folder data (publik/fallback)");
+    let data = public_data::resolve(&app, &private_root);
+    // Crash log final di <akar>/logs/ — di folder publik bila izin ada,
+    // jadi Ben tinggal buka Horizon/logs/horizon-launcher.log dari file
+    // manager untuk mengirimnya.
+    gpui_android::crash_log::install(data.log_dir());
+    gpui_android::crash_log::milestone(&format!(
+        "folder data: {} (publik: {}); {}",
+        data.root.display(),
+        data.public,
+        data.reason
+    ));
+
+    // Seam env official launcher: HORIZON_HOME = game home (saves, mods,
+    // resourcepacks, logs, instances), HORIZON_LAUNCHER_HOME = data_dir
+    // launcher (versions, minecraft, settings.json). HOME diarahkan ke
+    // akar yang sama agar dirs::home_dir() konsisten; cache/config XDG
+    // tetap di folder privat (tidak perlu diakses Ben, dan menghindari
+    // sampah .cache/.config di folder publik).
+    std::env::set_var("HOME", &data.root);
+    std::env::set_var("HORIZON_HOME", data.game_home());
+    std::env::set_var("HORIZON_LAUNCHER_HOME", data.launcher_home());
+    if let Some(internal) = app.internal_data_path() {
+        std::env::set_var("XDG_DATA_HOME", internal.join(".local/share"));
+        std::env::set_var("XDG_CONFIG_HOME", internal.join(".config"));
+        std::env::set_var("XDG_CACHE_HOME", internal.join(".cache"));
     }
     gpui_android::set_android_app(app);
     gpui_android::crash_log::milestone("membuat gpui::Application");

@@ -196,17 +196,34 @@ fn handle_main_event(shared: &SharedRef, event: MainEvent) {
 
 /// Jalankan callback GPUI dengan catch_unwind: panic sudah dicatat panic
 /// hook ke file log; di sini proses tidak langsung mati tanpa jejak.
-/// Panic beruntun (>= 3) dianggap fatal: aplikasi quit rapi lewat jalur
-/// finish activity, bukan force close misterius.
-fn guard(shared: &SharedRef, name: &str, f: impl FnOnce()) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static CONSECUTIVE_PANICS: AtomicUsize = AtomicUsize::new(0);
+/// Panic beruntun (>= 3) di callback yang SAMA dianggap fatal: aplikasi
+/// quit rapi lewat jalur finish activity, bukan force close misterius
+/// dan bukan menggantung diam di splash.
+///
+/// Hitungan per nama callback, bukan global: versi sebelumnya mereset
+/// hitungan pada keberhasilan callback mana pun, jadi frame yang panic
+/// tiap kali tidak pernah mencapai 3 karena drain foreground yang sukses
+/// di antaranya selalu mereset — aplikasi menggantung di splash selamanya
+/// (tes M1 kedua Ben, 20 Des 2026).
+fn guard(shared: &SharedRef, name: &'static str, f: impl FnOnce()) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static CONSECUTIVE_PANICS: Mutex<Option<HashMap<&'static str, usize>>> = Mutex::new(None);
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(()) => {
-            CONSECUTIVE_PANICS.store(0, Ordering::SeqCst);
+            if let Ok(mut counts) = CONSECUTIVE_PANICS.lock() {
+                counts.get_or_insert_with(HashMap::new).insert(name, 0);
+            }
         }
         Err(_) => {
-            let count = CONSECUTIVE_PANICS.fetch_add(1, Ordering::SeqCst) + 1;
+            let count = {
+                let mut counts = CONSECUTIVE_PANICS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let entry = counts.get_or_insert_with(HashMap::new).entry(name).or_insert(0);
+                *entry += 1;
+                *entry
+            };
             crate::crash_log::write_line(&format!(
                 "panic tertangkap di {name} (beruntun ke-{count}); detail di baris PANIC di atas"
             ));
@@ -293,11 +310,16 @@ fn maybe_frame(shared: &SharedRef) {
     };
     let callback = inner.borrow_mut().request_frame_callback.take();
     if let Some(mut callback) = callback {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static FIRST_FRAME: AtomicBool = AtomicBool::new(true);
-        let first = FIRST_FRAME.swap(false, Ordering::SeqCst);
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static FRAME_COUNT: AtomicUsize = AtomicUsize::new(0);
+        let frame_no = FRAME_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+        let first = frame_no == 1;
         if first {
             crate::crash_log::milestone("frame pertama mulai digambar");
+        } else if matches!(frame_no, 60 | 180 | 600) {
+            // Penanda hidup: membedakan "render jalan tapi splash tidak
+            // maju" dari "frame berhenti total" pada log tes berikutnya.
+            crate::crash_log::milestone(&format!("frame ke-{frame_no} digambar"));
         }
         guard(shared, "frame", || {
             callback(RequestFrameOptions {

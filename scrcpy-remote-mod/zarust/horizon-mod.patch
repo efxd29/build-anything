@@ -105455,7 +105455,7 @@ index 7ef8923..8caa066 100644
          }
          let z = self.mods.mods.zoom()?;
 diff --git a/crates/horizon-client/src/game/mods.rs b/crates/horizon-client/src/game/mods.rs
-index f019d1c..1e8d256 100644
+index f019d1c..4cc7217 100644
 --- a/crates/horizon-client/src/game/mods.rs
 +++ b/crates/horizon-client/src/game/mods.rs
 @@ -29,8 +29,10 @@ use {
@@ -106342,19 +106342,19 @@ index f019d1c..1e8d256 100644
 +        }
 +    }
 +    /// Entities for `client-world.entities-in-box`, as of now.
-+    fn mod_entities(&self) -> Vec<EntityInfo> {
++    fn mod_entities(&self) -> Vec<LentEntity> {
++        // Lent every tick and frame; the kind string is only formatted
++        // for entities a guest actually queries (`LentClient::entities`).
 +        self.mobs
 +            .iter()
 +            .filter(|m| !m.removed)
-+            .map(|m| EntityInfo {
++            .map(|m| LentEntity {
 +                id: m.id as i32,
-+                kind: format!("minecraft:{:?}", m.species()).to_lowercase(),
++                species: m.species(),
 +                x: m.position.x,
 +                y: m.position.y,
 +                z: m.position.z,
 +                yaw: m.yaw,
-+                pitch: 0.0,
-+                name: String::new(),
 +            })
 +            .collect()
      }
@@ -108337,7 +108337,7 @@ index f019d1c..1e8d256 100644
              hnmod(&dir, id);
          }
          std::fs::write(dir.join("notes.txt"), "not a mod").unwrap();
-@@ -1956,3 +4036,568 @@ mod tests {
+@@ -1956,3 +4036,587 @@ mod tests {
          std::fs::remove_dir_all(&dir).unwrap();
      }
  }
@@ -108368,6 +108368,16 @@ index f019d1c..1e8d256 100644
 +/// Capability `client-world`'s view during a call: the client's chunks,
 +/// moved out of the game for the call and back after it (no copy), as
 +/// the server mods' `LentWorld` does for levels.
++/// One lent entity, kind unformatted until queried.
++#[cfg(feature = "mods")]
++struct LentEntity {
++    id: i32,
++    species: horizon_client::mobs::Species,
++    x: f64,
++    y: f64,
++    z: f64,
++    yaw: f32,
++}
 +#[cfg(feature = "mods")]
 +struct LentClient {
 +    registry: &'static horizon_world::registry::BlockRegistry,
@@ -108378,7 +108388,7 @@ index f019d1c..1e8d256 100644
 +    max_y: i32,
 +    can_use_game_master: bool,
 +    chunks: horizon_client::chunk_map::ChunkMap,
-+    entities: Vec<EntityInfo>,
++    entities: Vec<LentEntity>,
 +    /// Capability `item-data`'s filled maps, lent like the chunks.
 +    maps: std::collections::HashMap<i32, super::maps::MapData>,
 +}
@@ -108674,7 +108684,16 @@ index f019d1c..1e8d256 100644
 +                    && e.z >= f64::from(min.z)
 +                    && e.z <= f64::from(max.z) + 1.0
 +            })
-+            .cloned()
++            .map(|e| EntityInfo {
++                id: e.id,
++                kind: format!("minecraft:{:?}", e.species).to_lowercase(),
++                x: e.x,
++                y: e.y,
++                z: e.z,
++                yaw: e.yaw,
++                pitch: 0.0,
++                name: String::new(),
++            })
 +            .collect()
 +    }
 +    fn raycast(
@@ -110571,6 +110590,22 @@ index fa3bef8..bf0ef76 100644
          for (player, data) in std::mem::take(&mut self.native_net.to_players) {
              if let Some(g) = host
                  .hub
+diff --git a/crates/horizon-client/src/game/native_recipes.rs b/crates/horizon-client/src/game/native_recipes.rs
+index 9ed9327..fb8f130 100644
+--- a/crates/horizon-client/src/game/native_recipes.rs
++++ b/crates/horizon-client/src/game/native_recipes.rs
+@@ -149,8 +149,10 @@ impl Game<'_> {
+         if self.res.rest.get().is_none() {
+             return Arc::from([]);
+         }
+-        let (version, known) = self.recipe_book_displays();
++        self.sync_client_book();
++        let version = self.recipe_ui.client_version;
+         if self.recipe_tables.known.0 != Some(version) {
++            let known = self.recipe_ui.client.displays();
+             self.recipe_tables.known = (Some(version), known.into());
+         }
+         self.recipe_tables.known.1.clone()
 diff --git a/crates/horizon-client/src/game/native_shaders.rs b/crates/horizon-client/src/game/native_shaders.rs
 index a3e84d6..7772fce 100644
 --- a/crates/horizon-client/src/game/native_shaders.rs
@@ -114871,9 +114906,21 @@ index 0000000..6f040ac
 +    }
 +}
 diff --git a/crates/horizon-client/src/game/recipe_book.rs b/crates/horizon-client/src/game/recipe_book.rs
-index 470799b..76be1b6 100644
+index 470799b..ba1199e 100644
 --- a/crates/horizon-client/src/game/recipe_book.rs
 +++ b/crates/horizon-client/src/game/recipe_book.rs
+@@ -81,9 +81,9 @@ pub(super) struct RecipeUi {
+     tab_anim: Vec<(Tab, f32)>,
+     /// The client's copy of the known recipes (`ClientRecipeBook`), its
+     /// order deciding the buttons', and the recipes it was last synced with.
+-    client: ClientBook,
++    pub(super) client: ClientBook,
+     client_known: Option<BTreeSet<String>>,
+-    client_version: u64,
++    pub(super) client_version: u64,
+     /// The display a click last placed (`lastRecipe`), which Enter and Space
+     /// place again; slot clicks keep it.
+     last_clicked: Option<i32>,
 @@ -167,6 +167,43 @@ impl Game<'_> {
              s.reset_blink();
          }
@@ -114918,6 +114965,15 @@ index 470799b..76be1b6 100644
      #[cfg(target_os = "android")]
      pub(super) fn recipe_search_value(&mut self) -> String {
          if let Some(edit) = self.recipe_ui.search.as_mut() {
+@@ -329,7 +366,7 @@ impl Game<'_> {
+     /// Sends the client book what changed in the server's: the first time a
+     /// replacing batch (vanilla's server iterates an identity hash set; this
+     /// one goes in id order), then each unlock and removal.
+-    fn sync_client_book(&mut self) {
++    pub(super) fn sync_client_book(&mut self) {
+         // On a server the book is the server's packets' (remote_recipe_book_*).
+         if self.remote.is_some() {
+             return;
 diff --git a/crates/horizon-client/src/game/remote.rs b/crates/horizon-client/src/game/remote.rs
 index ade68e8..ab7d1e5 100644
 --- a/crates/horizon-client/src/game/remote.rs
@@ -132430,7 +132486,7 @@ index fe14bee..1a4fe16 100644
              }
              let mut files = BTreeMap::new();
 diff --git a/crates/horizon-client/src/lan/entity.rs b/crates/horizon-client/src/lan/entity.rs
-index c81b0e3..8dc31fe 100644
+index c81b0e3..424597d 100644
 --- a/crates/horizon-client/src/lan/entity.rs
 +++ b/crates/horizon-client/src/lan/entity.rs
 @@ -11,9 +11,10 @@ use horizon_protocol::{
@@ -132532,7 +132588,7 @@ index c81b0e3..8dc31fe 100644
              } else if send_position {
                  let delta = [0, 1, 2].map(|k| encode(e.position[k]) - encode(self.base[k]));
                  if delta.iter().any(|v| i16::try_from(*v).is_err()) {
-@@ -912,6 +955,20 @@ impl Entities {
+@@ -912,6 +955,23 @@ impl Entities {
                  s.send_changes(e, riding, &mut self.packets);
              }
              s.added = false;
@@ -132547,13 +132603,16 @@ index c81b0e3..8dc31fe 100644
 +            // pairing tick itself, whose client only gets the
 +            // pairing packets. A cart with any tracker keeps its
 +            // full interval of steps, exactly as before.
-+            if !self.flags.iter().any(|f| f[index] & TRACKS != 0) {
++            if s.cart
++                && !s.cart_steps.is_empty()
++                && !self.flags.iter().any(|f| f[index] & TRACKS != 0)
++            {
 +                s.cart_steps.clear();
 +            }
              // Nothing to send: no changes, and nobody starts tracking it.
              if self.packets.is_empty() && !self.pairs[index] {
                  continue;
-@@ -1055,6 +1112,35 @@ mod tests {
+@@ -1055,6 +1115,35 @@ mod tests {
          assert!(matches!(jump[0], play::Clientbound::EntityPositionSync(_)));
      }
  
@@ -132589,7 +132648,7 @@ index c81b0e3..8dc31fe 100644
      #[test]
      fn a_knocked_back_mob_is_sent_at_once() {
          let mut s = added(&state(0.0));
-@@ -1397,6 +1483,54 @@ mod tests {
+@@ -1397,6 +1486,54 @@ mod tests {
          p.encode()
      }
  
@@ -140745,6 +140804,30 @@ index 3c9832c..0ca8fed 100644
  /// The loot data `loot_data` loaded, if it ran.
  pub fn loaded_loot_data() -> Option<Arc<LootData>> {
      LOOT.lock()
+diff --git a/crates/horizon-client/src/tick_chunk_membership.rs b/crates/horizon-client/src/tick_chunk_membership.rs
+index e238f64..a1d82c5 100644
+--- a/crates/horizon-client/src/tick_chunk_membership.rs
++++ b/crates/horizon-client/src/tick_chunk_membership.rs
+@@ -71,7 +71,9 @@ impl TickChunkMembership {
+                 }
+             }
+             self.revision = Some(revision);
+-            return true;
++            // A replacement chunk records an Added delta for a key that
++            // never left: no membership news, so no consumer work.
++            return !self.added.is_empty() || !self.removed.is_empty();
+         }
+ 
+         self.keys.retain(|key| {
+@@ -89,7 +91,7 @@ impl TickChunkMembership {
+             }
+         }
+         self.revision = Some(revision);
+-        true
++        !self.added.is_empty() || !self.removed.is_empty()
+     }
+ 
+     /// Allows registration to borrow the owning Game without cloning its set.
 diff --git a/crates/horizon-client/src/ticket_levels.rs b/crates/horizon-client/src/ticket_levels.rs
 index 83e7694..286a4e4 100644
 --- a/crates/horizon-client/src/ticket_levels.rs
@@ -152096,7 +152179,7 @@ index 432dca2..2917c29 100644
 +    }
  }
 diff --git a/crates/horizon-mods/src/runtime.rs b/crates/horizon-mods/src/runtime.rs
-index cff4472..d11bd07 100644
+index cff4472..e0286be 100644
 --- a/crates/horizon-mods/src/runtime.rs
 +++ b/crates/horizon-mods/src/runtime.rs
 @@ -101,6 +101,68 @@ pub use recipes_bindings::horizon::mods::recipes::{
@@ -152373,7 +152456,7 @@ index cff4472..d11bd07 100644
 +    broker: Arc<Mutex<crate::level8::Broker>>,
 +    registry: Arc<Mutex<Vec<ModInfo>>>,
 +    hooks_generation: Arc<std::sync::atomic::AtomicU64>,
-+    hooks_cache: Mutex<(u64, MergedHooks)>,
++    hooks_cache: Mutex<(u64, std::sync::Arc<MergedHooks>)>,
      /// Moves on whenever a mod starts or stops: the game resends the server
      /// mods' commands to players when it changes.
      generation: u64,
@@ -152815,7 +152898,7 @@ index cff4472..d11bd07 100644
 +    }
 +    /// The merged `client-hooks` view (API level 9), cached until a mod
 +    /// sets or clears a hook. Cheap enough to consult per frame.
-+    pub fn client_hooks(&self) -> MergedHooks {
++    pub fn client_hooks(&self) -> std::sync::Arc<MergedHooks> {
 +        let generation = self
 +            .hooks_generation
 +            .load(std::sync::atomic::Ordering::Relaxed);
@@ -152824,12 +152907,12 @@ index cff4472..d11bd07 100644
 +        {
 +            return cache.1.clone();
 +        }
-+        let merged = MergedHooks::merge(
++        let merged = std::sync::Arc::new(MergedHooks::merge(
 +            self.entries
 +                .iter()
 +                .filter_map(|e| e.run.as_ref())
 +                .map(|r| &r.store.data().hooks),
-+        );
++        ));
 +        if let Ok(mut cache) = self.hooks_cache.lock() {
 +            *cache = (generation, merged.clone());
 +        }

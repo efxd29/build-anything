@@ -10,6 +10,13 @@
 # therefore shown as failed even when everything worked; the notice "ZaRust.apk published"
 # is the sign of success.
 #
+# Test build: with ZARUST_TEST_BUILD=true (only .github/workflows/zarust-test.yml on
+# branch zarust-test sets it) this script builds and signature-checks the same APK
+# with the same signing key, then copies it to test-apk/ZaRust-test.apk in the
+# workspace for upload-artifact. It never asks for publish access and never calls
+# publish.py, so the release tagged "zarust" and its ZaRust.apk asset are untouched
+# and the in-app updater sees no new build. Without that variable nothing changes.
+#
 # 2026-12-08: two runs stopped because the Gradle plugin site did not serve one plugin to
 # the runner; the host build (tools/zalith_host_build.py, part of the patch) retries and,
 # failing that, builds without that plugin.
@@ -38,6 +45,12 @@ fi
 # --- access for publishing -------------------------------------------------------------
 # The job's own repository access (the one the checkout step configured for git) is used
 # for one thing only: the "zarust" release of this repository. It is never printed.
+# A test build publishes nothing, so it needs no access at all (its workflow also runs
+# with contents: read, which could not publish even if this gate were bypassed).
+publish_access=""
+if [[ "${ZARUST_TEST_BUILD:-}" == "true" ]]; then
+  echo "::notice title=ZaRust test build::ZARUST_TEST_BUILD=true: artifact only, the zarust release will not be touched."
+else
 credential=$(git -C "$REPO_ROOT" config --get-regexp '^http\..*github\.com/\.extraheader$' 2>/dev/null | awk '{print $NF}' | tail -n 1 || true)
 [[ -n "$credential" ]] || fail "The job has no repository access configured, so the release cannot be published."
 echo "::add-mask::$credential"
@@ -48,6 +61,7 @@ echo "::add-mask::$publish_access"
 status=$(ZARUST_ACCESS="$publish_access" python3 "$HERE/zarust/publish.py" --check) \
   || fail "The job's repository access was refused by GitHub before the build started."
 echo "Release access check: $status"
+fi
 
 # --- build (same steps as the Horizon Mod APK workflow) -------------------------------
 export CARGO_BUILD_JOBS=3
@@ -189,6 +203,17 @@ signed_by=$(echo "$certs" | grep -E 'certificate SHA-256 digest' | awk '{print $
 [[ "$signed_by" == "$ZARUST_CERT_SHA256" ]] \
   || fail "ZaRust.apk is not signed with ZaRust's own key (found: ${signed_by:-none}); nothing was published."
 echo "::notice title=ZaRust.apk signature::Signed with ZaRust's own key, certificate SHA-256 $ZARUST_CERT_SHA256"
+
+if [[ "${ZARUST_TEST_BUILD:-}" == "true" ]]; then
+  # Test build: hand the APK to the workflow's upload-artifact step instead of the
+  # release. Named ZaRust-test.apk so it can never be mistaken for the release asset.
+  artifact_dir="${GITHUB_WORKSPACE:-$REPO_ROOT}/test-apk"
+  mkdir -p "$artifact_dir"
+  cp "$APK" "$artifact_dir/ZaRust-test.apk"
+  ( cd "$artifact_dir" && sha256sum ZaRust-test.apk > ZaRust-test.apk.sha256 )
+  echo "::notice title=ZaRust test APK ready::test-apk/ZaRust-test.apk ($(stat -c%s "$artifact_dir/ZaRust-test.apk") bytes), sha256 $(awk '{print $1}' "$artifact_dir/ZaRust-test.apk.sha256"). Nothing was published; the zarust release is untouched."
+  exit 0
+fi
 
 ZARUST_ACCESS="$publish_access" python3 "$HERE/zarust/publish.py" --publish "$APK" \
   || fail "ZaRust.apk was built but publishing the release failed; see the lines above."

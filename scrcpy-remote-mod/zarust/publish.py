@@ -16,6 +16,11 @@ import sys
 import urllib.error
 import urllib.request
 
+# Test-build guard: a zarust-test run must never publish, even if it is invoked
+# by mistake. Checked before any credential is read.
+if os.environ.get('ZARUST_TEST_BUILD') == 'true' and '--publish' in sys.argv[1:]:
+    raise SystemExit('ZARUST_TEST_BUILD=true: refusing to publish; test builds are artifact-only.')
+
 TAG = 'zarust'
 TITLE = 'ZaRust'
 ASSET = 'ZaRust.apk'

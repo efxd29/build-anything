@@ -130,6 +130,14 @@ mod android_api {
 #[cfg(target_os = "android")]
 pub use android_api::{application, run, set_android_app, set_scale_factor_override};
 
+/// Layanan penyimpanan publik untuk shell APK (folder data di
+/// /storage/emulated/0/): cek + minta All files access lewat JNI.
+#[cfg(target_os = "android")]
+pub use jni_bridge::{
+    has_window_focus, is_external_storage_manager, request_all_files_access,
+    request_legacy_storage_permission, sdk_int,
+};
+
 /// Di luar Android crate ini tidak punya backend; fungsi ini ada agar
 /// kode launcher yang sama tetap ter-compile untuk target desktop saat
 /// memeriksa tipe, dan panik jelas bila benar-benar dipanggil.

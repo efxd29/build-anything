@@ -245,3 +245,152 @@ pub fn finish_activity(app: &AndroidApp) -> Result<()> {
         Ok(())
     })
 }
+
+/// Level API Android perangkat (Build.VERSION.SDK_INT).
+pub fn sdk_int(app: &AndroidApp) -> Option<i32> {
+    with_activity(app, |env, _activity| {
+        let version_class = env
+            .find_class("android/os/Build$VERSION")
+            .map_err(|e| anyhow!("find Build$VERSION gagal: {e}"))?;
+        let sdk = env
+            .get_static_field(&version_class, "SDK_INT", "I")
+            .map_err(|e| anyhow!("SDK_INT gagal: {e}"))?
+            .i()
+            .map_err(|e| anyhow!("SDK_INT bukan int: {e}"))?;
+        Ok(sdk)
+    })
+    .ok()
+}
+
+/// Apakah aplikasi sudah punya All files access
+/// (Environment.isExternalStorageManager, API 30+). Di bawah API 30
+/// konsep ini tidak ada; kembalikan false dan biarkan pemanggil memakai
+/// izin runtime lama / uji tulis langsung.
+pub fn is_external_storage_manager(app: &AndroidApp) -> bool {
+    if sdk_int(app).unwrap_or(0) < 30 {
+        return false;
+    }
+    with_activity(app, |env, _activity| {
+        let environment_class = env
+            .find_class("android/os/Environment")
+            .map_err(|e| anyhow!("find Environment gagal: {e}"))?;
+        let granted = env
+            .call_static_method(&environment_class, "isExternalStorageManager", "()Z", &[])
+            .map_err(|e| anyhow!("isExternalStorageManager gagal: {e}"))?
+            .z()
+            .unwrap_or(false);
+        Ok(granted)
+    })
+    .unwrap_or(false)
+}
+
+/// Buka layar Settings "All files access" khusus aplikasi ini
+/// (Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, API 30+).
+/// Pengguna menyalakan toggle-nya di sana; tidak ada dialog runtime
+/// untuk izin ini. Fallback ke daftar umum bila intent khusus gagal.
+pub fn request_all_files_access(app: &AndroidApp) -> Result<()> {
+    with_activity(app, |env, activity| {
+        let package_obj = call_object(env, activity, "getPackageName", "()Ljava/lang/String;", &[])?;
+        let package = object_to_string(env, &package_obj)?;
+        let uri_class = env
+            .find_class("android/net/Uri")
+            .map_err(|e| anyhow!("find Uri gagal: {e}"))?;
+        let uri_text = java_string(env, &format!("package:{package}"))?;
+        let uri = env
+            .call_static_method(
+                &uri_class,
+                "parse",
+                "(Ljava/lang/String;)Landroid/net/Uri;",
+                &[JValue::Object(&uri_text)],
+            )
+            .map_err(|e| anyhow!("Uri.parse gagal: {e}"))?
+            .l()
+            .map_err(|e| anyhow!("hasil Uri.parse bukan objek: {e}"))?;
+        let intent_class = env
+            .find_class("android/content/Intent")
+            .map_err(|e| anyhow!("find Intent gagal: {e}"))?;
+        let action = java_string(
+            env,
+            "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION",
+        )?;
+        let intent = env
+            .new_object(
+                &intent_class,
+                "(Ljava/lang/String;Landroid/net/Uri;)V",
+                &[JValue::Object(&action), JValue::Object(&uri)],
+            )
+            .map_err(|e| anyhow!("new Intent gagal: {e}"))?;
+        match env.call_method(
+            activity,
+            "startActivity",
+            "(Landroid/content/Intent;)V",
+            &[JValue::Object(&intent)],
+        ) {
+            Ok(_) => Ok(()),
+            Err(_) => {
+                // Beberapa OEM tidak menangani intent khusus aplikasi;
+                // buka daftar umum All files access sebagai cadangan.
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                let action = java_string(
+                    env,
+                    "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION",
+                )?;
+                let intent = env
+                    .new_object(
+                        &intent_class,
+                        "(Ljava/lang/String;)V",
+                        &[JValue::Object(&action)],
+                    )
+                    .map_err(|e| anyhow!("new Intent cadangan gagal: {e}"))?;
+                env.call_method(
+                    activity,
+                    "startActivity",
+                    "(Landroid/content/Intent;)V",
+                    &[JValue::Object(&intent)],
+                )
+                .map_err(|e| anyhow!("startActivity cadangan gagal: {e}"))?;
+                Ok(())
+            }
+        }
+    })
+}
+
+/// Minta izin runtime penyimpanan lama (API < 30):
+/// Activity.requestPermissions(WRITE_EXTERNAL_STORAGE). Hasilnya
+/// asinkron; pemanggil memeriksa ulang dengan uji tulis.
+pub fn request_legacy_storage_permission(app: &AndroidApp) -> Result<()> {
+    with_activity(app, |env, activity| {
+        let permission = java_string(env, "android.permission.WRITE_EXTERNAL_STORAGE")?;
+        let string_class = env
+            .find_class("java/lang/String")
+            .map_err(|e| anyhow!("find String gagal: {e}"))?;
+        let array = env
+            .new_object_array(1, &string_class, &permission)
+            .map_err(|e| anyhow!("new_object_array gagal: {e}"))?;
+        env.call_method(
+            activity,
+            "requestPermissions",
+            "([Ljava/lang/String;I)V",
+            &[JValue::Object(&array), JValue::Int(1001)],
+        )
+        .map_err(|e| anyhow!("requestPermissions gagal: {e}"))?;
+        Ok(())
+    })
+}
+
+/// Apakah jendela activity sedang fokus (pengguna sedang melihat
+/// aplikasi ini, bukan layar Settings izin). Dipakai untuk tahu kapan
+/// pengguna kembali dari layar izin.
+pub fn has_window_focus(app: &AndroidApp) -> bool {
+    with_activity(app, |env, activity| {
+        let focused = env
+            .call_method(activity, "hasWindowFocus", "()Z", &[])
+            .map_err(|e| anyhow!("hasWindowFocus gagal: {e}"))?
+            .z()
+            .unwrap_or(false);
+        Ok(focused)
+    })
+    .unwrap_or(false)
+}

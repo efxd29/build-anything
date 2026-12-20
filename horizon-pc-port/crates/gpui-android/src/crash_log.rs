@@ -6,9 +6,11 @@
 //! no-op), dan panic Rust di NativeActivity hanya terlihat di logcat.
 //!
 //! Modul ini memasang:
-//! - logger `log::Log` sederhana yang menulis ke file (append) di folder
-//!   data eksternal aplikasi (`Android/data/<paket>/files/`), yang bisa
-//!   dibuka Ben dari file manager HP tanpa ADB;
+//! - logger `log::Log` sederhana yang menulis ke file (append) di
+//!   `logs/` folder data publik (`/storage/emulated/0/Horizon/logs/`,
+//!   keputusan Ben — `Android/data/` susah ditembus file manager;
+//!   fallback folder privat bila izin ditolak), yang bisa dibuka Ben
+//!   dari file manager HP tanpa ADB;
 //! - panic hook yang menulis pesan panic + lokasi + backtrace (bila
 //!   tersedia) ke file yang sama sebelum proses mati;
 //! - penanda waktu sejak `install` dipanggil, agar log menunjukkan di

@@ -159,7 +159,6 @@ pub struct Shared {
     pub modifiers: Modifiers,
     pub capslock: Capslock,
 
-    pub frame_requested: bool,
     pub last_frame_at: Option<Instant>,
     pub on_finish_launching: Option<Box<dyn FnOnce()>>,
     pub launched: bool,
@@ -193,10 +192,18 @@ pub struct Shared {
 
 pub type SharedRef = Rc<RefCell<Shared>>;
 
+/// Dispatcher tunggal proses ini (satu activity). Dipegang global agar
+/// `request_frame` tidak perlu meminjam `Shared` sama sekali: jalur itu
+/// dipanggil GPUI dari dalam update/render, saat borrow bisa sedang
+/// dipegang (akar panic log HP Ben 20 Des 2026).
+static DISPATCHER: std::sync::OnceLock<std::sync::Arc<AndroidDispatcher>> =
+    std::sync::OnceLock::new();
+
 impl Shared {
     pub fn new(app: AndroidApp, scale_override: Option<f32>) -> SharedRef {
         let dispatcher = AndroidDispatcher::new();
         dispatcher.set_waker(app.create_waker());
+        let _ = DISPATCHER.set(dispatcher.clone());
         let background_executor = BackgroundExecutor::new(
             dispatcher.clone() as std::sync::Arc<dyn gpui::PlatformDispatcher>
         );
@@ -233,7 +240,6 @@ impl Shared {
             mouse_position: Point::default(),
             modifiers: Modifiers::default(),
             capslock: Capslock::default(),
-            frame_requested: false,
             last_frame_at: None,
             on_finish_launching: None,
             launched: false,
@@ -373,14 +379,14 @@ impl Shared {
     }
 }
 
-/// Minta frame berikutnya dan bangunkan event loop.
-pub fn request_frame(shared: &SharedRef) {
-    let dispatcher = {
-        let mut state = shared.borrow_mut();
-        state.frame_requested = true;
-        state.dispatcher.clone()
-    };
-    dispatcher.wake();
+/// Minta frame berikutnya dan bangunkan event loop. TIDAK meminjam
+/// `Shared`: aman dipanggil reentrant dari dalam update/render GPUI
+/// (frame_waker/schedule_frame), titik yang dulu panic
+/// "RefCell already borrowed" di state.rs:379 pada log HP Ben.
+pub fn request_frame(_shared: &SharedRef) {
+    if let Some(dispatcher) = DISPATCHER.get() {
+        dispatcher.request_frame();
+    }
 }
 
 /// Kirim input ke window utama; mengembalikan hasil dispatch GPUI.

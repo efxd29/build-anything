@@ -68,6 +68,13 @@ pub struct AndroidDispatcher {
     /// True bila ada runnable foreground yang belum dipompa. Dipakai event
     /// loop untuk memilih timeout poll 0 vs blokir.
     main_work_pending: AtomicBool,
+    /// Permintaan frame berikutnya. Atomik di dispatcher (bukan di
+    /// `Shared` RefCell) karena `frame_waker`/`schedule_frame` dipanggil
+    /// GPUI dari dalam update/render entity, saat borrow `Shared` bisa
+    /// sedang dipegang pemanggil lain — meminjam RefCell di jalur itu
+    /// panic "RefCell already borrowed" dan meracuni entity GPUI
+    /// (log HP Ben 20 Des 2026, stuck splash).
+    frame_requested: AtomicBool,
 }
 
 impl AndroidDispatcher {
@@ -137,6 +144,7 @@ impl AndroidDispatcher {
             timers,
             waker: Mutex::new(None),
             main_work_pending: AtomicBool::new(false),
+            frame_requested: AtomicBool::new(false),
         })
     }
 
@@ -149,6 +157,21 @@ impl AndroidDispatcher {
         if let Some(waker) = self.waker.lock().unwrap().as_ref() {
             waker.wake();
         }
+    }
+
+    /// Minta frame berikutnya + bangunkan event loop. Aman dipanggil
+    /// reentrant dari dalam callback/update/render GPUI mana pun.
+    pub fn request_frame(&self) {
+        self.frame_requested.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+
+    pub fn frame_requested(&self) -> bool {
+        self.frame_requested.load(Ordering::SeqCst)
+    }
+
+    pub fn clear_frame_request(&self) {
+        self.frame_requested.store(false, Ordering::SeqCst);
     }
 
     pub fn has_main_work(&self) -> bool {
@@ -173,7 +196,16 @@ impl AndroidDispatcher {
             return 0;
         }
         for runnable in batch {
-            runnable.run();
+            // Per runnable, bukan per batch: satu tugas foreground yang
+            // panic tidak boleh membatalkan tugas lain di antrean yang
+            // sama. Panic-nya sendiri sudah dicatat panic hook.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runnable.run()))
+                .is_err()
+            {
+                crate::crash_log::write_line(
+                    "panic tertangkap di satu tugas foreground; tugas lain tetap jalan",
+                );
+            }
             ran += 1;
         }
         // Runnable yang baru dispatch saat batch berjalan tetap terhitung

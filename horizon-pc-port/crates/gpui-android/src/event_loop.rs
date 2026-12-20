@@ -43,6 +43,12 @@ fn sync_surface_size(shared: &SharedRef) -> bool {
 
 fn handle_init_window(shared: &SharedRef) {
     let app = shared.borrow().app.clone();
+    // Immersive fullscreen sebelum surface dibuat agar ukuran surface
+    // langsung layar penuh termasuk area notch (permintaan Ben:
+    // navigation bar masih kelihatan, notch belum full).
+    if let Err(error) = jni_bridge::immersive_fullscreen(&app) {
+        log::warn!("gpui-android: immersive fullscreen gagal: {error:#}");
+    }
     let Some(native_window) = app.native_window() else {
         log::warn!("gpui-android: InitWindow tanpa NativeWindow");
         return;
@@ -84,7 +90,7 @@ fn handle_terminate_window(shared: &SharedRef) {
         state.detach_surface();
         state.native_window = None;
         state.active_touches.clear();
-        state.frame_requested = false;
+        state.dispatcher.clear_frame_request();
     }
     fire_visibility(shared, WindowVisibility::Hidden);
 }
@@ -135,6 +141,12 @@ fn handle_main_event(shared: &SharedRef, event: MainEvent) {
             }
         }
         MainEvent::GainedFocus => {
+            // Bar sistem bisa muncul lagi sesudah swipe/izin/dialog;
+            // terapkan ulang immersive tiap fokus kembali.
+            let app = shared.borrow().app.clone();
+            if let Err(error) = jni_bridge::immersive_fullscreen(&app) {
+                log::warn!("gpui-android: immersive fullscreen gagal: {error:#}");
+            }
             fire_active(shared, true);
             fire_lifecycle(shared, AppLifecyclePhase::Active);
         }
@@ -159,6 +171,10 @@ fn handle_main_event(shared: &SharedRef, event: MainEvent) {
             }
         }
         MainEvent::Resume { .. } => {
+            let app = shared.borrow().app.clone();
+            if let Err(error) = jni_bridge::immersive_fullscreen(&app) {
+                log::warn!("gpui-android: immersive fullscreen gagal: {error:#}");
+            }
             fire_lifecycle(shared, AppLifecyclePhase::Active);
             request_frame(shared);
         }
@@ -264,7 +280,7 @@ fn maybe_frame(shared: &SharedRef) {
     // Pemulihan device hilang sebelum frame (recover bisa tidur 350ms).
     let needs_recovery = {
         let state = shared.borrow();
-        state.frame_requested
+        state.dispatcher.frame_requested()
             && state.native_window.is_some()
             && state
                 .renderer
@@ -284,7 +300,7 @@ fn maybe_frame(shared: &SharedRef) {
 
     let inner = {
         let mut state = shared.borrow_mut();
-        if !state.frame_requested
+        if !state.dispatcher.frame_requested()
             || state.native_window.is_none()
             || state.visibility != WindowVisibility::Visible
             || !state.launched
@@ -301,7 +317,7 @@ fn maybe_frame(shared: &SharedRef) {
                 return;
             }
         }
-        state.frame_requested = false;
+        state.dispatcher.clear_frame_request();
         state.last_frame_at = Some(Instant::now());
         state.primary_window_inner()
     };
@@ -343,7 +359,7 @@ fn poll_timeout(shared: &SharedRef) -> Option<Duration> {
     if state.dispatcher.has_main_work() {
         return Some(Duration::ZERO);
     }
-    if state.frame_requested
+    if state.dispatcher.frame_requested()
         && state.native_window.is_some()
         && state.visibility == WindowVisibility::Visible
         && state.launched
@@ -386,10 +402,18 @@ pub fn run_event_loop(shared: &SharedRef) {
 
         // Pompa tugas foreground sampai habis (dengan batas agar input
         // Android tidak kelaparan bila tugas terus dispatch tugas baru).
+        // Clone Arc dispatcher DULU, borrow dilepas sebelum runnable
+        // jalan. Bentuk lama `shared.borrow().dispatcher.drain...`
+        // menahan borrow sementara selama seluruh drain (temporary
+        // extension), jadi runnable yang memanggil request_frame
+        // panic "RefCell already borrowed" di tengah update entity
+        // GPUI dan entity-nya rusak permanen — akar stuck splash
+        // log HP Ben 20 Des 2026.
+        let dispatcher = shared.borrow().dispatcher.clone();
         for _ in 0..64 {
             let mut drained = 0;
             guard(shared, "tugas foreground", || {
-                drained = shared.borrow().dispatcher.drain_main_queue();
+                drained = dispatcher.drain_main_queue();
             });
             if drained == 0 {
                 break;

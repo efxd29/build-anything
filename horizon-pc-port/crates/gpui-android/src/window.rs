@@ -228,8 +228,11 @@ impl PlatformWindow for AndroidWindow {
     }
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
-        let shared = self.shared.clone();
-        Some(Rc::new(move || request_frame(&shared)))
+        // Tangkap Arc dispatcher langsung, bukan Shared: waker ini
+        // dipanggil GPUI dari dalam update/render entity, jalur yang
+        // dulu panic RefCell (log HP Ben 20 Des 2026).
+        let dispatcher = self.shared.borrow().dispatcher.clone();
+        Some(Rc::new(move || dispatcher.request_frame()))
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
@@ -304,7 +307,7 @@ impl PlatformWindow for AndroidWindow {
             None => false,
         };
         if needs_another_frame {
-            state.frame_requested = true;
+            state.dispatcher.request_frame();
         }
     }
 

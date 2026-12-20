@@ -394,3 +394,99 @@ pub fn has_window_focus(app: &AndroidApp) -> bool {
     })
     .unwrap_or(false)
 }
+
+/// Immersive fullscreen sejati (permintaan Ben 20 Des 2026: notch belum
+/// full layar, navigation bar masih kelihatan, surface 2285x1080 bukan
+/// 2400x1080):
+/// - layout masuk area cutout/notch (layoutInDisplayCutoutMode =
+///   SHORT_EDGES, API 28+; juga dideklarasikan di tema res/values),
+/// - decor tidak lagi fit system windows (API 30+),
+/// - status + navigation bar disembunyikan lewat WindowInsetsController
+///   dengan behavior swipe (bar muncul transient saat swipe dari tepi,
+///   jadi Back/tombol sistem tetap bisa dijangkau pengguna),
+/// - fallback API <30: systemUiVisibility immersive sticky lama.
+///
+/// Dipanggil dari thread android_main; operasi Window di Android
+/// umumnya aman dari thread ini untuk flag/insets controller (bukan
+/// mutasi hierarki view). Kegagalan dicatat pemanggil, tidak fatal.
+pub fn immersive_fullscreen(app: &AndroidApp) -> Result<()> {
+    let sdk = sdk_int(app).unwrap_or(0);
+    with_activity(app, |env, activity| {
+        let window = call_object(env, activity, "getWindow", "()Landroid/view/Window;", &[])?;
+
+        // layoutInDisplayCutoutMode = LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES (1)
+        if sdk >= 28 {
+            if let Ok(attributes) = call_object(
+                env,
+                &window,
+                "getAttributes",
+                "()Landroid/view/WindowManager$LayoutParams;",
+                &[],
+            ) {
+                let _ = env.set_field(&attributes, "layoutInDisplayCutoutMode", "I", JValue::Int(1));
+                let _ = env.call_method(
+                    &window,
+                    "setAttributes",
+                    "(Landroid/view/WindowManager$LayoutParams;)V",
+                    &[JValue::Object(&attributes)],
+                );
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+            }
+        }
+
+        if sdk >= 30 {
+            // Window.setDecorFitsSystemWindows(false)
+            let _ = env.call_method(&window, "setDecorFitsSystemWindows", "(Z)V", &[JValue::Bool(0)]);
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            let decor = call_object(env, &window, "getDecorView", "()Landroid/view/View;", &[])?;
+            let controller = call_object(
+                env,
+                &decor,
+                "getWindowInsetsController",
+                "()Landroid/view/WindowInsetsController;",
+                &[],
+            )?;
+            // BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE = 2
+            env.call_method(
+                &controller,
+                "setSystemBarsBehavior",
+                "(I)V",
+                &[JValue::Int(2)],
+            )
+            .map_err(|e| anyhow!("setSystemBarsBehavior gagal: {e}"))?;
+            // WindowInsets.Type.statusBars() | navigationBars()
+            let insets_type = env
+                .find_class("android/view/WindowInsets$Type")
+                .map_err(|e| anyhow!("find WindowInsets$Type gagal: {e}"))?;
+            let status = env
+                .call_static_method(&insets_type, "statusBars", "()I", &[])
+                .map_err(|e| anyhow!("statusBars gagal: {e}"))?
+                .i()
+                .unwrap_or(0);
+            let navigation = env
+                .call_static_method(&insets_type, "navigationBars", "()I", &[])
+                .map_err(|e| anyhow!("navigationBars gagal: {e}"))?
+                .i()
+                .unwrap_or(0);
+            env.call_method(
+                &controller,
+                "hide",
+                "(I)V",
+                &[JValue::Int(status | navigation)],
+            )
+            .map_err(|e| anyhow!("insetsController.hide gagal: {e}"))?;
+        } else {
+            // Fallback lama: IMMERSIVE_STICKY | FULLSCREEN | HIDE_NAVIGATION
+            // | LAYOUT_FULLSCREEN | LAYOUT_HIDE_NAVIGATION | LAYOUT_STABLE.
+            let decor = call_object(env, &window, "getDecorView", "()Landroid/view/View;", &[])?;
+            let flags: i32 = 0x1000 | 0x0004 | 0x0002 | 0x0400 | 0x0200 | 0x0100;
+            env.call_method(&decor, "setSystemUiVisibility", "(I)V", &[JValue::Int(flags)])
+                .map_err(|e| anyhow!("setSystemUiVisibility gagal: {e}"))?;
+        }
+        Ok(())
+    })
+}

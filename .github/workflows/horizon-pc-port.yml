@@ -22,15 +22,20 @@ jobs:
 
       - name: Ekstrak source M2 dari zip
         run: |
+          # Ekstrak BERSIH, bukan overlay: unzip -o saja meninggalkan file
+          # basis lama di repo yang sudah tidak ada di basis baru (run #37
+          # gagal karena basis/native-hooks.json sisa basis lama ditolak
+          # build.rs horizon-mod-vocab; total ±119 file basi sejenis).
+          # Hapus dulu semua yang akan diganti zip, zip-nya sendiri jangan.
           if [ -f horizon-pc-port/horizon-pc-port-m2.zip ]; then
             rm -rf horizon-pc-port/basis horizon-pc-port/crates \
-            horizon-pc-port/docs horizon-pc-port/ci horizon-pc-port/README.md
+              horizon-pc-port/docs horizon-pc-port/ci horizon-pc-port/README.md
             unzip -q -o horizon-pc-port/horizon-pc-port-m2.zip
           fi
+          # File retired upstream tidak boleh ada lagi sesudah ekstrak.
           test ! -e horizon-pc-port/basis/native-hooks.json
           test ! -e horizon-pc-port/basis/tools/native-hook-fragments
           ls horizon-pc-port
-        
 
       # Aset biner official (font/ikon/art) tidak ikut snapshot teks;
       # diambil dari repo official Horizon pada commit basis aktif yang
@@ -127,20 +132,43 @@ jobs:
       - name: Build APK release arm64 (strip, hemat kuota)
         working-directory: horizon-pc-port/crates/launcher-android
         env:
+          # Client ID Azure app milik Ben sendiri (registrasi Entra Free
+          # 20 Des 2026, app "Horizon Launcher Android (pribadi)",
+          # multitenant+personal, public client flows aktif). Client ID
+          # bukan rahasia; dibaca option_env! saat compile account.rs.
           HORIZON_MSA_CLIENT_ID: fe025646-7be1-439c-af80-c76f1793c38a
+          # Keystore TETAP proyek (docs/16-signing-tetap.md). Dulu keystore
+          # debug dibuat baru acak tiap run, jadi tiap APK tanda tangannya
+          # beda dan Android menolak menimpa instalasi lama ("paket
+          # bentrok"). Keystore tetapnya ikut repo sebagai blob terenkripsi
+          # ci/horizon-release.keystore.enc (openssl aes-256-cbc pbkdf2);
+          # satu-satunya secret adalah password-nya. Jangan pernah fallback
+          # generate baru — itu menghidupkan lagi bug-nya.
+          HORIZON_KEYSTORE_PASSWORD: ${{ secrets.HORIZON_KEYSTORE_PASSWORD }}
         run: |
+          # option_env! tidak dilacak cargo: sentuh account.rs agar cache
+          # lama (tanpa client ID) tidak dipakai ulang.
           touch ../../basis/launcher/src/account.rs
           export ANDROID_NDK_ROOT="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
           export ANDROID_HOME="$ANDROID_SDK_ROOT"
-          keytool -genkeypair -v -keystore "$RUNNER_TEMP/debug.keystore" \
-            -storepass android -keypass android -alias androiddebugkey \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
+          if [ -z "$HORIZON_KEYSTORE_PASSWORD" ]; then
+            echo "::error::Secret HORIZON_KEYSTORE_PASSWORD belum dipasang di repo. Pasang dulu (docs/16-signing-tetap.md); build tanpa keystore tetap tidak boleh jalan."
+            exit 1
+          fi
+          # Dekripsi blob keystore tetap dari repo (path relatif dari
+          # working-directory crates/launcher-android).
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 \
+            -in ../../ci/horizon-release.keystore.enc \
+            -out "$RUNNER_TEMP/horizon-release.keystore" \
+            -pass env:HORIZON_KEYSTORE_PASSWORD
+          chmod 600 "$RUNNER_TEMP/horizon-release.keystore"
           cat >> Cargo.toml <<EOF
 
           [package.metadata.android.signing.release]
-          path = "$RUNNER_TEMP/debug.keystore"
-          keystore_password = "android"
+          path = "$RUNNER_TEMP/horizon-release.keystore"
+          keystore_password = "$HORIZON_KEYSTORE_PASSWORD"
+          key_alias = "efxd29"
+          key_password = "$HORIZON_KEYSTORE_PASSWORD"
           EOF
           RUSTFLAGS="-C strip=symbols" cargo apk build --release --target aarch64-linux-android
 
@@ -165,5 +193,5 @@ jobs:
           gh release create "$TAG" horizon-launcher-m2.apk \
             --repo "${{ github.repository }}" \
             --title "Horizon Launcher Android M2 (run ${{ github.run_number }})" \
-            --notes "APK release arm64 port full-original Horizon Launcher PC (M2, basis official c2fa48c5 Wardrobe/Shop). Unduh horizon-launcher-m2.apk langsung, pasang, tes: landscape, Home/Wardrobe/Shop tampil persis PC, Versions bisa Install, klik/scroll, rotate/Home/Back tidak crash. Bila force close, kirim isi Horizon/logs/horizon-launcher.log di folder publik."
+            --notes "APK release arm64 port full-original Horizon Launcher PC (M2, basis official c2fa48c5 Wardrobe/Shop). Unduh horizon-launcher-m2.apk langsung, pasang, tes: landscape, Home/Wardrobe/Shop tampil persis PC, Versions bisa Install, klik/scroll, rotate/Home/Back tidak crash. Bila force close, kirim isi Horizon/logs/horizon-launcher.log di folder publik. CATATAN SIGNING: mulai build ini tanda tangan APK tetap (keystore proyek). APK lama tanda tangannya beda-beda, jadi uninstall Horizon Launcher lama SEKALI sebelum pasang build ini; sesudah itu update berikutnya bisa menimpa langsung tanpa uninstall."
           echo "APK langsung: https://github.com/${{ github.repository }}/releases/download/$TAG/horizon-launcher-m2.apk"

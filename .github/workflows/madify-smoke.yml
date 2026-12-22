@@ -1,8 +1,9 @@
 name: Madify Emulator Smoke
 
 # Gerbang verifikasi sebelum APK dikirim ke Ben: build APK debug universal
-# dari source yang sama (app Java murni, tanpa .so, jadi APK yang sama jalan
-# di emulator x86_64), install di emulator API 34, tap menu, muat halaman
+# dari source yang sama (core Rust asli libmadify_android.so arm64+x86_64
+# wajib masuk jniLibs/APK, gagal keras bila tidak), install di emulator
+# API 34, tap menu, muat halaman
 # web, dan buktikan dari penanda log + screenshot (ci/smoke.sh).
 # TIDAK menerbitkan APK untuk Ben; satu-satunya Release adalah bukti smoke
 # (tag madify-smoke-log-<run_number>) supaya screenshot+log bisa diunduh dan
@@ -32,6 +33,7 @@ jobs:
           if [ -f madify-android-port/madify-android-port.zip ]; then
             rm -rf madify-android-port/android madify-android-port/ci \
               madify-android-port/docs madify-android-port/source \
+              madify-android-port/crates \
               madify-android-port/README.md
             unzip -q -o madify-android-port/madify-android-port.zip
           fi
@@ -53,6 +55,32 @@ jobs:
           "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" \
             "platform-tools" "emulator"
 
+
+      # Core Rust asli Madify -> .so (arm64 HP Ben + x86_64 emulator).
+      - name: Rust core asli (arm64 + x86_64)
+        run: |
+          rustup target add aarch64-linux-android x86_64-linux-android
+          NDK="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+          if [ ! -d "$NDK" ]; then
+            "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+          fi
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TC/aarch64-linux-android26-clang"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$TC/x86_64-linux-android26-clang"
+          cargo build --release --manifest-path madify-android-port/crates/madify-android/Cargo.toml \
+            --target aarch64-linux-android --target x86_64-linux-android
+          mkdir -p madify-android-port/android/app/src/main/jniLibs/arm64-v8a \
+                   madify-android-port/android/app/src/main/jniLibs/x86_64
+          cp madify-android-port/crates/madify-android/target/aarch64-linux-android/release/libmadify_android.so \
+             madify-android-port/android/app/src/main/jniLibs/arm64-v8a/
+          cp madify-android-port/crates/madify-android/target/x86_64-linux-android/release/libmadify_android.so \
+             madify-android-port/android/app/src/main/jniLibs/x86_64/
+          ls -lh madify-android-port/android/app/src/main/jniLibs/*/
+          # Gagal keras bila .so tidak benar-benar tersalin: APK tanpa
+          # libmadify_android.so crash UnsatisfiedLinkError (smoke #6).
+          test -s madify-android-port/android/app/src/main/jniLibs/arm64-v8a/libmadify_android.so
+          test -s madify-android-port/android/app/src/main/jniLibs/x86_64/libmadify_android.so
+
       - name: Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -69,6 +97,11 @@ jobs:
             -PmadifyVersionName=1.0.${{ github.run_number }}-smoke
           cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/madify-smoke.apk"
           ls -lh "$GITHUB_WORKSPACE/madify-smoke.apk"
+          # Bukti .so benar-benar di dalam APK (bukan cuma di jniLibs):
+          # smoke #6 crash UnsatisfiedLinkError libmadify_android.so.
+          unzip -l "$GITHUB_WORKSPACE/madify-smoke.apk" | grep -E "lib/(arm64-v8a|x86_64)/libmadify_android\.so"
+          unzip -l "$GITHUB_WORKSPACE/madify-smoke.apk" | grep -q "lib/arm64-v8a/libmadify_android.so"
+          unzip -l "$GITHUB_WORKSPACE/madify-smoke.apk" | grep -q "lib/x86_64/libmadify_android.so"
 
       - name: Nyalakan KVM
         run: |

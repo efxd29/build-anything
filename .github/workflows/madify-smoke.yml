@@ -1,0 +1,121 @@
+name: Madify Emulator Smoke
+
+# Gerbang verifikasi sebelum APK dikirim ke Ben: build APK debug universal
+# dari source yang sama (app Java murni, tanpa .so, jadi APK yang sama jalan
+# di emulator x86_64), install di emulator API 34, tap menu, muat halaman
+# web, dan buktikan dari penanda log + screenshot (ci/smoke.sh).
+# TIDAK menerbitkan APK untuk Ben; satu-satunya Release adalah bukti smoke
+# (tag madify-smoke-log-<run_number>) supaya screenshot+log bisa diunduh dan
+# diverifikasi langsung via curl tanpa auth.
+# File ini salinan lokal di ci/; yang jalan adalah salinannya di
+# .github/workflows/madify-smoke.yml pada repo build.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write # hanya untuk menerbitkan Release bukti smoke
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK platform 35 + build-tools + emulator
+        run: |
+          SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" \
+            "platform-tools" "emulator"
+
+      - name: Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      # Debug signing bawaan cukup: APK ini tidak pernah dikirim ke Ben dan
+      # tidak menimpa instalasinya. Package tetap dev.madify.personal
+      # (tanpa applicationIdSuffix) supaya smoke menguji package asli.
+      - name: Build APK debug universal (x86_64 emulator)
+        working-directory: madify-android-port/android
+        run: |
+          gradle --no-daemon :app:assembleDebug \
+            -PmadifyVersionCode=${{ github.run_number }} \
+            -PmadifyVersionName=1.0.${{ github.run_number }}-smoke
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/madify-smoke.apk"
+          ls -lh "$GITHUB_WORKSPACE/madify-smoke.apk"
+
+      - name: Nyalakan KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Emulator API 34 + install + tap menu + muat web
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-window -gpu angle_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          # Satu baris: seluruh logika di ci/smoke.sh (variabel/fungsi
+          # antar-baris script runner ini tidak dijamin awet).
+          script: bash madify-android-port/ci/smoke.sh madify-smoke.apk
+
+      - name: Simpan bukti smoke (artifact)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: madify-emulator-smoke
+          path: |
+            smoke-awal.png
+            smoke-menu.png
+            smoke-web.png
+            smoke-awal.xml
+            smoke-menu.xml
+            smoke-web.xml
+            smoke-log.txt
+            smoke-logcat.txt
+          if-no-files-found: ignore
+
+      # Bukti terbit sebagai Release asset publik agar bisa diunduh langsung
+      # (curl, tanpa auth) dan diverifikasi dari file aslinya.
+      # if: always() — log justru paling dibutuhkan saat gerbang merah.
+      # continue-on-error — kegagalan publish tidak menutupi hasil gerbang.
+      - name: Terbitkan bukti smoke (Release madify-smoke-log-<run>)
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="madify-smoke-log-${{ github.run_number }}"
+          mkdir -p smoke-publish
+          for f in smoke-awal.png smoke-menu.png smoke-web.png \
+                   smoke-awal.xml smoke-menu.xml smoke-web.xml \
+                   smoke-log.txt smoke-logcat.txt; do
+            if [ -f "$f" ]; then
+              cp "$f" "smoke-publish/smoke-${{ github.run_number }}-madify-$f"
+            else
+              echo "TIDAK ADA $f pada run ini" \
+                > "smoke-publish/smoke-${{ github.run_number }}-madify-$f.txt"
+            fi
+          done
+          ls -lh smoke-publish/
+          gh release view "$TAG" --repo "${{ github.repository }}" > /dev/null 2>&1 || \
+            gh release create "$TAG" \
+              --repo "${{ github.repository }}" \
+              --title "Madify smoke log #${{ github.run_number }} (bukti gerbang, bukan APK)" \
+              --notes "Screenshot + log Madify Emulator Smoke run #${{ github.run_number }} (attempt ${{ github.run_attempt }}): tap menu + muat halaman web di emulator API 34. Bukti gerbang saja; tidak ada APK di sini dan tidak untuk Ben."
+          gh release upload "$TAG" smoke-publish/* \
+            --repo "${{ github.repository }}" --clobber
+          echo "Bukti smoke terbit: https://github.com/${{ github.repository }}/releases/tag/$TAG"

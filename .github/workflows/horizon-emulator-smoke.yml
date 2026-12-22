@@ -3,9 +3,13 @@ name: Horizon Emulator Smoke (fase perf)
 # RANCANGAN verifikasi sebelum APK dikirim ke Ben (docs/24): build APK
 # x86_64 dari source yang sama, jalankan di emulator API 34+ KVM runner
 # GitHub, scroll otomatis via adb, baca log fase perf dari
-# /sdcard/Horizon/logs/horizon-launcher.log. TIDAK menerbitkan Release,
-# TIDAK mengirim apa pun ke Ben. Baru dipasang ke .github/workflows/
-# sesudah disetujui; file ini salinan lokal di ci/.
+# /sdcard/Horizon/logs/horizon-launcher.log. TIDAK menerbitkan APK dan
+# TIDAK mengirim apa pun ke Ben; satu-satunya Release yang diterbitkan
+# adalah log smoke (tag smoke-log-<run_number>, docs/29) supaya baris
+# gerbang bisa diunduh dan diverifikasi langsung via curl tanpa auth —
+# kutipan log dari laporan browser terbukti tidak cocok dengan format
+# source (smoke #15) dan tidak boleh jadi bukti. File ini salinan lokal
+# di ci/; yang jalan adalah .github/workflows/horizon-emulator-smoke.yml.
 on:
   workflow_dispatch:
 
@@ -13,6 +17,9 @@ jobs:
   smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Hanya untuk menerbitkan Release log smoke di langkah terakhir.
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -121,3 +128,44 @@ jobs:
             smoke-logcat.txt
             smoke-paths.txt
           if-no-files-found: ignore
+
+      # docs/29: terbitkan log sebagai Release asset publik agar bisa
+      # diunduh langsung (curl, tanpa auth) dan diverifikasi baris demi
+      # baris dari file aslinya, bukan dari kutipan laporan browser.
+      # if: always() — jalan juga bila gerbang di langkah emulator
+      # gagal, karena log justru paling dibutuhkan saat gerbang merah.
+      # continue-on-error — kegagalan publish tidak menutupi hasil
+      # gerbang: status job tetap ditentukan langkah emulator di atas.
+      - name: Terbitkan log smoke sebagai Release asset
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -x
+          TAG="smoke-log-${{ github.run_number }}"
+          mkdir -p smoke-publish
+          if [ -f smoke-log.txt ]; then
+            cp smoke-log.txt "smoke-publish/smoke-${{ github.run_number }}-horizon.log"
+          else
+            echo "TIDAK ADA smoke-log.txt pada run ini" \
+              > "smoke-publish/smoke-${{ github.run_number }}-horizon.log"
+          fi
+          if [ -f smoke-logcat.txt ]; then
+            grep -iE "horizon|FATAL|AndroidRuntime" smoke-logcat.txt \
+              | tail -500 \
+              > "smoke-publish/smoke-${{ github.run_number }}-logcat-ringkas.txt" || true
+          else
+            echo "TIDAK ADA smoke-logcat.txt pada run ini" \
+              > "smoke-publish/smoke-${{ github.run_number }}-logcat-ringkas.txt"
+          fi
+          if [ -f smoke-paths.txt ]; then
+            cp smoke-paths.txt "smoke-publish/smoke-${{ github.run_number }}-paths.txt"
+          fi
+          ls -lh smoke-publish/
+          gh release view "$TAG" > /dev/null 2>&1 || \
+            gh release create "$TAG" \
+              --title "Smoke log #${{ github.run_number }} (bukti gerbang, bukan APK)" \
+              --notes "Log horizon + logcat ringkas dari Horizon Emulator Smoke run #${{ github.run_number }} (attempt ${{ github.run_attempt }}). Bukti gerbang saja; tidak ada APK di sini dan tidak untuk Ben."
+          gh release upload "$TAG" smoke-publish/* --clobber
+          echo "Log smoke terbit: https://github.com/${{ github.repository }}/releases/tag/$TAG"

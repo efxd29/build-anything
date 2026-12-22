@@ -1,0 +1,117 @@
+name: Horizon Emulator Smoke (fase perf)
+
+# RANCANGAN verifikasi sebelum APK dikirim ke Ben (docs/24): build APK
+# x86_64 dari source yang sama, jalankan di emulator API 31+ KVM runner
+# GitHub, scroll otomatis via adb, baca log fase perf dari
+# /sdcard/Horizon/logs/horizon-launcher.log. TIDAK menerbitkan Release,
+# TIDAK mengirim apa pun ke Ben. Baru dipasang ke .github/workflows/
+# sesudah disetujui; file ini salinan lokal di ci/.
+on:
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ekstrak source M2 dari zip (bersih, sama seperti workflow APK)
+        run: |
+          if [ -f horizon-pc-port/horizon-pc-port-m2.zip ]; then
+            rm -rf horizon-pc-port/basis horizon-pc-port/crates \
+              horizon-pc-port/docs horizon-pc-port/ci horizon-pc-port/README.md
+            unzip -q -o horizon-pc-port/horizon-pc-port-m2.zip
+          fi
+          test ! -e horizon-pc-port/basis/native-hooks.json
+
+      # Aset biner official: langkah yang sama persis dengan
+      # horizon-pc-port.yml (unduh dari upstream c2fa48c5). Disalin di
+      # workflow terpasang; di draf ini dirujuk agar tidak drift.
+      - name: Ambil aset biner official
+        run: echo "salin langkah 'Ambil aset biner official' dari ci/horizon-pc-port.yml"
+
+      - name: Rust + target Android x86_64
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - name: Pasang NDK + emulator API 31
+        run: |
+          SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "ndk;27.2.12479018" "platforms;android-35" \
+            "build-tools;35.0.0" "emulator" \
+            "system-images;android-31;google_apis;x86_64"
+
+      - name: cargo-apk
+        run: cargo install cargo-apk --locked
+
+      # APK x86_64 khusus emulator: kode sama, target beda. Signing debug
+      # cukup (tidak pernah dikirim ke Ben, tidak menimpa instalasinya).
+      - name: Build APK x86_64 (emulator)
+        working-directory: horizon-pc-port/crates/launcher-android
+        env:
+          HORIZON_MSA_CLIENT_ID: fe025646-7be1-439c-af80-c76f1793c38a
+        run: |
+          export ANDROID_NDK_ROOT="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+          export ANDROID_HOME="$ANDROID_SDK_ROOT"
+          # cargo-apk membaca build_targets dari Cargo.toml (arm64);
+          # override untuk emulator lewat --target saja tidak cukup,
+          # jadi metadata diganti sementara di runner.
+          sed -i 's/build_targets = \["aarch64-linux-android"\]/build_targets = ["x86_64-linux-android"]/' Cargo.toml
+          RUSTFLAGS="-C strip=symbols" cargo apk build --release --target x86_64-linux-android
+          APK=$(find . -path "*release/apk/launcher-android.apk" | head -1)
+          cp "$APK" "$GITHUB_WORKSPACE/horizon-smoke.apk"
+          ls -lh "$GITHUB_WORKSPACE/horizon-smoke.apk"
+
+      - name: Nyalakan KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Emulator API 31 + install + scroll + baca log fase
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 31
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: |
+            adb shell wm size 2400x1080
+            adb shell wm density 480
+            adb install -r horizon-smoke.apk
+            adb shell appops set --uid dev.playhorizon.launcher.personal MANAGE_EXTERNAL_STORAGE allow || true
+            adb shell monkey -p dev.playhorizon.launcher.personal -c android.intent.category.LAUNCHER 1
+            sleep 20
+            # Scroll Home/Pengaturan berulang: 120 frame fase butuh
+            # frame terus; scenery 31ms + swipe memberi frame.
+            for i in $(seq 1 30); do
+              adb shell input swipe 1600 800 1600 300 300
+              adb shell input swipe 1600 300 1600 800 300
+            done
+            sleep 5
+            adb shell screencap -p /sdcard/smoke.png
+            adb pull /sdcard/smoke.png smoke.png || true
+            adb shell cat /sdcard/Horizon/logs/horizon-launcher.log > smoke-log.txt || true
+            echo "=== fase frame ==="
+            grep "fase frame" smoke-log.txt || echo "TIDAK ADA baris fase frame"
+            echo "=== frame ==="
+            grep "frame:" smoke-log.txt | tail -5 || true
+            # Gagal keras bila aplikasi crash atau log fase tidak ada:
+            # smoke yang hijau tanpa angka tidak membuktikan apa-apa.
+            grep -q "fase frame" smoke-log.txt
+
+      - name: Simpan bukti smoke
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-emulator-smoke
+          path: |
+            smoke.png
+            smoke-log.txt
+          if-no-files-found: ignore

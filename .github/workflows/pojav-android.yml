@@ -1,0 +1,57 @@
+name: Pojav iOS Port Android
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ekstrak zip
+        run: |
+          if [ -f pojav-ios-android-port/pojav-ios-android-port.zip ]; then
+            rm -rf pojav-ios-android-port/android pojav-ios-android-port/ci pojav-ios-android-port/docs pojav-ios-android-port/README.md
+            unzip -q -o pojav-ios-android-port/pojav-ios-android-port.zip
+          fi
+          test -d pojav-ios-android-port/android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Android SDK
+        run: |
+          SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+      - name: Gradle 8.9
+        run: |
+          curl -sL https://services.gradle.org/distributions/gradle-8.9-bin.zip -o /tmp/gradle.zip
+          unzip -q /tmp/gradle.zip -d /opt
+          echo "/opt/gradle-8.9/bin" >> "$GITHUB_PATH"
+      - name: Dekripsi keystore signing tetap efxd29
+        env:
+          HORIZON_KEYSTORE_PASSWORD: ${{ secrets.HORIZON_KEYSTORE_PASSWORD }}
+        run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 \
+            -in pojav-ios-android-port/ci/pojav-release.keystore.enc \
+            -out /tmp/pojav-release.keystore -pass env:HORIZON_KEYSTORE_PASSWORD
+      - name: Build APK release
+        working-directory: pojav-ios-android-port/android
+        env:
+          POJAV_KEYSTORE_PATH: /tmp/pojav-release.keystore
+          POJAV_KEYSTORE_PASSWORD: ${{ secrets.HORIZON_KEYSTORE_PASSWORD }}
+        run: |
+          gradle --no-daemon :app:assembleRelease \
+            -PpojavVersionCode=${{ github.run_number }} \
+            -PpojavVersionName=1.0.${{ github.run_number }}
+          cp app/build/outputs/apk/release/app-release.apk /tmp/pojav.apk
+          ls -la /tmp/pojav.apk
+      - name: Terbitkan APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "pojav-${{ github.run_number }}" /tmp/pojav.apk \
+            --title "Pojav iOS Port ${{ github.run_number }}" --notes "APK release" || \
+          gh release upload "pojav-${{ github.run_number }}" /tmp/pojav.apk --clobber

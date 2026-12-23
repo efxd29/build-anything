@@ -1,0 +1,54 @@
+name: Pojav iOS Port Emulator Smoke
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ekstrak zip
+        run: |
+          if [ -f pojav-ios-android-port/pojav-ios-android-port.zip ]; then
+            rm -rf pojav-ios-android-port/android pojav-ios-android-port/ci pojav-ios-android-port/docs pojav-ios-android-port/README.md
+            unzip -q -o pojav-ios-android-port/pojav-ios-android-port.zip
+          fi
+          test -d pojav-ios-android-port/android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Android SDK
+        run: |
+          SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "platform-tools" "emulator"
+      - name: Gradle 8.9
+        run: |
+          curl -sL https://services.gradle.org/distributions/gradle-8.9-bin.zip -o /tmp/gradle.zip
+          unzip -q /tmp/gradle.zip -d /opt
+          echo "/opt/gradle-8.9/bin" >> "$GITHUB_PATH"
+      - name: Build APK debug
+        working-directory: pojav-ios-android-port/android
+        run: gradle --no-daemon :app:assembleDebug
+      - name: Emulator API 35 Play Store + smoke
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis_playstore
+          arch: x86_64
+          profile: pixel_6
+          script: bash pojav-ios-android-port/ci/smoke.sh
+      - name: Terbitkan bukti smoke
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/bukti
+          cp -f /tmp/pojav-smoke-log.txt /tmp/bukti/smoke-${{ github.run_number }}-pojav-smoke-log.txt 2>/dev/null || echo "no log" > /tmp/bukti/smoke-${{ github.run_number }}-pojav-smoke-log.txt
+          cp -f /tmp/pojav-smoke.png /tmp/bukti/ 2>/dev/null || true
+          gh release create "pojav-smoke-log-${{ github.run_number }}" /tmp/bukti/* \
+            --title "Pojav smoke ${{ github.run_number }}" --notes "Bukti smoke" || \
+          gh release upload "pojav-smoke-log-${{ github.run_number }}" /tmp/bukti/* --clobber

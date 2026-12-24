@@ -50,6 +50,12 @@ class VersionManagerFragment : FragmentWithAnim(R.layout.fragment_version_manage
             versionRename.setOnClickListener(fragment)
             versionCopy.setOnClickListener(fragment)
             versionDelete.setOnClickListener(fragment)
+            if (VersionsManager.getCurrentVersion()?.isEmbedded == true) {
+                // Versi tertanam di APK tidak bisa diganti nama/disalin/dihapus.
+                versionRename.visibility = View.GONE
+                versionCopy.visibility = View.GONE
+                versionDelete.visibility = View.GONE
+            }
         }
     }
 
@@ -100,6 +106,7 @@ class VersionManagerFragment : FragmentWithAnim(R.layout.fragment_version_manage
                 }
                 versionCopy -> VersionsManager.openCopyDialog(activity, version)
                 versionDelete -> {
+                    if (version.isEmbedded) return
                     TipDialog.Builder(activity)
                         .setTitle(R.string.generic_warning)
                         .setMessage(activity.getString(R.string.version_manager_delete_tip, version.getVersionName()))

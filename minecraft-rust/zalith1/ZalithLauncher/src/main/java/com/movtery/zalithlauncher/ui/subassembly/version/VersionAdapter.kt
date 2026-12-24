@@ -207,6 +207,13 @@ class VersionAdapter(
                 rename.setOnClickListener(onClickListener)
                 copy.setOnClickListener(onClickListener)
                 delete.setOnClickListener(onClickListener)
+                if (version.isEmbedded) {
+                    // Versi tertanam di APK: tidak bisa diganti nama,
+                    // disalin, atau dihapus seperti versi Java.
+                    rename.visibility = View.GONE
+                    copy.visibility = View.GONE
+                    delete.visibility = View.GONE
+                }
             }
             managerPopupWindow.apply {
                 viewBinding.root.measure(0, 0)

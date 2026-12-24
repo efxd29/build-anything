@@ -4,6 +4,7 @@ import android.os.Parcel
 import android.os.Parcelable
 import com.movtery.zalithlauncher.feature.customprofilepath.ProfilePathHome
 import com.movtery.zalithlauncher.feature.mod.parser.ModChecker
+import com.movtery.zalithlauncher.horizon.HorizonBridge
 import com.movtery.zalithlauncher.setting.AllSettings
 import com.movtery.zalithlauncher.utils.ZHTools
 import com.movtery.zalithlauncher.utils.path.PathManager
@@ -21,7 +22,9 @@ class Version(
     private val versionsFolder: String,
     private val versionPath: String,
     private val versionConfig: VersionConfig,
-    private val isValid: Boolean
+    private val isValid: Boolean,
+    /** Versi tertanam di APK (Horizon Rust): selalu ada, tidak bisa dihapus. */
+    val isEmbedded: Boolean = false
 ) :Parcelable {
     /**
      * 控制是否将当前账号视为离线账号启动游戏
@@ -56,7 +59,7 @@ class Version(
     /**
      * @return 版本的有效性：是否存在版本JSON文件、版本文件夹是否存在
      */
-    fun isValid() = isValid && getVersionPath().exists()
+    fun isValid() = isEmbedded || (isValid && getVersionPath().exists())
 
     /**
      * @return 是否开启了版本隔离
@@ -93,6 +96,17 @@ class Version(
         .replace("[zl_version]", ZHTools.getVersionName())
 
     fun getVersionInfo(): VersionInfo? {
+        if (isEmbedded) {
+            return VersionInfo(
+                HorizonBridge.MINECRAFT_VERSION,
+                arrayOf(
+                    VersionInfo.LoaderInfo(
+                        "Horizon Rust",
+                        "Nightly ${HorizonBridge.HORIZON_NIGHTLY}"
+                    )
+                )
+            )
+        }
         return runCatching {
             val infoFile = File(VersionsManager.getZalithVersionPath(this), "VersionInfo.json")
             Tools.GLOBAL_GSON.fromJson(Tools.read(infoFile), VersionInfo::class.java)
@@ -108,6 +122,7 @@ class Version(
         dest.writeParcelable(versionConfig, flags)
         dest.writeInt(isValid.getInt())
         dest.writeInt(offlineAccountLogin.getInt())
+        dest.writeInt(isEmbedded.getInt())
         dest.writeParcelable(modCheckResult, flags)
     }
 
@@ -120,9 +135,10 @@ class Version(
             val versionConfig = parcel.readParcelable<VersionConfig>(VersionConfig::class.java.classLoader)!!
             val isValid = parcel.readInt().toBoolean()
             val offlineAccount = parcel.readInt().toBoolean()
+            val embedded = parcel.readInt().toBoolean()
             val modCheckResult = parcel.readParcelable<ModChecker.ModCheckResult>(ModChecker.ModCheckResult::class.java.classLoader)
 
-            return Version(stringList[0], stringList[1], versionConfig, isValid).apply {
+            return Version(stringList[0], stringList[1], versionConfig, isValid, embedded).apply {
                 offlineAccountLogin = offlineAccount
                 this.modCheckResult = modCheckResult
             }

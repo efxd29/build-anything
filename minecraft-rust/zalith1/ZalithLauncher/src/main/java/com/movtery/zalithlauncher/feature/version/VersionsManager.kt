@@ -7,7 +7,9 @@ import com.movtery.zalithlauncher.event.single.RefreshVersionsEvent
 import com.movtery.zalithlauncher.event.single.RefreshVersionsEvent.MODE.END
 import com.movtery.zalithlauncher.event.single.RefreshVersionsEvent.MODE.START
 import com.movtery.zalithlauncher.feature.customprofilepath.ProfilePathHome
+import android.os.Environment
 import com.movtery.zalithlauncher.feature.log.Logging
+import com.movtery.zalithlauncher.horizon.HorizonBridge
 import com.movtery.zalithlauncher.feature.version.favorites.FavoritesVersionUtils
 import com.movtery.zalithlauncher.feature.version.utils.VersionInfoUtils
 import com.movtery.zalithlauncher.task.Task
@@ -95,6 +97,31 @@ object VersionsManager {
             }
         }
 
+        // Satu versi tertanam di APK: Horizon Rust Nightly, Minecraft
+        // 26.4.1. Selalu muncul di Version Management dan halaman utama
+        // sebagai versi terpilih, walaupun tidak ada folder versi Java.
+        // Foldernya dibuat supaya jalur file (mods/saves/dll) tetap ada;
+        // entri ini sendiri tidak bergantung folder itu (isEmbedded).
+        versions.removeAll { it.getVersionName() == HorizonBridge.MINECRAFT_VERSION }
+        val embeddedFolder = File(versionsHome, HorizonBridge.MINECRAFT_VERSION)
+        runCatching { embeddedFolder.mkdirs() }
+        versions.add(
+            0,
+            Version(
+                versionsHome,
+                embeddedFolder.absolutePath,
+                VersionConfig(
+                    embeddedFolder,
+                    isolationType = VersionConfig.IsolationType.DISABLE,
+                    customPath = File(
+                        Environment.getExternalStorageDirectory(), "Minecraft"
+                    ).absolutePath
+                ),
+                isValid = true,
+                isEmbedded = true
+            )
+        )
+
         versions.sortWith { o1, o2 ->
             var sort = -SortStrings.compareClassVersions(
                 o1.getVersionInfo()?.minecraftVersion ?: o1.getVersionName(),
@@ -105,6 +132,10 @@ object VersionsManager {
         }
 
         currentGameInfo = CurrentGameInfo.refreshCurrentInfo()
+        // Versi tertanam adalah satu-satunya versi: selalu terpilih.
+        if (currentGameInfo.version != HorizonBridge.MINECRAFT_VERSION) {
+            saveCurrentVersion(HorizonBridge.MINECRAFT_VERSION)
+        }
 
         //使用事件通知版本已刷新
         EventBus.getDefault().post(RefreshVersionsEvent(END))
@@ -236,6 +267,7 @@ object VersionsManager {
      * @param beforeRename 在重命名前一步的操作
      */
     fun openRenameDialog(context: Context, version: Version, beforeRename: (() -> Unit)? = null) {
+        if (version.isEmbedded) return
         EditTextDialog.Builder(context)
             .setTitle(R.string.version_manager_rename)
             .setEditText(version.getVersionName())
@@ -303,6 +335,7 @@ object VersionsManager {
      * 打开复制版本的名称输入框，将选中的版本复制为一个新的版本
      */
     fun openCopyDialog(context: Context, version: Version) {
+        if (version.isEmbedded) return
         val dialog = ZHTools.createTaskRunningDialog(context)
         EditTextDialog.Builder(context)
             .setTitle(R.string.version_manager_copy)

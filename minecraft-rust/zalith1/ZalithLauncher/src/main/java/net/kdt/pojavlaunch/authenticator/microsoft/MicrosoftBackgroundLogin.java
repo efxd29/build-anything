@@ -37,7 +37,10 @@ import java.util.Map;
 /** Allow to perform a background login on a given account */
 // TODO handle connection errors !
 public class MicrosoftBackgroundLogin {
-    private static final String authTokenUrl = "https://login.live.com/oauth20_token.srf";
+    public static final String CLIENT_ID = "fe025646-7be1-439c-af80-c76f1793c38a";
+    public static final String REDIRECT_URI = "https://login.microsoftonline.com/common/oauth2/nativeclient";
+    public static final String SCOPE = "XboxLive.signin offline_access";
+    private static final String authTokenUrl = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
     private static final String xblAuthUrl = "https://user.auth.xboxlive.com/user/authenticate";
     private static final String xstsAuthUrl = "https://xsts.auth.xboxlive.com/xsts/authorize";
     private static final String mcLoginUrl = "https://api.minecraftservices.com/authentication/login_with_xbox";
@@ -127,11 +130,11 @@ public class MicrosoftBackgroundLogin {
         Logging.i("MicrosoftLogin", "isRefresh=" + isRefresh);
 
         String formData = convertToFormData(
-                "client_id", "00000000402b5328",
+                "client_id", CLIENT_ID,
                 isRefresh ? "refresh_token" : "code", authcode,
                 "grant_type", isRefresh ? "refresh_token" : "authorization_code",
-                "redirect_url", "https://login.live.com/oauth20_desktop.srf",
-                "scope", "service::user.auth.xboxlive.com::MBI_SSL"
+                "redirect_uri", REDIRECT_URI,
+                "scope", SCOPE
         );
 
         //да пошла yf[eq1 она ваша джава 11
@@ -154,6 +157,11 @@ public class MicrosoftBackgroundLogin {
             return jo.getString("access_token");
             //acquireXBLToken(jo.getString("access_token"));
         }else{
+            if (isRefresh) {
+                // Refresh token lama diterbitkan untuk client ID lama;
+                // akun tersimpan tidak dihapus, pengguna login ulang bersih.
+                throw new PresentedException(R.string.account_microsoft_relogin_required, false);
+            }
             throw getResponseThrowable(conn);
         }
     }
@@ -165,7 +173,7 @@ public class MicrosoftBackgroundLogin {
         JSONObject properties = new JSONObject();
         properties.put("AuthMethod", "RPS");
         properties.put("SiteName", "user.auth.xboxlive.com");
-        properties.put("RpsTicket", accessToken);
+        properties.put("RpsTicket", "d=" + accessToken);
         data.put("Properties",properties);
         data.put("RelyingParty", "http://auth.xboxlive.com");
         data.put("TokenType", "JWT");

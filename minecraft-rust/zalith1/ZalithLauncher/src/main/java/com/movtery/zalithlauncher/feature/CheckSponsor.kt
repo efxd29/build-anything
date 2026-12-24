@@ -25,6 +25,7 @@ class CheckSponsor {
 
         @JvmStatic
         fun check(listener: CheckListener) {
+            return // sponsor brand lama dicabut
             if (isChecking) {
                 listener.onFailure()
                 return
@@ -69,7 +70,7 @@ class CheckSponsor {
                     }
                     isChecking = false
                 }
-            }, "${UrlManager.URL_GITHUB_HOME}launcher_sponsor.json", null).enqueue()
+            }, UrlManager.URL_HOME, null).enqueue()
         }
     }
 

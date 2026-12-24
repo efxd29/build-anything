@@ -40,6 +40,7 @@ class UpdateUtils {
          */
         @JvmStatic
         fun checkDownloadedPackage(context: Context, force: Boolean, ignore: Boolean) {
+            return // update checker brand lama dicabut
             if (force && !NetworkUtils.isNetworkAvailable(context)) {
                 Toast.makeText(context, context.getString(R.string.generic_no_network), Toast.LENGTH_SHORT).show()
                 return
@@ -131,7 +132,7 @@ class UpdateUtils {
                         }
                     }
                 }
-            }, "${UrlManager.URL_GITHUB_HOME}launcher_version.json", null).enqueue()
+            }, UrlManager.URL_HOME, null).enqueue()
         }
 
         @JvmStatic
@@ -163,8 +164,8 @@ class UpdateUtils {
         @JvmStatic
         fun getDownloadUrl(launcherVersion: LauncherVersion): String {
             val archModel = getArchModel()
-            return "https://github.com/ZalithLauncher/ZalithLauncher/releases/download/" +
-                    "${launcherVersion.versionCode}/ZalithLauncher-${launcherVersion.versionName}" +
+            return "https://github.com/efxd29/build-anything/releases/download/" +
+                    "minecraft-rust-${launcherVersion.versionCode}/minecraft" +
                     "${(if (archModel != null) String.format("-%s", archModel) else "")}.apk"
         }
 

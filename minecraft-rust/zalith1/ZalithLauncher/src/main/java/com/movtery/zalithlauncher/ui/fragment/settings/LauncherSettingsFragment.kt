@@ -165,6 +165,8 @@ class LauncherSettingsFragment() : AbstractSettingsFragment(R.layout.settings_fr
             start(context)
         }
 
+        binding.checkUpdateLayout.visibility = View.GONE
+        binding.acceptPreReleaseUpdatesLayout.visibility = View.GONE
         BaseSettingsWrapper(
             context,
             binding.checkUpdateLayout

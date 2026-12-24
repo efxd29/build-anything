@@ -379,13 +379,7 @@ public class LauncherActivity extends BaseActivity {
                 false
         );
 
-        checkNotice();
 
-        //检查已经下载后的包，或者检查更新
-        Task.runTask(() -> {
-            UpdateUtils.checkDownloadedPackage(this, false, true);
-            return null;
-        }).execute();
     }
 
     private void processFragment() {

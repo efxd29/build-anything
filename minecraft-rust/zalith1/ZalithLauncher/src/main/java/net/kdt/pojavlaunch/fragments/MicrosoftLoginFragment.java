@@ -23,6 +23,11 @@ import com.movtery.zalithlauncher.ui.fragment.BaseFragment;
 
 import org.greenrobot.eventbus.EventBus;
 
+import net.kdt.pojavlaunch.authenticator.microsoft.MicrosoftBackgroundLogin;
+
+import java.io.UnsupportedEncodingException;
+import java.net.URLEncoder;
+
 public class MicrosoftLoginFragment extends BaseFragment {
     public static final String TAG = "MICROSOFT_LOGIN_FRAGMENT";
     private FragmentMicrosoftLoginBinding binding;
@@ -66,11 +71,16 @@ public class MicrosoftLoginFragment extends BaseFragment {
             binding.webView.clearCache(true);
             binding.webView.clearFormData();
             binding.webView.clearHistory();
-            binding.webView.loadUrl("https://login.live.com/oauth20_authorize.srf" +
-                    "?client_id=00000000402b5328" +
-                    "&response_type=code" +
-                    "&scope=service%3A%3Auser.auth.xboxlive.com%3A%3AMBI_SSL" +
-                    "&redirect_url=https%3A%2F%2Flogin.live.com%2Foauth20_desktop.srf");
+            try {
+                binding.webView.loadUrl("https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize" +
+                        "?client_id=" + MicrosoftBackgroundLogin.CLIENT_ID +
+                        "&response_type=code" +
+                        "&response_mode=query" +
+                        "&scope=" + URLEncoder.encode(MicrosoftBackgroundLogin.SCOPE, "UTF-8") +
+                        "&redirect_uri=" + URLEncoder.encode(MicrosoftBackgroundLogin.REDIRECT_URI, "UTF-8"));
+            } catch (UnsupportedEncodingException e) {
+                Logging.e("MSAuthFragment", "Failed to build login URL", e);
+            }
         });
     }
 
@@ -127,7 +137,7 @@ public class MicrosoftLoginFragment extends BaseFragment {
     class WebViewTrackClient extends WebViewClient {
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, String url) {
-            if (url.startsWith("ms-xal-00000000402b5328")) {
+            if (url.startsWith(MicrosoftBackgroundLogin.REDIRECT_URI)) {
                 // Should be captured by the activity to kill the fragment and get
                 EventBus.getDefault().post(new MicrosoftLoginEvent(Uri.parse(url)));
                 Toast.makeText(view.getContext(), getString(R.string.account_login_start), Toast.LENGTH_SHORT).show();

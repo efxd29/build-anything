@@ -46,12 +46,13 @@ class AboutFragment : FragmentWithAnim(R.layout.fragment_about) {
             appInfo.setOnClickListener{ StringUtils.copyText("text", appInfo.text.toString(), requireContext()) }
 
             returnButton.setOnClickListener { ZHTools.onBackPressed(requireActivity()) }
+            supportDevelopment.visibility = android.view.View.GONE
             supportDevelopment.setOnClickListener {
                 TipDialog.Builder(requireActivity())
                     .setTitle(R.string.request_sponsorship_title)
                     .setMessage(R.string.request_sponsorship_message)
                     .setConfirm(R.string.about_button_support_development)
-                    .setConfirmClickListener { ZHTools.openLink(requireActivity(), UrlManager.URL_SUPPORT) }
+                    .setConfirmClickListener { ZHTools.openLink(requireActivity(), UrlManager.URL_HOME) }
                     .showDialog()
             }
         }
@@ -79,7 +80,7 @@ class AboutFragment : FragmentWithAnim(R.layout.fragment_about) {
         fragmentActivity: FragmentActivity,
         private val viewPager: ViewPager2
     ): FragmentStateAdapter(fragmentActivity) {
-        override fun getItemCount(): Int = 2
+        override fun getItemCount(): Int = 1
         override fun createFragment(position: Int): Fragment {
             return when(position) {
                 0 -> AboutInfoPageFragment(viewPager)

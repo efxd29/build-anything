@@ -26,6 +26,7 @@ class CheckNewNotice {
 
         @JvmStatic
         fun checkNewNotice(listener: CheckNoticeListener) {
+            return // notice brand lama dicabut
             if (isChecking) {
                 return
             }
@@ -77,7 +78,7 @@ class CheckNewNotice {
                     }
                     isChecking = false
                 }
-            }, "${UrlManager.URL_GITHUB_HOME}launcher_notice.json", null).enqueue()
+            }, UrlManager.URL_HOME, null).enqueue()
         }
 
         private fun getLanguageText(language: String, text: NoticeJsonObject.Text): String {

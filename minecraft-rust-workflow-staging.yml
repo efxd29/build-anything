@@ -1,0 +1,96 @@
+name: Minecraft Rust
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+env:
+  HORIZON_NIGHTLY_TAG: nightly-source/2026-12-24-ee172b7
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ekstrak zip proyek
+        run: |
+          if [ -f minecraft-rust/zalith1-horizon.zip ]; then
+            unzip -q -o minecraft-rust/zalith1-horizon.zip
+          fi
+          test -d minecraft-rust/zalith1
+      - name: Clone Horizon Nightly persis (engine original, tertanam di APK)
+        run: |
+          git clone --depth 1 --branch "$HORIZON_NIGHTLY_TAG" --filter=blob:none --sparse \
+            https://github.com/horizon-rust/horizon.git minecraft-rust/horizon-nightly
+          cd minecraft-rust/horizon-nightly
+          git sparse-checkout set --skip-checks crates extras tools third_party packaging launcher Cargo.toml Cargo.lock rust-toolchain.toml LICENSE README.md
+          git rev-parse HEAD
+          # Seam Android saja (AndroidApp winit + antrean input kontrol
+          # Zalith + args env); isi engine tetap original Nightly.
+          git apply ../patches/horizon-android-seam.patch
+          git diff --stat
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      # SDK sudah terpasang di runner ubuntu; JANGAN pakai
+      # android-actions/setup-android (gagal "Failed to find package
+      # 'tools'" di proyek Horizon, run 50611254827). Pakai sdkmanager
+      # bawaan runner, cara yang terbukti di Madify/Pojav/Horizon.
+      - name: Setup Android SDK + NDK
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=""
+          for cand in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager \
+            "$SDK_ROOT/tools/bin/sdkmanager"; do
+            if [ -x "$cand" ]; then SDKMANAGER="$cand"; break; fi
+          done
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager tidak ditemukan di $SDK_ROOT, unduh cmdline-tools resmi Google"
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            curl -sL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline-tools.zip
+            unzip -q /tmp/cmdline-tools.zip -d "$SDK_ROOT/cmdline-tools"
+            mv "$SDK_ROOT/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          export ANDROID_SDK_ROOT="$SDK_ROOT" ANDROID_HOME="$SDK_ROOT"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            "platforms;android-34" "build-tools;34.0.0" "platform-tools" "ndk;25.2.9519653"
+          ls "$SDK_ROOT/platforms" "$SDK_ROOT/ndk"
+          printf "sdk.dir=%s\nndk.dir=%s/ndk/25.2.9519653\n" "$SDK_ROOT" "$SDK_ROOT" > minecraft-rust/zalith1/local.properties
+      - name: Build library native (horizon + renderer)
+        run: bash minecraft-rust/scripts/build-native.sh
+      - name: Dekripsi keystore signing tetap efxd29
+        env:
+          HORIZON_KEYSTORE_PASSWORD: ${{ secrets.HORIZON_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$HORIZON_KEYSTORE_PASSWORD" ]; then
+            echo "::error::Secret HORIZON_KEYSTORE_PASSWORD belum dipasang."
+            exit 1
+          fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 \
+            -in minecraft-rust/ci/zalith1-horizon-release.keystore.enc \
+            -out /tmp/zalith1-release.keystore -pass env:HORIZON_KEYSTORE_PASSWORD
+          chmod 600 /tmp/zalith1-release.keystore
+      - name: Build APK release (label Minecraft)
+        working-directory: minecraft-rust/zalith1
+        env:
+          HORIZON_KEYSTORE_PASSWORD: ${{ secrets.HORIZON_KEYSTORE_PASSWORD }}
+          ZALITH1_KEYSTORE_PATH: /tmp/zalith1-release.keystore
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :ZalithLauncher:assembleRelease -Darch=arm64-v8a
+          find ZalithLauncher/build/outputs/apk -name "*.apk" -exec ls -lh {} \;
+          cp $(find ZalithLauncher/build/outputs/apk -name "*arm64-v8a*release*.apk" | head -1) /tmp/minecraft.apk
+      - name: Terbitkan APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "minecraft-rust-${{ github.run_number }}" /tmp/minecraft.apk \
+            --title "Minecraft Rust ${{ github.run_number }}" \
+            --notes "Horizon Nightly 2026-12-24-ee172b7 tertanam, Minecraft 26.4.1" || \
+          gh release upload "minecraft-rust-${{ github.run_number }}" /tmp/minecraft.apk --clobber

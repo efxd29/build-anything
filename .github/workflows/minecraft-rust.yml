@@ -13,16 +13,16 @@ jobs:
       - uses: actions/checkout@v4
       - name: Ekstrak zip proyek
         run: |
-          if [ -f zalith1-horizon/zalith1-horizon.zip ]; then
-            unzip -q -o zalith1-horizon/zalith1-horizon.zip
+          if [ -f minecraft-rust/zalith1-horizon.zip ]; then
+            unzip -q -o minecraft-rust/zalith1-horizon.zip
           fi
-          test -d zalith1-horizon/zalith1
+          test -d minecraft-rust/zalith1
       - name: Clone Horizon Nightly persis (engine original, tertanam di APK)
         run: |
           git clone --depth 1 --branch "$HORIZON_NIGHTLY_TAG" --filter=blob:none --sparse \
-            https://github.com/horizon-rust/horizon.git zalith1-horizon/horizon-nightly
-          cd zalith1-horizon/horizon-nightly
-          git sparse-checkout set --skip-checks crates extras tools third_party packaging launcher Cargo.toml Cargo.lock rust-toolchain.toml
+            https://github.com/horizon-rust/horizon.git minecraft-rust/horizon-nightly
+          cd minecraft-rust/horizon-nightly
+          git sparse-checkout set --skip-checks crates extras tools third_party packaging launcher Cargo.toml Cargo.lock rust-toolchain.toml LICENSE README.md
           git rev-parse HEAD
           # Seam Android saja (AndroidApp winit + antrean input kontrol
           # Zalith + args env); isi engine tetap original Nightly.
@@ -60,43 +60,37 @@ jobs:
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
             "platforms;android-34" "build-tools;34.0.0" "platform-tools" "ndk;25.2.9519653"
-          echo "ndk.dir=$SDK_ROOT/ndk/25.2.9519653" > zalith1-horizon/zalith1/local.properties
-          echo "sdk.dir=$SDK_ROOT" >> zalith1-horizon/zalith1/local.properties
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
-      - name: Instal cargo-ndk
-        run: cargo install cargo-ndk --version 3.5.4 --locked
+          ls "$SDK_ROOT/platforms" "$SDK_ROOT/ndk"
+          printf "sdk.dir=%s\nndk.dir=%s/ndk/25.2.9519653\n" "$SDK_ROOT" "$SDK_ROOT" > minecraft-rust/zalith1/local.properties
       - name: Build library native (horizon + renderer)
+        run: bash minecraft-rust/scripts/build-native.sh
+      - name: Dekripsi keystore signing tetap efxd29
         env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/25.2.9519653
-        run: bash zalith1-horizon/scripts/build-native.sh
-      - name: Build APK debug (arm64)
-        working-directory: zalith1-horizon/zalith1
+          HORIZON_KEYSTORE_PASSWORD: ${{ secrets.HORIZON_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$HORIZON_KEYSTORE_PASSWORD" ]; then
+            echo "::error::Secret HORIZON_KEYSTORE_PASSWORD belum dipasang."
+            exit 1
+          fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 \
+            -in minecraft-rust/ci/zalith1-horizon-release.keystore.enc \
+            -out /tmp/zalith1-release.keystore -pass env:HORIZON_KEYSTORE_PASSWORD
+          chmod 600 /tmp/zalith1-release.keystore
+      - name: Build APK release (label Minecraft)
+        working-directory: minecraft-rust/zalith1
+        env:
+          HORIZON_KEYSTORE_PASSWORD: ${{ secrets.HORIZON_KEYSTORE_PASSWORD }}
+          ZALITH1_KEYSTORE_PATH: /tmp/zalith1-release.keystore
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleDebug --stacktrace
-      - name: Kumpulkan APK + info
-        run: |
-          mkdir -p out
-          find zalith1-horizon/zalith1 -path "*outputs/apk*" -name "*.apk" -exec cp -v {} out/ \;
-          ls -la out
-          for apk in out/*.apk; do
-            echo "== $apk"
-            unzip -l "$apk" | grep -E "lib/|assets/horizon|AndroidManifest" | head -40
-          done
-      - uses: actions/upload-artifact@v4
-        with:
-          name: zalith1-horizon-apk
-          path: out/*.apk
-          if-no-files-found: error
-      - name: Publish ke Release
+          ./gradlew --no-daemon :ZalithLauncher:assembleRelease -Darch=arm64-v8a
+          find ZalithLauncher/build/outputs/apk -name "*.apk" -exec ls -lh {} \;
+          cp $(find ZalithLauncher/build/outputs/apk -name "*arm64-v8a*release*.apk" | head -1) /tmp/minecraft.apk
+      - name: Terbitkan APK
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="zalith1-horizon-${GITHUB_RUN_NUMBER}"
-          cp out/app-debug.apk minecraft.apk || cp out/*.apk minecraft.apk
-          gh release create "$TAG" minecraft.apk \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Minecraft Rust (Nightly ee172b7) run ${GITHUB_RUN_NUMBER}" \
-            --notes "Zalith1 + Horizon Nightly ${HORIZON_NIGHTLY_TAG} tertanam, tanpa Pojav. Unduh minecraft.apk."
+          gh release create "minecraft-rust-${{ github.run_number }}" /tmp/minecraft.apk \
+            --title "Minecraft Rust ${{ github.run_number }}" \
+            --notes "Horizon Nightly 2026-12-24-ee172b7 tertanam, Minecraft 26.4.1" || \
+          gh release upload "minecraft-rust-${{ github.run_number }}" /tmp/minecraft.apk --clobber

@@ -8,9 +8,9 @@ Label aplikasi: **Minecraft**.
 - Mesin Java/JVM **dihapus total**: JRE 8/17/21/25, Caciocavallo, LWJGL,
   `jre_lwjgl3glfw`, jni JVM launcher, renderer GL4ES/OSMesa/ANGLE/VirGL.
   Tidak ada sisa mesin Java di hasil akhir.
-- Mesin game: **Horizon Rust desktop asli original**, Nightly paling baru
-  saat mulai: **Nightly 2026-12-23 `4d72ee1`**
-  (commit `4d72ee15124290ff73153c4e6ae696e730b69484`), **Minecraft 26.4.1**.
+- Mesin game: **Horizon Rust desktop asli original**, Nightly
+  paling baru: **Nightly 2026-12-24 `ee172b7`**
+  (commit `ee172b7b26ebc080a62d0914363e5e3c4de68c84`), **Minecraft 26.4.1**.
   Engine **tertanam di APK** (`libhorizon_android.so`), bukan download lagi.
   Yang diunduh belakangan hanya data hasil prepare dari file Minecraft
   milik Ben sesudah login Microsoft resmi. File Mojang tidak pernah

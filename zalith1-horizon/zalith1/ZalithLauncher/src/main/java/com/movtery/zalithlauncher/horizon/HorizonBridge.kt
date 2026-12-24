@@ -7,7 +7,7 @@ package com.movtery.zalithlauncher.horizon
  */
 object HorizonBridge {
     const val MINECRAFT_VERSION = "26.4.1"
-    const val HORIZON_NIGHTLY = "2026-12-23-4d72ee1"
+    const val HORIZON_NIGHTLY = "2026-12-24-ee172b7"
 
     init {
         System.loadLibrary("horizon_android")

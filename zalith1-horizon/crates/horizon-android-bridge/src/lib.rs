@@ -22,8 +22,8 @@ use horizon_client::android_seam::{push_input, ShellInput};
 
 /// Versi yang tertanam. Satu versi saja.
 pub const MINECRAFT_VERSION: &str = "26.4.1";
-pub const HORIZON_NIGHTLY: &str = "2026-12-23-4d72ee1";
-pub const HORIZON_COMMIT: &str = "4d72ee15124290ff73153c4e6ae696e730b69484";
+pub const HORIZON_NIGHTLY: &str = "2026-12-24-ee172b7";
+pub const HORIZON_COMMIT: &str = "ee172b7b26ebc080a62d0914363e5e3c4de68c84";
 
 /// Titik masuk native dari HorizonBridge.kt (JNI).
 #[no_mangle]
@@ -31,7 +31,7 @@ pub extern "system" fn Java_com_movtery_zalithlauncher_horizon_HorizonBridge_nat
     mut env: jni::JNIEnv,
     _class: jni::objects::JClass,
 ) -> jni::sys::jstring {
-    env.new_string("Horizon Nightly 2026-12-23-4d72ee1 / Minecraft 26.4.1")
+    env.new_string("Horizon Nightly 2026-12-24-ee172b7 / Minecraft 26.4.1")
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
 }

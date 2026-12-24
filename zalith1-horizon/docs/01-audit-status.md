@@ -105,3 +105,23 @@
 - Retry release lokal jobs=1 codegen-units=16 LTO thin: horizon-client
   tetap OOM di VM 8GB. Link release .so + Gradle APK dibuktikan CI
   (runner 16GB), bukan lokal. Jangan klaim .so/APK jadi sebelum CI hijau.
+
+## Port ulang Nightly 2026-12-24 ee172b7 (24 Des 2026, run pantau 19.13 WITA)
+- Nightly game baru terbit sesudah cek 18.43 WITA: **Nightly 2026-12-24
+  `ee172b7`** (commit `ee172b7b26ebc080a62d0914363e5e3c4de68c84`,
+  tag `nightly-source/2026-12-24-ee172b7`, build-2026-12-24-1),
+  menggantikan baseline 2026-12-23 `4d72ee1`. Tidak ada stable game.
+  Minecraft tetap 26.4.1.
+- `horizon-nightly/` lokal diganti full ke tag baru itu; patch seam
+  Android (`patches/horizon-android-seam.patch`) nempel bersih tanpa
+  konflik, isi engine lain original. Konstanta versi diperbarui di
+  `HorizonVersion.kt`, `HorizonBridge.kt`, bridge `lib.rs`,
+  `ci/zalith1-horizon.yml` (tag + notes; nama workflow kini
+  **Minecraft Rust** sesuai perintah Ben), README.
+- Bukti: `cargo +1.97.0 check --target aarch64-linux-android` bridge
+  **EXIT=0** (11m42s, jobs=2). Cargo.lock bridge tidak berubah.
+- Belum: upload zip + trigger workflow Minecraft Rust untuk versi ini,
+  karena run Minecraft Rust #1 (51570189815, Nightly lama 4d72ee1,
+  mulai 18.56 WITA) masih berjalan dan dipegang chat utama — jangan
+  ditabrak. APK versi ee172b7 belum ada, belum dikirim ke Ben.
+  Zip source lokal diperbarui (zalith1-horizon.zip).

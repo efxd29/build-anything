@@ -1,0 +1,79 @@
+name: Minecraft Launcher Clone
+# Workflow khusus proyek ini, tidak disatukan dengan Madify/Pojav/Horizon.
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ekstrak zip proyek
+        run: |
+          if [ -f minecraft-launcher-clone/minecraft-launcher-clone.zip ]; then
+            rm -rf minecraft-launcher-clone/android minecraft-launcher-clone/ci \
+              minecraft-launcher-clone/core minecraft-launcher-clone/desktop \
+              minecraft-launcher-clone/docs minecraft-launcher-clone/README.md
+            unzip -q -o minecraft-launcher-clone/minecraft-launcher-clone.zip
+          fi
+          test -d minecraft-launcher-clone/android
+          test -d minecraft-launcher-clone/desktop
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build desktop jar
+        working-directory: minecraft-launcher-clone
+        run: |
+          mkdir -p /tmp/mcl-classes
+          find core/src desktop/src -name "*.java" > /tmp/mcl-sources.txt
+          javac -encoding UTF-8 -d /tmp/mcl-classes @/tmp/mcl-sources.txt
+          printf "Main-Class: dev.mclauncher.desktop.Main\n" > /tmp/mcl-manifest.txt
+          jar cfm /tmp/minecraft-launcher-clone.jar /tmp/mcl-manifest.txt -C /tmp/mcl-classes .
+          ls -la /tmp/minecraft-launcher-clone.jar
+      - name: Android SDK
+        run: |
+          SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+      - name: Gradle 8.9
+        run: |
+          curl -sL https://services.gradle.org/distributions/gradle-8.9-bin.zip -o /tmp/gradle.zip
+          unzip -q /tmp/gradle.zip -d /opt
+          echo "/opt/gradle-8.9/bin" >> "$GITHUB_PATH"
+      - name: Dekripsi keystore signing tetap efxd29
+        env:
+          HORIZON_KEYSTORE_PASSWORD: ${{ secrets.HORIZON_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$HORIZON_KEYSTORE_PASSWORD" ]; then
+            echo "::error::Secret HORIZON_KEYSTORE_PASSWORD belum dipasang."
+            exit 1
+          fi
+          # Blob enc keystore efxd29 yang sama di repo build ini.
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 \
+            -in horizon-pc-port/ci/horizon-release.keystore.enc \
+            -out /tmp/mcl-release.keystore -pass env:HORIZON_KEYSTORE_PASSWORD
+          chmod 600 /tmp/mcl-release.keystore
+      - name: Build APK release
+        working-directory: minecraft-launcher-clone/android
+        env:
+          MCL_KEYSTORE_PATH: /tmp/mcl-release.keystore
+          MCL_KEYSTORE_PASSWORD: ${{ secrets.HORIZON_KEYSTORE_PASSWORD }}
+        run: |
+          gradle --no-daemon :app:assembleRelease \
+            -PmclVersionCode=${{ github.run_number }} \
+            -PmclVersionName=1.0.${{ github.run_number }}
+          cp app/build/outputs/apk/release/app-release.apk /tmp/minecraft-launcher.apk
+          ls -la /tmp/minecraft-launcher.apk
+      - name: Terbitkan APK + jar desktop
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "minecraft-launcher-${{ github.run_number }}" \
+            /tmp/minecraft-launcher.apk /tmp/minecraft-launcher-clone.jar \
+            --title "Minecraft Launcher Clone ${{ github.run_number }}" \
+            --notes "APK Android + jar desktop" || \
+          gh release upload "minecraft-launcher-${{ github.run_number }}" \
+            /tmp/minecraft-launcher.apk /tmp/minecraft-launcher-clone.jar --clobber

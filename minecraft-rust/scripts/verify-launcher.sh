@@ -56,5 +56,9 @@ grep -q "zalithlauncher" "$OUT/resumed.txt" || { echo "FAIL: activity launcher b
 if grep -A5 "FATAL EXCEPTION" "$OUT/logcat.txt" | grep -q "zalithlauncher"; then
   echo "FAIL: FATAL EXCEPTION launcher di logcat"; FAIL=1
 fi
+if [ "$FAIL" != "0" ]; then
+  echo "[verify] === FATAL EXCEPTION (dari logcat) ==="
+  grep -A 30 "FATAL EXCEPTION" "$OUT/logcat.txt" | head -n 60 || true
+fi
 ls -lh "$OUT"
 exit "$FAIL"

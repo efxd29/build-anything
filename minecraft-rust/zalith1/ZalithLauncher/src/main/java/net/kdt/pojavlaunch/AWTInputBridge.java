@@ -35,7 +35,12 @@ public class AWTInputBridge {
     }
     
     static {
-        System.loadLibrary("pojavexec_awt");
+        // Library AWT/JVM dihapus total (diganti Horizon Rust); jangan
+        // crash UnsatisfiedLinkError hanya karena kelas ini disentuh.
+        try {
+            System.loadLibrary("pojavexec_awt");
+        } catch (UnsatisfiedLinkError ignored) {
+        }
     }
     
     public static native void nativeSendData(int type, int i1, int i2, int i3, int i4);

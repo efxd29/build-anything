@@ -1,0 +1,256 @@
+//! Jembatan Android saja: shell Zalith 1 (UI/fitur utuh) -> engine Horizon
+//! Rust original (Nightly desktop asli). Tidak ada mesin Java/JVM di sini.
+//!
+//! Alur Play: Zalith login Microsoft resmi -> tulis session file +
+//! horizon-launch.json (gameDir/home/resources/sessionFile) -> buka
+//! HorizonGameActivity (NativeActivity, lib_name=horizon_android) ->
+//! `android_main` di sini membaca config itu, memasang seam
+//! (HORIZON_HOME, HORIZON_SESSION_FILE, HORIZON_ANDROID_ARGS berisi
+//! argumen Launch API resmi Horizon), menyerahkan AndroidApp ke winit
+//! lewat `horizon_client::android_seam`, lalu menjalankan game resmi
+//! persis seperti executable desktop: `horizon_official::register()`
+//! + `horizon_game::main()` (entry::prepare -> entry::start).
+//!
+//! Input kontrol virtual Zalith (LayerController) masuk lewat JNI
+//! CallbackBridge (pengganti jni GLFW lama yang dibuang) ke antrean
+//! seam, lalu game mengurasnya tiap idle step sebagai WindowEvent.
+//! Engine tertanam di APK sebagai libhorizon_android.so; yang diunduh
+//! belakangan hanya data hasil prepare dari file Minecraft milik
+//! pengguna sesudah login Microsoft resmi.
+
+use horizon_client::android_seam::{push_input, ShellInput};
+
+/// Versi yang tertanam. Satu versi saja.
+pub const MINECRAFT_VERSION: &str = "26.4.1";
+pub const HORIZON_NIGHTLY: &str = "2026-12-23-4d72ee1";
+pub const HORIZON_COMMIT: &str = "4d72ee15124290ff73153c4e6ae696e730b69484";
+
+/// Titik masuk native dari HorizonBridge.kt (JNI).
+#[no_mangle]
+pub extern "system" fn Java_com_movtery_zalithlauncher_horizon_HorizonBridge_nativeVersion(
+    mut env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+) -> jni::sys::jstring {
+    env.new_string("Horizon Nightly 2026-12-23-4d72ee1 / Minecraft 26.4.1")
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+// --- CallbackBridge: pengganti jni GLFW lama, tujuan antrean seam ---
+
+#[no_mangle]
+pub extern "system" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSetUseInputStackQueue(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    _use_queue: jni::sys::jboolean,
+) {
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSendChar(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    codepoint: jni::sys::jchar,
+) -> jni::sys::jboolean {
+    if let Some(c) = char::from_u32(codepoint as u32) {
+        push_input(ShellInput::Char(c));
+    }
+    jni::sys::JNI_TRUE
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSendCharMods(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    _codepoint: jni::sys::jchar,
+    _mods: jni::sys::jint,
+) -> jni::sys::jboolean {
+    // Char polosnya sudah dikirim nativeSendChar; mods tidak dobel.
+    jni::sys::JNI_TRUE
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSendKey(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    key: jni::sys::jint,
+    _scancode: jni::sys::jint,
+    action: jni::sys::jint,
+    mods: jni::sys::jint,
+) {
+    push_input(ShellInput::Key {
+        code: key,
+        down: action != 0,
+        mods,
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSendCursorPos(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    x: jni::sys::jfloat,
+    y: jni::sys::jfloat,
+) {
+    push_input(ShellInput::Cursor {
+        x: x as f64,
+        y: y as f64,
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSendMouseButton(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    button: jni::sys::jint,
+    action: jni::sys::jint,
+    _mods: jni::sys::jint,
+) {
+    push_input(ShellInput::MouseButton {
+        button,
+        down: action != 0,
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSendScroll(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    x: jni::sys::jdouble,
+    y: jni::sys::jdouble,
+) {
+    push_input(ShellInput::Scroll { x, y });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSendScreenSize(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    width: jni::sys::jint,
+    height: jni::sys::jint,
+) {
+    push_input(ShellInput::Resize {
+        width: width.max(1) as u32,
+        height: height.max(1) as u32,
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSetWindowAttrib(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    _attrib: jni::sys::jint,
+    _value: jni::sys::jint,
+) {
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_lwjgl_glfw_CallbackBridge_getCurrentFps(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+) -> jni::sys::jint {
+    0
+}
+
+// --- Entry Android: NativeActivity -> game resmi ---
+
+#[cfg(target_os = "android")]
+mod android_entry {
+    use std::path::PathBuf;
+
+    /// Config yang ditulis shell sebelum membuka HorizonGameActivity.
+    #[derive(Default)]
+    struct LaunchConfig {
+        game_dir: String,
+        home: String,
+        resources: String,
+        session_file: String,
+        width: u32,
+        height: u32,
+    }
+
+    fn read_config(internal: &std::path::Path) -> LaunchConfig {
+        let mut config = LaunchConfig {
+            game_dir: "/storage/emulated/0/Minecraft".into(),
+            home: "/storage/emulated/0/Minecraft/.horizon-home".into(),
+            resources: "/storage/emulated/0/Minecraft/resources/26.4.1".into(),
+            session_file: String::new(),
+            width: 1280,
+            height: 720,
+        };
+        if let Ok(text) = std::fs::read_to_string(internal.join("horizon-launch.json")) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                let get = |key: &str| {
+                    value
+                        .get(key)
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                };
+                if let Some(v) = get("gameDir") {
+                    config.game_dir = v;
+                }
+                if let Some(v) = get("home") {
+                    config.home = v;
+                }
+                if let Some(v) = get("resources") {
+                    config.resources = v;
+                }
+                if let Some(v) = get("sessionFile") {
+                    config.session_file = v;
+                }
+                if let Some(v) = value.get("width").and_then(|v| v.as_u64()) {
+                    config.width = (v as u32).max(1);
+                }
+                if let Some(v) = value.get("height").and_then(|v| v.as_u64()) {
+                    config.height = (v as u32).max(1);
+                }
+            }
+        }
+        config
+    }
+
+    #[no_mangle]
+    fn android_main(app: android_activity::AndroidApp) {
+        let internal: PathBuf = app
+            .internal_data_path()
+            .unwrap_or_else(|| PathBuf::from("/data/data/com.movtery.zalithlauncher/files"));
+        let config = read_config(&internal);
+        for dir in [&config.game_dir, &config.home] {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        // Seam lingkungan: persis variabel yang dibaca engine desktop.
+        std::env::set_var("HORIZON_HOME", &config.home);
+        if !config.session_file.is_empty() {
+            std::env::set_var("HORIZON_SESSION_FILE", &config.session_file);
+        }
+        // Argumen Launch API resmi Horizon (docs/api/launch.md), satu
+        // argumen per baris; entry::prepare membacanya di Android.
+        let mut args = vec![
+            "--game-dir".to_string(),
+            config.game_dir.clone(),
+            "--home".to_string(),
+            config.home.clone(),
+            "--resources".to_string(),
+            config.resources.clone(),
+            "--fullscreen".to_string(),
+            "--width".to_string(),
+            config.width.to_string(),
+            "--height".to_string(),
+            config.height.to_string(),
+        ];
+        if !config.session_file.is_empty() {
+            args.push("--session-file".to_string());
+            args.push(config.session_file.clone());
+        }
+        std::env::set_var("HORIZON_ANDROID_ARGS", args.join("\n"));
+        std::env::set_current_dir(&config.game_dir).ok();
+
+        horizon_client::android_seam::set_android_app(app);
+        // Sama persis executable desktop resmi.
+        horizon_game::run_main(|| {
+            horizon_official::register();
+            horizon_game::main();
+        });
+    }
+}

@@ -1,0 +1,421 @@
+diff --git a/crates/horizon-client/src/android_seam.rs b/crates/horizon-client/src/android_seam.rs
+new file mode 100644
+index 0000000..361eb29
+--- /dev/null
++++ b/crates/horizon-client/src/android_seam.rs
+@@ -0,0 +1,193 @@
++//! Android seam (Zalith 1 shell): the only Android-specific surface the
++//! desktop-original engine needs. The shell hands over the winit
++//! `AndroidApp` (NativeActivity) before the game starts, and pushes
++//! virtual-control input (Zalith LayerController, GLFW keycodes) into a
++//! queue the game drains each idle step as synthetic window events.
++//! Everything else is the unmodified desktop engine.
++use std::collections::VecDeque;
++use std::sync::Mutex;
++
++/// One virtual-control input event from the shell.
++#[derive(Clone, Copy, Debug)]
++pub enum ShellInput {
++    /// GLFW keycode, pressed/released, GLFW modifier bits.
++    Key { code: i32, down: bool, mods: i32 },
++    /// A typed character (chat / text fields).
++    Char(char),
++    /// Pointer position in window pixels.
++    Cursor { x: f64, y: f64 },
++    /// GLFW mouse button (0 left, 1 right, 2 middle), pressed/released.
++    MouseButton { button: i32, down: bool },
++    /// Scroll offsets (lines).
++    Scroll { x: f64, y: f64 },
++    /// Window size in pixels.
++    Resize { width: u32, height: u32 },
++}
++
++static QUEUE: Mutex<VecDeque<ShellInput>> = Mutex::new(VecDeque::new());
++
++/// Called by the shell bridge (JNI) for every virtual-control event.
++pub fn push_input(event: ShellInput) {
++    if let Ok(mut queue) = QUEUE.lock() {
++        // Never let a stuck shell grow the queue without bound.
++        if queue.len() < 4096 {
++            queue.push_back(event);
++        }
++    }
++}
++
++/// Drained by the game each idle step.
++pub(crate) fn drain_input() -> Vec<ShellInput> {
++    QUEUE
++        .lock()
++        .map(|mut queue| queue.drain(..).collect())
++        .unwrap_or_default()
++}
++
++#[cfg(target_os = "android")]
++static ANDROID_APP: Mutex<Option<winit::platform::android::activity::AndroidApp>> =
++    Mutex::new(None);
++
++/// The shell's NativeActivity handle, set before the game starts.
++/// winit on Android can only build its event loop from this.
++#[cfg(target_os = "android")]
++pub fn set_android_app(app: winit::platform::android::activity::AndroidApp) {
++    if let Ok(mut slot) = ANDROID_APP.lock() {
++        *slot = Some(app);
++    }
++}
++
++/// Build the winit event loop: on Android from the shell's AndroidApp,
++/// everywhere else exactly as desktop.
++pub(crate) fn event_loop() -> Result<winit::event_loop::EventLoop<()>, winit::error::EventLoopError> {
++    #[cfg(target_os = "android")]
++    {
++        use winit::platform::android::EventLoopBuilderExtAndroid;
++        let app = ANDROID_APP
++            .lock()
++            .ok()
++            .and_then(|mut slot| slot.take())
++            .expect("Android: shell must set_android_app before starting Horizon");
++        winit::event_loop::EventLoop::builder()
++            .with_android_app(app)
++            .build()
++    }
++    #[cfg(not(target_os = "android"))]
++    {
++        winit::event_loop::EventLoop::new()
++    }
++}
++
++/// GLFW keycode (what Zalith's controls emit) to winit physical key.
++pub(crate) fn glfw_key(code: i32) -> Option<winit::keyboard::KeyCode> {
++    use winit::keyboard::KeyCode::*;
++    Some(match code {
++        32 => Space,
++        39 => Quote,
++        44 => Comma,
++        45 => Minus,
++        46 => Period,
++        47 => Slash,
++        48 => Digit0,
++        49 => Digit1,
++        50 => Digit2,
++        51 => Digit3,
++        52 => Digit4,
++        53 => Digit5,
++        54 => Digit6,
++        55 => Digit7,
++        56 => Digit8,
++        57 => Digit9,
++        59 => Semicolon,
++        61 => Equal,
++        65 => KeyA,
++        66 => KeyB,
++        67 => KeyC,
++        68 => KeyD,
++        69 => KeyE,
++        70 => KeyF,
++        71 => KeyG,
++        72 => KeyH,
++        73 => KeyI,
++        74 => KeyJ,
++        75 => KeyK,
++        76 => KeyL,
++        77 => KeyM,
++        78 => KeyN,
++        79 => KeyO,
++        80 => KeyP,
++        81 => KeyQ,
++        82 => KeyR,
++        83 => KeyS,
++        84 => KeyT,
++        85 => KeyU,
++        86 => KeyV,
++        87 => KeyW,
++        88 => KeyX,
++        89 => KeyY,
++        90 => KeyZ,
++        91 => BracketLeft,
++        92 => Backslash,
++        93 => BracketRight,
++        96 => Backquote,
++        161 => IntlBackslash,
++        256 => Escape,
++        257 => Enter,
++        258 => Tab,
++        259 => Backspace,
++        260 => Insert,
++        261 => Delete,
++        262 => ArrowRight,
++        263 => ArrowLeft,
++        264 => ArrowDown,
++        265 => ArrowUp,
++        266 => PageUp,
++        267 => PageDown,
++        268 => Home,
++        269 => End,
++        280 => CapsLock,
++        281 => ScrollLock,
++        282 => NumLock,
++        283 => PrintScreen,
++        284 => Pause,
++        290 => F1,
++        291 => F2,
++        292 => F3,
++        293 => F4,
++        294 => F5,
++        295 => F6,
++        296 => F7,
++        297 => F8,
++        298 => F9,
++        299 => F10,
++        300 => F11,
++        301 => F12,
++        320 => Numpad0,
++        321 => Numpad1,
++        322 => Numpad2,
++        323 => Numpad3,
++        324 => Numpad4,
++        325 => Numpad5,
++        326 => Numpad6,
++        327 => Numpad7,
++        328 => Numpad8,
++        329 => Numpad9,
++        330 => NumpadDecimal,
++        331 => NumpadDivide,
++        332 => NumpadMultiply,
++        333 => NumpadSubtract,
++        334 => NumpadAdd,
++        335 => NumpadEnter,
++        336 => NumpadEqual,
++        340 => ShiftLeft,
++        341 => ControlLeft,
++        342 => AltLeft,
++        343 => SuperLeft,
++        344 => ShiftRight,
++        345 => ControlRight,
++        346 => AltRight,
++        347 => SuperRight,
++        348 => ContextMenu,
++        _ => return None,
++    })
++}
+diff --git a/crates/horizon-client/src/entry.rs b/crates/horizon-client/src/entry.rs
+index ddcede9..b31917e 100644
+--- a/crates/horizon-client/src/entry.rs
++++ b/crates/horizon-client/src/entry.rs
+@@ -27,7 +27,16 @@ pub fn prepare() -> Startup {
+     game::exit_if_supervisor_is_gone();
+     let result: crate::Result<_> = (|| {
+         let mut command = std::process::Command::new(std::env::current_exe()?);
+-        command.args(std::env::args_os().skip(1));
++        // Android seam: the shell (NativeActivity) has no argv; it passes
++        // the Launch API arguments newline-separated in this variable.
++        match std::env::var("HORIZON_ANDROID_ARGS") {
++            Ok(args) if !args.is_empty() => {
++                command.args(args.lines().filter(|line| !line.is_empty()));
++            }
++            _ => {
++                command.args(std::env::args_os().skip(1));
++            }
++        }
+         let launch = LaunchArguments::for_command(&command)?;
+         let options = game::Options::validate(launch.clone())?;
+         Ok((launch, options))
+diff --git a/crates/horizon-client/src/game/runtime/control.rs b/crates/horizon-client/src/game/runtime/control.rs
+index eb3aa67..09476e5 100644
+--- a/crates/horizon-client/src/game/runtime/control.rs
++++ b/crates/horizon-client/src/game/runtime/control.rs
+@@ -1960,7 +1960,7 @@ impl Game<'_> {
+         Ok(())
+     }
+ 
+-    fn control_key_down(&mut self, key: KeyCode, raw: KeyCode) -> Result<()> {
++    pub(super) fn control_key_down(&mut self, key: KeyCode, raw: KeyCode) -> Result<()> {
+         self.physical_keys.insert(key);
+         // The window's shortcuts come before any screen, here too.
+         if self.screenshot_shortcut(key, false) {
+@@ -1989,7 +1989,7 @@ impl Game<'_> {
+ 
+     /// `key ... up`: the script lets go. What it pressed as the keyboard's stand-in goes with it
+     /// (a fixture's untagged press), and a controller's hold stays.
+-    fn control_key_up(&mut self, key: KeyCode) {
++    pub(super) fn control_key_up(&mut self, key: KeyCode) {
+         self.keys.release(&key, Source::Agent);
+         self.keys.release(&key, Source::Keyboard);
+     }
+diff --git a/crates/horizon-client/src/game/runtime/loading_screen.rs b/crates/horizon-client/src/game/runtime/loading_screen.rs
+index 129aa69..07fa2f8 100644
+--- a/crates/horizon-client/src/game/runtime/loading_screen.rs
++++ b/crates/horizon-client/src/game/runtime/loading_screen.rs
+@@ -40,7 +40,7 @@ pub(super) fn run_event_loop(mut game: Game<'_>) -> Result<()> {
+     #[cfg(target_os = "macos")]
+     app_nap::keep_away();
+     let mut app = app_hook::app_for(game);
+-    let result = EventLoop::new()?.run_app(&mut app);
++    let result = crate::android_seam::event_loop()?.run_app(&mut app);
+     game = app.into_game();
+     narrator::stop();
+     leave_fullscreen_after(&result, &mut game.settings);
+diff --git a/crates/horizon-client/src/game/runtime/no_resources.rs b/crates/horizon-client/src/game/runtime/no_resources.rs
+index 9025e19..7fb4917 100644
+--- a/crates/horizon-client/src/game/runtime/no_resources.rs
++++ b/crates/horizon-client/src/game/runtime/no_resources.rs
+@@ -42,7 +42,7 @@ pub(super) fn show(looked_in: &std::path::Path, settings: &Settings) -> Result<(
+         error: None,
+     };
+ 
+-    EventLoop::new()?.run_app(&mut app)?;
++    crate::android_seam::event_loop()?.run_app(&mut app)?;
+     app.error.map_or(Ok(()), Err)
+ }
+ 
+diff --git a/crates/horizon-client/src/game/runtime/resource_loader.rs b/crates/horizon-client/src/game/runtime/resource_loader.rs
+index e84ece3..4f4e775 100644
+--- a/crates/horizon-client/src/game/runtime/resource_loader.rs
++++ b/crates/horizon-client/src/game/runtime/resource_loader.rs
+@@ -392,7 +392,7 @@ pub(super) fn run_loading(
+     #[cfg(target_os = "macos")]
+     app_nap::keep_away();
+     let mut app = App::Loading(Box::new(loading));
+-    let result = EventLoop::new()?.run_app(&mut app);
++    let result = crate::android_seam::event_loop()?.run_app(&mut app);
+     narrator::stop();
+     match &mut app {
+         // Ready: splitscreen around P1's game.
+diff --git a/crates/horizon-client/src/game/runtime/window_handler.rs b/crates/horizon-client/src/game/runtime/window_handler.rs
+index e0c1f6a..f169a04 100644
+--- a/crates/horizon-client/src/game/runtime/window_handler.rs
++++ b/crates/horizon-client/src/game/runtime/window_handler.rs
+@@ -456,9 +456,81 @@ impl Game<'_> {
+         }
+     }
+ 
++    /// Android shell virtual controls (Zalith LayerController): drain the
++    /// seam queue. Pointer/scroll/resize go through the window-event path;
++    /// keys/chars use the same internal entry the control socket uses
++    /// (winit KeyEvent cannot be constructed outside winit).
++    fn drain_shell_input(&mut self, event_loop: &dyn EventLoopCtl) {
++        use crate::android_seam::ShellInput;
++        use winit::dpi::{PhysicalPosition, PhysicalSize};
++        use winit::event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase};
++        use winit::keyboard::ModifiersState;
++        let events = crate::android_seam::drain_input();
++        if events.is_empty() {
++            return;
++        }
++        let Some(id) = self.window.as_ref().map(|w| w.id()) else {
++            return;
++        };
++        for event in events {
++            match event {
++                ShellInput::Key { code, down, mods } => {
++                    let Some(key) = crate::android_seam::glfw_key(code) else {
++                        continue;
++                    };
++                    let mut modifiers = ModifiersState::empty();
++                    if mods & 0x1 != 0 { modifiers |= ModifiersState::SHIFT; }
++                    if mods & 0x2 != 0 { modifiers |= ModifiersState::CONTROL; }
++                    if mods & 0x4 != 0 { modifiers |= ModifiersState::ALT; }
++                    if mods & 0x8 != 0 { modifiers |= ModifiersState::SUPER; }
++                    self.modifiers = modifiers;
++                    if down {
++                        let _ = self.control_key_down(key, key);
++                    } else {
++                        self.control_key_up(key);
++                        self.physical_keys.remove(&key);
++                    }
++                }
++                ShellInput::Char(c) => {
++                    let _ = self.type_into_screen(&c.to_string());
++                }
++                ShellInput::Cursor { x, y } => {
++                    self.handle_window_event(event_loop, id, WindowEvent::CursorMoved {
++                        device_id: DeviceId::dummy(),
++                        position: PhysicalPosition::new(x, y),
++                    }, input_trace::InputOrigin::User);
++                }
++                ShellInput::MouseButton { button, down } => {
++                    self.handle_window_event(event_loop, id, WindowEvent::MouseInput {
++                        device_id: DeviceId::dummy(),
++                        state: if down { ElementState::Pressed } else { ElementState::Released },
++                        button: match button {
++                            1 => MouseButton::Right,
++                            2 => MouseButton::Middle,
++                            _ => MouseButton::Left,
++                        },
++                    }, input_trace::InputOrigin::User);
++                }
++                ShellInput::Scroll { x, y } => {
++                    self.handle_window_event(event_loop, id, WindowEvent::MouseWheel {
++                        device_id: DeviceId::dummy(),
++                        delta: MouseScrollDelta::LineDelta(x as f32, y as f32),
++                        phase: TouchPhase::Moved,
++                    }, input_trace::InputOrigin::User);
++                }
++                ShellInput::Resize { width, height } => {
++                    self.handle_window_event(event_loop, id,
++                        WindowEvent::Resized(PhysicalSize::new(width.max(1), height.max(1))),
++                        input_trace::InputOrigin::User);
++                }
++            }
++        }
++    }
++
+     /// winit's `about_to_wait`: what happens between frames (stop requests, the closing
+     /// save, world entry, the control socket, pads), then the next frame.
+     pub(super) fn idle(&mut self, event_loop: &dyn EventLoopCtl) {
++        self.drain_shell_input(event_loop);
+         // A pointer a mod's screen moved (`set_pointer`) moves before the next frame.
+         self.apply_pointer_request(event_loop);
+         // This frame's draw has not answered yet; pacing falls back to asking (see
+diff --git a/crates/horizon-client/src/lib.rs b/crates/horizon-client/src/lib.rs
+index ca60e5b..5773a1e 100644
+--- a/crates/horizon-client/src/lib.rs
++++ b/crates/horizon-client/src/lib.rs
+@@ -15,6 +15,7 @@ pub mod entry;
+ #[cfg(not(feature = "system-allocator"))]
+ #[global_allocator]
+ static ALLOCATOR: horizon_threads::GameAllocator = horizon_threads::GAME_ALLOCATOR;
++pub mod android_seam;
+ pub mod game;
+ /// The deterministic commands microbenchmark harness, for its example only:
+ /// not part of the shipped game or the mod surface.
+diff --git a/crates/horizon-official/Cargo.toml b/crates/horizon-official/Cargo.toml
+index b165279..d68f9d3 100644
+--- a/crates/horizon-official/Cargo.toml
++++ b/crates/horizon-official/Cargo.toml
+@@ -15,7 +15,8 @@ test = false
+ 
+ [dependencies]
+ horizon-addresses = { path = "../horizon-addresses" }
+-horizon-game = { path = "../horizon-game" }
++# Android seam (Zalith 1): controllers mati (gilrs/hidapi libudev Linux).
++horizon-game = { path = "../horizon-game", default-features = false, features = ["audio", "horizon-extras", "system-allocator"] }
+ horizon-platform = { path = "../horizon-platform" }
+ horizon-theme = { path = "../horizon-theme" }
+ horizon-heartbeat = { path = "../horizon-heartbeat" }
+diff --git a/crates/horizon-threads/src/heap_owner.rs b/crates/horizon-threads/src/heap_owner.rs
+index 41408de..6ae51ed 100644
+--- a/crates/horizon-threads/src/heap_owner.rs
++++ b/crates/horizon-threads/src/heap_owner.rs
+@@ -271,8 +271,20 @@ unsafe extern "C" {
+ /// The calling thread's mimalloc identity, as mimalloc writes it into its pages: the
+ /// `_mi_prim_thread_id()` value (a TEB or thread-pointer address, never an OS thread id).
+ fn own_thread_id() -> usize {
+-    // SAFETY: pure identity read, no arguments and no allocation.
+-    unsafe { mi::mi_thread_id() }
++    // Android seam: libmimalloc-sys has no mi_thread_id on Android; the
++    // measuring identity only needs to be stable per thread.
++    #[cfg(target_os = "android")]
++    {
++        use std::hash::{Hash, Hasher};
++        let mut hasher = std::collections::hash_map::DefaultHasher::new();
++        std::thread::current().id().hash(&mut hasher);
++        hasher.finish() as usize
++    }
++    #[cfg(not(target_os = "android"))]
++    {
++        // SAFETY: pure identity read, no arguments and no allocation.
++        unsafe { mi::mi_thread_id() }
++    }
+ }
+ 
+ thread_local! {

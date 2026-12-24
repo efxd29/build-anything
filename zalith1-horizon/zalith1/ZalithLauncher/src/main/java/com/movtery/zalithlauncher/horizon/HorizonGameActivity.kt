@@ -1,0 +1,43 @@
+package com.movtery.zalithlauncher.horizon
+
+import android.app.NativeActivity
+import android.os.Bundle
+import android.view.ViewGroup
+import android.view.WindowManager
+import com.movtery.zalithlauncher.R
+import net.kdt.pojavlaunch.customcontrols.ControlLayout
+import net.kdt.pojavlaunch.customcontrols.mouse.Touchpad
+import org.lwjgl.glfw.CallbackBridge
+
+/**
+ * Layar game: Surface milik winit/Horizon (NativeActivity,
+ * lib_name=horizon_android), overlay-nya kontrol virtual Zalith 1
+ * utuh (LayerController). Input tombol/touchpad masuk lewat
+ * CallbackBridge ke antrean seam Rust, bukan GLFW/JVM lagi.
+ */
+class HorizonGameActivity : NativeActivity() {
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val overlay = layoutInflater.inflate(R.layout.activity_horizon_game, null)
+        addContentView(
+            overlay,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        val controlLayout = overlay.findViewById<ControlLayout>(R.id.horizon_control_layout)
+        controlLayout.setModifiable(false)
+        try {
+            controlLayout.loadLayout(null as String?)
+        } catch (e: Exception) {
+            // Layout default gagal dimuat: game tetap jalan, kontrol kosong.
+        }
+        controlLayout.toggleControlVisible()
+        CallbackBridge.addGrabListener(
+            overlay.findViewById<Touchpad>(R.id.horizon_touchpad)
+        )
+    }
+}

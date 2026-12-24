@@ -670,8 +670,19 @@ public final class JREUtils {
     // Obtain AWT screen pixels to render on Android SurfaceView
     public static native int[] renderAWTScreenFrame(/* Object canvas, int width, int height */);
     static {
-        System.loadLibrary("exithook");
-        System.loadLibrary("pojavexec");
-        System.loadLibrary("pojavexec_awt");
+        // Mesin Java/JVM dihapus total (diganti Horizon Rust): library
+        // exithook/pojavexec/pojavexec_awt tidak lagi ada di APK.
+        // Kelas ini disentuh saat startup (LauncherPreferences ->
+        // parseJavaArguments dari LocaleHelper/PojavApplication), jadi
+        // loadLibrary tanpa penjagaan membuat launcher crash
+        // UnsatisfiedLinkError sebelum UI tampil (run #7 emulator).
+        for (String lib : new String[]{"exithook", "pojavexec", "pojavexec_awt"}) {
+            try {
+                System.loadLibrary(lib);
+            } catch (UnsatisfiedLinkError ignored) {
+                // Library JVM memang sudah dibuang; metode native-nya
+                // tidak dipakai jalur Horizon.
+            }
+        }
     }
 }

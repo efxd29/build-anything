@@ -4,12 +4,6 @@ name: Zalith1 Horizon Android
 
 on:
   workflow_dispatch:
-    inputs:
-      variant:
-        description: "Varian build"
-        type: choice
-        default: debug
-        options: [debug, release]
 
 permissions:
   contents: write
@@ -25,12 +19,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Siapkan source (ekstrak zip bila folder belum ada)
+      - name: Siapkan source
         run: |
           set -eux
-          if [ -f zalith1-horizon/zalith1-horizon.zip ] && [ ! -d zalith1-horizon/zalith1 ]; then
-            cd zalith1-horizon && unzip -q -o zalith1-horizon.zip && cd ..
-          fi
           test -d zalith1-horizon/zalith1
           ls zalith1-horizon
 
@@ -48,9 +39,18 @@ jobs:
           sdkmanager "ndk;27.0.12077973" "cmake;3.22.1" "platforms;android-36" "build-tools;36.0.0"
 
       - name: Siapkan Minecraft 1.21.90.3 (asset Horizon)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eux
-          curl -fL --retry 3 -o /tmp/minecraft.apk "https://github.com/efxd29/build-anything/releases/download/horizon-assets-1.21.90.3/minecraft-1.21.90.3.apk"
+          # Asset rilis repo ini: coba nama file persis dulu, kalau 404 cari asset .apk di rilis minecraft-1.21.90.3
+          if ! curl -fL --retry 3 -o /tmp/minecraft.apk "https://github.com/efxd29/build-anything/releases/download/minecraft-1.21.90.3/minecraft-1.21.90.3.apk"; then
+            gh release view minecraft-1.21.90.3 --repo efxd29/build-anything --json assets --jq '.assets[].name'
+            ASSET=$(gh release view minecraft-1.21.90.3 --repo efxd29/build-anything --json assets --jq '[.assets[] | select(.name | test("\\.apk$"; "i"))][0].name')
+            test -n "$ASSET" && test "$ASSET" != "null"
+            gh release download minecraft-1.21.90.3 --repo efxd29/build-anything --pattern "$ASSET" --output /tmp/minecraft.apk --clobber
+          fi
+          ls -lh /tmp/minecraft.apk
           mkdir -p /tmp/mc && cd /tmp/mc && unzip -q -o /tmp/minecraft.apk
           ls -la /tmp/mc/lib/arm64-v8a/ | head
           ASSETS="$GITHUB_WORKSPACE/zalith1-horizon/zalith1/src/main/assets"
@@ -60,34 +60,46 @@ jobs:
           cp /tmp/mc/AndroidManifest.xml "$ASSETS/" 2>/dev/null || true
           du -sh "$ASSETS"
 
-      - uses: gradle/actions/setup-gradle@v4
-
-      - name: Build Zalith1 + Horizon
-        working-directory: zalith1-horizon
+      - name: Dekripsi keystore release (bila ada)
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.ZALITH1_KEYSTORE_PASSWORD }}
         run: |
-          chmod +x gradlew
-          if [ "${{ inputs.variant }}" = "release" ]; then
-            ./gradlew :zalith1:assembleRelease --stacktrace
+          set -eux
+          if [ -f zalith1-horizon/ci/zalith1-horizon-release.keystore.enc ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -in zalith1-horizon/ci/zalith1-horizon-release.keystore.enc -out zalith1-horizon/ci/zalith1-horizon-release.keystore -pass env:KEYSTORE_PASSWORD
+            echo "ZALITH1_KEYSTORE=$GITHUB_WORKSPACE/zalith1-horizon/ci/zalith1-horizon-release.keystore" >> "$GITHUB_ENV"
+            echo "ZALITH1_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "ZALITH1_KEY_ALIAS=${{ secrets.ZALITH1_KEY_ALIAS }}" >> "$GITHUB_ENV"
+            echo "ZALITH1_KEY_PASSWORD=${{ secrets.ZALITH1_KEY_PASSWORD }}" >> "$GITHUB_ENV"
           else
-            ./gradlew :zalith1:assembleDebug --stacktrace
+            echo "Keystore release tidak ada / password kosong: build release akan memakai debug signing."
           fi
+
+      - name: Build APK release
+        working-directory: zalith1-horizon/zalith1
+        run: |
+          set -eux
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --stacktrace
 
       - name: Kumpulkan APK
         run: |
-          mkdir -p out
-          find zalith1-horizon/zalith1/build/outputs/apk -name '*.apk' -exec cp -v {} out/ \;
-          ls -lh out
+          set -eux
+          mkdir -p dist
+          find zalith1-horizon/zalith1 -path "*/outputs/apk/*" -name "*.apk" -exec cp -v {} dist/ \;
+          ls -lh dist
+          test -n "$(ls dist/*.apk)"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: zalith1-horizon-${{ inputs.variant }}-${{ github.run_number }}
-          path: out/*.apk
+          name: zalith1-horizon-release-${{ github.run_number }}
+          path: dist/*.apk
           if-no-files-found: error
 
-      - name: Publish release (varian release saja)
-        if: inputs.variant == 'release'
+      - name: Rilis APK
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="zalith1-horizon-v1.0.${{ github.run_number }}"
-          gh release create "$TAG" out/*.apk --title "Zalith 1 Horizon $TAG" --notes "Build otomatis Zalith 1 + Horizon (Minecraft 1.21.90.3). APK debug-signed." || gh release upload "$TAG" out/*.apk --clobber
+          set -eux
+          TAG="zalith1-horizon-${{ github.run_number }}"
+          gh release create "$TAG" dist/*.apk --repo efxd29/build-anything --title "Zalith1 Horizon release (run ${{ github.run_number }})" --notes "Build release Zalith1 Horizon dari folder zalith1-horizon/ (run ${{ github.run_id }})." || gh release upload "$TAG" dist/*.apk --repo efxd29/build-anything --clobber

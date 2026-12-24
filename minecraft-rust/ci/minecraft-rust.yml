@@ -13,15 +13,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Ekstrak zip proyek
         run: |
-          if [ -f zalith1-horizon/zalith1-horizon.zip ]; then
-            unzip -q -o zalith1-horizon/zalith1-horizon.zip
+          if [ -f minecraft-rust/minecraft-rust.zip ]; then
+            unzip -q -o minecraft-rust/minecraft-rust.zip
           fi
-          test -d zalith1-horizon/zalith1
+          test -d minecraft-rust/zalith1
       - name: Clone Horizon Nightly persis (engine original, tertanam di APK)
         run: |
           git clone --depth 1 --branch "$HORIZON_NIGHTLY_TAG" --filter=blob:none --sparse \
-            https://github.com/horizon-rust/horizon.git zalith1-horizon/horizon-nightly
-          cd zalith1-horizon/horizon-nightly
+            https://github.com/horizon-rust/horizon.git minecraft-rust/horizon-nightly
+          cd minecraft-rust/horizon-nightly
           git sparse-checkout set --skip-checks crates extras tools third_party packaging launcher Cargo.toml Cargo.lock rust-toolchain.toml LICENSE README.md
           git rev-parse HEAD
           # Seam Android saja (AndroidApp winit + antrean input kontrol
@@ -61,9 +61,9 @@ jobs:
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
             "platforms;android-34" "build-tools;34.0.0" "platform-tools" "ndk;25.2.9519653"
           ls "$SDK_ROOT/platforms" "$SDK_ROOT/ndk"
-          printf "sdk.dir=%s\nndk.dir=%s/ndk/25.2.9519653\n" "$SDK_ROOT" "$SDK_ROOT" > zalith1-horizon/zalith1/local.properties
+          printf "sdk.dir=%s\nndk.dir=%s/ndk/25.2.9519653\n" "$SDK_ROOT" "$SDK_ROOT" > minecraft-rust/zalith1/local.properties
       - name: Build library native (horizon + renderer)
-        run: bash zalith1-horizon/scripts/build-native.sh
+        run: bash minecraft-rust/scripts/build-native.sh
       - name: Dekripsi keystore signing tetap efxd29
         env:
           HORIZON_KEYSTORE_PASSWORD: ${{ secrets.HORIZON_KEYSTORE_PASSWORD }}
@@ -73,19 +73,42 @@ jobs:
             exit 1
           fi
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 \
-            -in zalith1-horizon/ci/zalith1-horizon-release.keystore.enc \
+            -in minecraft-rust/ci/zalith1-horizon-release.keystore.enc \
             -out /tmp/zalith1-release.keystore -pass env:HORIZON_KEYSTORE_PASSWORD
           chmod 600 /tmp/zalith1-release.keystore
       - name: Build APK release (label Minecraft)
-        working-directory: zalith1-horizon/zalith1
+        working-directory: minecraft-rust/zalith1
         env:
           HORIZON_KEYSTORE_PASSWORD: ${{ secrets.HORIZON_KEYSTORE_PASSWORD }}
           ZALITH1_KEYSTORE_PATH: /tmp/zalith1-release.keystore
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon :ZalithLauncher:assembleRelease -Darch=arm64-v8a
+          set -o pipefail
+          ./gradlew --no-daemon :ZalithLauncher:assembleRelease -Darch=arm64 --stacktrace 2>&1 | tee /tmp/gradle-release.log
           find ZalithLauncher/build/outputs/apk -name "*.apk" -exec ls -lh {} \;
-          cp $(find ZalithLauncher/build/outputs/apk -name "*arm64-v8a*release*.apk" | head -1) /tmp/minecraft.apk
+          APK=$(find ZalithLauncher/build/outputs/apk -name "*arm64-v8a*.apk" | head -1)
+          test -n "$APK"
+          cp "$APK" /tmp/minecraft.apk
+          ls -lh /tmp/minecraft.apk
+      - name: Simpan log Gradle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-release-log
+          path: /tmp/gradle-release.log
+          if-no-files-found: ignore
+      - name: Buktikan launcher kebuka di emulator
+        env:
+          HORIZON_KEYSTORE_PASSWORD: ${{ secrets.HORIZON_KEYSTORE_PASSWORD }}
+          ZALITH1_KEYSTORE_PATH: /tmp/zalith1-release.keystore
+        run: bash minecraft-rust/scripts/verify-launcher.sh /tmp/minecraft.apk /tmp/launcher-verify
+      - name: Simpan bukti launcher emulator
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: launcher-verify
+          path: /tmp/launcher-verify
+          if-no-files-found: ignore
       - name: Terbitkan APK
         env:
           GH_TOKEN: ${{ github.token }}

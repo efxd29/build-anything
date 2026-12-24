@@ -125,3 +125,15 @@
   mulai 18.56 WITA) masih berjalan dan dipegang chat utama — jangan
   ditabrak. APK versi ee172b7 belum ada, belum dikirim ke Ben.
   Zip source lokal diperbarui (zalith1-horizon.zip).
+
+## Fix crash startup + ikon (24 Des 2026 23.49 WITA, tes HP Ben build #5)
+- Crash "Minecraft terus berhenti": BaseActivity -> Tools.updateWindowSize
+  menyentuh CallbackBridge, static init-nya loadLibrary("horizon_android")
+  (163 MB) di proses launcher sebelum UI tampil. Fix akar: load malas
+  (ensureNativeLoaded) hanya di proses game saat metode native dipanggil;
+  HorizonBridge sama. Akun offline/lokal Zalith tetap original.
+- Ikon: foreground adaptive diskala 0,587 canvas (hijau saja, transparan,
+  background hitam solid) -> render akhir hijau 52,7% lebar, persis
+  proporsi ikon kiri Ben; bukti docs/icon-adaptive-proof.png.
+- CI: step emulator (scripts/verify-launcher.sh) membuka SplashActivity,
+  screenshot+logcat artefak launcher-verify, gagal = APK tidak diterbitkan.

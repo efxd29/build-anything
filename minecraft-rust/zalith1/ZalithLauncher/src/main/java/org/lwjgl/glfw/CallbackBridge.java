@@ -42,12 +42,14 @@ public class CallbackBridge {
 
 
     public static void sendCursorPos(float x, float y) {
+        ensureNativeLoaded();
         mouseX = x;
         mouseY = y;
         nativeSendCursorPos(mouseX, mouseY);
     }
 
     public static void sendKeycode(int keycode, char keychar, int scancode, int modifiers, boolean isDown) {
+        ensureNativeLoaded();
         // TODO CHECK: This may cause input issue, not receive input!
         if(keycode != 0)  nativeSendKey(keycode,scancode,isDown ? 1 : 0, modifiers);
         if(isDown && keychar != '\u0000') {
@@ -57,6 +59,7 @@ public class CallbackBridge {
     }
 
     public static void sendChar(char keychar, int modifiers){
+        ensureNativeLoaded();
         nativeSendCharMods(keychar,modifiers);
         nativeSendChar(keychar);
     }
@@ -84,6 +87,7 @@ public class CallbackBridge {
 
     public static void sendMouseKeycode(int button, int modifiers, boolean isDown) {
         // if (isGrabbing()) DEBUG_STRING.append("MouseGrabStrace: " + android.util.Log.getStackTraceString(new Throwable()) + "\n");
+        ensureNativeLoaded();
         nativeSendMouseButton(button, isDown ? 1 : 0, modifiers);
     }
 
@@ -93,10 +97,12 @@ public class CallbackBridge {
     }
     
     public static void sendScroll(double xoffset, double yoffset) {
+        ensureNativeLoaded();
         nativeSendScroll(xoffset, yoffset);
     }
 
     public static void sendUpdateWindowSize(int w, int h) {
+        ensureNativeLoaded();
         nativeSendScreenSize(w, h);
     }
 
@@ -209,8 +215,23 @@ public class CallbackBridge {
     @Keep public static native void nativeSetWindowAttrib(int attrib, int value);
     @Keep public static native int getCurrentFps();
 
-    static {
-        System.loadLibrary("horizon_android");
+    // Engine Horizon (163 MB) TIDAK dimuat di proses launcher: field
+    // statis kelas ini disentuh BaseActivity/Tools.updateWindowSize saat
+    // startup, dan loadLibrary di static init membuat launcher crash
+    // sebelum UI tampil (build #5 di HP Ben). Library hanya dimuat
+    // malas di proses game, saat metode native pertama benar-benar
+    // dipanggil (NativeActivity di proses :game juga memuatnya).
+    private static volatile boolean nativeLoaded = false;
+
+    public static void ensureNativeLoaded() {
+        if (!nativeLoaded) {
+            synchronized (CallbackBridge.class) {
+                if (!nativeLoaded) {
+                    System.loadLibrary("horizon_android");
+                    nativeLoaded = true;
+                }
+            }
+        }
     }
 }
 

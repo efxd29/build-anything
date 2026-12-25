@@ -135,5 +135,5 @@
 - Ikon: foreground adaptive diskala 0,587 canvas (hijau saja, transparan,
   background hitam solid) -> render akhir hijau 52,7% lebar, persis
   proporsi ikon kiri Ben; bukti docs/icon-adaptive-proof.png.
-- CI: step emulator (scripts/verify-launcher.sh) membuka SplashActivity,
-  screenshot+logcat artefak launcher-verify, gagal = APK tidak diterbitkan.
+- CI: APK arm64 langsung diterbitkan sesudah Build APK release
+  (emulator dihapus total atas perintah Ben 25 Des 2026, run #9).

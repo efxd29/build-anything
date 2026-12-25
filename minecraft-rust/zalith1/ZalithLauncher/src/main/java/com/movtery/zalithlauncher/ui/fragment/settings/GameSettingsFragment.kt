@@ -88,67 +88,11 @@ class GameSettingsFragment : AbstractSettingsFragment(R.layout.settings_fragment
             R.array.all_game_language, R.array.all_game_language_value
         )
 
-        BaseSettingsWrapper(
-            context,
-            binding.installJreLayout
-        ) {
-            MultiRTConfigDialog().apply {
-                prepare(context, mVmInstallLauncher)
-            }.show()
-        }
 
-        ListSettingsWrapper(
-            context,
-            AllSettings.selectRuntimeMode,
-            binding.selectRuntimeModeLayout,
-            binding.selectRuntimeModeTitle,
-            binding.selectRuntimeModeValue,
-            R.array.select_java_runtime_names, R.array.select_java_runtime_values
-        )
 
-        EditTextSettingsWrapper(
-            AllSettings.javaArgs,
-            binding.javaArgsLayout,
-            binding.javaArgsEdittext
-        )
 
-        val deviceRam = Tools.getTotalDeviceMemory(context)
-        val maxRAM = if (Architecture.is32BitsDevice() || deviceRam < 2048) min(
-            1024.0,
-            deviceRam.toDouble()
-        ).toInt()
-        else deviceRam - (if (deviceRam < 3064) 800 else 1024) //To have a minimum for the device to breathe
 
-        SeekBarSettingsWrapper(
-            context,
-            AllSettings.ramAllocation.value,
-            binding.allocationLayout,
-            binding.allocationTitle,
-            binding.allocationSummary,
-            binding.allocationValue,
-            binding.allocation,
-            "MB"
-        ) { wrapper ->
-            wrapper.seekbarView.max = maxRAM
-            wrapper.seekbarView.progress = AllSettings.ramAllocation.value.getValue()
-            wrapper.setSeekBarValueTextView()
 
-            updateMemoryInfo(context, wrapper.seekbarView.progress.toLong())
-        }.apply {
-            setOnSeekBarProgressChangeListener {
-                updateMemoryInfo(
-                    requireContext(),
-                    seekbarView.progress.toLong()
-                )
-            }
-        }
-
-        SwitchSettingsWrapper(
-            context,
-            AllSettings.javaSandbox,
-            binding.javaSandboxLayout,
-            binding.javaSandbox
-        )
 
         SwitchSettingsWrapper(
             context,
@@ -221,27 +165,7 @@ class GameSettingsFragment : AbstractSettingsFragment(R.layout.settings_fragment
         animPlayer.apply(AnimPlayer.Entry(binding.root, Animations.BounceInDown))
     }
 
-    private fun updateMemoryInfo(context: Context, seekValue: Long) {
-        val value = seekValue * 1024 * 1024
-        val freeDeviceMemory = getFreeDeviceMemory(context)
 
-        val isMemorySizeExceeded = value > freeDeviceMemory
-
-        var summary = getMemoryInfoText(context, freeDeviceMemory)
-        if (isMemorySizeExceeded) summary =
-            StringUtils.insertNewline(summary, getString(R.string.setting_java_memory_exceeded))
-
-        TaskExecutors.runInUIThread { binding.allocationMemory.text = summary }
-    }
-
-    private fun getMemoryInfoText(context: Context, freeDeviceMemory: Long): String {
-        return getString(
-            R.string.setting_java_memory_info,
-            formatFileSize(getUsedDeviceMemory(context)),
-            formatFileSize(getTotalDeviceMemory(context)),
-            formatFileSize(freeDeviceMemory)
-        )
-    }
 
     private fun openGameMenuMemory() {
         binding.gameMenuPreview.memoryText.visibility = if (AllSettings.gameMenuShowMemory.getValue()) View.VISIBLE else View.GONE

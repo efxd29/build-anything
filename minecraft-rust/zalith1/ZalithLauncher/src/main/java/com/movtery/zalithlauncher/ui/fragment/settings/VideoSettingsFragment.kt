@@ -107,43 +107,12 @@ class VideoSettingsFragment : AbstractSettingsFragment(R.layout.settings_fragmen
         val context = requireActivity()
 
         val renderers = Renderers.getCompatibleRenderers(context).first
-        ListSettingsWrapper(
-            context,
-            AllSettings.renderer,
-            binding.rendererLayout,
-            binding.rendererTitle,
-            binding.rendererValue,
-            renderers.rendererNames.toTypedArray(),
-            renderers.rendererIdentifier.toTypedArray()
-        )
 
-        binding.rendererDownload.setOnClickListener { ZHTools.openLink(context, UrlManager.URL_FCL_RENDERER_PLUGIN) }
 
-        BaseSettingsWrapper(
-            context,
-            binding.rendererLocalImportLayout
-        ) {
-            openDocumentLauncher.launch("zip")
-        }
 
-        binding.rendererLocalImportManage.setOnClickListener {
-            if (RendererPluginManager.getAllLocalRendererList().isNotEmpty()) {
-                LocalRendererPluginDialog(requireActivity()).show()
-            }
-        }
 
         val driverNames = DriverPluginManager.getDriverNameList().toTypedArray()
-        ListSettingsWrapper(
-            context,
-            AllSettings.driver,
-            binding.driverLayout,
-            binding.driverTitle,
-            binding.driverValue,
-            driverNames,
-            driverNames
-        )
 
-        binding.driverDownload.setOnClickListener { ZHTools.openLink(context, UrlManager.URL_FCL_DRIVER_PLUGIN) }
 
         val ignoreNotch = SwitchSettingsWrapper(
             context,
@@ -187,33 +156,9 @@ class VideoSettingsFragment : AbstractSettingsFragment(R.layout.settings_fragmen
             binding.sustainedPerformance
         )
 
-        SwitchSettingsWrapper(
-            context,
-            AllSettings.alternateSurface,
-            binding.alternateSurfaceLayout,
-            binding.alternateSurface
-        )
 
-        SwitchSettingsWrapper(
-            context,
-            AllSettings.forceVsync,
-            binding.forceVsyncLayout,
-            binding.forceVsync
-        )
 
-        SwitchSettingsWrapper(
-            context,
-            AllSettings.vsyncInZink,
-            binding.vsyncInZinkLayout,
-            binding.vsyncInZink
-        )
 
-        val zinkPreferSystemDriver = SwitchSettingsWrapper(
-            context,
-            AllSettings.zinkPreferSystemDriver,
-            binding.zinkPreferSystemDriverLayout,
-            binding.zinkPreferSystemDriver
-        )
         if (!Tools.checkVulkanSupport(context.packageManager)) {
             zinkPreferSystemDriver.setGone()
         } else {
@@ -248,7 +193,6 @@ class VideoSettingsFragment : AbstractSettingsFragment(R.layout.settings_fragmen
 
     private fun computeVisibility() {
         binding.apply {
-            binding.forceVsyncLayout.visibility = if (AllSettings.alternateSurface.getValue()) View.VISIBLE else View.GONE
         }
     }
 

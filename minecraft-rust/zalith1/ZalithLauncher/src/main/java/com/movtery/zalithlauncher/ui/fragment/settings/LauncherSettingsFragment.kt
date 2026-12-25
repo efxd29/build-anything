@@ -42,19 +42,7 @@ class LauncherSettingsFragment() : AbstractSettingsFragment(R.layout.settings_fr
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         val context = requireContext()
 
-        SwitchSettingsWrapper(
-            context,
-            AllSettings.checkLibraries,
-            binding.checkLibrariesLayout,
-            binding.checkLibraries
-        )
 
-        SwitchSettingsWrapper(
-            context,
-            AllSettings.verifyManifest,
-            binding.verifyManifestLayout,
-            binding.verifyManifest
-        )
 
         SwitchSettingsWrapper(
             context,
@@ -70,25 +58,7 @@ class LauncherSettingsFragment() : AbstractSettingsFragment(R.layout.settings_fr
             binding.addFullResourceName
         )
 
-        ListSettingsWrapper(
-            context,
-            AllSettings.downloadSource,
-            binding.downloadSourceLayout,
-            binding.downloadSourceTitle,
-            binding.downloadSourceValue,
-            R.array.download_source_names, R.array.download_source_values
-        )
 
-        SeekBarSettingsWrapper(
-            context,
-            AllSettings.maxDownloadThreads,
-            binding.maxDownloadThreadsLayout,
-            binding.maxDownloadThreadsTitle,
-            binding.maxDownloadThreadsSummary,
-            binding.maxDownloadThreadsValue,
-            binding.maxDownloadThreads,
-            ""
-        )
 
         ListSettingsWrapper(
             context,

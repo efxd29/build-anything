@@ -28,12 +28,6 @@ class ExperimentalSettingsFragment :
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         val context = requireContext()
 
-        SwitchSettingsWrapper(
-            context,
-            AllSettings.dumpShaders,
-            binding.dumpShadersLayout,
-            binding.dumpShaders
-        )
 
         SwitchSettingsWrapper(
             context,

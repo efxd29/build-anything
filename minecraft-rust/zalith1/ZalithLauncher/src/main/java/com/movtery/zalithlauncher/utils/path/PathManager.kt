@@ -72,7 +72,7 @@ class PathManager {
         @JvmStatic
         fun getExternalStorageRoot(ctx: Context): File {
             // Folder publik gampang diakses, bukan Android/data.
-            return File(Environment.getExternalStorageDirectory(), "games/Minecraft").apply { mkdirs() }
+            return File(Environment.getExternalStorageDirectory(), "games/com.mojang").apply { mkdirs() }
         }
     }
 }

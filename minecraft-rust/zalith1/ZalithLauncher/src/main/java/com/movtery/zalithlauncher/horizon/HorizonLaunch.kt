@@ -56,6 +56,21 @@ object HorizonLaunch {
     }
 
     fun launch(context: Context) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R &&
+            !Environment.isExternalStorageManager()
+        ) {
+            android.widget.Toast.makeText(
+                context,
+                "Izinkan akses semua file dulu, lalu tekan Launch lagi",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+            val intent = Intent(
+                android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                android.net.Uri.parse("package:" + context.packageName)
+            )
+            context.startActivity(intent)
+            return
+        }
         gameDir.mkdirs()
         homeDir.mkdirs()
         resourcesDir.mkdirs()

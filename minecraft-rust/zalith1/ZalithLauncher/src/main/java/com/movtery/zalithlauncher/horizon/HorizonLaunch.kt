@@ -19,7 +19,7 @@ import java.io.File
  */
 object HorizonLaunch {
     val gameDir: File
-        get() = File(Environment.getExternalStorageDirectory(), "Minecraft")
+        get() = File(Environment.getExternalStorageDirectory(), "games/Minecraft")
     val homeDir: File
         get() = File(gameDir, ".horizon-home")
     val resourcesDir: File

@@ -71,11 +71,8 @@ class PathManager {
 
         @JvmStatic
         fun getExternalStorageRoot(ctx: Context): File {
-            return if (VERSION.SDK_INT >= 29) {
-                ctx.getExternalFilesDir(null)!!
-            } else {
-                File(Environment.getExternalStorageDirectory(), "games/${InfoDistributor.LAUNCHER_NAME}")
-            }
+            // Folder publik gampang diakses, bukan Android/data.
+            return File(Environment.getExternalStorageDirectory(), "games/Minecraft").apply { mkdirs() }
         }
     }
 }

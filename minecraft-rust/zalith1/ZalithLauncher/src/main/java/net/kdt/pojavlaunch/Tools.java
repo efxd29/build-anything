@@ -257,12 +257,12 @@ public final class Tools {
 
     public static float dpToPx(float dp) {
         //Better hope for the currentDisplayMetrics to be good
-        return dp * currentDisplayMetrics.density;
+        return dp * (currentDisplayMetrics != null ? currentDisplayMetrics.density : 1f);
     }
 
     public static float pxToDp(float px){
         //Better hope for the currentDisplayMetrics to be good
-        return px / currentDisplayMetrics.density;
+        return px / (currentDisplayMetrics != null ? currentDisplayMetrics.density : 1f);
     }
 
     public static void copyAssetFile(Context ctx, String fileName, String output, boolean overwrite) throws IOException {

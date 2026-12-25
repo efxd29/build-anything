@@ -5,6 +5,7 @@ import android.os.Bundle
 import android.view.ViewGroup
 import android.view.WindowManager
 import com.movtery.zalithlauncher.R
+import net.kdt.pojavlaunch.Tools
 import net.kdt.pojavlaunch.customcontrols.ControlLayout
 import net.kdt.pojavlaunch.customcontrols.mouse.Touchpad
 import org.lwjgl.glfw.CallbackBridge
@@ -19,6 +20,7 @@ class HorizonGameActivity : NativeActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Tools.currentDisplayMetrics = resources.displayMetrics
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val overlay = layoutInflater.inflate(R.layout.activity_horizon_game, null)
         addContentView(

@@ -58,6 +58,31 @@ object HorizonLaunch {
         gameDir.mkdirs()
         homeDir.mkdirs()
         resourcesDir.mkdirs()
+        if (!resourcesReady()) {
+            Thread {
+                try {
+                    HorizonPrepare.prepare(context, gameDir, resourcesDir) { message ->
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            android.widget.Toast.makeText(
+                                context, message, android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        launch(context)
+                    }
+                } catch (e: Exception) {
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        android.widget.Toast.makeText(
+                            context,
+                            "Prepare gagal: ${e.message}",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }.start()
+            return
+        }
         val sessionFile = writeSessionFile(context)
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")

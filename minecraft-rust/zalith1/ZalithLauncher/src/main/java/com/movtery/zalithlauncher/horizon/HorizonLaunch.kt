@@ -5,7 +5,6 @@ import android.content.Intent
 import android.os.Environment
 import android.util.DisplayMetrics
 import android.view.WindowManager
-import android.widget.Toast
 import com.movtery.zalithlauncher.feature.accounts.AccountType
 import com.movtery.zalithlauncher.feature.accounts.AccountsManager
 import org.json.JSONObject
@@ -59,16 +58,6 @@ object HorizonLaunch {
         gameDir.mkdirs()
         homeDir.mkdirs()
         resourcesDir.mkdirs()
-        if (!resourcesReady()) {
-            Toast.makeText(
-                context,
-                "Data Horizon ${HorizonBridge.MINECRAFT_VERSION} belum ada di " +
-                    "${resourcesDir.absolutePath}. Engine-nya sudah tertanam, " +
-                    "data prepare-nya yang belum diunduh.",
-                Toast.LENGTH_LONG
-            ).show()
-            return
-        }
         val sessionFile = writeSessionFile(context)
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")

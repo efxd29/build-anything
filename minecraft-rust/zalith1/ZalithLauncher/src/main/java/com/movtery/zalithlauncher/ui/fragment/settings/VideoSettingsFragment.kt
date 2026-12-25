@@ -106,12 +106,10 @@ class VideoSettingsFragment : AbstractSettingsFragment(R.layout.settings_fragmen
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         val context = requireActivity()
 
-        val renderers = Renderers.getCompatibleRenderers(context).first
 
 
 
 
-        val driverNames = DriverPluginManager.getDriverNameList().toTypedArray()
 
 
         val ignoreNotch = SwitchSettingsWrapper(
@@ -159,24 +157,6 @@ class VideoSettingsFragment : AbstractSettingsFragment(R.layout.settings_fragmen
 
 
 
-        if (!Tools.checkVulkanSupport(context.packageManager)) {
-            zinkPreferSystemDriver.setGone()
-        } else {
-            zinkPreferSystemDriver.setOnCheckedChangeListener { buttonView, isChecked, listener ->
-                if (isChecked and ZHTools.isAdrenoGPU()) {
-                    TipDialog.Builder(requireActivity())
-                        .setTitle(R.string.generic_warning)
-                        .setMessage(R.string.setting_zink_driver_adreno)
-                        .setWarning()
-                        .setCancelable(false)
-                        .setConfirmClickListener { listener.onSave() }
-                        .setCancelClickListener { buttonView.isChecked = false }
-                        .showDialog()
-                } else {
-                    listener.onSave()
-                }
-            }
-        }
 
         changeResolutionRatioPreview(AllSettings.resolutionRatio.getValue())
         computeVisibility()

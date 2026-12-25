@@ -109,25 +109,31 @@ object HorizonPrepare {
         extractAssetsAndData(clientJar, resourcesDir, progress)
         // Asset objects (suara/font/lang) dari resources.download.minecraft.net
         val objects = JSONObject(assetIndexFile.readText()).getJSONObject("objects")
-        val names = objects.keys()
-        var done = 0
         val total = objects.length()
+        val done = java.util.concurrent.atomic.AtomicInteger(0)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(16)
+        val futures = mutableListOf<java.util.concurrent.Future<*>>()
+        val names = objects.keys()
         while (names.hasNext()) {
             val name = names.next()
             val hash = objects.getJSONObject(name).getString("hash")
-            val target = File(resourcesDir, "assets/$name")
-            if (!target.isFile) {
-                target.parentFile?.mkdirs()
-                URL(
-                    "https://resources.download.minecraft.net/" +
-                        hash.substring(0, 2) + "/" + hash
-                ).openStream().use { input ->
-                    target.outputStream().use { input.copyTo(it) }
+            futures += pool.submit {
+                val target = File(resourcesDir, "assets/$name")
+                if (!target.isFile) {
+                    target.parentFile?.mkdirs()
+                    URL(
+                        "https://resources.download.minecraft.net/" +
+                            hash.substring(0, 2) + "/" + hash
+                    ).openStream().use { input ->
+                        target.outputStream().use { input.copyTo(it) }
+                    }
                 }
+                val d = done.incrementAndGet()
+                progress("Mengunduh asset $d/$total", d.toLong(), total.toLong())
             }
-            done++
-            progress("Mengunduh asset $done/$total", done.toLong(), total.toLong())
         }
+        pool.shutdown()
+        futures.forEach { it.get() }
         // Tabel exporter Horizon tertanam di APK (horizon-tables.zip dari CI)
         progress("Memasang tabel Horizon $VERSION", 0, 0)
         ZipInputStream(context.assets.open("horizon-tables.zip")).use { zip ->

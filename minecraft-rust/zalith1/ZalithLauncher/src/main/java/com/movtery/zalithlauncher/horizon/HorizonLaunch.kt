@@ -7,6 +7,7 @@ import android.util.DisplayMetrics
 import android.view.WindowManager
 import com.movtery.zalithlauncher.feature.accounts.AccountType
 import com.movtery.zalithlauncher.feature.accounts.AccountsManager
+import com.movtery.zalithlauncher.ui.dialog.ProgressDialog
 import org.json.JSONObject
 import java.io.File
 
@@ -59,20 +60,23 @@ object HorizonLaunch {
         homeDir.mkdirs()
         resourcesDir.mkdirs()
         if (!resourcesReady()) {
+            val dialog = ProgressDialog(context) { false }
+            dialog.show()
             Thread {
                 try {
-                    HorizonPrepare.prepare(context, gameDir, resourcesDir) { message ->
+                    HorizonPrepare.prepare(context, gameDir, resourcesDir) { message, done, total ->
                         android.os.Handler(android.os.Looper.getMainLooper()).post {
-                            android.widget.Toast.makeText(
-                                context, message, android.widget.Toast.LENGTH_SHORT
-                            ).show()
+                            dialog.updateText(message)
+                            if (total > 0) dialog.updateProgress(done.toDouble(), total.toDouble())
                         }
                     }
                     android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        dialog.dismiss()
                         launch(context)
                     }
                 } catch (e: Exception) {
                     android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        dialog.dismiss()
                         android.widget.Toast.makeText(
                             context,
                             "Prepare gagal: ${e.message}",

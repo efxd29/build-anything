@@ -8,7 +8,7 @@ import java.util.zip.ZipInputStream
 
 /**
  * Prepare data Horizon 26.4.1 di perangkat, sesuai research-lock.json
- * Nightly ee172b7: unduh version manifest, client jar, server jar dan
+ * Nightly 0342a42: unduh version manifest, client jar, server jar dan
  * asset index resmi Mojang, verifikasi SHA-1 persis pin Horizon, lalu
  * ekstrak assets/ + data/ client jar ke resources/26.4.1.
  * Tabel exporter Java (registry/tags/facts) ditulis langkah berikutnya
@@ -34,13 +34,25 @@ object HorizonPrepare {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    fun download(url: String, target: File, expectedSha1: String, progress: (String) -> Unit) {
+    fun download(url: String, target: File, expectedSha1: String, progress: (String, Long, Long) -> Unit) {
         if (target.isFile && sha1(target) == expectedSha1) return
         target.parentFile?.mkdirs()
-        progress("Mengunduh ${target.name}")
         val tmp = File(target.parentFile, target.name + ".part")
-        URL(url).openStream().use { input ->
-            tmp.outputStream().use { output -> input.copyTo(output) }
+        val conn = URL(url).openConnection()
+        val total = conn.contentLengthLong
+        var done = 0L
+        progress("Mengunduh ${target.name}", 0, total)
+        conn.getInputStream().use { input ->
+            tmp.outputStream().use { output ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    output.write(buffer, 0, read)
+                    done += read
+                    progress("Mengunduh ${target.name}", done, total)
+                }
+            }
         }
         val actual = sha1(tmp)
         require(actual == expectedSha1) {
@@ -49,8 +61,8 @@ object HorizonPrepare {
         tmp.renameTo(target)
     }
 
-    fun extractAssetsAndData(jar: File, resourcesDir: File, progress: (String) -> Unit) {
-        progress("Mengekstrak assets dan data Minecraft $VERSION")
+    fun extractAssetsAndData(jar: File, resourcesDir: File, progress: (String, Long, Long) -> Unit) {
+        progress("Mengekstrak assets dan data Minecraft $VERSION", 0, 0)
         ZipInputStream(jar.inputStream()).use { zip ->
             while (true) {
                 val entry = zip.nextEntry ?: break
@@ -72,11 +84,11 @@ object HorizonPrepare {
         context: android.content.Context,
         gameDir: File,
         resourcesDir: File,
-        progress: (String) -> Unit
+        progress: (String, Long, Long) -> Unit
     ) {
         val cache = File(gameDir, "prepare-cache").apply { mkdirs() }
         val manifestFile = File(cache, "version_manifest.json")
-        progress("Mengunduh manifest Mojang")
+        progress("Mengunduh manifest Mojang", 0, 0)
         URL("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")
             .openStream().use { input ->
                 manifestFile.outputStream().use { input.copyTo(it) }
@@ -114,10 +126,10 @@ object HorizonPrepare {
                 }
             }
             done++
-            if (done % 200 == 0) progress("Mengunduh asset $done/$total")
+            progress("Mengunduh asset $done/$total", done.toLong(), total.toLong())
         }
         // Tabel exporter Horizon tertanam di APK (horizon-tables.zip dari CI)
-        progress("Memasang tabel Horizon $VERSION")
+        progress("Memasang tabel Horizon $VERSION", 0, 0)
         ZipInputStream(context.assets.open("horizon-tables.zip")).use { zip ->
             while (true) {
                 val entry = zip.nextEntry ?: break
@@ -132,7 +144,7 @@ object HorizonPrepare {
         check(File(resourcesDir, "horizon-resources.json").isFile) {
             "horizon-resources.json tidak ada sesudah prepare"
         }
-        progress("Prepare Minecraft $VERSION selesai")
+        progress("Prepare Minecraft $VERSION selesai", 1, 1)
     }
 
     fun versionJsonUrl(manifest: JSONObject): String {

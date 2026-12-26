@@ -152,14 +152,31 @@ object HorizonPrepare {
         pool.shutdown()
         futures.forEach { it.get() }
         // Tabel exporter Horizon tertanam di APK (horizon-tables.zip dari CI)
-        progress("Memasang tabel Horizon $VERSION", 0, 0)
-        ZipInputStream(context.assets.open("horizon-tables.zip")).use { zip ->
+        val tableBytes = context.assets.open("horizon-tables.zip").use { it.readBytes() }
+        val tableZip = java.util.zip.ZipInputStream(tableBytes.inputStream())
+        var tableDone = 0L
+        // Hitung entri dulu biar progress ekstraknya angka asli.
+        val tableTotal = java.util.zip.ZipInputStream(tableBytes.inputStream()).use { z ->
+            var c = 0L
+            while (true) {
+                val e = z.nextEntry ?: break
+                if (!e.isDirectory) c++
+                z.closeEntry()
+            }
+            c
+        }
+        progress("Memasang tabel Horizon $VERSION", 0, tableTotal)
+        tableZip.use { zip ->
             while (true) {
                 val entry = zip.nextEntry ?: break
                 if (!entry.isDirectory) {
                     val out = File(resourcesDir, entry.name)
                     out.parentFile?.mkdirs()
                     out.outputStream().use { zip.copyTo(it) }
+                    tableDone++
+                    if (tableDone % 50 == 0L || tableDone == tableTotal) {
+                        progress("Memasang tabel Horizon $VERSION", tableDone, tableTotal)
+                    }
                 }
                 zip.closeEntry()
             }

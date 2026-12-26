@@ -49,16 +49,14 @@ class HorizonGameActivity : GameActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         shellLog("HorizonGameActivity.onCreate selesai, memasang overlay kontrol")
+        // Proses :game tidak pernah melewati inisialisasi launcher:
+        // PathManager (lateinit) wajib diisi sebelum loadLayout
+        // membaca FILE_CTRLDEF_FILE, kalau tidak kontrolnya kosong.
+        com.movtery.zalithlauncher.utils.path.PathManager.initContextConstants(this)
         Tools.currentDisplayMetrics = resources.displayMetrics
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        // Fullscreen beneran: sembunyikan status bar + navigasi,
-        // swipe dari tepi memunculkannya sesaat (immersive sticky).
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        WindowInsetsControllerCompat(window, window.decorView).apply {
-            hide(WindowInsetsCompat.Type.systemBars())
-            systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        }
+        // Fullscreen disembunyikan saat window fokus (onWindowFocusChanged),
+        // bukan di onCreate, supaya tidak memicu recreate berulang.
         val overlay = layoutInflater.inflate(R.layout.activity_horizon_game, null)
         addContentView(
             overlay,
@@ -87,8 +85,32 @@ class HorizonGameActivity : GameActivity() {
         super.onWindowFocusChanged(hasFocus)
         shellLog("onWindowFocusChanged hasFocus=$hasFocus")
         if (hasFocus) {
-            WindowInsetsControllerCompat(window, window.decorView)
-                .hide(WindowInsetsCompat.Type.systemBars())
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+            WindowInsetsControllerCompat(window, window.decorView).apply {
+                hide(WindowInsetsCompat.Type.systemBars())
+                systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        shellLog("onResume")
+    }
+
+    override fun onPause() {
+        shellLog("onPause isFinishing=$isFinishing isChangingConfigurations=$isChangingConfigurations")
+        super.onPause()
+    }
+
+    override fun onStop() {
+        shellLog("onStop isFinishing=$isFinishing isChangingConfigurations=$isChangingConfigurations")
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        shellLog("onDestroy isFinishing=$isFinishing isChangingConfigurations=$isChangingConfigurations")
+        super.onDestroy()
     }
 }

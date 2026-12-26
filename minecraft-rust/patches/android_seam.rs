@@ -51,6 +51,20 @@ static ANDROID_APP: Mutex<Option<winit::platform::android::activity::AndroidApp>
 /// The shell's NativeActivity handle, set before the game starts.
 /// winit on Android can only build its event loop from this.
 #[cfg(target_os = "android")]
+/// Tahap start engine ditulis ke horizon-native.log di folder game
+/// (induk HORIZON_HOME), supaya tahap abort terbukti dari file.
+pub fn stage_log(message: &str) {
+    use std::io::Write;
+    eprintln!("HorizonNative: {message}");
+    if let Ok(home) = std::env::var("HORIZON_HOME") {
+        let path = std::path::Path::new(&home).join("../horizon-native.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "TAHAP {message}");
+            let _ = file.flush();
+        }
+    }
+}
+
 pub fn set_android_app(app: winit::platform::android::activity::AndroidApp) {
     if let Ok(mut slot) = ANDROID_APP.lock() {
         *slot = Some(app);
@@ -68,11 +82,11 @@ pub(crate) fn event_loop() -> Result<winit::event_loop::EventLoop<()>, winit::er
             .ok()
             .and_then(|mut slot| slot.take())
             .expect("Android: shell must set_android_app before starting Horizon");
-        eprintln!("HorizonNative: membuat winit event loop dari AndroidApp");
+        stage_log("membuat winit event loop dari AndroidApp");
         let result = winit::event_loop::EventLoop::builder()
             .with_android_app(app)
             .build();
-        eprintln!("HorizonNative: winit event loop selesai dibuat: {:?}", result.is_ok());
+        stage_log(&format!("winit event loop selesai dibuat: {:?}", result.is_ok()));
         result
     }
     #[cfg(not(target_os = "android"))]

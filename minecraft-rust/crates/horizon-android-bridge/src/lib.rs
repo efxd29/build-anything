@@ -234,6 +234,75 @@ mod android_entry {
     static ENGINE_STARTED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
+    // Log #47 membuktikan proses :game mati berulang sebelum
+    // lifecycle callback mana pun, tanpa panic tercatat. Handler
+    // sinyal ini menulis sinyal kematiannya ke horizon-crash.log
+    // (fd dibuka sebelum engine start, handler hanya write() yang
+    // async-signal-safe), lalu meneruskan sinyal ke handler default
+    // supaya perilaku crash Android tidak berubah.
+    static CRASH_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+    extern "C" fn crash_handler(sig: i32) {
+        unsafe {
+            let fd = CRASH_FD.load(std::sync::atomic::Ordering::SeqCst);
+            if fd >= 0 {
+                let mut buf = [0u8; 64];
+                let prefix = b"CRASH sinyal ";
+                buf[..prefix.len()].copy_from_slice(prefix);
+                let mut pos = prefix.len();
+                let mut n = sig;
+                let mut digits = [0u8; 12];
+                let mut d = 0;
+                if n == 0 {
+                    digits[d] = b'0';
+                    d += 1;
+                }
+                while n > 0 {
+                    digits[d] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    d += 1;
+                }
+                while d > 0 {
+                    d -= 1;
+                    buf[pos] = digits[d];
+                    pos += 1;
+                }
+                buf[pos] = b'\n';
+                pos += 1;
+                libc_write(fd, buf.as_ptr(), pos);
+            }
+            libc_signal(sig, 0); // SIG_DFL
+            libc_raise(sig);
+        }
+    }
+
+    extern "C" {
+        #[link_name = "write"]
+        fn libc_write(fd: i32, buf: *const u8, count: usize) -> isize;
+        #[link_name = "signal"]
+        fn libc_signal(sig: i32, handler: usize) -> usize;
+        #[link_name = "raise"]
+        fn libc_raise(sig: i32) -> i32;
+        #[link_name = "open"]
+        fn libc_open(path: *const u8, flags: i32, mode: i32) -> i32;
+    }
+
+    fn install_crash_handler(game_dir: &str) {
+        let path = format!("{game_dir}/horizon-crash.log\0");
+        // O_WRONLY|O_CREAT|O_APPEND di Linux/Android.
+        let fd = unsafe { libc_open(path.as_ptr(), 0o1 | 0o100 | 0o2000, 0o644) };
+        if fd >= 0 {
+            CRASH_FD.store(fd, std::sync::atomic::Ordering::SeqCst);
+            for sig in [4, 6, 7, 8, 11] {
+                // SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGSEGV
+                unsafe { libc_signal(sig, crash_handler as usize) };
+            }
+            native_log(game_dir, "handler crash terpasang (SIGILL/SIGABRT/SIGBUS/SIGFPE/SIGSEGV)");
+        } else {
+            native_log(game_dir, "handler crash GAGAL membuka horizon-crash.log");
+        }
+    }
+
     #[no_mangle]
     fn android_main(app: android_activity::AndroidApp) {
         let internal: PathBuf = app
@@ -255,6 +324,7 @@ mod android_entry {
                 if config.session_file.is_empty() { "offline" } else { "microsoft" }
             ),
         );
+        install_crash_handler(&config.game_dir);
         // Panic native ikut tercatat di file yang sama.
         let panic_dir = config.game_dir.clone();
         let previous_hook = std::panic::take_hook();

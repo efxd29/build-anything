@@ -1,0 +1,142 @@
+# MCSManager Java build: JRE 17/21/25 android/arm64 (aarch64) only.
+# Prepared 2026-12-26, NOT pushed. Route: ZalithLauncher/Android-OpenJDK-Build
+# pinned per version (see mcsmanager/JAVA-MANIFEST.md in this repo).
+# Upstream multi-arch matrix and the Pojav/FCL repack job are dropped on
+# purpose: MCSManager needs one normal JRE tarball per version, aarch64 only.
+# No release/publish is created; results are Actions artifacts only.
+name: mcsmanager-java-build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "mcsmanager/JAVA-MANIFEST.md"
+      - ".github/workflows/mcsmanager-java-build.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mcsmanager-java-build
+  cancel-in-progress: false
+
+jobs:
+  jre:
+    name: "JRE ${{ matrix.version }} aarch64"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # jdk17u jdk-17.0.21.1-ga, NDK r21 API 21, boot Temurin 17.
+          # Runner ubuntu-22.04 exactly like upstream branch workflow.
+          - version: 17
+            branch: Build_JRE_17
+            commit: 8d3afb06c9ba5122cd3524627bbeab6d07077384
+            runner: ubuntu-22.04
+            boot: temurin17
+          # jdk21u jdk-21.0.13.1-ga, NDK r21 API 21, boot OpenJDK GA 20
+          # (downloaded by upstream get_boot_jdk.sh itself).
+          - version: 21
+            branch: Build_JRE_21.0.13.1
+            commit: 58540ff1dc2bf048b6a2885eb83237b7afd1cf67
+            runner: ubuntu-latest
+            boot: upstream
+          # jdk25u jdk-25.0.5.1-ga, NDK r28 API 21, boot Temurin 24
+          # (replaces upstream Oracle JDK 24.0.2 download; see step below).
+          - version: 25
+            branch: Build_JRE_25
+            commit: cc7dec66fa4c6af7e3981fd3a464e6aeec891f6d
+            runner: ubuntu-latest
+            boot: temurin24
+    steps:
+      - name: Clone Android-OpenJDK-Build at pin
+        run: |
+          git clone --depth 1 --branch "${{ matrix.branch }}" \
+            https://github.com/ZalithLauncher/Android-OpenJDK-Build.git build-src
+          test "$(git -C build-src rev-parse HEAD)" = "${{ matrix.commit }}"
+
+      - name: Set up boot JDK Temurin 17 (JRE 17 only)
+        if: matrix.boot == 'temurin17'
+        uses: actions/setup-java@v4
+        with:
+          java-version: 17
+          distribution: temurin
+
+      - name: Replace boot JDK download with Temurin 24 (JRE 25 only)
+        if: matrix.boot == 'temurin24'
+        working-directory: build-src
+        run: |
+          # Upstream get_boot_jdk.sh downloads Oracle JDK 24.0.2 and
+          # build_jdk.sh expects BOOT_JDK=$PWD/jdk-24.0.2. Keep that exact
+          # directory name, but fill it from Temurin 24 instead.
+          cat > get_boot_jdk.sh <<'EOS'
+          #!/bin/bash
+          set -e
+          wget -nv -O temurin24.tar.gz \
+            "https://api.adoptium.net/v3/binary/latest/24/ga/linux/x64/jdk/hotspot/normal/eclipse"
+          mkdir -p jdk-24.0.2
+          tar xzf temurin24.tar.gz -C jdk-24.0.2 --strip-components=1
+          ./jdk-24.0.2/bin/java -version
+          EOS
+          chmod a+x get_boot_jdk.sh
+
+      - name: Build JRE ${{ matrix.version }} aarch64 (upstream script, unchanged)
+        working-directory: build-src
+        run: |
+          set -o pipefail
+          bash ci_build_arch_aarch64.sh 2>&1 | tee ../build-jre${{ matrix.version }}.log
+
+      - name: Fail if any Android patch was rejected
+        run: |
+          # Upstream applies patches with GNU patch --fuzz (17/21) and
+          # git apply --reject || echo (25), so a rejected hunk does NOT
+          # fail the build by itself. A JRE built with a half-applied
+          # Android patch set must never ship: fail here instead.
+          if grep -nE 'FAILED|git apply failed|\.rej([^a-zA-Z]|$)|reject' \
+              "build-jre${{ matrix.version }}.log"; then
+            echo "::error::Android patch reject found in build log (see above)"
+            exit 1
+          fi
+          rej="$(find build-src/openjdk -name '*.rej' -print 2>/dev/null)"
+          if [ -n "$rej" ]; then
+            echo "::error::Patch reject files left in tree:"
+            echo "$rej"
+            exit 1
+          fi
+          echo "No patch rejects."
+
+      - name: Verify tarball bin/java is aarch64 bionic, write SHA256SUMS
+        run: |
+          set -e
+          tarball="$(ls build-src/jre${{ matrix.version }}-arm64-*-release.tar.xz)"
+          echo "Tarball: $tarball"
+          rm -rf verify && mkdir verify
+          tar xJf "$tarball" -C verify
+          test -x verify/bin/java
+          file verify/bin/java
+          file verify/bin/java | grep -q 'ARM aarch64'
+          interp="$(readelf -l verify/bin/java | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')"
+          echo "PT_INTERP: $interp"
+          test "$interp" = "/system/bin/linker64"
+          needed="$(readelf -d verify/bin/java | grep NEEDED || true)"
+          echo "$needed"
+          if echo "$needed" | grep -qE 'libc\.so\.6|libstdc\+\+\.so\.6|libm\.so\.6|libdl\.so\.2|libpthread\.so\.0|ld-linux'; then
+            echo "::error::glibc NEEDED entry in bin/java"
+            exit 1
+          fi
+          # Licence must travel inside the tarball (GPLv2+CE).
+          ls verify/legal/java.base/ | head
+          test -f verify/release
+          grep -E 'JAVA_VERSION|OS_ARCH' verify/release || true
+          mkdir -p out
+          cp "$tarball" out/
+          (cd out && sha256sum "$(basename "$tarball")" > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload JRE ${{ matrix.version }} aarch64
+        uses: actions/upload-artifact@v4
+        with:
+          name: jre${{ matrix.version }}-aarch64
+          path: out/
+          if-no-files-found: error

@@ -7,7 +7,7 @@ package com.movtery.zalithlauncher.horizon
  */
 object HorizonBridge {
     const val MINECRAFT_VERSION = "26.4.1"
-    const val HORIZON_NIGHTLY = "2026-12-24-ee172b7"
+    const val HORIZON_NIGHTLY = "2026-12-25-0342a42"
 
     // Library TIDAK dimuat saat objek disentuh: konstanta versi dipakai
     // launcher, dan memuat engine 163 MB di proses launcher membuat

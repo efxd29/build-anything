@@ -374,9 +374,13 @@ mod android_entry {
         }
         native_log(&config.game_dir, "menyerahkan AndroidApp ke seam, menjalankan engine");
         horizon_client::android_seam::set_android_app(app);
+        native_log(&config.game_dir, "TAHAP AndroidApp tersimpan, masuk run_main");
         // Sama persis executable desktop resmi.
+        let stage_dir = config.game_dir.clone();
         horizon_game::run_main(|| {
+            native_log(&stage_dir, "TAHAP di dalam run_main, register official");
             horizon_official::register();
+            native_log(&stage_dir, "TAHAP register official selesai, masuk horizon_game::main");
             horizon_game::main();
         });
         native_log(&config.game_dir, "engine selesai/keluar dari run_main");

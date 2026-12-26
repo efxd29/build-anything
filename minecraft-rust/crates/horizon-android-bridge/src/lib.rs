@@ -222,10 +222,17 @@ mod android_entry {
             .append(true)
             .open(path)
         {
-            let _ = writeln!(file, "{message}");
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = writeln!(file, "[{stamp}] {message}");
             let _ = file.flush();
         }
     }
+
+    static ENGINE_STARTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
 
     #[no_mangle]
     fn android_main(app: android_activity::AndroidApp) {
@@ -282,6 +289,19 @@ mod android_entry {
         std::env::set_var("HORIZON_ANDROID_ARGS", args.join("\n"));
         std::env::set_current_dir(&config.game_dir).ok();
 
+        // Activity bisa ter-recreate berkali-kali (terbukti di log
+        // #46: android_main berulang 51 kali). Engine hanya boleh
+        // start sekali per proses; panggilan berikutnya parkir,
+        // bukan menjalankan engine kedua yang berebut surface.
+        if ENGINE_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            native_log(
+                &config.game_dir,
+                "android_main berulang di proses yang sama: engine sudah jalan, thread ini parkir",
+            );
+            loop {
+                std::thread::park();
+            }
+        }
         native_log(&config.game_dir, "menyerahkan AndroidApp ke seam, menjalankan engine");
         horizon_client::android_seam::set_android_app(app);
         // Sama persis executable desktop resmi.

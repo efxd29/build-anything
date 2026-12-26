@@ -1,0 +1,207 @@
+name: Minecraft Rust Tes Asli
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+env:
+  HORIZON_NIGHTLY_TAG: nightly-source/2026-12-24-ee172b7
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ekstrak zip proyek
+        run: |
+          # Sisa komponen Java lama (authlib-injector dll) tidak ikut APK.
+          rm -rf minecraft-rust/zalith1/ZalithLauncher/src/main/assets/components
+          test -d minecraft-rust/zalith1
+      - name: Gerbang branding dan login Microsoft
+        run: |
+          # Client ID pinjaman lama wajib absen, appID Ben wajib terpasang.
+          ! grep -rn "00000000402b5328" minecraft-rust/zalith1/ZalithLauncher/src/main/java
+          grep -rn "fe025646-7be1-439c-af80-c76f1793c38a" minecraft-rust/zalith1/ZalithLauncher/src/main/java
+          # Teks strings tampil tidak boleh mengandung branding lama.
+          ! grep -rin "zalith" minecraft-rust/zalith1/ZalithLauncher/src/main/res/values*/strings.xml
+      - name: Clone Horizon Nightly persis (engine original, tertanam di APK)
+        run: |
+          curl -sL https://github.com/horizon-rust/horizon/releases/download/nightly/horizon-source.tar.gz -o /tmp/horizon-source.tar.gz
+          mkdir -p minecraft-rust/horizon-nightly
+            tar -xzf /tmp/horizon-source.tar.gz -C minecraft-rust/horizon-nightly --strip-components=1
+          cd minecraft-rust/horizon-nightly
+          test -d mods/horizon/src/test/java/dev/horizonlab/parity
+          test -f research-lock.json
+          # Seam Android saja (AndroidApp winit + antrean input kontrol
+          # Zalith + args env); isi engine tetap original Nightly.
+          git apply --reject ../patches/horizon-android-seam.patch || true
+          cp ../patches/android_seam.rs crates/horizon-client/src/android_seam.rs
+          ls crates/horizon-client/src/android_seam.rs || git apply --include='crates/horizon-client/src/android_seam.rs' ../patches/horizon-android-seam.patch
+          grep -q android_seam crates/horizon-client/src/lib.rs || sed -i 's|^pub mod game;|pub mod android_seam;\npub mod game;|' crates/horizon-client/src/lib.rs
+          sed -i 's|horizon-game = { path = "../horizon-game" }|horizon-game = { path = "../horizon-game", default-features = false, features = ["audio", "horizon-extras", "system-allocator"] }|' crates/horizon-official/Cargo.toml
+          
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - name: Prepare tabel Horizon 26.4.1 (exporter Java asli)
+        run: |
+          set -e
+          mkdir -p /tmp/mc-prepare/assets/indexes /tmp/mc-prepare/assets/objects
+          curl -sL https://piston-meta.mojang.com/mc/game/version_manifest_v2.json -o /tmp/mc-prepare/manifest.json
+          python3 - <<'PY'
+          import json, urllib.request
+          manifest = json.load(open('/tmp/mc-prepare/manifest.json'))
+          version_url = next(v['url'] for v in manifest['versions'] if v['id'] == '26.4.1')
+          urllib.request.urlretrieve(version_url, '/tmp/mc-prepare/26.4.1.json')
+          version = json.load(open('/tmp/mc-prepare/26.4.1.json'))
+          urllib.request.urlretrieve(version['downloads']['client']['url'], '/tmp/mc-prepare/client.jar')
+          urllib.request.urlretrieve(version['downloads']['server']['url'], '/tmp/mc-prepare/server.jar')
+          urllib.request.urlretrieve(version['assetIndex']['url'], '/tmp/mc-prepare/assets/indexes/26.4.1.json')
+          import os
+          for lib in version.get('libraries', []):
+              artifact = (lib.get('downloads') or {}).get('artifact')
+              if not artifact or not artifact.get('path') or not artifact.get('url'):
+                  continue
+              dest = '/tmp/mc-prepare/libraries/' + artifact['path']
+              os.makedirs(os.path.dirname(dest), exist_ok=True)
+              if not os.path.exists(dest):
+                  urllib.request.urlretrieve(artifact['url'], dest)
+          index = json.load(open('/tmp/mc-prepare/assets/indexes/26.4.1.json'))
+          for obj in index.get('objects', {}).values():
+              h = obj['hash']
+              dest = f'/tmp/mc-prepare/assets/objects/{h[:2]}/{h}'
+              os.makedirs(os.path.dirname(dest), exist_ok=True)
+              if not os.path.exists(dest):
+                  urllib.request.urlretrieve(f'https://resources.download.minecraft.net/{h[:2]}/{h}', dest)
+          print('libraries dan asset objects terunduh')
+          print('client/server/asset index terunduh')
+          PY
+          cd minecraft-rust/horizon-nightly
+          cargo run --release -p horizon-prepare -- --prepare \
+            --client-jar /tmp/mc-prepare/client.jar \
+            --server-jar /tmp/mc-prepare/server.jar \
+            --version-json /tmp/mc-prepare/26.4.1.json \
+            --assets-dir /tmp/mc-prepare/assets \
+            --libraries-dir /tmp/mc-prepare/libraries \
+            --root . \
+            --output /tmp/horizon-resources-26.4.1
+          ls /tmp/horizon-resources-26.4.1 | head -40
+          cd /tmp/horizon-resources-26.4.1 && zip -qr /tmp/horizon-tables.zip . -x 'assets/*' 'data/*'
+
+          cd "$GITHUB_WORKSPACE" && mkdir -p minecraft-rust/zalith1/ZalithLauncher/src/main/assets && cp /tmp/horizon-tables.zip minecraft-rust/zalith1/ZalithLauncher/src/main/assets/horizon-tables.zip && ls -lh minecraft-rust/zalith1/ZalithLauncher/src/main/assets/horizon-tables.zip
+
+      # SDK sudah terpasang di runner ubuntu; JANGAN pakai
+      # android-actions/setup-android (gagal "Failed to find package
+      # 'tools'" di proyek Horizon, run 50611254827). Pakai sdkmanager
+      # bawaan runner, cara yang terbukti di Madify/Pojav/Horizon.
+      - name: Setup Android SDK + NDK
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=""
+          for cand in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager \
+            "$SDK_ROOT/tools/bin/sdkmanager"; do
+            if [ -x "$cand" ]; then SDKMANAGER="$cand"; break; fi
+          done
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager tidak ditemukan di $SDK_ROOT, unduh cmdline-tools resmi Google"
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            curl -sL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline-tools.zip
+            unzip -q /tmp/cmdline-tools.zip -d "$SDK_ROOT/cmdline-tools"
+            mv "$SDK_ROOT/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          export ANDROID_SDK_ROOT="$SDK_ROOT" ANDROID_HOME="$SDK_ROOT"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            "platforms;android-34" "build-tools;34.0.0" "platform-tools" "ndk;25.2.9519653"
+          ls "$SDK_ROOT/platforms" "$SDK_ROOT/ndk"
+          printf "sdk.dir=%s\nndk.dir=%s/ndk/25.2.9519653\n" "$SDK_ROOT" "$SDK_ROOT" > minecraft-rust/zalith1/local.properties
+      - name: Build library native (horizon + renderer)
+        run: |
+          sed -i 's/aarch64-linux-android/x86_64-linux-android/g; s/arm64-v8a/x86_64/g' minecraft-rust/scripts/build-native.sh
+          bash minecraft-rust/scripts/build-native.sh
+      - name: Dekripsi keystore signing tetap efxd29
+        env:
+          HORIZON_KEYSTORE_PASSWORD: ${{ secrets.HORIZON_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$HORIZON_KEYSTORE_PASSWORD" ]; then
+            echo "::error::Secret HORIZON_KEYSTORE_PASSWORD belum dipasang."
+            exit 1
+          fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 \
+            -in minecraft-rust/ci/zalith1-horizon-release.keystore.enc \
+            -out /tmp/zalith1-release.keystore -pass env:HORIZON_KEYSTORE_PASSWORD
+          chmod 600 /tmp/zalith1-release.keystore
+      - name: Setup Java 17 untuk Gradle
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build APK release (label Minecraft)
+        working-directory: minecraft-rust/zalith1
+        env:
+          HORIZON_KEYSTORE_PASSWORD: ${{ secrets.HORIZON_KEYSTORE_PASSWORD }}
+          ZALITH1_KEYSTORE_PATH: /tmp/zalith1-release.keystore
+        run: |
+          chmod +x gradlew
+          set -o pipefail
+          ./gradlew --no-daemon :ZalithLauncher:assembleRelease -Darch=x86_64 --stacktrace 2>&1 | tee /tmp/gradle-release.log
+          find ZalithLauncher/build/outputs/apk -name "*.apk" -exec ls -lh {} \;
+          APK=$(find ZalithLauncher/build/outputs/apk -name "*x86_64*.apk" | head -1)
+          test -n "$APK"
+          cp "$APK" /tmp/minecraft.apk
+          ls -lh /tmp/minecraft.apk
+      - name: Simpan log Gradle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-release-log
+          path: /tmp/gradle-release.log
+          if-no-files-found: ignore
+      - name: Tes asli di emulator (buka aplikasi, klik Launch)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: |
+            adb install -r /tmp/minecraft.apk
+            adb shell pm grant com.movtery.zalithlauncher android.permission.READ_EXTERNAL_STORAGE || true
+            adb shell appops set --uid com.movtery.zalithlauncher MANAGE_EXTERNAL_STORAGE allow || true
+            adb logcat -c
+            adb shell am start -n com.movtery.zalithlauncher/net.kdt.pojavlaunch.LauncherActivity || adb shell monkey -p com.movtery.zalithlauncher -c android.intent.category.LAUNCHER 1
+            sleep 15
+            adb exec-out screencap -p > /tmp/tes-1-menu.png
+            adb shell uiautomator dump /sdcard/ui.xml && adb pull /sdcard/ui.xml /tmp/ui.xml
+            cat /tmp/ui.xml
+            python3 - <<'PYEOF'
+            import re,subprocess
+            x=open('/tmp/ui.xml').read()
+            m=re.search(r'text="Launch Game"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',x)
+            print('launch bounds',m.groups() if m else None)
+            if m:
+                cx=(int(m.group(1))+int(m.group(3)))//2; cy=(int(m.group(2))+int(m.group(4)))//2
+                subprocess.run(['adb','shell','input','tap',str(cx),str(cy)])
+            PYEOF
+            sleep 20
+            adb exec-out screencap -p > /tmp/tes-2-launch.png
+            adb shell uiautomator dump /sdcard/ui2.xml && adb pull /sdcard/ui2.xml /tmp/ui2.xml; cat /tmp/ui2.xml
+            sleep 60
+            adb exec-out screencap -p > /tmp/tes-3.png
+            adb logcat -d > /tmp/logcat.txt; tail -200 /tmp/logcat.txt
+      - name: Simpan bukti tes asli
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bukti-tes-asli
+          path: |
+            /tmp/tes-*.png
+            /tmp/ui*.xml
+            /tmp/logcat.txt
+          if-no-files-found: ignore

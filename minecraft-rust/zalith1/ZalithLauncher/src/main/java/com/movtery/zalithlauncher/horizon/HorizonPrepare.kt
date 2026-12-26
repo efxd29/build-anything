@@ -130,7 +130,7 @@ object HorizonPrepare {
             totalBytes += s
         }
         val doneBytes = java.util.concurrent.atomic.AtomicLong(0)
-        val pool = java.util.concurrent.Executors.newFixedThreadPool(16)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(4)
         val futures = mutableListOf<java.util.concurrent.Future<*>>()
         val names = objects.keys()
         while (names.hasNext()) {
@@ -148,7 +148,7 @@ object HorizonPrepare {
                                     hash.substring(0, 2) + "/" + hash
                             ).openConnection()
                             conn.connectTimeout = 15000
-                            conn.readTimeout = 30000
+                            conn.readTimeout = 10000
                             conn.getInputStream().use { input ->
                                 target.outputStream().buffered(65536).use { input.copyTo(it, 65536) }
                             }

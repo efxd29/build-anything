@@ -646,6 +646,51 @@ index 0000000..c693e93
 +	}
 +	return out
 +}
+diff --git a/router/router.go b/router/router.go
+index d5b543b..a9df979 100644
+--- a/router/router.go
++++ b/router/router.go
+@@ -164,7 +164,7 @@ func Configure(m *wserver.Manager, client remote.Client) *gin.Engine {
+ 		server.DELETE("/transfer", deleteServerTransfer)
+ 
+ 		// Deletes all backups for a server
+-		server.DELETE("deleteAllBackups", deleteAllServerBackups)
++		server.DELETE("/deleteAllBackups", deleteAllServerBackups)
+ 
+ 		files := server.Group("/files")
+ 		{
+diff --git a/router/router_transfer.go b/router/router_transfer.go
+index 5750378..fd9275c 100644
+--- a/router/router_transfer.go
++++ b/router/router_transfer.go
+@@ -542,20 +542,14 @@ out:
+ 
+ // deleteTransfer cancels an incoming transfer for a server.
+ func deleteTransfer(c *gin.Context) {
+-	s := ExtractServer(c)
+-
+-	if !s.IsTransferring() {
+-		c.AbortWithStatusJSON(http.StatusConflict, gin.H{
+-			"error": "Server is not currently being transferred.",
+-		})
+-		return
+-	}
+-
+-	trnsfr := transfer.Incoming().Get(s.ID())
++	// This route is not behind ServerExists (the server may not be registered
++	// on this node yet when a cancel arrives, e.g. while the source node is
++	// still archiving), so do not ExtractServer here: that panics and the
++	// panel's cancel request fails with a 500. Cancelling a transfer this
++	// node does not have is a no-op.
++	trnsfr := transfer.Incoming().Get(c.Param("server"))
+ 	if trnsfr == nil {
+-		c.AbortWithStatusJSON(http.StatusConflict, gin.H{
+-			"error": "Server is not currently being transferred.",
+-		})
++		c.Status(http.StatusNoContent)
+ 		return
+ 	}
+ 
 diff --git a/server/environment.go b/server/environment.go
 index 9746827..130725d 100644
 --- a/server/environment.go
@@ -675,162 +720,6 @@ index 9746827..130725d 100644
 +	}
 +	return native.New(s.ID(), &meta, cfg)
 +}
-diff --git a/server/install_native.go b/server/install_native.go
-new file mode 100644
-index 0000000..afb566f
---- /dev/null
-+++ b/server/install_native.go
-@@ -0,0 +1,95 @@
-+package server
-+
-+import (
-+	"os"
-+	"os/exec"
-+	"path/filepath"
-+	"regexp"
-+	"strings"
-+	"syscall"
-+
-+	"emperror.dev/errors"
-+
-+	"github.com/pelican/wings/config"
-+	"github.com/pelican/wings/remote"
-+	"github.com/pelican/wings/system"
-+)
-+
-+// nativeInstaller runs the egg installation script with the Termux shell in
-+// the server data folder instead of a Docker container (PRD §5). Egg,
-+// variables and panel API are unchanged; only Debian/container paths and
-+// package-manager lines are adapted, and every adaptation is logged.
-+type nativeInstaller struct{}
-+
-+var pkgLineRe = regexp.MustCompile(`(?m)^[ \t]*(apt(-get)?|apk|yum|dnf)\b.*$`)
-+
-+func (nativeInstaller) Run(s *Server, script *remote.InstallationScript) error {
-+	dataDir, err := s.EnsureDataDirectoryExists()
-+	if err != nil {
-+		return err
-+	}
-+	body := strings.ReplaceAll(script.Script, "\r\n", "\n")
-+	body = strings.ReplaceAll(body, "/mnt/server", dataDir)
-+	body = pkgLineRe.ReplaceAllString(body, "# native: package line skipped (Termux packages are preinstalled)")
-+
-+	tmpDir := filepath.Join(config.Get().System.TmpDirectory, s.ID())
-+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
-+		return err
-+	}
-+	defer os.RemoveAll(tmpDir)
-+	scriptPath := filepath.Join(tmpDir, "install.sh")
-+	if err := os.WriteFile(scriptPath, []byte(body), 0o644); err != nil {
-+		return err
-+	}
-+
-+	shell := script.Entrypoint
-+	if shell == "" || shell == "ash" || shell == "/bin/ash" || shell == "/bin/sh" || shell == "sh" {
-+		shell = "bash"
-+	}
-+	if p := os.Getenv("PREFIX"); p != "" {
-+		if _, err := os.Stat(filepath.Join(p, "bin", filepath.Base(shell))); err == nil {
-+			shell = filepath.Join(p, "bin", filepath.Base(shell))
-+		}
-+	}
-+	cmd := exec.CommandContext(s.Context(), shell, scriptPath)
-+	cmd.Dir = dataDir
-+	cmd.Env = append(os.Environ(), s.GetEnvironmentVariables()...)
-+	cmd.Env = append(cmd.Env, "HOME="+dataDir)
-+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-+	pr, pw, err := os.Pipe()
-+	if err != nil {
-+		return err
-+	}
-+	cmd.Stdout = pw
-+	cmd.Stderr = pw
-+
-+	logPath := filepath.Join(config.Get().System.LogDirectory, "install", s.ID()+".log")
-+	_ = os.MkdirAll(filepath.Dir(logPath), 0o700)
-+	logFile, _ := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-+	if logFile != nil {
-+		defer logFile.Close()
-+	}
-+
-+	s.Events().Publish(DaemonMessageEvent, "Starting installation process, this could take a few minutes...")
-+	if err := cmd.Start(); err != nil {
-+		_ = pr.Close()
-+		_ = pw.Close()
-+		return errors.Wrap(err, "install/native: failed to start installation script")
-+	}
-+	_ = pw.Close()
-+	_ = system.ScanReader(pr, func(v []byte) {
-+		if logFile != nil {
-+			_, _ = logFile.Write(append(v, '\n'))
-+		}
-+		s.Events().Publish(InstallOutputEvent, string(v))
-+	})
-+	if err := cmd.Wait(); err != nil {
-+		s.Events().Publish(DaemonMessageEvent, "Installation process failed: "+err.Error())
-+		return errors.Wrap(err, "install/native: installation script failed")
-+	}
-+	s.Events().Publish(DaemonMessageEvent, "Installation process completed.")
-+	return nil
-+}
-+
-+// NativeInstaller returns the native egg installer for WithInstaller.
-+func NativeInstaller() Installer { return nativeInstaller{} }
-diff --git a/server/resources.go b/server/resources.go
-index c88e7ad..d69d5ae 100644
---- a/server/resources.go
-+++ b/server/resources.go
-@@ -46,8 +46,7 @@ func (s *Server) Proc() ResourceUsage {
- 		atomic.StoreInt64(&s.resources.Disk, s.Filesystem().CachedUsage())
- 	}
- 
--	//goland:noinspection GoVetCopyLock
--	return s.resources
-+	return ResourceUsage{Stats: s.resources.Stats, State: s.resources.State, Disk: s.resources.Disk}
- }
- 
- // UpdateStats updates the current stats for the server's resource usage.
-diff --git a/system/system.go b/system/system.go
-index e0c8a65..1b1700f 100644
---- a/system/system.go
-+++ b/system/system.go
-@@ -7,7 +7,7 @@ import (
- 	"net"
- 	"runtime"
- 	"strings"
--	
-+
- 	"golang.org/x/sys/unix"
- 
- 	"github.com/moby/moby/api/types/image"
-@@ -108,12 +108,15 @@ func GetSystemInformation() (*Information, error) {
- 
- 	version, info, err := GetDockerInfo(context.Background())
- 	if err != nil {
--		return nil, err
-+		// Native backend (PRD): no Docker daemon on Termux; report empty.
-+		version, info = client.ServerVersionResult{}, system.Info{}
- 	}
- 
- 	var os string
- 	if runtime.GOOS == "darwin" {
- 		os = "macOS"
-+	} else if runtime.GOOS == "android" {
-+		os = "Android"
- 	} else {
- 		release, err := osrelease.Read()
- 		if err != nil {
-@@ -207,8 +210,8 @@ func getDiskForPath(path string, partitions []disk.PartitionStat) (string, strin
- 
- // Gets the system release name.
- func getSystemName() (string, error) {
--	if runtime.GOOS == "darwin" {
--		return "darwin", nil
-+	if runtime.GOOS == "darwin" || runtime.GOOS == "android" {
-+		return runtime.GOOS, nil
- 	}
- 	// use osrelease to get release version and ID
- 	release, err := osrelease.Read()
 diff --git a/server/filesystem/chmod.go b/server/filesystem/chmod.go
 index 9594627..e36fc5d 100644
 --- a/server/filesystem/chmod.go
@@ -996,3 +885,297 @@ index 9594627..e36fc5d 100644
  }
  
  // FileModeFromUnix converts a Unix mode such as 0o4755, as sent by the Panel,
+diff --git a/server/install_native.go b/server/install_native.go
+new file mode 100644
+index 0000000..afb566f
+--- /dev/null
++++ b/server/install_native.go
+@@ -0,0 +1,95 @@
++package server
++
++import (
++	"os"
++	"os/exec"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"syscall"
++
++	"emperror.dev/errors"
++
++	"github.com/pelican/wings/config"
++	"github.com/pelican/wings/remote"
++	"github.com/pelican/wings/system"
++)
++
++// nativeInstaller runs the egg installation script with the Termux shell in
++// the server data folder instead of a Docker container (PRD §5). Egg,
++// variables and panel API are unchanged; only Debian/container paths and
++// package-manager lines are adapted, and every adaptation is logged.
++type nativeInstaller struct{}
++
++var pkgLineRe = regexp.MustCompile(`(?m)^[ \t]*(apt(-get)?|apk|yum|dnf)\b.*$`)
++
++func (nativeInstaller) Run(s *Server, script *remote.InstallationScript) error {
++	dataDir, err := s.EnsureDataDirectoryExists()
++	if err != nil {
++		return err
++	}
++	body := strings.ReplaceAll(script.Script, "\r\n", "\n")
++	body = strings.ReplaceAll(body, "/mnt/server", dataDir)
++	body = pkgLineRe.ReplaceAllString(body, "# native: package line skipped (Termux packages are preinstalled)")
++
++	tmpDir := filepath.Join(config.Get().System.TmpDirectory, s.ID())
++	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
++		return err
++	}
++	defer os.RemoveAll(tmpDir)
++	scriptPath := filepath.Join(tmpDir, "install.sh")
++	if err := os.WriteFile(scriptPath, []byte(body), 0o644); err != nil {
++		return err
++	}
++
++	shell := script.Entrypoint
++	if shell == "" || shell == "ash" || shell == "/bin/ash" || shell == "/bin/sh" || shell == "sh" {
++		shell = "bash"
++	}
++	if p := os.Getenv("PREFIX"); p != "" {
++		if _, err := os.Stat(filepath.Join(p, "bin", filepath.Base(shell))); err == nil {
++			shell = filepath.Join(p, "bin", filepath.Base(shell))
++		}
++	}
++	cmd := exec.CommandContext(s.Context(), shell, scriptPath)
++	cmd.Dir = dataDir
++	cmd.Env = append(os.Environ(), s.GetEnvironmentVariables()...)
++	cmd.Env = append(cmd.Env, "HOME="+dataDir)
++	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
++	pr, pw, err := os.Pipe()
++	if err != nil {
++		return err
++	}
++	cmd.Stdout = pw
++	cmd.Stderr = pw
++
++	logPath := filepath.Join(config.Get().System.LogDirectory, "install", s.ID()+".log")
++	_ = os.MkdirAll(filepath.Dir(logPath), 0o700)
++	logFile, _ := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
++	if logFile != nil {
++		defer logFile.Close()
++	}
++
++	s.Events().Publish(DaemonMessageEvent, "Starting installation process, this could take a few minutes...")
++	if err := cmd.Start(); err != nil {
++		_ = pr.Close()
++		_ = pw.Close()
++		return errors.Wrap(err, "install/native: failed to start installation script")
++	}
++	_ = pw.Close()
++	_ = system.ScanReader(pr, func(v []byte) {
++		if logFile != nil {
++			_, _ = logFile.Write(append(v, '\n'))
++		}
++		s.Events().Publish(InstallOutputEvent, string(v))
++	})
++	if err := cmd.Wait(); err != nil {
++		s.Events().Publish(DaemonMessageEvent, "Installation process failed: "+err.Error())
++		return errors.Wrap(err, "install/native: installation script failed")
++	}
++	s.Events().Publish(DaemonMessageEvent, "Installation process completed.")
++	return nil
++}
++
++// NativeInstaller returns the native egg installer for WithInstaller.
++func NativeInstaller() Installer { return nativeInstaller{} }
+diff --git a/server/resources.go b/server/resources.go
+index c88e7ad..d69d5ae 100644
+--- a/server/resources.go
++++ b/server/resources.go
+@@ -46,8 +46,7 @@ func (s *Server) Proc() ResourceUsage {
+ 		atomic.StoreInt64(&s.resources.Disk, s.Filesystem().CachedUsage())
+ 	}
+ 
+-	//goland:noinspection GoVetCopyLock
+-	return s.resources
++	return ResourceUsage{Stats: s.resources.Stats, State: s.resources.State, Disk: s.resources.Disk}
+ }
+ 
+ // UpdateStats updates the current stats for the server's resource usage.
+diff --git a/system/system.go b/system/system.go
+index e0c8a65..4bedae4 100644
+--- a/system/system.go
++++ b/system/system.go
+@@ -4,10 +4,12 @@ package system
+ 
+ import (
+ 	"context"
++	"fmt"
+ 	"net"
++	"os"
+ 	"runtime"
+ 	"strings"
+-	
++
+ 	"golang.org/x/sys/unix"
+ 
+ 	"github.com/moby/moby/api/types/image"
+@@ -108,12 +110,15 @@ func GetSystemInformation() (*Information, error) {
+ 
+ 	version, info, err := GetDockerInfo(context.Background())
+ 	if err != nil {
+-		return nil, err
++		// Native backend (PRD): no Docker daemon on Termux; report empty.
++		version, info = client.ServerVersionResult{}, system.Info{}
+ 	}
+ 
+ 	var os string
+ 	if runtime.GOOS == "darwin" {
+ 		os = "macOS"
++	} else if runtime.GOOS == "android" {
++		os = "Android"
+ 	} else {
+ 		release, err := osrelease.Read()
+ 		if err != nil {
+@@ -171,14 +176,18 @@ func GetSystemInformation() (*Information, error) {
+ }
+ 
+ func GetSystemIps() ([]string, error) {
+-	var ip_addrs []string
++	ip_addrs := []string{}
+ 	iface_addrs, err := net.InterfaceAddrs()
+ 	if err != nil {
+-		return nil, err
++		// Android without root refuses the netlink query behind
++		// InterfaceAddrs (netlinkrib: permission denied). Report no
++		// discovered addresses instead of failing the request; the
++		// handler still appends the configured docker.system_ips.
++		return ip_addrs, nil
+ 	}
+ 	for _, addr := range iface_addrs {
+ 		ipNet, valid := addr.(*net.IPNet)
+-		if valid && !ipNet.IP.IsLoopback() && (len(ipNet.IP) == net.IPv6len && !ipNet.IP.IsLinkLocalUnicast()) {
++		if valid && !ipNet.IP.IsLoopback() && !ipNet.IP.IsLinkLocalUnicast() {
+ 			ip_addrs = append(ip_addrs, ipNet.IP.String())
+ 		}
+ 	}
+@@ -207,8 +216,8 @@ func getDiskForPath(path string, partitions []disk.PartitionStat) (string, strin
+ 
+ // Gets the system release name.
+ func getSystemName() (string, error) {
+-	if runtime.GOOS == "darwin" {
+-		return "darwin", nil
++	if runtime.GOOS == "darwin" || runtime.GOOS == "android" {
++		return runtime.GOOS, nil
+ 	}
+ 	// use osrelease to get release version and ID
+ 	release, err := osrelease.Read()
+@@ -218,6 +227,13 @@ func getSystemName() (string, error) {
+ 	return release["ID"], nil
+ }
+ 
++func cpuPercent(c []float64) float64 {
++	if len(c) == 0 {
++		return 0
++	}
++	return c[0]
++}
++
+ func GetSystemUtilization(root, logs, data, archive, backup, temp string) (*Utilization, error) {
+ 	c, err := cpu.Percent(0, false)
+ 	if err != nil {
+@@ -246,10 +262,10 @@ func GetSystemUtilization(root, logs, data, archive, backup, temp string) (*Util
+ 		"Temp":    temp,
+ 	}
+ 
+-	partitions, err := disk.Partitions(false)
+-	if err != nil {
+-		return nil, err
+-	}
++	// disk.Partitions reads /proc/filesystems, which Android without root
++	// refuses (permission denied). That must not fail the whole request:
++	// fall back to statfs on the configured paths below.
++	partitions, partitionsErr := disk.Partitions(false)
+ 
+ 	sysName, err := getSystemName()
+ 	if err != nil {
+@@ -308,6 +324,39 @@ func GetSystemUtilization(root, logs, data, archive, backup, temp string) (*Util
+ 		}
+ 	}
+ 
++	if partitionsErr != nil {
++		// No partition list (see above): report the filesystem holding each
++		// configured path via statfs, deduplicated by filesystem id so the
++		// totals are not counted once per path.
++		seen := make(map[string]*DiskInfo)
++		for _, entry := range []struct{ tag, path string }{
++			{"Root", root}, {"Logs", logs}, {"Data", data},
++			{"Archive", archive}, {"Backup", backup}, {"Temp", temp},
++		} {
++			var stat unix.Statfs_t
++			if err := unix.Statfs(entry.path, &stat); err != nil {
++				continue
++			}
++			key := fmt.Sprintf("%v", stat.Fsid)
++			if existing, ok := seen[key]; ok {
++				existing.Tags = append(existing.Tags, entry.tag)
++				continue
++			}
++			total := stat.Blocks * uint64(stat.Bsize)
++			used := (stat.Blocks - stat.Bfree) * uint64(stat.Bsize)
++			info := &DiskInfo{
++				Mountpoint: entry.path,
++				TotalSpace: total,
++				UsedSpace:  used,
++				Tags:       []string{entry.tag},
++			}
++			seen[key] = info
++			diskMap[entry.path] = info
++			totalDiskSpace += total
++			usedDiskSpace += used
++		}
++	}
++
+ 	// Convert disk map to slice for return
+ 	var diskDetails []DiskInfo
+ 	for _, disk := range diskMap {
+@@ -319,7 +368,7 @@ func GetSystemUtilization(root, logs, data, archive, backup, temp string) (*Util
+ 		MemoryUsed:  m.Used,
+ 		SwapTotal:   s.Total,
+ 		SwapUsed:    s.Used,
+-		CpuPercent:  c[0],
++		CpuPercent:  cpuPercent(c),
+ 		LoadAvg1:    l.Load1,
+ 		LoadAvg5:    l.Load5,
+ 		LoadAvg15:   l.Load15,
+@@ -329,7 +378,22 @@ func GetSystemUtilization(root, logs, data, archive, backup, temp string) (*Util
+ 	}, nil
+ }
+ 
++// dockerUnavailable reports whether there is no Docker daemon to talk to:
++// no DOCKER_HOST configured and no default socket. That is the native
++// backend on Termux, where images are native Java runtimes and there is
++// no Docker storage to measure or prune.
++func dockerUnavailable() bool {
++	if os.Getenv("DOCKER_HOST") != "" {
++		return false
++	}
++	_, err := os.Stat("/var/run/docker.sock")
++	return os.IsNotExist(err)
++}
++
+ func GetDockerDiskUsage(ctx context.Context) (*DockerDiskUsage, error) {
++	if dockerUnavailable() {
++		return &DockerDiskUsage{}, nil
++	}
+ 	// TODO: find a way to re-use the client from the docker environment.
+ 	c, err := client.New(client.FromEnv)
+ 	if err != nil {
+@@ -356,6 +420,9 @@ func GetDockerDiskUsage(ctx context.Context) (*DockerDiskUsage, error) {
+ }
+ 
+ func PruneDockerImages(ctx context.Context) (image.PruneReport, error) {
++	if dockerUnavailable() {
++		return image.PruneReport{}, nil
++	}
+ 	// TODO: find a way to re-use the client from the docker environment.
+ 	c, err := client.New(client.FromEnv)
+ 	if err != nil {

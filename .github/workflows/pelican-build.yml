@@ -42,12 +42,49 @@ jobs:
           python3 - <<'PY'
           import struct
           d = open('wings-android-arm64','rb').read()
-          assert d[:4] == b'\x7fELF' and d[4] == 2, 'not ELF64'
-          machine = struct.unpack('<H', d[18:20])[0]
-          assert machine == 183, f'machine {machine} != AArch64'
-          assert b'/system/bin/linker64' in d, 'PT_INTERP linker64 missing'
-          assert b'glibc' not in d.lower(), 'glibc string found'
-          print('ELF OK: AArch64, interpreter /system/bin/linker64, no glibc')
+          assert d[:4] == b'\x7fELF' and d[4] == 2 and d[5] == 1, 'not ELF64 little-endian'
+          machine = struct.unpack_from('<H', d, 18)[0]
+          assert machine == 183, f'machine {machine} != AArch64 (183)'
+          phoff = struct.unpack_from('<Q', d, 32)[0]
+          phentsize, phnum = struct.unpack_from('<HH', d, 54)
+          interp, dynamic = None, None
+          for i in range(phnum):
+              p_type, _, p_offset, p_vaddr, _, p_filesz = struct.unpack_from('<IIQQQQ', d, phoff + i * phentsize)
+              if p_type == 3:  # PT_INTERP
+                  interp = d[p_offset:p_offset + p_filesz].split(b'\x00')[0].decode()
+              elif p_type == 2:  # PT_DYNAMIC
+                  dynamic = (p_offset, p_filesz)
+          assert interp == '/system/bin/linker64', f'PT_INTERP {interp!r} != /system/bin/linker64'
+          needed, strtab, strsz = [], None, 0
+          if dynamic:
+              off, filesz = dynamic
+              entries = [struct.unpack_from('<qQ', d, off + j) for j in range(0, filesz, 16)]
+              # DT_STRTAB holds a virtual address; map it back through PT_LOAD segments
+              loads = []
+              for i in range(phnum):
+                  p_type, _, p_offset, p_vaddr, _, p_filesz = struct.unpack_from('<IIQQQQ', d, phoff + i * phentsize)
+                  if p_type == 1:  # PT_LOAD
+                      loads.append((p_vaddr, p_offset, p_filesz))
+              def v2o(v):
+                  for va, po, fs in loads:
+                      if va <= v < va + fs:
+                          return po + (v - va)
+                  return v
+              for tag, val in entries:
+                  if tag == 5:  # DT_STRTAB
+                      strtab = v2o(val)
+                  elif tag == 10:  # DT_STRSZ
+                      strsz = val
+              assert strtab is not None, 'PT_DYNAMIC without DT_STRTAB'
+              for tag, val in entries:
+                  if tag == 1:  # DT_NEEDED
+                      end = d.index(b'\x00', strtab + val)
+                      needed.append(d[strtab + val:end].decode())
+          glibc = [n for n in needed if n in ('libc.so.6', 'libm.so.6', 'libpthread.so.0',
+                   'libdl.so.2', 'librt.so.1', 'libstdc++.so.6', 'libgcc_s.so.1')
+                   or n.startswith('ld-linux')]
+          assert not glibc, f'glibc NEEDED: {glibc}'
+          print(f'ELF OK: AArch64, PT_INTERP {interp}, NEEDED {needed or "none"}, no glibc NEEDED')
           PY
           sha256sum wings-android-arm64 | tee SHA256SUMS
       - uses: actions/upload-artifact@v4

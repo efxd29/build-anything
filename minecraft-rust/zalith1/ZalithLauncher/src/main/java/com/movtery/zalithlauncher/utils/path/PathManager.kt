@@ -72,7 +72,7 @@ class PathManager {
         @JvmStatic
         fun getExternalStorageRoot(ctx: Context): File {
             // Folder publik gampang diakses, bukan Android/data.
-            return File(Environment.getExternalStorageDirectory(), "games/com.mojang").apply { mkdirs() }
+            return com.movtery.zalithlauncher.horizon.HorizonLaunch.gameDir
         }
     }
 }

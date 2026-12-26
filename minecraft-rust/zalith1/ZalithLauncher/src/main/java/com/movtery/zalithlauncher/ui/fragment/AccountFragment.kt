@@ -171,29 +171,7 @@ class AccountFragment : FragmentWithAnim(R.layout.fragment_account), View.OnClic
 
             accountTypeTab.observeIndexChange { _, toIndex, _, fromUser ->
                 fun nonMicrosoftLogin(message: Int, login: () -> Unit) {
-                    checkUsageAllowed(object : CheckResultListener {
-                        override fun onUsageAllowed() {
-                            login()
-                        }
-
-                        override fun onUsageDenied() {
-                            if (!AllSettings.localAccountReminders.getValue()) {
-                                login()
-                            } else {
-                                openDialog(
-                                    context,
-                                    TipDialog.OnConfirmClickListener { checked ->
-                                        LocalAccountUtils.saveReminders(checked)
-                                        login()
-                                    },
-                                    getString(message) + getString(
-                                        R.string.account_purchase_minecraft_account_tip
-                                    ),
-                                    R.string.account_no_microsoft_account_continue
-                                )
-                            }
-                        }
-                    })
+                    login()
                 }
 
                 if (fromUser) { //需要判断是否为用户手动点击的，否则会一直进入微软登录界面

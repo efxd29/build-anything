@@ -68,9 +68,12 @@ pub(crate) fn event_loop() -> Result<winit::event_loop::EventLoop<()>, winit::er
             .ok()
             .and_then(|mut slot| slot.take())
             .expect("Android: shell must set_android_app before starting Horizon");
-        winit::event_loop::EventLoop::builder()
+        eprintln!("HorizonNative: membuat winit event loop dari AndroidApp");
+        let result = winit::event_loop::EventLoop::builder()
             .with_android_app(app)
-            .build()
+            .build();
+        eprintln!("HorizonNative: winit event loop selesai dibuat: {:?}", result.is_ok());
+        result
     }
     #[cfg(not(target_os = "android"))]
     {

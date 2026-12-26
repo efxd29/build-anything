@@ -237,6 +237,11 @@ dependencies {
     implementation("androidx.annotation:annotation:1.7.0")
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
     implementation("androidx.core:core-ktx:1.13.0")
+    // GameActivity: host layar game Horizon. NativeActivity mematikan
+    // view hierarchy (takeSurface) sehingga overlay kontrol Zalith
+    // tidak bisa tampil; GameActivity memasang SurfaceView biasa.
+    // Versi 4.0.0: yang didukung android-activity 0.6 (glue winit).
+    implementation("androidx.games:games-activity:4.0.0")
     implementation("androidx.palette:palette-ktx:1.0.0")
 
     implementation("com.github.duanhong169:checkerboarddrawable:1.0.2")

@@ -20,7 +20,23 @@ import java.io.File
  */
 object HorizonLaunch {
     val gameDir: File
-        get() = File(Environment.getExternalStorageDirectory(), "games/com.mojang")
+        get() {
+            val preferred =
+                File(Environment.getExternalStorageDirectory(), "games/com.mojang")
+            preferred.mkdirs()
+            val probe = File(preferred, ".write-test")
+            return try {
+                probe.writeText("ok")
+                probe.delete()
+                preferred
+            } catch (e: Exception) {
+                // Folder lama dikunci aplikasi lain (EACCES walau izin
+                // semua file nyala): pakai folder sebelahnya yang bisa
+                // ditulis, jangan gagal prepare terus.
+                File(Environment.getExternalStorageDirectory(), "games/com.mojang.horizon")
+                    .apply { mkdirs() }
+            }
+        }
     val homeDir: File
         get() = File(gameDir, ".horizon-home")
     val resourcesDir: File

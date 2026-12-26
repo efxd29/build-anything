@@ -1,0 +1,313 @@
+# MCSManager build: panel/daemon/frontend bundle + android/arm64 binaries + Java 8.
+# One workflow, four parallel jobs, one push = one run with all artifacts.
+# Pins verified 2026-12-26 (see mcsmanager/MANIFEST.md in this repo).
+name: mcsmanager-build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "mcsmanager/**"
+      - ".github/workflows/mcsmanager-build.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mcsmanager-build
+  cancel-in-progress: false
+
+env:
+  MCSMANAGER_TAG: v10.22.3
+  MCSMANAGER_COMMIT: 312b70294dca0a28b0b765aad694b956f00cbee0
+  PTY_COMMIT: 09fc369dfa278504831260de2771d7cbd98d01c4
+  ZIP_TOOLS_COMMIT: 3ff608f9ccee242d4a3e75bc30281a21fbb22e34
+  SEVENZIP_TAG: "25.01"
+  SEVENZIP_COMMIT: 5e96a8279489832924056b1fa82f29d5837c9469
+  BUILDJRE8_COMMIT: f03a5a05d76394bc3e91317e9ff4b8c21e5cb802
+  JDK8U_TAG: jdk8u482-ga
+  JDK8U_COMMIT: 4af7a23c1c34b2217301f1f4c51d2b6ea2850795
+
+jobs:
+  bundle:
+    name: panel/daemon/frontend bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout this repo (patches)
+        uses: actions/checkout@v4
+        with:
+          path: _build
+
+      - name: Clone MCSManager at pin
+        run: |
+          git clone --depth 1 --branch "$MCSMANAGER_TAG" \
+            https://github.com/MCSManager/MCSManager.git mcsmanager-src
+          test "$(git -C mcsmanager-src rev-parse HEAD)" = "$MCSMANAGER_COMMIT"
+
+      - name: Apply mandatory Android patches P1+P2
+        working-directory: mcsmanager-src
+        run: |
+          git apply --check "$GITHUB_WORKSPACE/_build/mcsmanager/patches/p1-pty-tmpdir.patch"
+          git apply --check "$GITHUB_WORKSPACE/_build/mcsmanager/patches/p2-kill-tree-android.patch"
+          git apply "$GITHUB_WORKSPACE/_build/mcsmanager/patches/p1-pty-tmpdir.patch"
+          git apply "$GITHUB_WORKSPACE/_build/mcsmanager/patches/p2-kill-tree-android.patch"
+          # TODO(Ben decision, not blocking): P3 Download Java button source.
+          # Insertion point is a third patch file here, only if Ben chooses it.
+          ! grep -rn '/tmp/mcsmanager-instance-pipe' daemon/src common/src
+
+      - name: Setup Node 22 (upstream CI version)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+
+      - name: Build exactly like upstream build.sh
+        working-directory: mcsmanager-src
+        run: |
+          chmod a+x ./install-dependents.sh ./build.sh
+          ./install-dependents.sh
+          ./build.sh
+          cp LICENSE production-code/LICENSE
+          test -f production-code/web/app.js
+          test -f production-code/web/public/index.html
+          test -f production-code/daemon/app.js
+
+      - name: Smoke run bundle on Node 22
+        working-directory: mcsmanager-src
+        run: |
+          node -v
+          rm -rf ../smoke && cp -r production-code ../smoke
+          mkdir -p ../smoke/daemon/lib
+          for b in file_zip_linux_x64 7z_linux_x64 pty_linux_x64; do
+            printf '#!/bin/sh\nexit 0\n' > "../smoke/daemon/lib/$b"
+            chmod +x "../smoke/daemon/lib/$b"
+          done
+          (cd ../smoke/daemon && nohup node app.js > daemon.log 2>&1 & echo $! > ../daemon.pid)
+          (cd ../smoke/web && nohup node app.js > panel.log 2>&1 & echo $! > ../panel.pid)
+          ok=0
+          for i in $(seq 1 30); do
+            d=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:24444/ || true)
+            p=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:23333/ || true)
+            if [ "$d" != "000" ] && [ "$p" != "000" ]; then ok=1; break; fi
+            sleep 2
+          done
+          echo "daemon http=$d panel http=$p"
+          tail -20 ../smoke/daemon/daemon.log ../smoke/web/panel.log || true
+          kill "$(cat ../daemon.pid)" "$(cat ../panel.pid)" || true
+          test "$ok" = "1"
+
+      - name: Setup Node 26 (device version)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 26.x
+
+      - name: Smoke run bundle on Node 26
+        working-directory: mcsmanager-src
+        run: |
+          node -v
+          rm -rf ../smoke && cp -r production-code ../smoke
+          mkdir -p ../smoke/daemon/lib
+          for b in file_zip_linux_x64 7z_linux_x64 pty_linux_x64; do
+            printf '#!/bin/sh\nexit 0\n' > "../smoke/daemon/lib/$b"
+            chmod +x "../smoke/daemon/lib/$b"
+          done
+          (cd ../smoke/daemon && nohup node app.js > daemon.log 2>&1 & echo $! > ../daemon.pid)
+          (cd ../smoke/web && nohup node app.js > panel.log 2>&1 & echo $! > ../panel.pid)
+          ok=0
+          for i in $(seq 1 30); do
+            d=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:24444/ || true)
+            p=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:23333/ || true)
+            if [ "$d" != "000" ] && [ "$p" != "000" ]; then ok=1; break; fi
+            sleep 2
+          done
+          echo "daemon http=$d panel http=$p"
+          tail -20 ../smoke/daemon/daemon.log ../smoke/web/panel.log || true
+          kill "$(cat ../daemon.pid)" "$(cat ../panel.pid)" || true
+          test "$ok" = "1"
+          # TODO(Ben decision, not blocking): self-update on/off is a runtime
+          # config choice at install time (updateSourceUrl), not a build step.
+
+      - name: SHA256 manifest
+        working-directory: mcsmanager-src
+        run: |
+          cd production-code
+          find . -type f | sort | xargs sha256sum > ../SHA256SUMS
+          cat ../SHA256SUMS
+
+      - name: Upload production-code
+        uses: actions/upload-artifact@v4
+        with:
+          name: production-code
+          path: |
+            mcsmanager-src/production-code
+            mcsmanager-src/SHA256SUMS
+          if-no-files-found: error
+
+  go-binaries:
+    name: PTY + file_zip android/arm64
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout MCSManager/PTY at pin
+        uses: actions/checkout@v4
+        with:
+          repository: MCSManager/PTY
+          ref: 09fc369dfa278504831260de2771d7cbd98d01c4
+          path: pty-src
+
+      - name: Checkout MCSManager/Zip-Tools at pin
+        uses: actions/checkout@v4
+        with:
+          repository: MCSManager/Zip-Tools
+          ref: 3ff608f9ccee242d4a3e75bc30281a21fbb22e34
+          path: zip-tools-src
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Build PTY and file_zip for android/arm64
+        run: |
+          mkdir -p out
+          cd pty-src
+          CGO_ENABLED=0 GOOS=android GOARCH=arm64 \
+            go build -trimpath -ldflags '-s -w' -o ../out/pty_android_arm64 .
+          cd ../zip-tools-src
+          CGO_ENABLED=0 GOOS=android GOARCH=arm64 \
+            go build -trimpath -ldflags '-s -w' -o ../out/file_zip_android_arm64 .
+          cp ../pty-src/LICENSE ../out/PTY-LICENSE
+          cp LICENSE ../out/Zip-Tools-LICENSE
+          chmod +x ../out/pty_android_arm64 ../out/file_zip_android_arm64
+
+      - name: Verify bionic (no glibc) and sha256
+        run: |
+          for b in out/pty_android_arm64 out/file_zip_android_arm64; do
+            file "$b"
+            file "$b" | grep -q 'ARM aarch64'
+            if readelf -l "$b" | grep -q 'ld-linux'; then echo "glibc interp in $b"; exit 1; fi
+            if readelf -d "$b" 2>/dev/null | grep -qE 'libc\.so\.6|libstdc\+\+\.so\.6'; then
+              echo "glibc NEEDED in $b"; exit 1
+            fi
+            readelf -l "$b" | grep -E 'INTERP|Requesting' || echo "$b: static, no PT_INTERP"
+          done
+          cd out && sha256sum pty_android_arm64 file_zip_android_arm64 > SHA256SUMS && cat SHA256SUMS
+
+      - name: Upload PTY + file_zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: daemon-lib-go
+          path: out
+          if-no-files-found: error
+
+  sevenzip:
+    name: 7z 25.01 android/arm64
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout 7-Zip 25.01 at pin
+        uses: actions/checkout@v4
+        with:
+          repository: ip7z/7zip
+          ref: 5e96a8279489832924056b1fa82f29d5837c9469
+          path: 7zip-src
+
+      - name: Setup Android NDK r26d
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26d
+          add-to-path: false
+          local-cache: false
+
+      - name: Build Alone2 (7zz) aarch64-linux-android24
+        run: |
+          TOOLCHAIN="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cd 7zip-src/CPP/7zip/Bundles/Alone2
+          make -f makefile.gcc -j"$(nproc)" \
+            CC="$TOOLCHAIN/aarch64-linux-android24-clang" \
+            CXX="$TOOLCHAIN/aarch64-linux-android24-clang++ -static-libstdc++"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          BIN=$(find . -name 7zz -type f | head -1)
+          test -n "$BIN"
+          cp "$BIN" "$GITHUB_WORKSPACE/out/7z_android_arm64"
+          chmod +x "$GITHUB_WORKSPACE/out/7z_android_arm64"
+          cp "$GITHUB_WORKSPACE/7zip-src/DOC/License.txt" "$GITHUB_WORKSPACE/out/7z-License.txt"
+          cp "$GITHUB_WORKSPACE/7zip-src/DOC/copying.txt" "$GITHUB_WORKSPACE/out/7z-copying.txt"
+
+      - name: Verify bionic (no glibc) and sha256
+        run: |
+          b=out/7z_android_arm64
+          file "$b"
+          file "$b" | grep -q 'ARM aarch64'
+          readelf -l "$b" | grep -q '/system/bin/linker64'
+          if readelf -d "$b" | grep -qE 'libc\.so\.6|libstdc\+\+\.so\.6'; then
+            echo "glibc NEEDED in $b"; exit 1
+          fi
+          readelf -d "$b" | grep NEEDED || true
+          cd out && sha256sum 7z_android_arm64 > SHA256SUMS && cat SHA256SUMS
+
+      - name: Upload 7z
+        uses: actions/upload-artifact@v4
+        with:
+          name: daemon-lib-7z
+          path: out
+          if-no-files-found: error
+
+  java8:
+    name: Java 8 bionic aarch64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout AngelAuraMC buildjre8 at pin
+        uses: actions/checkout@v4
+        with:
+          repository: AngelAuraMC/angelauramc-openjdk-build
+          ref: f03a5a05d76394bc3e91317e9ff4b8c21e5cb802
+          path: buildjre8
+
+      - name: Setup boot JDK 8 (zulu, as upstream workflow)
+        uses: actions/setup-java@v4
+        with:
+          java-version: "8"
+          distribution: zulu
+
+      - name: Install build dependencies (as upstream workflow)
+        run: |
+          sudo apt update
+          sudo apt -y install autoconf python3 python-is-python3 unzip zip \
+            systemtap-sdt-dev gcc-multilib g++-multilib libxtst-dev \
+            libasound2-dev libelf-dev libfontconfig1-dev libx11-dev
+
+      - name: Pre-clone jdk8u at pin (clonejdk.sh then no-ops)
+        working-directory: buildjre8
+        run: |
+          git clone --depth 1 --branch "$JDK8U_TAG" \
+            https://github.com/openjdk/jdk8u openjdk
+          test "$(git -C openjdk rev-parse HEAD)" = "$JDK8U_COMMIT"
+
+      - name: Build JRE 8 aarch64 (NDK r10e exact, via upstream script)
+        working-directory: buildjre8
+        run: bash ci_build_arch_aarch64.sh
+
+      - name: Verify JRE tarball and sha256
+        working-directory: buildjre8
+        run: |
+          ls -lh jre8-android*.tar.xz
+          mkdir -p verify && tar -xJf jre8-android*-release.tar.xz -C verify
+          test -x verify/bin/java
+          file verify/bin/java
+          file verify/bin/java | grep -q 'ARM aarch64'
+          if readelf -d verify/bin/java | grep -qE 'libc\.so\.6|libstdc\+\+\.so\.6'; then
+            echo "glibc NEEDED in java"; exit 1
+          fi
+          ls verify/LICENSE* verify/ASSEMBLY_EXCEPTION* 2>/dev/null || true
+          mkdir -p ../out
+          cp jre8-android*-release.tar.xz ../out/
+          cd ../out && sha256sum jre8-android*-release.tar.xz > SHA256SUMS && cat SHA256SUMS
+
+      - name: Upload JRE 8
+        uses: actions/upload-artifact@v4
+        with:
+          name: jre8-android-arm64
+          path: out
+          if-no-files-found: error

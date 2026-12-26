@@ -511,26 +511,7 @@ public class LauncherActivity extends BaseActivity {
     }
 
     private void launchGame(Version version) {
-        LocalAccountUtils.checkUsageAllowed(new LocalAccountUtils.CheckResultListener() {
-            @Override
-            public void onUsageAllowed() {
-                preLaunch(LauncherActivity.this, version);
-            }
-
-            @Override
-            public void onUsageDenied() {
-                if (!AllSettings.getLocalAccountReminders().getValue()) {
-                    preLaunch(LauncherActivity.this, version);
-                } else {
-                    LocalAccountUtils.openDialog(LauncherActivity.this, checked -> {
-                                LocalAccountUtils.saveReminders(checked);
-                                preLaunch(LauncherActivity.this, version);
-                            },
-                            getString(R.string.account_no_microsoft_account) + getString(R.string.account_purchase_minecraft_account_tip),
-                            R.string.account_continue_to_launch_the_game);
-                }
-            }
-        });
+        preLaunch(LauncherActivity.this, version);
     }
 
     private void checkNotice() {

@@ -140,11 +140,23 @@ object HorizonPrepare {
                 val target = File(resourcesDir, "assets/$name")
                 if (!target.isFile) {
                     target.parentFile?.mkdirs()
-                    URL(
-                        "https://resources.download.minecraft.net/" +
-                            hash.substring(0, 2) + "/" + hash
-                    ).openStream().use { input ->
-                        target.outputStream().use { input.copyTo(it) }
+                    var attempt = 0
+                    while (true) {
+                        try {
+                            val conn = URL(
+                                "https://resources.download.minecraft.net/" +
+                                    hash.substring(0, 2) + "/" + hash
+                            ).openConnection()
+                            conn.connectTimeout = 15000
+                            conn.readTimeout = 30000
+                            conn.getInputStream().use { input ->
+                                target.outputStream().buffered(65536).use { input.copyTo(it, 65536) }
+                            }
+                            break
+                        } catch (e: Exception) {
+                            if (++attempt >= 5) throw e
+                            Thread.sleep(1000L * attempt)
+                        }
                     }
                 }
                 val d = doneBytes.addAndGet(sizes[name] ?: 0)

@@ -7,7 +7,8 @@ import android.util.DisplayMetrics
 import android.view.WindowManager
 import com.movtery.zalithlauncher.feature.accounts.AccountType
 import com.movtery.zalithlauncher.feature.accounts.AccountsManager
-import com.movtery.zalithlauncher.ui.dialog.ProgressDialog
+import com.kdt.mcgui.ProgressLayout
+import com.movtery.zalithlauncher.R
 import org.json.JSONObject
 import java.io.File
 
@@ -91,23 +92,31 @@ object HorizonLaunch {
         homeDir.mkdirs()
         resourcesDir.mkdirs()
         if (!resourcesReady()) {
-            val dialog = ProgressDialog(context) { false }
-            dialog.show()
+            android.widget.Toast.makeText(
+                context, "Prepare Minecraft mulai", android.widget.Toast.LENGTH_SHORT
+            ).show()
+            ProgressLayout.setProgress(
+                ProgressLayout.DOWNLOAD_MINECRAFT, 0,
+                R.string.newdl_downloading_game_files, 0L, 0L, 0.0
+            )
             Thread {
                 try {
                     HorizonPrepare.prepare(context, gameDir, resourcesDir) { message, done, total ->
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                            dialog.updateText(message)
-                            if (total > 0) dialog.updateProgress(done.toDouble(), total.toDouble())
-                        }
+                        val percent =
+                            if (total > 0) (done * 100 / total).toInt() else 0
+                        ProgressLayout.setProgress(
+                            ProgressLayout.DOWNLOAD_MINECRAFT, percent,
+                            R.string.newdl_downloading_game_files,
+                            done, total, done / 1048576.0
+                        )
                     }
+                    ProgressLayout.clearProgress(ProgressLayout.DOWNLOAD_MINECRAFT)
                     android.os.Handler(android.os.Looper.getMainLooper()).post {
-                        dialog.dismiss()
                         launch(context)
                     }
                 } catch (e: Exception) {
+                    ProgressLayout.clearProgress(ProgressLayout.DOWNLOAD_MINECRAFT)
                     android.os.Handler(android.os.Looper.getMainLooper()).post {
-                        dialog.dismiss()
                         android.widget.Toast.makeText(
                             context,
                             "Prepare gagal: ${e.message}",

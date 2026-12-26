@@ -67,22 +67,24 @@ object HorizonPrepare {
             !it.isDirectory &&
                 (it.name.startsWith("assets/") || it.name.startsWith("data/") || it.name == "pack.png")
         }
-        var done = 0L
+        val done = java.util.concurrent.atomic.AtomicLong(0)
         progress("Mengekstrak assets dan data Minecraft $VERSION", 0, entries.size.toLong())
-        for (entry in entries) {
-            val out = File(resourcesDir, entry.name)
-            out.parentFile?.mkdirs()
-            zipFile.getInputStream(entry).use { input ->
-                out.outputStream().use { input.copyTo(it) }
-            }
-            done++
-            if (done % 50 == 0L || done == entries.size.toLong()) {
-                progress(
-                    "Mengekstrak assets dan data Minecraft $VERSION",
-                    done, entries.size.toLong()
-                )
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
+        val futures = entries.map { entry ->
+            pool.submit {
+                val out = File(resourcesDir, entry.name)
+                out.parentFile?.mkdirs()
+                zipFile.getInputStream(entry).use { input ->
+                    out.outputStream().buffered(65536).use { input.copyTo(it, 65536) }
+                }
+                val d = done.incrementAndGet()
+                if (d % 50 == 0L || d == entries.size.toLong()) {
+                    progress("Mengekstrak assets dan data Minecraft $VERSION", d, entries.size.toLong())
+                }
             }
         }
+        pool.shutdown()
+        futures.forEach { it.get() }
         zipFile.close()
     }
 

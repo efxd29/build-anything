@@ -101,21 +101,35 @@ object HorizonLaunch {
             )
             Thread {
                 try {
+                    var lastDone = 0L
+                    var lastTime = System.currentTimeMillis()
+                    var speed = 0.0
                     HorizonPrepare.prepare(context, gameDir, resourcesDir) { message, done, total ->
                         val percent =
                             if (total > 0) (done * 100 / total).toInt() else 0
-                        // Format bawaan: (selesai/total, MB). Download jar
-                        // done/total-nya byte, tampilkan dalam MB biar
-                        // tidak terbaca jutaan file.
-                        val shownDone =
-                            if (total > 100000) done / 1048576 else done
-                        val shownTotal =
-                            if (total > 100000) total / 1048576 else total
-                        ProgressLayout.setProgress(
-                            ProgressLayout.DOWNLOAD_MINECRAFT, percent,
-                            R.string.newdl_downloading_game_files,
-                            shownDone, shownTotal, done / 1048576.0
-                        )
+                        // Ikuti original Zalith 1 (MinecraftDownloader):
+                        // download pakai string ukuran
+                        // "(MB/MB, MB/s)", ekstrak pakai hitungan file.
+                        if (total > 100000) {
+                            val now = System.currentTimeMillis()
+                            if (now > lastTime && done >= lastDone) {
+                                speed = (done - lastDone) / 1048576.0 /
+                                    ((now - lastTime) / 1000.0)
+                                lastDone = done
+                                lastTime = now
+                            }
+                            ProgressLayout.setProgress(
+                                ProgressLayout.DOWNLOAD_MINECRAFT, percent,
+                                R.string.newdl_downloading_game_files_size,
+                                done / 1048576.0, total / 1048576.0, speed
+                            )
+                        } else {
+                            ProgressLayout.setProgress(
+                                ProgressLayout.DOWNLOAD_MINECRAFT, percent,
+                                R.string.newdl_extracting_native_libraries,
+                                done, total
+                            )
+                        }
                     }
                     ProgressLayout.clearProgress(ProgressLayout.DOWNLOAD_MINECRAFT)
                     android.os.Handler(android.os.Looper.getMainLooper()).post {

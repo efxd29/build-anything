@@ -46,7 +46,34 @@ class HorizonGameActivity : GameActivity() {
         }
     }
 
+    /**
+     * Proses :game yang mati tidak sempat menulis pesan abort/panic ke
+     * file. Buffer logcat milik app sendiri masih menyimpannya (termasuk
+     * tag RustStdoutStderr), jadi proses berikutnya menyalinnya ke file.
+     */
+    private fun dumpLogcat() {
+        try {
+            val dir = File(
+                android.os.Environment.getExternalStorageDirectory(),
+                "games/com.mojang"
+            ).apply { mkdirs() }
+            val out = File(dir, "horizon-logcat.log")
+            Runtime.getRuntime()
+                .exec(arrayOf("logcat", "-d", "-t", "600", "-f", out.absolutePath))
+                .waitFor()
+        } catch (e: Exception) {
+            Log.w("HorizonShell", "gagal menyalin logcat", e)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Sebelum super.onCreate (yang memuat library native): salin dulu
+        // jejak crash proses sebelumnya.
+        File(
+            android.os.Environment.getExternalStorageDirectory(),
+            "games/com.mojang/horizon-logcat.log"
+        ).delete()
+        dumpLogcat()
         super.onCreate(savedInstanceState)
         shellLog("HorizonGameActivity.onCreate selesai, memasang overlay kontrol")
         // Proses :game tidak pernah melewati inisialisasi launcher:

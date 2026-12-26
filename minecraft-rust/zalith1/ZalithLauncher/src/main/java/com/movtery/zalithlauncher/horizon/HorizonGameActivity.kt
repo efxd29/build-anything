@@ -1,35 +1,64 @@
 package com.movtery.zalithlauncher.horizon
 
-import android.app.NativeActivity
 import android.os.Bundle
+import android.util.Log
 import android.view.ViewGroup
 import android.view.WindowManager
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.google.androidgamesdk.GameActivity
 import com.movtery.zalithlauncher.R
 import net.kdt.pojavlaunch.Tools
 import net.kdt.pojavlaunch.customcontrols.ControlLayout
 import net.kdt.pojavlaunch.customcontrols.mouse.Touchpad
 import org.lwjgl.glfw.CallbackBridge
+import java.io.File
 
 /**
- * Layar game: Surface milik winit/Horizon (NativeActivity,
- * lib_name=horizon_android), overlay-nya kontrol virtual Zalith 1
+ * Layar game: Surface milik winit/Horizon di dalam GameActivity
+ * (lib_name=horizon_android), overlay-nya kontrol virtual Zalith 1
  * utuh (LayerController). Input tombol/touchpad masuk lewat
  * CallbackBridge ke antrean seam Rust, bukan GLFW/JVM lagi.
+ *
+ * Kenapa bukan NativeActivity: NativeActivity memanggil
+ * getWindow().takeSurface(this) di onCreate, yang mematikan gambar
+ * seluruh view hierarchy activity itu, jadi overlay kontrol yang
+ * dipasang lewat addContentView tidak akan pernah tampil (terbukti
+ * di tes #44: layar hitam, kontrol kosong). GameActivity memasang
+ * SurfaceView sebagai content view biasa, jadi overlay Zalith bisa
+ * digambar dan menerima sentuhan di atas surface game.
  */
-class HorizonGameActivity : NativeActivity() {
+class HorizonGameActivity : GameActivity() {
+
+    private fun shellLog(message: String) {
+        Log.i("HorizonShell", message)
+        try {
+            val dir = File(
+                android.os.Environment.getExternalStorageDirectory(),
+                "games/com.mojang"
+            ).apply { mkdirs() }
+            File(dir, "horizon-shell.log").appendText(
+                "${java.util.Date()} $message\n"
+            )
+        } catch (e: Exception) {
+            Log.w("HorizonShell", "gagal menulis horizon-shell.log", e)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        shellLog("HorizonGameActivity.onCreate selesai, memasang overlay kontrol")
         Tools.currentDisplayMetrics = resources.displayMetrics
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        @Suppress("DEPRECATION")
-        window.decorView.systemUiVisibility =
-            android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-            android.view.View.SYSTEM_UI_FLAG_FULLSCREEN or
-            android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-            android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-            android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-            android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        // Fullscreen beneran: sembunyikan status bar + navigasi,
+        // swipe dari tepi memunculkannya sesaat (immersive sticky).
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            hide(WindowInsetsCompat.Type.systemBars())
+            systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
         val overlay = layoutInflater.inflate(R.layout.activity_horizon_game, null)
         addContentView(
             overlay,
@@ -42,12 +71,24 @@ class HorizonGameActivity : NativeActivity() {
         controlLayout.setModifiable(false)
         try {
             controlLayout.loadLayout(null as String?)
+            shellLog("layout kontrol Zalith termuat")
         } catch (e: Exception) {
-            // Layout default gagal dimuat: game tetap jalan, kontrol kosong.
+            // Jangan ditelan diam-diam: catat persis errornya.
+            shellLog("loadLayout kontrol GAGAL: ${Log.getStackTraceString(e)}")
         }
         controlLayout.toggleControlVisible()
         CallbackBridge.addGrabListener(
             overlay.findViewById<Touchpad>(R.id.horizon_touchpad)
         )
+        shellLog("overlay kontrol terpasang dan ditampilkan")
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        shellLog("onWindowFocusChanged hasFocus=$hasFocus")
+        if (hasFocus) {
+            WindowInsetsControllerCompat(window, window.decorView)
+                .hide(WindowInsetsCompat.Type.systemBars())
+        }
     }
 }

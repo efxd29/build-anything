@@ -89,7 +89,18 @@ object HorizonLaunch {
                     var lastDone = 0L
                     var lastTime = System.currentTimeMillis()
                     var speed = 0.0
+                    var lastShown = 0L
+                    val progressLock = Any()
                     HorizonPrepare.prepare(context, gameDir, resourcesDir) { message, done, total ->
+                        // Progress datang dari banyak thread download:
+                        // kunci hitungan kecepatan dan batasi update UI
+                        // maks 10x/detik, angka terakhir selalu tampil.
+                        synchronized(progressLock) {
+                        val nowMs = System.currentTimeMillis()
+                        if (done < total && nowMs - lastShown < 100) {
+                            return@prepare
+                        }
+                        lastShown = nowMs
                         val percent =
                             if (total > 0) (done * 100 / total).toInt() else 0
                         // Ikuti original Zalith 1 (MinecraftDownloader):
@@ -114,6 +125,7 @@ object HorizonLaunch {
                                 R.string.newdl_extracting_native_libraries,
                                 done, total
                             )
+                        }
                         }
                     }
                     ProgressLayout.clearProgress(ProgressLayout.DOWNLOAD_MINECRAFT)

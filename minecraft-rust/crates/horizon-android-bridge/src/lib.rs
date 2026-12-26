@@ -374,15 +374,34 @@ mod android_entry {
         }
         native_log(&config.game_dir, "menyerahkan AndroidApp ke seam, menjalankan engine");
         horizon_client::android_seam::set_android_app(app);
-        native_log(&config.game_dir, "TAHAP AndroidApp tersimpan, masuk run_main");
-        // Sama persis executable desktop resmi.
+        native_log(&config.game_dir, "TAHAP AndroidApp tersimpan, masuk thread engine");
+        // run_main desktop menolak Android: inspect_current guest
+        // stack jatuh ke "stack inspection is unsupported on this
+        // platform" (terbukti abort loop #48-#50 sebelum register).
+        // Shell menjalankan engine di thread ber-stack persis
+        // kebutuhan guest stack Horizon: 128 MiB + 8 MiB headroom.
         let stage_dir = config.game_dir.clone();
-        horizon_game::run_main(|| {
-            native_log(&stage_dir, "TAHAP di dalam run_main, register official");
-            horizon_official::register();
-            native_log(&stage_dir, "TAHAP register official selesai, masuk horizon_game::main");
-            horizon_game::main();
-        });
+        let engine = std::thread::Builder::new()
+            .name("horizon-engine".to_string())
+            .stack_size(136 * 1024 * 1024)
+            .spawn(move || {
+                native_log(&stage_dir, "TAHAP di thread engine, register official");
+                horizon_official::register();
+                native_log(&stage_dir, "TAHAP register official selesai, masuk horizon_game::main");
+                horizon_game::main();
+                native_log(&stage_dir, "TAHAP horizon_game::main selesai");
+            });
+        match engine {
+            Ok(handle) => {
+                let _ = handle.join();
+            }
+            Err(error) => {
+                native_log(&config.game_dir, &format!("TAHAP GAGAL spawn thread engine: {error}"));
+                loop {
+                    std::thread::park();
+                }
+            }
+        }
         native_log(&config.game_dir, "engine selesai/keluar dari run_main");
     }
 }

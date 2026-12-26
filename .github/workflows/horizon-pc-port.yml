@@ -128,6 +128,30 @@ jobs:
       - name: cargo-apk
         run: cargo install cargo-apk --locked
 
+      # Helper Prepare/Java 25 (docs/42-prepare-java25-android.md): binary
+      # crates/horizon-java-helper dibundel sebagai libhorizonhelper.so di
+      # nativeLibraryDir (satu-satunya folder yang boleh di-exec), plus
+      # libc++_shared.so NDK r27 yang dibutuhkan runtime Java terunduh
+      # tapi tidak ikut tar-nya. Keduanya masuk APK lewat runtime_libs
+      # cargo-apk (crates/launcher-android/Cargo.toml).
+      - name: Build helper Java + siapkan runtime-libs
+        run: |
+          export ANDROID_NDK_ROOT="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+          NDK_BIN="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android26-clang"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android26-clang"
+          cargo build --release --target aarch64-linux-android \
+            --manifest-path horizon-pc-port/crates/horizon-java-helper/Cargo.toml
+          HELPER=horizon-pc-port/crates/horizon-java-helper/target/aarch64-linux-android/release/horizon-java-helper
+          test -f "$HELPER"
+          "$NDK_BIN/llvm-strip" "$HELPER"
+          DEST=horizon-pc-port/crates/launcher-android/runtime-libs/arm64-v8a
+          mkdir -p "$DEST"
+          cp "$HELPER" "$DEST/libhorizonhelper.so"
+          cp "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
+            "$DEST/libc++_shared.so"
+          ls -lh "$DEST"
+
       # Release + strip: APK debug 798 MB terlalu besar untuk data seluler Ben.
       - name: Build APK release arm64 (strip, hemat kuota)
         working-directory: horizon-pc-port/crates/launcher-android
@@ -177,6 +201,37 @@ jobs:
           find horizon-pc-port -name "*.apk" -exec ls -lh {} \;
           APK=$(find horizon-pc-port -path "*release/apk/launcher-android.apk" | head -1)
           unzip -l "$APK" | head -40
+
+      # Gerbang isi APK (docs/42): helper Java + libc++_shared wajib ada
+      # sebagai lib arm64, ELF-nya aarch64, extractNativeLibs=true di
+      # manifest. Tanpa salah satunya Prepare Java 25 mati di HP Ben,
+      # jadi gagal keras di sini, bukan sesudah Ben mengunduh APK.
+      - name: Gerbang isi APK (helper Java)
+        run: |
+          APK=$(find horizon-pc-port -path "*release/apk/launcher-android.apk" | head -1)
+          test -n "$APK"
+          echo "ukuran APK: $(stat -c%s "$APK") byte"
+          for entry in lib/arm64-v8a/libhorizonhelper.so lib/arm64-v8a/libc++_shared.so; do
+            if ! unzip -l "$APK" "$entry" | grep -q "$entry"; then
+              echo "::error::$entry tidak ada di APK"
+              exit 1
+            fi
+            unzip -p "$APK" "$entry" > "$RUNNER_TEMP/check.so"
+            if ! readelf -h "$RUNNER_TEMP/check.so" | grep -q "Machine:.*AArch64"; then
+              echo "::error::$entry bukan ELF aarch64"
+              readelf -h "$RUNNER_TEMP/check.so" | grep Machine || true
+              exit 1
+            fi
+            echo "ok: $entry (aarch64, $(stat -c%s "$RUNNER_TEMP/check.so") byte)"
+          done
+          AAPT2="$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt2"
+          if ! "$AAPT2" dump xmltree "$APK" --file AndroidManifest.xml \
+              | grep -i "extractNativeLibs" | grep -q "true"; then
+            echo "::error::android:extractNativeLibs=true tidak ada di manifest APK"
+            "$AAPT2" dump xmltree "$APK" --file AndroidManifest.xml | grep -i extract || true
+            exit 1
+          fi
+          echo "ok: extractNativeLibs=true"
 
       # Ben minta APK langsung, bukan zip artifact: terbitkan APK aligned
       # saja sebagai GitHub Release asset (link unduh .apk langsung,

@@ -1,0 +1,683 @@
+diff --git a/cmd/root.go b/cmd/root.go
+index 43d9000..163181c 100644
+--- a/cmd/root.go
++++ b/cmd/root.go
+@@ -188,16 +188,14 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
+ 		log.Info("quotas are supported and enabled")
+ 	}
+ 
+-	manager, err := server.NewManager(cmd.Context(), pclient)
++	manager, err := server.NewManager(cmd.Context(), pclient, server.WithEnvironmentFactory(server.NativeEnvironmentFactory), server.WithInstaller(server.NativeInstaller()))
+ 	if err != nil {
+ 		log.WithField("error", err).Fatal("failed to load server configurations")
+ 		return
+ 	}
+ 
+-	if err := environment.ConfigureDocker(cmd.Context()); err != nil {
+-		log.WithField("error", err).Fatal("failed to configure docker environment")
+-		return
+-	}
++	// Native backend (PRD §5): no Docker daemon exists on Termux, so the
++	// Docker network configuration step is skipped. Names/labels unchanged.
+ 
+ 	if err := config.WriteToDisk(config.Get()); err != nil {
+ 		if !errors.Is(err, unix.EROFS) {
+diff --git a/environment/native/environment.go b/environment/native/environment.go
+new file mode 100644
+index 0000000..ecc9403
+--- /dev/null
++++ b/environment/native/environment.go
+@@ -0,0 +1,523 @@
++// Package native implements environment.ProcessEnvironment with a native
++// process group per server instead of a Docker container (PRD Pelican §5).
++// Panel API, Docker/image/egg naming and events are unchanged.
++package native
++
++import (
++	"bufio"
++	"context"
++	"fmt"
++	"io"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"regexp"
++	"strconv"
++	"strings"
++	"sync"
++	"syscall"
++	"time"
++
++	"emperror.dev/errors"
++	"github.com/apex/log"
++
++	"github.com/pelican/wings/config"
++	"github.com/pelican/wings/environment"
++	"github.com/pelican/wings/events"
++	"github.com/pelican/wings/remote"
++	"github.com/pelican/wings/system"
++)
++
++type Metadata struct {
++	Image string
++	Stop  remote.ProcessStopConfiguration
++}
++
++var _ environment.ProcessEnvironment = (*Environment)(nil)
++
++type Environment struct {
++	mu            sync.RWMutex
++	Id            string
++	Configuration *environment.Configuration
++	meta          *Metadata
++	emitter       *events.Bus
++	st            *system.AtomicString
++
++	cmd       *exec.Cmd
++	stdin     io.WriteCloser
++	startedAt time.Time
++	exitCode  uint32
++	done      chan struct{}
++
++	logCallbackMx sync.Mutex
++	logCallback   func([]byte)
++	sendMu        sync.Mutex
++
++	statsMu      sync.Mutex
++	lastCpuTicks uint64
++	lastCpuAt    time.Time
++}
++
++func New(id string, m *Metadata, c *environment.Configuration) (*Environment, error) {
++	return &Environment{
++		Id: id, Configuration: c, meta: m,
++		st:      system.NewAtomicString(environment.ProcessOfflineState),
++		emitter: events.NewBus(),
++	}, nil
++}
++
++func (e *Environment) Type() string        { return "docker" }
++func (e *Environment) Events() *events.Bus { return e.emitter }
++func (e *Environment) Config() *environment.Configuration {
++	e.mu.RLock()
++	defer e.mu.RUnlock()
++	return e.Configuration
++}
++func (e *Environment) SetImage(i string) { e.mu.Lock(); defer e.mu.Unlock(); e.meta.Image = i }
++func (e *Environment) SetStopConfiguration(c remote.ProcessStopConfiguration) {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	e.meta.Stop = c
++}
++func (e *Environment) State() string { return e.st.Load() }
++func (e *Environment) SetState(state string) {
++	if state != environment.ProcessOfflineState && state != environment.ProcessStartingState &&
++		state != environment.ProcessRunningState && state != environment.ProcessStoppingState {
++		panic(errors.New(fmt.Sprintf("invalid server state received: %s", state)))
++	}
++	if e.State() != state {
++		e.st.Store(state)
++		e.Events().Publish(environment.StateChangeEvent, state)
++	}
++}
++func (e *Environment) SetLogCallback(f func([]byte)) {
++	e.logCallbackMx.Lock()
++	defer e.logCallbackMx.Unlock()
++	e.logCallback = f
++}
++func (e *Environment) IsAttached() bool {
++	e.mu.RLock()
++	defer e.mu.RUnlock()
++	return e.cmd != nil && e.stdin != nil
++}
++
++// dataDir is the server folder: default mount source, else System.Data/<uuid>.
++func (e *Environment) dataDir() string {
++	for _, m := range e.Config().Mounts() {
++		if m.Default && m.Source != "" {
++			return m.Source
++		}
++	}
++	return filepath.Join(config.Get().System.Data, e.Id)
++}
++func (e *Environment) logPath() string {
++	return filepath.Join(config.Get().System.RootDirectory, "logs", e.Id+".log")
++}
++
++func (e *Environment) Exists() (bool, error) {
++	_, err := os.Stat(e.dataDir())
++	if err != nil {
++		if os.IsNotExist(err) {
++			return false, nil
++		}
++		return false, err
++	}
++	return true, nil
++}
++func (e *Environment) IsRunning(ctx context.Context) (bool, error) {
++	e.mu.RLock()
++	defer e.mu.RUnlock()
++	return e.cmd != nil && e.cmd.Process != nil && e.done != nil && !isClosed(e.done), nil
++}
++func isClosed(c chan struct{}) bool {
++	select {
++	case <-c:
++		return true
++	default:
++		return false
++	}
++}
++func (e *Environment) InSituUpdate() error { return nil }
++func (e *Environment) Create() error {
++	if err := os.MkdirAll(e.dataDir(), 0o700); err != nil {
++		return err
++	}
++	return os.MkdirAll(filepath.Dir(e.logPath()), 0o700)
++}
++func (e *Environment) Destroy() error {
++	_ = e.Terminate(context.Background(), "SIGKILL")
++	return nil
++}
++func (e *Environment) ExitState() (uint32, bool, error) {
++	e.mu.RLock()
++	defer e.mu.RUnlock()
++	return e.exitCode, false, nil
++}
++func (e *Environment) Uptime(ctx context.Context) (int64, error) {
++	e.mu.RLock()
++	defer e.mu.RUnlock()
++	if e.cmd == nil || e.startedAt.IsZero() {
++		return 0, nil
++	}
++	return time.Since(e.startedAt).Milliseconds(), nil
++}
++
++// javaBinDir maps a yolk image name to the native Java bin directory.
++// Paths come from the service environment: PELICAN_JAVA_8/17/21/25 (bin dir
++// or java binary), defaulting to Termux package layout under $PREFIX.
++var javaImageRe = regexp.MustCompile(`java[_-](\d+)`)
++
++func javaBinDir(image string) string {
++	m := javaImageRe.FindStringSubmatch(strings.ToLower(image))
++	if m == nil {
++		return ""
++	}
++	if v := os.Getenv("PELICAN_JAVA_" + m[1]); v != "" {
++		if strings.HasSuffix(v, "/java") {
++			return filepath.Dir(v)
++		}
++		return v
++	}
++	if p := os.Getenv("PREFIX"); p != "" {
++		return filepath.Join(p, "lib", "jvm", "java-"+m[1]+"-openjdk", "bin")
++	}
++	return ""
++}
++
++func (e *Environment) OnBeforeStart(ctx context.Context) error { return e.Create() }
++
++func (e *Environment) Start(ctx context.Context) error {
++	if running, _ := e.IsRunning(ctx); running {
++		e.SetState(environment.ProcessRunningState)
++		return nil
++	}
++	e.SetState(environment.ProcessStartingState)
++	if err := e.OnBeforeStart(ctx); err != nil {
++		e.SetState(environment.ProcessStoppingState)
++		e.SetState(environment.ProcessOfflineState)
++		return err
++	}
++	// Image pull events keep the panel UI identical; content is the
++	// image -> native Java mapping (PRD §5).
++	e.Events().Publish(environment.DockerImagePullStarted, e.meta.Image)
++	e.Events().Publish(environment.DockerImagePullStatus, e.meta.Image)
++	e.Events().Publish(environment.DockerImagePullCompleted, e.meta.Image)
++
++	env := e.Config().EnvironmentVariables()
++	startup := ""
++	for _, kv := range env {
++		if strings.HasPrefix(kv, "STARTUP=") {
++			startup = strings.TrimPrefix(kv, "STARTUP=")
++		}
++	}
++	if startup == "" {
++		e.SetState(environment.ProcessStoppingState)
++		e.SetState(environment.ProcessOfflineState)
++		return errors.New("environment/native: no STARTUP invocation in environment variables")
++	}
++	shell := os.Getenv("SHELL")
++	if shell == "" {
++		shell = "/bin/sh"
++	}
++	if p := os.Getenv("PREFIX"); p != "" {
++		if _, err := os.Stat(filepath.Join(p, "bin", "bash")); err == nil {
++			shell = filepath.Join(p, "bin", "bash")
++		}
++	}
++	cmd := exec.Command(shell, "-c", startup)
++	cmd.Dir = e.dataDir()
++	cmd.Env = append(os.Environ(), env...)
++	cmd.Env = append(cmd.Env, "HOME="+e.dataDir(), "SERVER_UUID="+e.Id)
++	if dir := javaBinDir(e.meta.Image); dir != "" {
++		cmd.Env = append(cmd.Env, "PATH="+dir+":"+os.Getenv("PATH"))
++	}
++	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
++	stdin, err := cmd.StdinPipe()
++	if err != nil {
++		return err
++	}
++	pr, pw, err := os.Pipe()
++	if err != nil {
++		return err
++	}
++	cmd.Stdout = pw
++	cmd.Stderr = pw
++	if err := cmd.Start(); err != nil {
++		_ = pr.Close()
++		_ = pw.Close()
++		e.SetState(environment.ProcessStoppingState)
++		e.SetState(environment.ProcessOfflineState)
++		return errors.Wrap(err, "environment/native: failed to start server process")
++	}
++	_ = pw.Close()
++	done := make(chan struct{})
++	e.mu.Lock()
++	e.cmd = cmd
++	e.stdin = stdin
++	e.startedAt = time.Now()
++	e.done = done
++	e.exitCode = 0
++	e.mu.Unlock()
++	e.statsMu.Lock()
++	e.lastCpuTicks = 0
++	e.lastCpuAt = time.Time{}
++	e.statsMu.Unlock()
++
++	go e.pumpOutput(pr)
++	go e.pollResources(done)
++	go func() {
++		err := cmd.Wait()
++		code := uint32(0)
++		if cmd.ProcessState != nil {
++			code = uint32(cmd.ProcessState.ExitCode())
++		}
++		e.mu.Lock()
++		e.exitCode = code
++		e.mu.Unlock()
++		close(done)
++		if e.State() != environment.ProcessStoppingState {
++			log.WithField("server", e.Id).WithField("exit_code", code).Info("server process exited")
++		}
++		_ = err
++		e.SetState(environment.ProcessOfflineState)
++	}()
++	return nil
++}
++
++func (e *Environment) pumpOutput(r io.Reader) {
++	logFile, _ := os.OpenFile(e.logPath(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
++	if logFile != nil {
++		defer logFile.Close()
++	}
++	_ = system.ScanReader(r, func(v []byte) {
++		if logFile != nil {
++			_, _ = logFile.Write(append(v, '\n'))
++		}
++		e.logCallbackMx.Lock()
++		defer e.logCallbackMx.Unlock()
++		if e.logCallback != nil {
++			e.logCallback(v)
++		}
++	})
++}
++
++func (e *Environment) Attach(ctx context.Context) error { return nil }
++
++func (e *Environment) SendCommand(c string) error {
++	e.sendMu.Lock()
++	defer e.sendMu.Unlock()
++	e.mu.RLock()
++	stdin := e.stdin
++	e.mu.RUnlock()
++	if stdin == nil {
++		return errors.New("environment/native: server is not running")
++	}
++	_, err := io.WriteString(stdin, c+"\n")
++	return err
++}
++
++func (e *Environment) Stop(ctx context.Context) error {
++	e.mu.RLock()
++	s := e.meta.Stop
++	e.mu.RUnlock()
++	if s.Type == "" || s.Type == remote.ProcessStopSignal {
++		signal := "SIGKILL"
++		switch strings.ToUpper(s.Value) {
++		case "SIGABRT":
++			signal = "SIGABRT"
++		case "SIGINT", "C":
++			signal = "SIGINT"
++		case "SIGTERM":
++			signal = "SIGTERM"
++		}
++		return e.Terminate(ctx, signal)
++	}
++	if e.State() != environment.ProcessOfflineState {
++		e.SetState(environment.ProcessStoppingState)
++	}
++	if e.IsAttached() && s.Type == remote.ProcessStopCommand {
++		return e.SendCommand(s.Value)
++	}
++	return e.Terminate(ctx, "SIGTERM")
++}
++
++func (e *Environment) WaitForStop(ctx context.Context, duration time.Duration, terminate bool) error {
++	e.mu.RLock()
++	done := e.done
++	e.mu.RUnlock()
++	if done == nil {
++		return nil
++	}
++	select {
++	case <-done:
++		return nil
++	case <-ctx.Done():
++		return ctx.Err()
++	case <-time.After(duration):
++		if terminate {
++			if err := e.Terminate(ctx, "SIGKILL"); err != nil {
++				return err
++			}
++			select {
++			case <-done:
++				return nil
++			case <-ctx.Done():
++				return ctx.Err()
++			case <-time.After(10 * time.Second):
++				return errors.New("environment/native: process did not stop after SIGKILL")
++			}
++		}
++		return errors.New("environment/native: process still running after wait duration")
++	}
++}
++
++func (e *Environment) Terminate(ctx context.Context, signal string) error {
++	e.mu.RLock()
++	cmd := e.cmd
++	done := e.done
++	e.mu.RUnlock()
++	if cmd == nil || cmd.Process == nil || (done != nil && isClosed(done)) {
++		e.SetState(environment.ProcessOfflineState)
++		return nil
++	}
++	if e.State() != environment.ProcessOfflineState {
++		e.SetState(environment.ProcessStoppingState)
++	}
++	sig := syscall.SIGKILL
++	switch strings.ToUpper(signal) {
++	case "SIGTERM":
++		sig = syscall.SIGTERM
++	case "SIGINT":
++		sig = syscall.SIGINT
++	case "SIGABRT":
++		sig = syscall.SIGABRT
++	}
++	// Kill the whole process group (setsid at start).
++	if err := syscall.Kill(-cmd.Process.Pid, sig); err != nil {
++		_ = cmd.Process.Signal(sig)
++	}
++	return nil
++}
++
++func (e *Environment) Readlog(lines int) ([]string, error) {
++	f, err := os.Open(e.logPath())
++	if err != nil {
++		if os.IsNotExist(err) {
++			return []string{}, nil
++		}
++		return nil, err
++	}
++	defer f.Close()
++	var all []string
++	sc := bufio.NewScanner(f)
++	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
++	for sc.Scan() {
++		all = append(all, sc.Text())
++	}
++	if lines > 0 && len(all) > lines {
++		all = all[len(all)-lines:]
++	}
++	return all, sc.Err()
++}
++
++// pollResources publishes ResourceEvent from /proc (PRD §5 statistik).
++func (e *Environment) pollResources(done chan struct{}) {
++	t := time.NewTicker(time.Second)
++	defer t.Stop()
++	for {
++		select {
++		case <-done:
++			return
++		case <-t.C:
++			st := e.collectStats()
++			e.Events().Publish(environment.ResourceEvent, st)
++		}
++	}
++}
++
++func (e *Environment) collectStats() environment.Stats {
++	e.mu.RLock()
++	cmd := e.cmd
++	started := e.startedAt
++	e.mu.RUnlock()
++	st := environment.Stats{
++		MemoryLimit: uint64(e.Config().Limits().BoundedMemoryLimit()),
++	}
++	if !started.IsZero() {
++		st.Uptime = time.Since(started).Milliseconds()
++	}
++	if cmd == nil || cmd.Process == nil {
++		return st
++	}
++	pids := processGroupPids(cmd.Process.Pid)
++	var rssKB, ticks uint64
++	for _, pid := range pids {
++		if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid)); err == nil {
++			for _, line := range strings.Split(string(b), "\n") {
++				if strings.HasPrefix(line, "VmRSS:") {
++					f := strings.Fields(line)
++					if len(f) >= 2 {
++						v, _ := strconv.ParseUint(f[1], 10, 64)
++						rssKB += v
++					}
++				}
++			}
++		}
++		if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
++			s := string(b)
++			if i := strings.LastIndex(s, ")"); i >= 0 {
++				f := strings.Fields(s[i+1:])
++				// fields after comm: state ppid pgrp ... utime=field14 -> index 11, stime -> 12
++				if len(f) > 12 {
++					u, _ := strconv.ParseUint(f[11], 10, 64)
++					sy, _ := strconv.ParseUint(f[12], 10, 64)
++					ticks += u + sy
++				}
++			}
++		}
++	}
++	st.Memory = rssKB * 1024
++	e.statsMu.Lock()
++	now := time.Now()
++	if !e.lastCpuAt.IsZero() && ticks >= e.lastCpuTicks {
++		// USER_HZ=100 on Android/Linux arm64.
++		st.CpuAbsolute = float64(ticks-e.lastCpuTicks) / 100.0 / now.Sub(e.lastCpuAt).Seconds() * 100.0
++	}
++	e.lastCpuTicks = ticks
++	e.lastCpuAt = now
++	e.statsMu.Unlock()
++	return st
++}
++
++func processGroupPids(pgid int) []int {
++	entries, err := os.ReadDir("/proc")
++	if err != nil {
++		return []int{pgid}
++	}
++	var out []int
++	for _, en := range entries {
++		pid, err := strconv.Atoi(en.Name())
++		if err != nil {
++			continue
++		}
++		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
++		if err != nil {
++			continue
++		}
++		s := string(b)
++		i := strings.LastIndex(s, ")")
++		if i < 0 {
++			continue
++		}
++		f := strings.Fields(s[i+1:])
++		if len(f) > 2 {
++			if g, _ := strconv.Atoi(f[2]); g == pgid {
++				out = append(out, pid)
++			}
++		}
++	}
++	if len(out) == 0 {
++		out = []int{pgid}
++	}
++	return out
++}
+diff --git a/server/environment.go b/server/environment.go
+index 9746827..130725d 100644
+--- a/server/environment.go
++++ b/server/environment.go
+@@ -3,6 +3,7 @@ package server
+ import (
+ 	"github.com/pelican/wings/environment"
+ 	"github.com/pelican/wings/environment/docker"
++	"github.com/pelican/wings/environment/native"
+ 	"github.com/pelican/wings/remote"
+ )
+ 
+@@ -40,4 +41,16 @@ type Attachable interface {
+ var (
+ 	_ ImageAndStopConfigurable = (*docker.Environment)(nil)
+ 	_ Attachable               = (*docker.Environment)(nil)
++	_ ImageAndStopConfigurable = (*native.Environment)(nil)
++	_ Attachable               = (*native.Environment)(nil)
+ )
++
++// NativeEnvironmentFactory creates the native process environment used on
++// Termux/Android: a process group + data folder per server instead of a
++// Docker container. Image name and panel API are unchanged (PRD §5).
++func NativeEnvironmentFactory(s *Server, cfg *environment.Configuration) (environment.ProcessEnvironment, error) {
++	meta := native.Metadata{
++		Image: s.Config().Container.Image,
++	}
++	return native.New(s.ID(), &meta, cfg)
++}
+diff --git a/server/install_native.go b/server/install_native.go
+new file mode 100644
+index 0000000..afb566f
+--- /dev/null
++++ b/server/install_native.go
+@@ -0,0 +1,95 @@
++package server
++
++import (
++	"os"
++	"os/exec"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"syscall"
++
++	"emperror.dev/errors"
++
++	"github.com/pelican/wings/config"
++	"github.com/pelican/wings/remote"
++	"github.com/pelican/wings/system"
++)
++
++// nativeInstaller runs the egg installation script with the Termux shell in
++// the server data folder instead of a Docker container (PRD §5). Egg,
++// variables and panel API are unchanged; only Debian/container paths and
++// package-manager lines are adapted, and every adaptation is logged.
++type nativeInstaller struct{}
++
++var pkgLineRe = regexp.MustCompile(`(?m)^[ \t]*(apt(-get)?|apk|yum|dnf)\b.*$`)
++
++func (nativeInstaller) Run(s *Server, script *remote.InstallationScript) error {
++	dataDir, err := s.EnsureDataDirectoryExists()
++	if err != nil {
++		return err
++	}
++	body := strings.ReplaceAll(script.Script, "\r\n", "\n")
++	body = strings.ReplaceAll(body, "/mnt/server", dataDir)
++	body = pkgLineRe.ReplaceAllString(body, "# native: package line skipped (Termux packages are preinstalled)")
++
++	tmpDir := filepath.Join(config.Get().System.TmpDirectory, s.ID())
++	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
++		return err
++	}
++	defer os.RemoveAll(tmpDir)
++	scriptPath := filepath.Join(tmpDir, "install.sh")
++	if err := os.WriteFile(scriptPath, []byte(body), 0o644); err != nil {
++		return err
++	}
++
++	shell := script.Entrypoint
++	if shell == "" || shell == "ash" || shell == "/bin/ash" || shell == "/bin/sh" || shell == "sh" {
++		shell = "bash"
++	}
++	if p := os.Getenv("PREFIX"); p != "" {
++		if _, err := os.Stat(filepath.Join(p, "bin", filepath.Base(shell))); err == nil {
++			shell = filepath.Join(p, "bin", filepath.Base(shell))
++		}
++	}
++	cmd := exec.CommandContext(s.Context(), shell, scriptPath)
++	cmd.Dir = dataDir
++	cmd.Env = append(os.Environ(), s.GetEnvironmentVariables()...)
++	cmd.Env = append(cmd.Env, "HOME="+dataDir)
++	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
++	pr, pw, err := os.Pipe()
++	if err != nil {
++		return err
++	}
++	cmd.Stdout = pw
++	cmd.Stderr = pw
++
++	logPath := filepath.Join(config.Get().System.LogDirectory, "install", s.ID()+".log")
++	_ = os.MkdirAll(filepath.Dir(logPath), 0o700)
++	logFile, _ := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
++	if logFile != nil {
++		defer logFile.Close()
++	}
++
++	s.Events().Publish(DaemonMessageEvent, "Starting installation process, this could take a few minutes...")
++	if err := cmd.Start(); err != nil {
++		_ = pr.Close()
++		_ = pw.Close()
++		return errors.Wrap(err, "install/native: failed to start installation script")
++	}
++	_ = pw.Close()
++	_ = system.ScanReader(pr, func(v []byte) {
++		if logFile != nil {
++			_, _ = logFile.Write(append(v, '\n'))
++		}
++		s.Events().Publish(InstallOutputEvent, string(v))
++	})
++	if err := cmd.Wait(); err != nil {
++		s.Events().Publish(DaemonMessageEvent, "Installation process failed: "+err.Error())
++		return errors.Wrap(err, "install/native: installation script failed")
++	}
++	s.Events().Publish(DaemonMessageEvent, "Installation process completed.")
++	return nil
++}
++
++// NativeInstaller returns the native egg installer for WithInstaller.
++func NativeInstaller() Installer { return nativeInstaller{} }

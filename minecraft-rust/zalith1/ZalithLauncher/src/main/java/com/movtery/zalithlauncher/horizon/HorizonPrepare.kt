@@ -62,21 +62,28 @@ object HorizonPrepare {
     }
 
     fun extractAssetsAndData(jar: File, resourcesDir: File, progress: (String, Long, Long) -> Unit) {
-        progress("Mengekstrak assets dan data Minecraft $VERSION", 0, 0)
-        ZipInputStream(jar.inputStream()).use { zip ->
-            while (true) {
-                val entry = zip.nextEntry ?: break
-                val name = entry.name
-                if (!entry.isDirectory &&
-                    (name.startsWith("assets/") || name.startsWith("data/") || name == "pack.png")
-                ) {
-                    val out = File(resourcesDir, name)
-                    out.parentFile?.mkdirs()
-                    out.outputStream().use { zip.copyTo(it) }
-                }
-                zip.closeEntry()
+        val zipFile = java.util.zip.ZipFile(jar)
+        val entries = zipFile.entries().toList().filter {
+            !it.isDirectory &&
+                (it.name.startsWith("assets/") || it.name.startsWith("data/") || it.name == "pack.png")
+        }
+        var done = 0L
+        progress("Mengekstrak assets dan data Minecraft $VERSION", 0, entries.size.toLong())
+        for (entry in entries) {
+            val out = File(resourcesDir, entry.name)
+            out.parentFile?.mkdirs()
+            zipFile.getInputStream(entry).use { input ->
+                out.outputStream().use { input.copyTo(it) }
+            }
+            done++
+            if (done % 50 == 0L || done == entries.size.toLong()) {
+                progress(
+                    "Mengekstrak assets dan data Minecraft $VERSION",
+                    done, entries.size.toLong()
+                )
             }
         }
+        zipFile.close()
     }
 
     /** Unduh + ekstrak data resmi Mojang ke resourcesDir. */
@@ -100,8 +107,8 @@ object HorizonPrepare {
         val downloads = version.getJSONObject("downloads")
         val clientJar = File(cache, "client.jar")
         download(downloads.getJSONObject("client").getString("url"), clientJar, CLIENT_SHA1, progress)
-        val serverJar = File(cache, "server.jar")
-        download(downloads.getJSONObject("server").getString("url"), serverJar, SERVER_SHA1, progress)
+        // Server jar tidak diunduh di aplikasi: tabel exporter yang
+        // membutuhkannya sudah tertanam dari CI (horizon-tables.zip).
         val assetIndex = version.getJSONObject("assetIndex")
         val assetIndexFile = File(cache, "asset-index.json")
         download(assetIndex.getString("url"), assetIndexFile, ASSET_INDEX_SHA1, progress)

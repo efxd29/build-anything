@@ -104,10 +104,17 @@ object HorizonLaunch {
                     HorizonPrepare.prepare(context, gameDir, resourcesDir) { message, done, total ->
                         val percent =
                             if (total > 0) (done * 100 / total).toInt() else 0
+                        // Format bawaan: (selesai/total, MB). Download jar
+                        // done/total-nya byte, tampilkan dalam MB biar
+                        // tidak terbaca jutaan file.
+                        val shownDone =
+                            if (total > 100000) done / 1048576 else done
+                        val shownTotal =
+                            if (total > 100000) total / 1048576 else total
                         ProgressLayout.setProgress(
                             ProgressLayout.DOWNLOAD_MINECRAFT, percent,
                             R.string.newdl_downloading_game_files,
-                            done, total, done / 1048576.0
+                            shownDone, shownTotal, done / 1048576.0
                         )
                     }
                     ProgressLayout.clearProgress(ProgressLayout.DOWNLOAD_MINECRAFT)

@@ -831,3 +831,168 @@ index e0c8a65..1b1700f 100644
  	}
  	// use osrelease to get release version and ID
  	release, err := osrelease.Read()
+diff --git a/server/filesystem/chmod.go b/server/filesystem/chmod.go
+index 9594627..e36fc5d 100644
+--- a/server/filesystem/chmod.go
++++ b/server/filesystem/chmod.go
+@@ -4,30 +4,155 @@ import (
+ 	fs2 "io/fs"
+ 	"os"
+ 	"path"
++	"strings"
+ 	"time"
+ 
+ 	"emperror.dev/errors"
++	"golang.org/x/sys/unix"
+ 
+ 	"github.com/pelican/wings/config"
+ )
+ 
+-// Chmod changes the mode of the given file or directory. os.Root follows a
+-// symlink at p, so the mode of a denylisted file cannot be changed through a
++// Chmod changes the mode of the given file or directory. A symlink at p is
++// followed, so the mode of a denylisted file cannot be changed through a
+ // link to it. Changing it by its own name is left to the caller to allow or
+ // refuse, as before.
++//
++// This deliberately avoids (*os.Root).Chmod: on Android it issues the
++// fchmodat2 syscall, which the app seccomp filter blocks with SIGSYS,
++// killing Wings. Instead symlinks are resolved strictly inside the server
++// root (absolute targets and ".." above the root are refused, as os.Root
++// refuses them), parent directories are walked by fd with O_NOFOLLOW, and
++// the mode is set with fchmod on an O_NOFOLLOW fd, falling back to the
++// classic fchmodat only when the target cannot be opened (for example a
++// file with mode 000, or a socket), after checking it is not a symlink.
+ func (fs *Filesystem) Chmod(p string, mode os.FileMode) error {
+ 	if err := fs.isIgnoredThroughLink(p); err != nil {
+ 		return err
+ 	}
++	resolved, err := fs.resolveForChmod(p)
++	if err != nil {
++		return errors.Wrap(err, "server/filesystem: chmod: failed to chmod path")
++	}
++	if err := fs.chmodResolved(resolved, mode); err != nil {
++		return errors.Wrap(err, "server/filesystem: chmod: failed to chmod path")
++	}
++	return nil
++}
++
++var errChmodEscapes = errors.New("path escapes from parent")
++
++// resolveForChmod follows every symlink in p the way os.Root does and
++// returns the resulting path relative to the server root ("." for the root
++// itself). Unlike resolveInRoot it reports an error instead of clamping
++// when a link would leave the root.
++func (fs *Filesystem) resolveForChmod(p string) (string, error) {
+ 	root, err := fs.openRoot()
++	if err != nil {
++		return "", err
++	}
++	rest := strings.Split(normalize("/"+p), "/")
++	var done []string
++	hops := 0
++	for len(rest) > 0 {
++		part := rest[0]
++		rest = rest[1:]
++		switch part {
++		case "", ".":
++			continue
++		case "..":
++			if len(done) == 0 {
++				return "", errChmodEscapes
++			}
++			done = done[:len(done)-1]
++			continue
++		}
++		cur := path.Join(append(done, part)...)
++		st, err := root.Lstat(cur)
++		if err != nil {
++			return "", err
++		}
++		if st.Mode()&os.ModeSymlink == 0 {
++			done = append(done, part)
++			continue
++		}
++		target, err := root.Readlink(cur)
++		if err != nil {
++			return "", err
++		}
++		hops++
++		if path.IsAbs(target) || hops > maxSymlinkHops {
++			return "", errChmodEscapes
++		}
++		rest = append(strings.Split(target, "/"), rest...)
++	}
++	if len(done) == 0 {
++		return ".", nil
++	}
++	return path.Join(done...), nil
++}
++
++// chmodResolved sets mode on a path already resolved inside the root, with
++// no symlink components. Parent directories are opened by fd with
++// O_NOFOLLOW so a directory swapped for a symlink after resolution cannot
++// redirect the chmod outside the root.
++func (fs *Filesystem) chmodResolved(rel string, mode os.FileMode) error {
++	dirFd, err := unix.Open(fs.rootPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+ 	if err != nil {
+ 		return err
+ 	}
+-	if err := root.Chmod(normalize(p), mode); err != nil {
+-		return errors.Wrap(err, "server/filesystem: chmod: failed to chmod path")
++	defer unix.Close(dirFd)
++
++	if rel == "." {
++		return unix.Fchmod(dirFd, unixMode(mode))
+ 	}
+ 
+-	return nil
++	parts := strings.Split(rel, "/")
++	for _, part := range parts[:len(parts)-1] {
++		next, err := unix.Openat(dirFd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
++		if err != nil {
++			return err
++		}
++		unix.Close(dirFd)
++		dirFd = next
++	}
++	base := parts[len(parts)-1]
++
++	fd, err := unix.Openat(dirFd, base, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
++	if err == nil {
++		defer unix.Close(fd)
++		return unix.Fchmod(fd, unixMode(mode))
++	}
++	if errors.Is(err, unix.ELOOP) {
++		return errChmodEscapes
++	}
++	// The target cannot be opened (mode 000, a socket, ...). fchmodat
++	// follows a final symlink, so refuse one first; resolution above has
++	// already established there is none, this only guards a swap since.
++	var st unix.Stat_t
++	if err := unix.Fstatat(dirFd, base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
++		return err
++	}
++	if int(st.Mode)&0o170000 == 0o120000 {
++		return errChmodEscapes
++	}
++	return unix.Fchmodat(dirFd, base, unixMode(mode), 0)
++}
++
++// unixMode converts an os.FileMode to the mode bits chmod(2) expects,
++// including setuid, setgid and sticky.
++func unixMode(mode os.FileMode) uint32 {
++	m := uint32(mode.Perm())
++	if mode&os.ModeSetuid != 0 {
++		m |= 0o4000
++	}
++	if mode&os.ModeSetgid != 0 {
++		m |= 0o2000
++	}
++	if mode&os.ModeSticky != 0 {
++		m |= 0o1000
++	}
++	return m
+ }
+ 
+ // FileModeFromUnix converts a Unix mode such as 0o4755, as sent by the Panel,

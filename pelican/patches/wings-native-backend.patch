@@ -89,10 +89,10 @@ index d670aa5..25a3ea6 100644
  	release, err := osrelease.Read()
 diff --git a/environment/native/environment.go b/environment/native/environment.go
 new file mode 100644
-index 0000000..ecc9403
+index 0000000..c693e93
 --- /dev/null
 +++ b/environment/native/environment.go
-@@ -0,0 +1,523 @@
+@@ -0,0 +1,553 @@
 +// Package native implements environment.ProcessEnvironment with a native
 +// process group per server instead of a Docker container (PRD Pelican §5).
 +// Panel API, Docker/image/egg naming and events are unchanged.
@@ -403,12 +403,31 @@ index 0000000..ecc9403
 +	defer e.sendMu.Unlock()
 +	e.mu.RLock()
 +	stdin := e.stdin
++	stop := e.meta.Stop
 +	e.mu.RUnlock()
 +	if stdin == nil {
 +		return errors.New("environment/native: server is not running")
 +	}
++	// Same as docker SendCommand: a console stop command must mark the
++	// server stopping, otherwise exit looks like a crash and the crash
++	// handler restarts it (clean exit counts as crash by default).
++	if stop.Type == remote.ProcessStopCommand && containsStopCommand(c, stop.Value) {
++		e.SetState(environment.ProcessStoppingState)
++	}
 +	_, err := io.WriteString(stdin, c+"\n")
 +	return err
++}
++
++func containsStopCommand(c, stop string) bool {
++	if stop == "" {
++		return false
++	}
++	for _, line := range strings.FieldsFunc(c, func(r rune) bool { return r == '\n' || r == '\r' }) {
++		if line == stop {
++			return true
++		}
++	}
++	return c == stop
 +}
 +
 +func (e *Environment) Stop(ctx context.Context) error {
@@ -440,8 +459,19 @@ index 0000000..ecc9403
 +	e.mu.RLock()
 +	done := e.done
 +	e.mu.RUnlock()
-+	if done == nil {
++	if done == nil || isClosed(done) {
 +		return nil
++	}
++	// HandlePowerAction only calls WaitForStop; like docker WaitForStop it
++	// must initiate the stop itself, not just wait for an exit nobody asked
++	// for (that held the power lock for the full duration, then SIGKILL).
++	if err := e.Stop(ctx); err != nil && !isClosed(done) {
++		if !terminate {
++			return err
++		}
++		if err := e.Terminate(ctx, "SIGKILL"); err != nil {
++			return err
++		}
 +	}
 +	select {
 +	case <-done:

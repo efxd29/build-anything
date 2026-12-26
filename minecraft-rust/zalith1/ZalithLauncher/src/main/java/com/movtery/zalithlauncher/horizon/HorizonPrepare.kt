@@ -74,9 +74,9 @@ object HorizonPrepare {
             pool.submit {
                 val out = File(resourcesDir, entry.name)
                 out.parentFile?.mkdirs()
-                zipFile.getInputStream(entry).use { input ->
+                java.util.zip.ZipFile(jar).use { zf -> zf.getInputStream(zf.getEntry(entry.name)).use { input ->
                     out.outputStream().buffered(65536).use { input.copyTo(it, 65536) }
-                }
+                } }
                 val d = done.incrementAndGet()
                 if (d % 50 == 0L || d == entries.size.toLong()) {
                     progress("Mengekstrak assets dan data Minecraft $VERSION", d, entries.size.toLong())

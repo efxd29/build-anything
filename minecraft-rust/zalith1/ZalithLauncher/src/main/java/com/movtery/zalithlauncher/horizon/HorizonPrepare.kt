@@ -116,8 +116,18 @@ object HorizonPrepare {
         extractAssetsAndData(clientJar, resourcesDir, progress)
         // Asset objects (suara/font/lang) dari resources.download.minecraft.net
         val objects = JSONObject(assetIndexFile.readText()).getJSONObject("objects")
-        val total = objects.length()
-        val done = java.util.concurrent.atomic.AtomicInteger(0)
+        // Progress asset pakai byte asli dari ukuran tiap object di
+        // asset index Mojang, bukan karangan.
+        var totalBytes = 0L
+        val sizes = mutableMapOf<String, Long>()
+        val sizeNames = objects.keys()
+        while (sizeNames.hasNext()) {
+            val n = sizeNames.next()
+            val s = objects.getJSONObject(n).optLong("size", 0)
+            sizes[n] = s
+            totalBytes += s
+        }
+        val doneBytes = java.util.concurrent.atomic.AtomicLong(0)
         val pool = java.util.concurrent.Executors.newFixedThreadPool(16)
         val futures = mutableListOf<java.util.concurrent.Future<*>>()
         val names = objects.keys()
@@ -135,8 +145,8 @@ object HorizonPrepare {
                         target.outputStream().use { input.copyTo(it) }
                     }
                 }
-                val d = done.incrementAndGet()
-                progress("Mengunduh asset $d/$total", d.toLong(), total.toLong())
+                val d = doneBytes.addAndGet(sizes[name] ?: 0)
+                progress("Mengunduh asset", d, totalBytes)
             }
         }
         pool.shutdown()

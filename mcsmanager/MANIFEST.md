@@ -32,7 +32,7 @@ paling lama jalan paralel sejak awal, tidak menunggu bundle.
 | MCSManager/Zip-Tools | `3ff608f9ccee242d4a3e75bc30281a21fbb22e34` (HEAD saat verifikasi) |
 | 7-Zip | tag `25.01` = `5e96a8279489832924056b1fa82f29d5837c9469` (sama dengan `7z.version` Zip-Tools: 2501) |
 | AngelAuraMC buildjre8 | `f03a5a05d76394bc3e91317e9ff4b8c21e5cb802` (HEAD branch buildjre8) |
-| OpenJDK 8u | tag `jdk8u482-ga` = `4af7a23c1c34b2217301f1f4c51d2b6ea2850795` (branch yang di-clone `clonejdk.sh` upstream) |
+| OpenJDK 8u | tag `jdk8u482-ga` commit `cea3cd4c1d7aa70e998d45ca2e419793a550321e` (objek tag beranotasi `4af7a23c…` bukan commit; branch yang di-clone `clonejdk.sh` upstream) |
 | NDK Java 8 | **r10e persis** (diunduh script upstream sendiri, `setdevkitpath.sh`) |
 | NDK 7z | r26d, target `aarch64-linux-android24`, libc++ statis |
 | Node build bundle | 22.x (CI upstream), smoke juga di 26.x (versi device) |

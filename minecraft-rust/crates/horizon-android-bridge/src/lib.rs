@@ -3,7 +3,7 @@
 //!
 //! Alur Play: Zalith login Microsoft resmi -> tulis session file +
 //! horizon-launch.json (gameDir/home/resources/sessionFile) -> buka
-//! HorizonGameActivity (NativeActivity, lib_name=horizon_android) ->
+//! HorizonGameActivity (GameActivity, lib_name=horizon_android) ->
 //! `android_main` di sini membaca config itu, memasang seam
 //! (HORIZON_HOME, HORIZON_SESSION_FILE, HORIZON_ANDROID_ARGS berisi
 //! argumen Launch API resmi Horizon), menyerahkan AndroidApp ke winit
@@ -22,8 +22,8 @@ use horizon_client::android_seam::{push_input, ShellInput};
 
 /// Versi yang tertanam. Satu versi saja.
 pub const MINECRAFT_VERSION: &str = "26.4.1";
-pub const HORIZON_NIGHTLY: &str = "2026-12-24-ee172b7";
-pub const HORIZON_COMMIT: &str = "ee172b7b26ebc080a62d0914363e5e3c4de68c84";
+pub const HORIZON_NIGHTLY: &str = "2026-12-25-0342a42";
+pub const HORIZON_COMMIT: &str = "0342a42bd8279d6d5ba4b06ef6f3271b797f5667";
 
 /// Titik masuk native dari HorizonBridge.kt (JNI).
 #[no_mangle]
@@ -31,7 +31,7 @@ pub extern "system" fn Java_com_movtery_zalithlauncher_horizon_HorizonBridge_nat
     mut env: jni::JNIEnv,
     _class: jni::objects::JClass,
 ) -> jni::sys::jstring {
-    env.new_string("Horizon Nightly 2026-12-24-ee172b7 / Minecraft 26.4.1")
+    env.new_string("Horizon Nightly 2026-12-25-0342a42 / Minecraft 26.4.1")
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
 }
@@ -152,7 +152,7 @@ pub extern "system" fn Java_org_lwjgl_glfw_CallbackBridge_getCurrentFps(
     0
 }
 
-// --- Entry Android: NativeActivity -> game resmi ---
+// --- Entry Android: GameActivity -> game resmi ---
 
 #[cfg(target_os = "android")]
 mod android_entry {
@@ -210,6 +210,23 @@ mod android_entry {
         config
     }
 
+    /// Log diagnostik awal native, ditulis sebelum engine start dan
+    /// di-flush tiap baris, supaya tahap berhentinya proses game
+    /// terbukti dari file di folder game, bukan tebakan.
+    fn native_log(game_dir: &str, message: &str) {
+        use std::io::Write;
+        eprintln!("HorizonNative: {message}");
+        let path = PathBuf::from(game_dir).join("horizon-native.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{message}");
+            let _ = file.flush();
+        }
+    }
+
     #[no_mangle]
     fn android_main(app: android_activity::AndroidApp) {
         let internal: PathBuf = app
@@ -219,6 +236,25 @@ mod android_entry {
         for dir in [&config.game_dir, &config.home] {
             let _ = std::fs::create_dir_all(dir);
         }
+        native_log(
+            &config.game_dir,
+            &format!(
+                "android_main mulai: gameDir={} home={} resources={} {}x{} sesi={}",
+                config.game_dir,
+                config.home,
+                config.resources,
+                config.width,
+                config.height,
+                if config.session_file.is_empty() { "offline" } else { "microsoft" }
+            ),
+        );
+        // Panic native ikut tercatat di file yang sama.
+        let panic_dir = config.game_dir.clone();
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            native_log(&panic_dir, &format!("PANIC native: {info}"));
+            previous_hook(info);
+        }));
         // Seam lingkungan: persis variabel yang dibaca engine desktop.
         std::env::set_var("HORIZON_HOME", &config.home);
         if !config.session_file.is_empty() {
@@ -246,11 +282,13 @@ mod android_entry {
         std::env::set_var("HORIZON_ANDROID_ARGS", args.join("\n"));
         std::env::set_current_dir(&config.game_dir).ok();
 
+        native_log(&config.game_dir, "menyerahkan AndroidApp ke seam, menjalankan engine");
         horizon_client::android_seam::set_android_app(app);
         // Sama persis executable desktop resmi.
         horizon_game::run_main(|| {
             horizon_official::register();
             horizon_game::main();
         });
+        native_log(&config.game_dir, "engine selesai/keluar dari run_main");
     }
 }

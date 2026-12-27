@@ -1,7 +1,7 @@
 # STATUS — Minecraft
 
-Terakhir diperbarui: 2026-12-28 dini hari (rebase patch ke nightly resmi
-baru `050b304`, lihat seksi terakhir; belum dipush/dicompile).
+Terakhir diperbarui: 2026-12-28 pagi (rebase patch ke nightly resmi
+baru `32847fd`, lihat seksi terakhir; belum dipush/dicompile).
 
 ## Tahap
 - **Tahap 1 (riset + rencana port): selesai** — `PORT-PLAN.md`.
@@ -628,3 +628,99 @@ boot/title screen, lifecycle suspend/resume upstream di Note 20,
 sentuh-sebagai-mouse di menu/title. Build lama (Minecraft-10, pin
 `0342a42`) tetap yang terpasang/terbukti sampai build pin baru terbukti
 di HP; jangan klaim nightly baru jalan sebelum itu.
+
+## Rebase ke nightly baru 32847fd (2026-12-28 ±07:20 WITA, kode saja, belum push/compile)
+
+Nightly resmi baru terdeteksi ±07:20 WITA: tag `nightly` dan
+`nightly-source/2026-12-27-32847fd` sama-sama menunjuk commit
+`32847fd831fbc510add5a2596e3350a8df2d0790` (diverifikasi
+`git ls-remote`; pin lama `050b304` ancestor-nya, 172 commit di
+belakang, 616 file berubah). Tetap Minecraft 26.4.1, protocol 779,
+data version 5141, Java prepare 25 (`version.rs` di commit itu);
+`research-lock.json` tidak berubah, jadi pin file Mojang + isi facts
+tidak berubah (cache facts CI berkunci pin, pack-facts jalan sekali
+lagi). Rust tetap 1.99.1; winit 0.30.13, wgpu 31.0.1,
+android-activity 0.6.1, cpal 0.16.0, wasmtime 50.0.4 — semua sama
+dengan pin lama (Cargo.lock hanya +36 baris: member `horizon-ios`).
+Satu entri versi 26.4.1 tetap; yang diganti isi entrinya (pin),
+sesuai PRD §4. Pin lama `050b304` adalah titik rollback
+(Minecraft-12 dari pin itu sukses compile di Actions run #12, tes HP
+title-screen masih owed) dan clone utama tetap bersih di `0342a42`,
+tidak disentuh.
+
+Verifikasi patch di worktree terpisah `upstream/wt-32847fd` (direset
+bersih dulu dari sisa apply --3way, dan direset bersih lagi
+sesudahnya): patch 0004 apply bersih apa adanya (+70/−0, 3 file).
+Patch 0001–0003 versi lama gagal persis di file yang diubah upstream
+dan diregenerasi dengan intent yang sama:
+
+- 0001 (26 file, +64/−6292): upstream mengubah `touch.rs` (+2),
+  `touch/draw.rs`, `touch/layout.rs` (+29) dan menambah submodul
+  `touch/holds.rs` (+96, tanpa header Starling sendiri tapi hanya
+  dideklarasikan dari `touch.rs` berheader Starling dan hanya dipakai
+  modul itu + touch iOS) — holds ikut dikeluarkan bersama 12 file
+  Starling lama. Di atas modul itu upstream kini punya wiring
+  play-touch Android sendiri (part 11a,
+  `game/interface/android_touch.rs`, state machine-nya
+  `TouchControls` Starling) dan touch iOS dari port Raymon82777
+  (`game/interface/touch_input.rs`, cfg iOS saja). android_touch
+  ditulis ulang minimal tulisan sendiri: hook inert
+  (`touch_play_active` false, poll kosong, draw kosong — jari tetap
+  mouse lewat 0004 yang hook-nya mendahului branch play-touch
+  upstream), owner-counting `touch_mapped_key`/`touch_mouse_mapping`
+  dipertahankan persis untuk rute pad `Source::Touch` + parity
+  test-nya. touch_input dihapus beserta call site cfg-iOS-nya
+  (window_handler/hud/ime/pointer_capture/pad/play_input);
+  save-for-background iOS upstream tidak disentuh. Sesudah patch,
+  grep "Adapted from Starling" hanya menyisakan komentar file
+  pengganti kita.
+- 0002 (4 file, +68/−3): upstream menambah host command line iOS di
+  `entry.rs` (`set_args`/`args()`/`set_notice`, `prepare()` membaca
+  `args()`). Registry `AndroidApp` + `build_event_loop()` + injeksi
+  argv env dipertahankan persis, injeksi kini sesudah `args()`;
+  `set_args` tidak dipakai supaya kontrak shell tidak berubah. Tiga
+  call site `EventLoop::new` sama seperti pin lama.
+- 0003 (1 file, +65/−4): upstream menambah cabang inspeksi stack
+  FreeBSD; cabang Android `/proc/self/maps` kita dipertahankan persis,
+  hanya daftar cfg yang diperluas memuat `target_os = "android"` di
+  samping FreeBSD. Android tetap lewat `prepare()` non-Linux/FreeBSD
+  -> `inspect_current()`.
+
+Sesudah regenerasi, keempat patch apply bersih berurutan dari tree
+bersih `32847fd`: 31 file berubah, +267/−6299.
+
+Audit permukaan shell di nightly baru: belum ada `android_main`
+upstream; `horizon_game::main`/`GAME_IDENTITY` tidak berubah
+(`crates/horizon-game/` tidak berubah sama sekali);
+`horizon_prepare::facts::assemble`/`Sources` tidak berubah (diff
+prepare hanya metadata steps + versi launch API 0.1.2); feature
+`horizon-extras`/`audio` tetap ada di horizon-game/horizon-client;
+SDL3 tetap hanya di feature `controllers` yang mati di build kita;
+cfg wgpu `gles` tetap di horizon-client + horizon-client-render; CI
+Android upstream hanya berubah soal cache. Member workspace baru
+`ios/rust/horizon-ios` + exclude `ios/rust/winit` tidak mengganggu
+build Android kita: app adalah workspace sendiri dengan path-dep ke
+crate upstream saja, horizon-ios tidak di-depend siapa pun di graph
+kita, dan manifest-nya valid di checkout pin (cargo check subset
+upstream di workflow tetap mem-parse workspace itu — belum terbukti
+sampai Actions jalan). Baris cfg Android di `crates/`: 93 -> 100.
+
+Pin digeser di: workflow `HORIZON_PIN` (teks nightly tetap
+2026-12-27, sesuai tag), `app/tools/apply-patches.sh`,
+`app/src/lib.rs` (`HORIZON_PIN`), komentar pin di `app/Cargo.toml`,
+`app/README.md`, `app/src/account.rs`, `app/src/download.rs`,
+`app/ACCOUNT-DOWNLOAD.md`, `app/tools/make-input-package.py`,
+`app/patches/README.md`, patch 0001–0003 baru; payload disinkronkan
++ `PUSH-MANIFEST.md` diregenerasi. Dokumen historis (PORT-PLAN §1–8,
+COMPILE-AUDIT, seksi lama STATUS) tetap menyebut pin lama sebagai
+sejarah; addendum PORT-PLAN §9 mencatat rebase ini.
+
+Belum terbukti: compile Actions di pin baru (termasuk apakah graph
+172 commit upstream + stub android_touch + penghapusan touch_input
+lolos cargo check Android dan build release kita, dan workspace
+dengan member horizon-ios ter-parse di CI), boot/title screen,
+lifecycle suspend/resume upstream di Note 20, sentuh-sebagai-mouse
+di menu/title, play-touch inert tidak mengganggu input pad/keyboard.
+Build lama tetap yang dipakai sampai build pin baru terbukti masuk
+game di HP; world dicadangkan sebelum ganti nightly. Jangan klaim
+nightly baru jalan sebelum itu.

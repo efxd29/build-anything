@@ -615,3 +615,28 @@ dan apply bersih; modul Starling sama persis dan tetap dikeluarkan.
 Detail + bukti verifikasi apply: `STATUS.md` seksi rebase 2026-12-28 dan
 `app/patches/README.md`. Pin lama `0342a42` tetap titik rollback sampai
 build pin baru terbukti di HP.
+
+## 9. Addendum rebase nightly 32847fd (2026-12-28)
+
+Nightly resmi berikutnya: `nightly` dan
+`nightly-source/2026-12-27-32847fd` sama-sama
+`32847fd831fbc510add5a2596e3350a8df2d0790` (172 commit di depan pin
+`050b304`, 616 file), tetap Minecraft 26.4.1 / protocol 779 / data
+version 5141, `research-lock.json` tidak berubah. Selisih yang mengubah
+rencana: upstream kini membawa wiring play-touch Android sendiri (part
+11a, `game/interface/android_touch.rs`) dan touch iOS dari port pihak
+lain (`game/interface/touch_input.rs`, Raymon82777), tetapi keduanya
+berdiri di atas modul `touch` adaptasi Starling yang tetap dikeluarkan
+patch 0001 — jadi android_touch diganti implementasi minimal tulisan
+sendiri (hook inert + owner-counting `Source::Touch`), touch_input
+dihapus beserta call site cfg-iOS-nya, dan submodul baru
+`touch/holds.rs` ikut dikeluarkan bersama modul Starling-nya. Patch
+0002 menyesuaikan injeksi argv ke helper `entry::args()` baru upstream
+(set_args iOS tidak dipakai; kontrak env shell tidak berubah), patch
+0003 menyesuaikan daftar cfg yang kini memuat FreeBSD. Member workspace
+baru `ios/rust/horizon-ios` tidak masuk graph Android kita (app
+workspace sendiri, path-dep saja; exclude `ios/rust/winit`). Detail +
+bukti: `STATUS.md` seksi rebase 32847fd dan `app/patches/README.md`.
+Pin lama `050b304` (Minecraft-12, compile run #12 sukses, tes HP
+title-screen masih owed) adalah titik rollback; build lama tetap
+dipakai sampai build pin baru terbukti masuk game.

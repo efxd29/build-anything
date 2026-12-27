@@ -525,3 +525,42 @@ produsernya `echo` variabel tertangkap (satu write kecil), bukan
 proses eksternal, tidak kena race yang sama. Payload sinkron,
 PUSH-MANIFEST diperbarui (verify-apk.sh 7085 B, sha256 856bda01…).
 Siap push; belum terbukti sampai compile Actions berikutnya.
+
+## Compile kesepuluh SUKSES + tes HP pertama menu (2026-12-28 01:18 WITA) + fix dead-end
+
+Run #10 (52133509596, commit 456980e) sukses total 32m52s: pack-facts
+23s, build-apk 31m38s, sign-apk 45s; artifact signed `Minecraft-10.apk`
+72.004.204 byte. Screenshot Ben di Note 20 membuktikan: menu terbuka,
+akun offline "SSSN" berhasil dibuat + terpilih. Belum terbukti:
+download Mojang, assemble, title screen, login Microsoft/Ely.by asli.
+
+Bug dari screenshot itu: layar Account hanya menampilkan teks bawah
+"LOGIN TO DOWNLOAD MINECRAFT AUTOMATICALLY" tanpa langkah berikutnya
+yang jelas, judul MINECRAFT bertumpuk teks kecil, latar checkerboard,
+tombol atas cuma "DL"/"SET". Root cause terbukti dari kode:
+1. Penjelasan ownership + tombol Import hanya ada di dialog yang bisa
+   ditutup (Return/Back); sesudah ditutup tidak ada panel permanen.
+2. Toast "Login to download..." dari first-run tidak pernah
+   dibersihkan, jadi tetap tampil sesudah login offline berhasil.
+3. Menu tidak pernah memeriksa file import di `input/`: import lengkap
+   pun balik ke dialog ownership, dan Play tidak bisa mencapai
+   assemble di lib.rs — jalur import buntu total.
+4. Menambah akun Microsoft pemilik mengganti akun terpilih (upsert
+   memilih akun baru), jadi pemain offline tidak lagi yang main.
+
+Fix (kode saja, belum compile/tes HP): panel first-run permanen di
+layar Account (+ tombol yang sama di note Home) selama resources
+belum ada — Add Microsoft Account / Import Own Files / Check Imported
+Files, atau Download Minecraft / Assemble & Play sesuai state, dengan
+path import persis (`<external>/input`, `26.4.1.jar` +
+`assets/indexes/36.json` + `assets/objects/`) dan daftar yang masih
+kurang. Deteksi import di menu: buka ulang app / Resume sesudah copy
+= assemble otomatis + main sebagai akun terpilih; saat menu terbuka,
+panel berubah jadi Assemble & Play dalam ~2 detik. Akun Microsoft
+pemilik yang sudah tersimpan tetap download otomatis; menambah akun
+Microsoft tidak lagi mengganti pemain Ely.by/offline terpilih.
+Batas kepemilikan tidak berubah: offline/Ely.by sendiri tidak membuka
+download Mojang, tidak ada aset Mojang didistribusikan. Layout: top
+bar opaque, judul + versi satu baris tidak bertumpuk, tombol atas
+"Download"/"Settings", latar gradient polos (checkerboard dibuang),
+glyph M/N/W dibedakan, teks panjang (path) wrap benar.

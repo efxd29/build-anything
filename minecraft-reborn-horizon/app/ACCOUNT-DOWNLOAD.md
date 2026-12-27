@@ -19,7 +19,7 @@ mulai dari menu, supaya data seluler Ben tidak terpakai tanpa diminta.
   file itu, asset objects dari `resources.download.minecraft.net`.
   URL non-HTTPS / host di luar allowlist Mojang ditolak. Tiap file
   diverifikasi ukuran + SHA-1 yang Mojang cantumkan; client jar dan
-  version file memakai pin `research-lock.json` nightly `0342a42`
+  version file memakai pin `research-lock.json` nightly `050b304`
   (manifest `2e78ccd2…`, client `c51ee711…`).
 - **Ely.by dan offline tidak membuka download aset Mojang.** Jalur aset
   mereka: import file Java Edition milik sendiri lewat `input/`
@@ -31,7 +31,7 @@ mulai dari menu, supaya data seluler Ben tidak terpakai tanpa diminta.
 ## Microsoft (device-code, pola launcher desktop Horizon resmi)
 
 Mengikuti `docs/microsoft-account.md` + `launcher/src/account.rs` di pin
-`0342a42`, ditulis ulang untuk shell ini (bukan port Android orang):
+`050b304`, ditulis ulang untuk shell ini (bukan port Android orang):
 
 1. `POST login.microsoftonline.com/consumers/oauth2/v2.0/devicecode`
    (`client_id` Ben, scope `XboxLive.signin offline_access`) → menu

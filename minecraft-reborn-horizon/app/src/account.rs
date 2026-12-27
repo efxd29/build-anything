@@ -3,7 +3,7 @@
 //! Written from scratch for this shell, following the official Horizon
 //! desktop launcher's sign-in design at the pinned nightly
 //! (`docs/microsoft-account.md` and `launcher/src/account.rs` at pin
-//! `0342a42`): OAuth device-code flow against Microsoft's `consumers`
+//! `050b304`): OAuth device-code flow against Microsoft's `consumers`
 //! tenant, then Xbox Live -> XSTS -> Minecraft services -> entitlements
 //! (the ownership check) -> profile. The Azure app id is Ben's own
 //! configuration and is never written into this repository (PRD section 3):

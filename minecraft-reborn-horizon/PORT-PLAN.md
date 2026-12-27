@@ -600,3 +600,18 @@ Temuan pin lain yang menentukan scaffold Tahap 2:
 
 Scaffold, patch, workflow, dan checklist ada di `app/`; status dan
 kebutuhan Ben di `STATUS.md`. Belum ada compile/tes HP.
+
+
+## 8. Addendum rebase nightly 050b304 (2026-12-28)
+
+Nightly resmi berikutnya sudah keluar: `nightly-source/2026-12-27-050b304`
+= `050b30414bdb49c022cc73e0bcdee6af25f6ea6a`, tetap Minecraft 26.4.1 /
+protocol 779, `research-lock.json` tidak berubah. Selisih yang mengubah
+rencana §7: perbaikan lifecycle Android upstream (`bff84ba127`) sekarang
+**sudah di dalam nightly**, jadi patch lifecycle tulisan sendiri (bagian
+patch 0004 di pin lama) dibuang dan lifecycle upstream yang dipakai;
+patch 0004 tinggal sentuh-sebagai-mouse. Patch 0001–0003 tidak berubah
+dan apply bersih; modul Starling sama persis dan tetap dikeluarkan.
+Detail + bukti verifikasi apply: `STATUS.md` seksi rebase 2026-12-28 dan
+`app/patches/README.md`. Pin lama `0342a42` tetap titik rollback sampai
+build pin baru terbukti di HP.

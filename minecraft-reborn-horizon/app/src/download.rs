@@ -6,7 +6,7 @@
 //! servers, each file checked against the size and SHA-1 Mojang lists.
 //! This mirrors the official Horizon desktop launcher's owner download at
 //! the pinned nightly (`launcher/src/mojang.rs` + `launcher/src/sources.rs`
-//! at pin `0342a42`, docs/microsoft-account.md "Downloading the game for
+//! at pin `050b304`, docs/microsoft-account.md "Downloading the game for
 //! an owner"). Ely.by and offline accounts never unlock this download;
 //! their route to assets is importing the player's own Java Edition files
 //! through `input/` (the shell's existing assemble path). Once lawful
@@ -55,7 +55,7 @@ use sha1::{Digest, Sha1};
 use crate::account::{Account, AccountKind, AccountStore};
 
 /// The pinned version and its Mojang file pins, from `research-lock.json`
-/// at nightly `0342a42` (the same values STATUS.md verified against Ben's
+/// at nightly `050b304` (the same values STATUS.md verified against Ben's
 /// own copy). A new nightly updates these together with the shell's
 /// `MINECRAFT_VERSION`.
 pub const VERSION: &str = "26.4.1";

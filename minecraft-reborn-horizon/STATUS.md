@@ -1,6 +1,7 @@
 # STATUS — Minecraft
 
-Terakhir diperbarui: 2026-12-27 malam (run 52102117257 commit 301bac1: cargo check + build release + package unsigned SUKSES, verify APK gagal sintaks aapt2 dump xmltree — fix sudah masuk, lihat seksi Compile ketiga).
+Terakhir diperbarui: 2026-12-28 dini hari (rebase patch ke nightly resmi
+baru `050b304`, lihat seksi terakhir; belum dipush/dicompile).
 
 ## Tahap
 - **Tahap 1 (riset + rencana port): selesai** — `PORT-PLAN.md`.
@@ -564,3 +565,66 @@ download Mojang, tidak ada aset Mojang didistribusikan. Layout: top
 bar opaque, judul + versi satu baris tidak bertumpuk, tombol atas
 "Download"/"Settings", latar gradient polos (checkerboard dibuang),
 glyph M/N/W dibedakan, teks panjang (path) wrap benar.
+
+## Rebase ke nightly baru 050b304 (2026-12-28, kode saja, belum push/compile)
+
+Nightly resmi baru terdeteksi ±02:20 WITA: tag `nightly` dan
+`nightly-source/2026-12-27-050b304` sama-sama menunjuk commit
+`050b30414bdb49c022cc73e0bcdee6af25f6ea6a` (diverifikasi `git ls-remote`
++ fetch; 680 commit di depan pin lama, pin lama ancestor-nya). Tetap
+Minecraft 26.4.1, protocol 779, data version 5141, Java prepare 25
+(`version.rs` di commit itu); `research-lock.json` tidak berubah sama
+sekali, jadi pin file Mojang + facts tidak berubah isinya (cache facts
+CI berkunci pin, jadi pack-facts jalan sekali lagi). Rust tetap 1.99.1;
+winit 0.30.13, wgpu 31.0.1, android-activity 0.6.1, cpal 0.16.0,
+wasmtime 50.0.4 — semua sama dengan pin lama. Satu entri versi 26.4.1
+tetap; yang diganti isi entrinya (pin), sesuai PRD §4. Pin lama
+`0342a42` adalah titik rollback dan clone utama tetap bersih di sana.
+
+Verifikasi patch di worktree terpisah pada commit baru (clone utama
+tidak disentuh): 0001–0003 apply bersih apa adanya. Patch 0004 versi
+lama gagal persis di 4 file (`loading_screen.rs`, `no_resources.rs`,
+`split/mod.rs`, `window_handler.rs`) — claim terbukti. Sebabnya satu
+commit Android di antara kedua nightly, `bff84ba127` "fix(android):
+restore the render surface after app resume": upstream sekarang punya
+lifecycle Android sendiri yang lebih lengkap dari patch kita
+(`suspend_android_surface`/`resume_android_surface` di renderer,
+`suspended`/`resumed` di Game/Loading/Missing/App/Split termasuk
+compositor splitscreen, `pause_for_android_suspend`, guard
+idle/about_to_wait). Bagian lifecycle patch 0004 karena itu dibuang
+total (termasuk `adopt_window`); yang dipertahankan hanya
+sentuh-sebagai-mouse (upstream masih hanya mencatat Touch sebagai
+`last_input`), sekarang 3 file +70/−0, nama file patch sama supaya
+tidak ada file lama tertinggal di repo. Sesudah itu keempat patch
+apply bersih berurutan dari tree bersih: 23 file, +224/−4832
+(penghapusan Starling sama persis; modul Starling di nightly baru file
+yang sama dan tidak berubah isinya, sesudah patch grep "Adapted from
+Starling" hanya menyisakan komentar file pengganti kita).
+
+Audit permukaan shell di nightly baru: entry/argv tidak berubah
+(`entry.rs` hanya tambah satu hook mod; tiga call site `EventLoop::new`
+sama, ditangani patch 0002; belum ada `android_main` upstream),
+`horizon-guest-stack` tidak berubah (patch 0003 tetap perlu),
+`horizon_game::main`/`GAME_IDENTITY`/`horizon_prepare::facts::assemble`
+tidak berubah, feature `horizon-extras`/`audio` tetap ada, SDL3 kini
+masuk tapi hanya di feature `controllers` yang mati di build kita,
+cfg wgpu `gles` tetap mencakup Android, CI Android upstream tidak
+berubah. Baris cfg Android di `crates/`: 53 → 93 (hampir semua dari
+commit lifecycle itu).
+
+Pin digeser di: workflow `HORIZON_PIN` (+ teks nightly 2026-12-27),
+`app/tools/apply-patches.sh`, `app/src/lib.rs` (`HORIZON_PIN`),
+komentar pin di `app/Cargo.toml`, `app/README.md`, `app/src/account.rs`,
+`app/src/download.rs`, `app/ACCOUNT-DOWNLOAD.md`,
+`app/tools/make-input-package.py`, `app/patches/README.md`, patch 0004
+baru; payload disinkronkan + `PUSH-MANIFEST.md` diregenerasi. Dokumen
+historis (PORT-PLAN §1–7, COMPILE-AUDIT, seksi lama STATUS) tetap
+menyebut pin lama sebagai sejarah; addendum PORT-PLAN §8 mencatat
+rebase ini.
+
+Belum terbukti: compile Actions di pin baru (termasuk apakah graph
+680 commit upstream lolos cargo check Android + build release kita),
+boot/title screen, lifecycle suspend/resume upstream di Note 20,
+sentuh-sebagai-mouse di menu/title. Build lama (Minecraft-10, pin
+`0342a42`) tetap yang terpasang/terbukti sampai build pin baru terbukti
+di HP; jangan klaim nightly baru jalan sebelum itu.

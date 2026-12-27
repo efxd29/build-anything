@@ -6,7 +6,7 @@ set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UPSTREAM_DIR="${UPSTREAM_DIR:-$APP_DIR/../upstream/horizon}"
-PIN="${HORIZON_PIN:-0342a42bd8279d6d5ba4b06ef6f3271b797f5667}"
+PIN="${HORIZON_PIN:-050b30414bdb49c022cc73e0bcdee6af25f6ea6a}"
 
 if [ ! -e "$UPSTREAM_DIR/.git" ]; then
   echo "apply-patches: $UPSTREAM_DIR is not a git checkout" >&2

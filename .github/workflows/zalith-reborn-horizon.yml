@@ -1,0 +1,242 @@
+name: Zalith Reborn Horizon
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+env:
+  HORIZON_NIGHTLY_TAG: nightly-source/2026-12-27-050b304
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clone Horizon Nightly persis (engine original, tertanam di APK)
+        run: |
+          set -x
+          # Tag nightly-source tidak ada di repo git; source resmi ada di
+          # asset horizon-source.tar.gz release nightly (termasuk mods/).
+          curl -sL https://github.com/horizon-rust/horizon/releases/download/nightly/horizon-source.tar.gz -o /tmp/horizon-source.tar.gz
+          rm -rf zalith-reborn-horizon/horizon-nightly
+          mkdir -p zalith-reborn-horizon/horizon-nightly
+          tar -xzf /tmp/horizon-source.tar.gz -C zalith-reborn-horizon/horizon-nightly --strip-components=1
+          cd zalith-reborn-horizon/horizon-nightly
+          test -d mods/horizon/src/test/java/dev/horizonlab/parity
+          test -f research-lock.json
+          # Seam Android saja (AndroidApp winit + antrean input kontrol
+          # Zalith + args env); isi engine tetap original Nightly.
+          patch -p1 < ../patches/horizon-android-seam.patch
+          grep -q 'pub fn stage_log' crates/horizon-client/src/android_seam.rs || cat >> crates/horizon-client/src/android_seam.rs <<'RS'
+
+          pub fn stage_log(message: &str) {
+              use std::io::Write;
+              eprintln!("HorizonNative: {message}");
+              if let Ok(home) = std::env::var("HORIZON_HOME") {
+                  let path = std::path::Path::new(&home).join("../horizon-native.log");
+                  if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                      let _ = writeln!(file, "TAHAP {message}");
+                      let _ = file.flush();
+                  }
+              }
+          }
+          RS
+          grep -q 'main: give_menu_look' crates/horizon-game/src/lib.rs
+          grep -A5 'Android seam: the shell runs the engine' crates/horizon-guest-stack/src/lib.rs | grep -q 'return Ok(())'
+          # Tes #68: SIGSEGV sesudah "Horizon 0.1.0" + wasm cache,
+          # sebelum frame. Log tahap entry::start membuktikan titik
+          # matinya (load mods vs run_with), bukan tebakan.
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('crates/horizon-client/src/entry.rs')
+          s = p.read_text()
+          anchors = [
+              ('log::info!("Horizon {}", crash::version());',
+               'crate::android_seam::stage_log("start: sebelum load mods");'),
+              ('let (packages, _loaded_code) = load(&mut native, &launch);',
+               'crate::android_seam::stage_log("start: load mods selesai");'),
+          ]
+          for anchor, line in anchors:
+              assert s.count(anchor) == 1, anchor
+              s = s.replace(anchor, anchor + '\n    ' + line)
+          anchor = 'if let Err(error) = game::run_with(options, native, packages) {'
+          assert s.count(anchor) == 1, anchor
+          s = s.replace(anchor, 'crate::android_seam::stage_log("start: masuk run_with");\n    ' + anchor)
+          p.write_text(s)
+          print('stage log entry::start terpasang')
+          PY
+          grep -q 'start: masuk run_with' crates/horizon-client/src/entry.rs
+          # Tes #69: load mods selesai, mati di dalam run_with
+          # +-0,13 detik sesudah start, tanpa panic/sinyal tercatat.
+          # Log tahap run_with membuktikan titik matinya.
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('crates/horizon-client/src/game.rs')
+          s = p.read_text()
+          anchors = [
+              ('let mut options = Options::read(options)?;',
+               'crate::android_seam::stage_log("run_with: options terbaca");'),
+              ('horizon_threads::catch_stop_signals();',
+               'crate::android_seam::stage_log("run_with: catch_stop_signals selesai");'),
+          ]
+          for anchor, line in anchors:
+              assert s.count(anchor) == 1, anchor
+              s = s.replace(anchor, anchor + '\n    ' + line)
+          anchor = 'run_event_loop(game)?;'
+          assert s.count(anchor) == 1, anchor
+          s = s.replace(anchor, 'crate::android_seam::stage_log("run_with: sebelum run_event_loop");\n    ' + anchor)
+          p.write_text(s)
+          p = pathlib.Path('crates/horizon-client/src/entry.rs')
+          s = p.read_text()
+          anchor = 'if let Err(error) = game::run_with(options, native, packages) {'
+          assert s.count(anchor) == 1, anchor
+          s = s.replace(anchor, anchor + '\n        crate::android_seam::stage_log(&format!("start: run_with error: {error}"));')
+          p.write_text(s)
+          print('stage log run_with terpasang')
+          PY
+          grep -q 'run_with: sebelum run_event_loop' crates/horizon-client/src/game.rs
+          # Tes #70: loop crash berhenti, proses hidup 100% CPU di
+          # android_main sesudah catch_stop_signals, layar putih,
+          # tahap event loop belum tercapai. Log tahap lebih rapat
+          # membuktikan titik macetnya di registrasi/run_loading.
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('crates/horizon-client/src/game.rs')
+          s = p.read_text()
+          anchors = [
+              ('let mut early_settings = Settings::load(&Game::options_path());',
+               'crate::android_seam::stage_log("run_with: settings terbaca");'),
+              ('mods::install_registration_data(&vanilla_root)?;',
+               'crate::android_seam::stage_log("run_with: registration_data selesai");'),
+              ('mods::register_components(&vanilla_root)?;',
+               'crate::android_seam::stage_log("run_with: register_components selesai");'),
+              ('mods::freeze_declarations()?;',
+               'crate::android_seam::stage_log("run_with: freeze_declarations selesai");'),
+              ('activity::client_started(&options);',
+               'crate::android_seam::stage_log("run_with: client_started selesai");'),
+          ]
+          for anchor, line in anchors:
+              assert s.count(anchor) == 1, anchor
+              s = s.replace(anchor, anchor + '\n    ' + line)
+          anchor = 'return run_loading(options, early_settings, vanilla_root, None, started);'
+          assert s.count(anchor) == 1, anchor
+          s = s.replace(anchor, 'crate::android_seam::stage_log("run_with: masuk run_loading");\n        ' + anchor)
+          p.write_text(s)
+          p = pathlib.Path('crates/horizon-client/src/game/runtime/resource_loader.rs')
+          s = p.read_text()
+          anchors = [
+              ('horizon_client::gfx::expect_adapter();',
+               'crate::android_seam::stage_log("run_loading: mulai");'),
+              ('let menu = startup_menu::StartupMenu::new(&options, pack_error.as_deref())?;',
+               'crate::android_seam::stage_log("run_loading: loader+menu siap");'),
+          ]
+          for anchor, line in anchors:
+              assert s.count(anchor) == 1, anchor
+              s = s.replace(anchor, anchor + '\n    ' + line)
+          anchor = 'let result = crate::android_seam::event_loop()?.run_app(&mut app);'
+          assert s.count(anchor) == 1, anchor
+          s = s.replace(anchor, 'crate::android_seam::stage_log("run_loading: masuk run_app");\n    ' + anchor)
+          p.write_text(s)
+          print('stage log run_with rapat terpasang')
+          PY
+          grep -q 'run_with: masuk run_loading' crates/horizon-client/src/game.rs
+          grep -q 'run_loading: masuk run_app' crates/horizon-client/src/game/runtime/resource_loader.rs
+          git diff --stat
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - name: Prepare tabel Horizon 26.4.1 (exporter Java asli)
+        run: |
+          set -e
+          mkdir -p /tmp/mc-prepare/assets/indexes /tmp/mc-prepare/assets/objects
+          curl -sL https://piston-meta.mojang.com/mc/game/version_manifest_v2.json -o /tmp/mc-prepare/manifest.json
+          python3 - <<'PY'
+          import json, urllib.request
+          manifest = json.load(open('/tmp/mc-prepare/manifest.json'))
+          version_url = next(v['url'] for v in manifest['versions'] if v['id'] == '26.4.1')
+          urllib.request.urlretrieve(version_url, '/tmp/mc-prepare/26.4.1.json')
+          version = json.load(open('/tmp/mc-prepare/26.4.1.json'))
+          urllib.request.urlretrieve(version['downloads']['client']['url'], '/tmp/mc-prepare/client.jar')
+          urllib.request.urlretrieve(version['downloads']['server']['url'], '/tmp/mc-prepare/server.jar')
+          urllib.request.urlretrieve(version['assetIndex']['url'], '/tmp/mc-prepare/assets/indexes/26.4.1.json')
+          import os
+          for lib in version.get('libraries', []):
+              art = lib.get('downloads', {}).get('artifact')
+              if not art:
+                  continue
+              dest = '/tmp/mc-prepare/libraries/' + art['path']
+              os.makedirs(os.path.dirname(dest), exist_ok=True)
+              urllib.request.urlretrieve(art['url'], dest)
+          index = json.load(open('/tmp/mc-prepare/assets/indexes/26.4.1.json'))
+          for obj in index.get('objects', {}).values():
+              h = obj['hash']
+              dest = f'/tmp/mc-prepare/assets/objects/{h[:2]}/{h}'
+              if os.path.exists(dest):
+                  continue
+              os.makedirs(os.path.dirname(dest), exist_ok=True)
+              urllib.request.urlretrieve(f'https://resources.download.minecraft.net/{h[:2]}/{h}', dest)
+          print('client/server/asset index/libraries/objects terunduh')
+          PY
+          cd zalith-reborn-horizon/horizon-nightly
+          cargo run --release -p horizon-prepare -- --prepare \
+            --client-jar /tmp/mc-prepare/client.jar \
+            --server-jar /tmp/mc-prepare/server.jar \
+            --version-json /tmp/mc-prepare/26.4.1.json \
+            --assets-dir /tmp/mc-prepare/assets \
+            --libraries-dir /tmp/mc-prepare/libraries \
+            --root . \
+            --output /tmp/horizon-resources-26.4.1
+          cargo run --release -p horizon-prepare -- \
+            --client-jar /tmp/mc-prepare/client.jar \
+            --server-jar /tmp/mc-prepare/server.jar \
+            --version-json /tmp/mc-prepare/26.4.1.json \
+            --assets-dir /tmp/mc-prepare/assets \
+            --libraries-dir /tmp/mc-prepare/libraries \
+            --root . \
+            --output /tmp/horizon-resources-26.4.1
+          find /tmp/horizon-resources-26.4.1 -maxdepth 2 | head -60
+          mkdir -p "$GITHUB_WORKSPACE/zalith-reborn-horizon/out"
+          cd /tmp/horizon-resources-26.4.1
+          zip -qr "$GITHUB_WORKSPACE/zalith-reborn-horizon/out/horizon-tables.zip" . -x "assets/*" "data/*"
+          ls -lh "$GITHUB_WORKSPACE/zalith-reborn-horizon/out/horizon-tables.zip"
+      # SDK sudah terpasang di runner ubuntu; JANGAN pakai
+      # android-actions/setup-android (gagal "Failed to find package
+      # 'tools'" di proyek Horizon, run 50611254827). Pakai sdkmanager
+      # bawaan runner, cara yang terbukti di Madify/Pojav/Horizon.
+      - name: Setup Android SDK + NDK
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=""
+          for cand in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager \
+            "$SDK_ROOT/tools/bin/sdkmanager"; do
+            if [ -x "$cand" ]; then SDKMANAGER="$cand"; break; fi
+          done
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager tidak ditemukan di $SDK_ROOT, unduh cmdline-tools resmi Google"
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            curl -sL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline-tools.zip
+            unzip -q /tmp/cmdline-tools.zip -d "$SDK_ROOT/cmdline-tools"
+            mv "$SDK_ROOT/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          export ANDROID_SDK_ROOT="$SDK_ROOT" ANDROID_HOME="$SDK_ROOT"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            "platforms;android-34" "build-tools;34.0.0" "platform-tools" "ndk;25.2.9519653"
+          ls "$SDK_ROOT/platforms" "$SDK_ROOT/ndk"
+          printf "sdk.dir=%s\nndk.dir=%s/ndk/25.2.9519653\n" "$SDK_ROOT" "$SDK_ROOT" > /tmp/local.properties
+      - name: Build library native Horizon (arm64-v8a)
+        run: bash zalith-reborn-horizon/scripts/build-native.sh
+      - name: Terbitkan engine Horizon Nightly 050b304
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -lh zalith-reborn-horizon/out/
+          gh release create "zalith-reborn-horizon-${{ github.run_number }}" zalith-reborn-horizon/out/libhorizon_android.so zalith-reborn-horizon/out/horizon-tables.zip \
+            --title "Zalith Reborn Horizon ${{ github.run_number }}" \
+            --notes "Horizon Nightly 2026-12-27-050b304 original desktop, arm64-v8a, Minecraft 26.4.1" || \
+          gh release upload "zalith-reborn-horizon-${{ github.run_number }}" zalith-reborn-horizon/out/libhorizon_android.so zalith-reborn-horizon/out/horizon-tables.zip --clobber

@@ -36,7 +36,7 @@ if [ "$AVAIL" -lt 1048576 ]; then echo "[install] RAM bebas <1GB, berhenti"; exi
 
 echo "[install] paket Termux (tanpa openjdk Termux: segfault 139 terbukti)"
 pkg install -y php php-fpm php-gd composer nginx sqlite cronie jq wget curl \
-  unzip termux-services
+  unzip termux-services mariadb
 
 echo "[install] gate php -m"
 php -v | head -1
@@ -280,6 +280,12 @@ TOKEN=$(jq -r .token "$NODE_CRED")
     # install.sh bila daftar non-kosong diinginkan.
     echo "  system_ips: []"
   fi
+  # CORS Wings untuk cek Reachable dari browser panel (klik bug #10):
+  # origin panel Tailscale/lokal; tambah origin LAN lain bila dipakai.
+  echo "allowed_origins:"
+  echo "- http://100.100.10.10:$PANEL_PORT"
+  echo "- http://127.0.0.1:$PANEL_PORT"
+  echo "allow_cors_private_network: true"
 } > "$ROOT/wings/config.yml"
 chmod 600 "$ROOT/wings/config.yml"
 
@@ -321,6 +327,7 @@ svc pelican-php-fpm "exec php-fpm -F"
 svc pelican-nginx "exec nginx -g 'daemon off;'"
 svc pelican-queue "cd $ROOT/panel && exec php artisan queue:work --sleep=3 --tries=3"
 svc pelican-cron "exec crond -f"
+svc pelican-mariadb "exec mariadbd --defaults-file=$ROOT/mariadb/my.cnf"
 # PATH didahului java21/bin (java Termux segfault, installer egg memanggil
 # `java` polos) + JAVA_TOOL_OPTIONS tmpdir device (terbukti Fabric).
 svc pelican-wings "export PELICAN_JAVA_8=$ROOT/java8/bin
@@ -345,13 +352,112 @@ if ! pgrep -f "runsvdir \$PREFIX/var/service" >/dev/null 2>&1; then
   runsvdir "\$PREFIX/var/service" >/dev/null 2>&1 &
 fi
 sleep 2
-sv up pelican-php-fpm pelican-nginx pelican-queue pelican-cron pelican-wings
+sv up pelican-php-fpm pelican-nginx pelican-queue pelican-cron pelican-wings pelican-mariadb
 EOF
 chmod +x "$HOME/.termux/boot/pelican.sh"
 
+# --- MariaDB native + Database Host + fix data klik 2026-12-27 ---------------
+# Bug #2: tanpa MariaDB/host, fitur Databases panel mati. Bind loopback
+# saja, buffer pool kecil (RSS teramati ~98MB), password file 600.
+echo "[install] MariaDB 127.0.0.1:3306"
+mkdir -p "$ROOT/mariadb/data" "$ROOT/mariadb/run"
+cat > "$ROOT/mariadb/my.cnf" <<EOF2
+[mysqld]
+datadir=$ROOT/mariadb/data
+socket=$ROOT/mariadb/run/mysqld.sock
+pid-file=$ROOT/mariadb/run/mysqld.pid
+bind-address=127.0.0.1
+port=3306
+skip-name-resolve
+innodb_buffer_pool_size=64M
+key_buffer_size=16M
+max_connections=50
+performance_schema=OFF
+tmp_table_size=16M
+max_heap_table_size=16M
+table_open_cache=64
+thread_cache_size=8
+character-set-server=utf8mb4
+collation-server=utf8mb4_unicode_ci
+log-error=$ROOT/mariadb/mariadb.log
+[client]
+socket=$ROOT/mariadb/run/mysqld.sock
+port=3306
+EOF2
+# JANGAN tulis basedir= di my.cnf: mariadb-install-db menggandakannya.
+if [ ! -d "$ROOT/mariadb/data/mysql" ]; then
+  mariadb-install-db --defaults-file="$ROOT/mariadb/my.cnf" \
+    --datadir="$ROOT/mariadb/data" --auth-root-authentication-method=normal \
+    > "$ROOT/mariadb/install-db.log" 2>&1
+fi
+for f in root-password.txt dbhost-password.txt; do
+  if [ ! -f "$ROOT/mariadb/$f" ]; then
+    (umask 077; head -c 24 /dev/urandom | base64 | tr -d '\n/+=' > "$ROOT/mariadb/$f")
+  fi
+  chmod 600 "$ROOT/mariadb/$f"
+done
+sv up pelican-mariadb 2>/dev/null || true
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  mariadb-admin --defaults-file="$ROOT/mariadb/my.cnf" ping >/dev/null 2>&1 && break
+  sleep 2
+done
+mariadb-admin --defaults-file="$ROOT/mariadb/my.cnf" ping
+# User pelican + root password; idempotent, password tidak dicetak.
+# Root tanpa password hanya pada init pertama; sesudah itu pakai file.
+ROOTPW="$(cat "$ROOT/mariadb/root-password.txt")"
+DBPW="$(cat "$ROOT/mariadb/dbhost-password.txt")"
+if mariadb --defaults-file="$ROOT/mariadb/my.cnf" -u root -e "SELECT 1" >/dev/null 2>&1; then
+  mariadb --defaults-file="$ROOT/mariadb/my.cnf" -u root <<SQL
+ALTER USER 'root'@'localhost' IDENTIFIED BY '$ROOTPW';
+CREATE USER IF NOT EXISTS 'pelican'@'127.0.0.1' IDENTIFIED BY '$DBPW';
+ALTER USER 'pelican'@'127.0.0.1' IDENTIFIED BY '$DBPW';
+CREATE USER IF NOT EXISTS 'pelican'@'localhost' IDENTIFIED BY '$DBPW';
+ALTER USER 'pelican'@'localhost' IDENTIFIED BY '$DBPW';
+GRANT ALL PRIVILEGES ON *.* TO 'pelican'@'127.0.0.1' WITH GRANT OPTION;
+GRANT ALL PRIVILEGES ON *.* TO 'pelican'@'localhost' WITH GRANT OPTION;
+DELETE FROM mysql.user WHERE User='';
+DROP DATABASE IF EXISTS test;
+FLUSH PRIVILEGES;
+SQL
+fi
+# Database Host di panel + fix data: alias SFTP NULL (bug #1, fallback
+# fqdn), Paper USER_AGENT default (bug #5), daemon_config origins (#10).
+cat > "$ROOT/panel/pelican-devicefix-helper.php" <<'PHP'
+<?php
+require __DIR__ . '/vendor/autoload.php';
+$app = require __DIR__ . '/bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+App\Models\Node::query()->update(['daemon_sftp_alias' => null]);
+foreach (App\Models\Node::all() as $node) {
+    $cfg = $node->daemon_config ?? [];
+    $cfg['allowed_origins'] = ['http://100.100.10.10:2927', 'http://127.0.0.1:2927'];
+    $cfg['allow_cors_private_network'] = true;
+    $node->daemon_config = $cfg;
+    $node->save();
+}
+App\Models\EggVariable::where('env_variable', 'USER_AGENT')
+    ->where(fn ($q) => $q->whereNull('default_value')->orWhere('default_value', ''))
+    ->update(['default_value' => 'PelicanPanel/1.0 (contact: admin@localhost)']);
+if (!App\Models\DatabaseHost::where('host', '127.0.0.1')->where('port', 3306)->exists()) {
+    app(App\Services\Databases\Hosts\HostCreationService::class)->handle([
+        'name' => 'MariaDB Note20', 'host' => '127.0.0.1', 'port' => 3306,
+        'username' => 'pelican',
+        'password' => trim(file_get_contents(getenv('HOME') . '/pelican/mariadb/dbhost-password.txt')),
+        'max_databases' => 0,
+        'node_ids' => App\Models\Node::pluck('id')->all(),
+    ]);
+    echo "[install] Database Host MariaDB Note20 dibuat\n";
+}
+PHP
+php "$ROOT/panel/pelican-devicefix-helper.php"
+rm -f "$ROOT/panel/pelican-devicefix-helper.php"
+# Patch panel device (bug #3 disk base_path, #9 icon URL absolut,
+# #16 FQDN loopback): build/pelican/patches/panel-device-fixes.patch
+# wajib masuk bundle panel; install.sh tidak mengedit kode panel.
+
 cat <<EOF
 [install] Selesai tahap file (clean-install dari nol BELUM terbukti).
-1. sv up pelican-php-fpm pelican-nginx pelican-queue pelican-cron pelican-wings
+1. sv up pelican-php-fpm pelican-nginx pelican-queue pelican-cron pelican-wings pelican-mariadb
 2. Panel: http://<IP-lokal-atau-Tailscale>:$PANEL_PORT (APP_URL kosong,
    ikut host yang dipakai). Login admin $ADMIN_EMAIL, password di $PW_FILE.
 3. Node Note20 + $ROOT/wings/config.yml sudah dibuat (Wings $WINGS_PORT,

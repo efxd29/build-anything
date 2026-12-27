@@ -502,3 +502,26 @@ panic!/assert! dengan string literal): 227 macro, sesudah fix
 0 mismatch placeholder vs argumen. assert_eq!/matches!/json! tidak
 memakai format string. Verifikasi statis saja; belum terbukti compile
 Actions berikutnya. Tidak compile lokal, tidak push dari jalur ini.
+
+## Compile kesembilan: compile+package SUKSES, Verify false-negative (run #9) + fix
+
+Run #9 gagal hanya di Verify unsigned APK:
+`verify-apk: FAIL: libminecraft.so is not AArch64`, padahal
+`android_main` + `ANativeActivity_onCreate` terbaca dari .so yang sama.
+Error identik pernah di run #5; run #6 lolos. Root cause terbukti:
+`verify-apk.sh` memakai `set -o pipefail` + `readelf -h | grep -q
+AArch64`. `grep -q` keluar begitu baris Machine cocok, readelf yang
+masih menulis kena SIGPIPE (exit 141), pipeline dianggap gagal walau
+match — race, makanya intermittent. Direproduksi lokal (pipeline
+serupa exit 141).
+
+Fix: deteksi AArch64 dari byte header ELF langsung via `od` —
+magic ELF, EI_CLASS=2 (ELF64), EI_DATA=1 (LE), e_machine offset 18
+u16 LE harus 183 (EM_AARCH64); selain itu tetap FAIL dengan nilai
+e_machine terbaca. Diuji lokal tanpa compile app: header sintetis
+AArch64 lolos; x86-64 (62), ARM32, bukan-ELF, dan /bin/ls host
+(x86_64) semua FAIL benar. `bash -n` lolos. Sisa `grep -q` di script
+produsernya `echo` variabel tertangkap (satu write kecil), bukan
+proses eksternal, tidak kena race yang sama. Payload sinkron,
+PUSH-MANIFEST diperbarui (verify-apk.sh 7085 B, sha256 856bda01…).
+Siap push; belum terbukti sampai compile Actions berikutnya.

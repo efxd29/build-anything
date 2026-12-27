@@ -1,93 +1,8 @@
-diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
-index 3e9d4c9f76..56816f299e 100644
---- a/crates/horizon-client-render/src/gfx.rs
-+++ b/crates/horizon-client-render/src/gfx.rs
-@@ -6746,6 +6746,20 @@ impl Renderer {
-         self.surface_recreated();
-         Ok(())
-     }
-+    /// Adopts a replacement window and recreates the surface on it: Android
-+    /// destroys the native window on suspend and hands back a new one on
-+    /// resume, while the device and everything uploaded to it survive. The
-+    /// old surface (and any spare set aside from it) belongs to the dead
-+    /// window and is dropped, never reused.
-+    pub fn adopt_window(&mut self, window: Arc<Window>) -> Result<()> {
-+        self.window = window;
-+        *self
-+            .spare_surface
-+            .get_mut()
-+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-+        self.surface = None;
-+        self.recreate_surface()
-+    }
-     /// The world's depth, which occlusion culling's test and post effects may read.
-     fn depth(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::TextureView {
-         device
 diff --git a/crates/horizon-client/src/game/runtime/loading_screen.rs b/crates/horizon-client/src/game/runtime/loading_screen.rs
-index e380046a22..42e75b94b6 100644
+index 351bd6ccf1..c3f252b1d3 100644
 --- a/crates/horizon-client/src/game/runtime/loading_screen.rs
 +++ b/crates/horizon-client/src/game/runtime/loading_screen.rs
-@@ -182,10 +182,59 @@ impl Loading {
-             0.0
-         }
-     }
-+    pub(super) fn suspended(&mut self, event_loop: &ActiveEventLoop) {
-+        // Android is taking the native window away (see Game::suspended).
-+        if self.window.is_some() {
-+            if let Some(renderer) = &mut self.renderer {
-+                renderer.release_surface();
-+            }
-+            self.window = None;
-+            self.title_drawn = false;
-+        }
-+        event_loop.set_control_flow(ControlFlow::Wait);
-+    }
-     pub(super) fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-         if self.window.is_some() {
-             return;
-         }
-+        // Android resume after suspend: adopt the replacement window.
-+        #[cfg(target_os = "android")]
-+        if self.renderer.is_some() {
-+            let size = self
-+                .options
-+                .as_ref()
-+                .map_or([1280, 720], |o| o.window_size)
-+                .map(f64::from);
-+            let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-+            let window = match create_window(
-+                event_loop,
-+                winit::dpi::LogicalSize::new(size[0], size[1]).into(),
-+                false,
-+                offscreen,
-+            ) {
-+                Ok(window) => window,
-+                Err(e) => {
-+                    self.error = Some(e);
-+                    event_loop.exit();
-+                    return;
-+                }
-+            };
-+            let inner = window.inner_size();
-+            if let Some(renderer) = &mut self.renderer {
-+                if let Err(e) = renderer.adopt_window(window.clone()) {
-+                    self.error = Some(e);
-+                    event_loop.exit();
-+                    return;
-+                }
-+                renderer.resize(inner.width, inner.height);
-+            }
-+            self.window = Some(window);
-+            self.title_drawn = false;
-+            if let Some(window) = &self.window {
-+                window.request_redraw();
-+            }
-+            return;
-+        }
-         // The Window constructor: created fullscreen when options.txt or --fullscreen says so.
-         let fullscreen =
-             self.settings.fullscreen || self.options.as_ref().is_some_and(|o| o.fullscreen);
-@@ -289,6 +338,12 @@ impl Loading {
+@@ -320,6 +320,12 @@ impl Loading {
          if self.window.as_ref().is_none_or(|w| w.id() != id) {
              return;
          }
@@ -100,89 +15,11 @@ index e380046a22..42e75b94b6 100644
          follow_keymap(&mut event);
          if let Err(error) = self.menu_event(event_loop, event) {
              self.error = Some(error);
-@@ -448,6 +503,15 @@ impl Loading {
-             event_loop.exit();
-             return;
-         }
-+        // Android suspended: wait for resume; the loader worker keeps
-+        // running and its result is picked up then.
-+        #[cfg(target_os = "android")]
-+        if self.window.is_none()
-+            && !self.options.as_ref().is_some_and(|o| o.offscreen)
-+        {
-+            event_loop.set_control_flow(ControlFlow::Wait);
-+            return;
-+        }
-         if let Err(error) = self
-             .poll_menu_resources()
-             .and_then(|()| self.recover_device(event_loop))
-@@ -682,6 +746,12 @@ pub(super) enum App {
-     Ready(Box<dyn GameApp<'static>>),
- }
- impl ApplicationHandler for App {
-+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
-+        match self {
-+            App::Loading(loading) => loading.suspended(event_loop),
-+            App::Ready(game) => game.suspended(event_loop),
-+        }
-+    }
-     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-         match self {
-             App::Loading(loading) => loading.resumed(event_loop),
 diff --git a/crates/horizon-client/src/game/runtime/no_resources.rs b/crates/horizon-client/src/game/runtime/no_resources.rs
-index 459452691e..c932e026e0 100644
+index 8a6427fd6d..ff19944e21 100644
 --- a/crates/horizon-client/src/game/runtime/no_resources.rs
 +++ b/crates/horizon-client/src/game/runtime/no_resources.rs
-@@ -100,10 +100,48 @@ impl Missing {
- }
- 
- impl ApplicationHandler for Missing {
-+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
-+        // Android is taking the native window away (see Game::suspended).
-+        if self.window.is_some() {
-+            if let Some(renderer) = &mut self.renderer {
-+                renderer.release_surface();
-+            }
-+            self.window = None;
-+        }
-+        event_loop.set_control_flow(ControlFlow::Wait);
-+    }
-     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-         if self.window.is_some() {
-             return;
-         }
-+        // Android resume after suspend: adopt the replacement window.
-+        #[cfg(target_os = "android")]
-+        if self.renderer.is_some() {
-+            let attributes = horizon_client::window::with_icon(
-+                Window::default_attributes().with_title("Horizon"),
-+            )
-+            .with_inner_size(winit::dpi::LogicalSize::new(1040.0, 700.0));
-+            let window = match event_loop.create_window(attributes) {
-+                Ok(window) => Arc::new(window),
-+                Err(e) => {
-+                    self.error = Some(Box::new(e));
-+                    event_loop.exit();
-+                    return;
-+                }
-+            };
-+            let inner = window.inner_size();
-+            if let Some(renderer) = &mut self.renderer {
-+                if let Err(e) = renderer.adopt_window(window.clone()) {
-+                    self.error = Some(e);
-+                    event_loop.exit();
-+                    return;
-+                }
-+                renderer.resize(inner.width, inner.height);
-+            }
-+            window.request_redraw();
-+            self.window = Some(window);
-+            return;
-+        }
-         let attributes =
-             horizon_client::window::with_icon(Window::default_attributes().with_title("Horizon"))
-                 .with_inner_size(winit::dpi::LogicalSize::new(1040.0, 700.0));
-@@ -146,6 +184,12 @@ impl ApplicationHandler for Missing {
+@@ -181,6 +181,12 @@ impl ApplicationHandler for Missing {
          let Some(window) = self.window.clone().filter(|w| w.id() == id) else {
              return;
          };
@@ -195,27 +32,8 @@ index 459452691e..c932e026e0 100644
          match event {
              WindowEvent::CloseRequested => event_loop.exit(),
              WindowEvent::Resized(size) => {
-diff --git a/crates/horizon-client/src/game/runtime/split/mod.rs b/crates/horizon-client/src/game/runtime/split/mod.rs
-index 97704b4e16..0f4aa64164 100644
---- a/crates/horizon-client/src/game/runtime/split/mod.rs
-+++ b/crates/horizon-client/src/game/runtime/split/mod.rs
-@@ -642,6 +642,14 @@ pub(crate) fn register() {
- }
- 
- impl ApplicationHandler for Split<'_> {
-+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
-+        // Splitscreen surfaces are a desktop arrangement; on Android only
-+        // the host game has a window to suspend.
-+        if !self.surfaces.is_empty() {
-+            log::warn!("Horizon: splitscreen suspend with surfaces is not handled on Android");
-+        }
-+        self.host.suspended(event_loop);
-+    }
-     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-         self.host.resumed(event_loop);
-         if !self.surfaces.is_empty() {
 diff --git a/crates/horizon-client/src/game/runtime/window_handler.rs b/crates/horizon-client/src/game/runtime/window_handler.rs
-index e0c1f6a683..37c69f7940 100644
+index 52eaaa7d1d..ca9e07ba73 100644
 --- a/crates/horizon-client/src/game/runtime/window_handler.rs
 +++ b/crates/horizon-client/src/game/runtime/window_handler.rs
 @@ -246,6 +246,58 @@ fn synthesizes_the_frame(
@@ -290,88 +108,3 @@ index e0c1f6a683..37c69f7940 100644
          // A headless game has no window: its events (the frame, the control socket's input)
          // carry `WindowId::dummy()`.
          let ours = match &self.window {
-@@ -508,6 +566,13 @@ impl Game<'_> {
-             }
-             return;
-         }
-+        // Android suspended: no window, no surface. Wait for resume instead
-+        // of ticking and polling against a dead surface.
-+        #[cfg(target_os = "android")]
-+        if self.window.is_none() && !self.options.headless {
-+            event_loop.set_control_flow(ControlFlow::Wait);
-+            return;
-+        }
-         if let Err(error) = horizon_client::spans::time("world_entry", || self.resume_world_entry())
-         {
-             self.error = Some(error.into());
-@@ -619,6 +684,44 @@ impl ApplicationHandler for Game<'_> {
-         if self.window.is_some() {
-             return;
-         }
-+        // Android resume after suspend: the renderer and its device
-+        // survived, the native window did not. Adopt the replacement
-+        // window instead of rebuilding the renderer.
-+        #[cfg(target_os = "android")]
-+        if self.renderer.is_some() {
-+            let size = self.options.window_size.map(f64::from);
-+            let attributes = horizon_client::window::with_icon(
-+                Window::default_attributes().with_title(native_window_icon::window_title()),
-+            )
-+            .with_inner_size(winit::dpi::LogicalSize::new(size[0], size[1]))
-+            .with_visible(!self.options.offscreen);
-+            let window = match event_loop.create_window(attributes) {
-+                Ok(window) => Arc::new(window),
-+                Err(e) => {
-+                    self.error = Some(e.to_string().into());
-+                    event_loop.exit();
-+                    return;
-+                }
-+            };
-+            let inner = window.inner_size();
-+            if let Some(renderer) = &mut self.renderer {
-+                if let Err(e) = renderer.adopt_window(window.clone()) {
-+                    self.error = Some(e.into());
-+                    event_loop.exit();
-+                    return;
-+                }
-+                renderer.resize(inner.width, inner.height);
-+            }
-+            self.resize_state = Some(self.resize_state_of(inner));
-+            self.window = Some(window);
-+            self.previous = Instant::now();
-+            self.frame_drawn = false;
-+            self.notify_window_resize();
-+            if let Some(window) = &self.window {
-+                window.request_redraw();
-+            }
-+            return;
-+        }
-         debug_keys::warm_debug_cpu();
-         // The Window constructor: created fullscreen when options.txt or --fullscreen says so.
-         let fullscreen = self.settings.fullscreen || self.options.fullscreen;
-@@ -679,6 +782,25 @@ impl ApplicationHandler for Game<'_> {
-         self.apply_settings();
-         self.previous = Instant::now();
-     }
-+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
-+        // Android is taking the native window away: release the surface
-+        // before it dies, drop held input as a focus loss does, and wait.
-+        // The renderer (device, uploads) is kept for `resumed`.
-+        if let Some(window) = self.window.clone() {
-+            let id = window.id();
-+            self.handle_window_event(
-+                event_loop,
-+                id,
-+                WindowEvent::Focused(false),
-+                input_trace::InputOrigin::User,
-+            );
-+            if let Some(renderer) = &mut self.renderer {
-+                renderer.release_surface();
-+            }
-+            self.window = None;
-+        }
-+        event_loop.set_control_flow(ControlFlow::Wait);
-+    }
-     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-         let key = if self.window.as_ref().is_some_and(|w| w.id() == id)
-             && !self.scripted_run()

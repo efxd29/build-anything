@@ -2,8 +2,11 @@
 
 Semua perubahan ke upstream resmi `horizon-rust/horizon` dilakukan lewat
 patch terdaftar di folder ini, diterapkan berurutan ke pin bersih
-`0342a42bd8279d6d5ba4b06ef6f3271b797f5667` (Nightly 2026-12-25, Minecraft
-26.4.1) oleh `app/tools/apply-patches.sh`. Script itu menolak jalan kalau
+`050b30414bdb49c022cc73e0bcdee6af25f6ea6a` (Nightly 2026-12-27, tag
+`nightly-source/2026-12-27-050b304`, Minecraft 26.4.1, protocol 779)
+oleh `app/tools/apply-patches.sh`. Pin sebelumnya
+`0342a42bd8279d6d5ba4b06ef6f3271b797f5667` (Nightly 2026-12-25) tetap
+jadi titik rollback: satu entri versi 26.4.1, isinya yang diganti. Script itu menolak jalan kalau
 HEAD upstream bukan pin persis atau tree tidak bersih. Tidak ada edit
 diam-diam ke upstream.
 
@@ -59,24 +62,32 @@ dan menukar stack pointer di thread `android_main` yang sama.
 
 ## 0004-android-lifecycle-and-touch-as-mouse.patch
 
-Ditulis sendiri di atas pin karena perbaikan lifecycle upstream
-(`bff84ba127` "restore the render surface after app resume") masuk
-sesudah pin dan PRD mewajibkan nightly-only — commit main itu tidak
-di-cherry-pick. Saat nightly berikutnya membawa perbaikan upstream,
-patch ini wajib ditinjau dan bagian lifecycle-nya dibuang/diganti.
+Nama file dipertahankan dari pin sebelumnya supaya tidak ada file patch
+lama tertinggal di repo; isinya sekarang **hanya sentuh-sebagai-mouse**.
+Bagian lifecycle patch versi pin lama dibuang 2026-12-28 karena nightly
+ini sudah membawa perbaikan upstream-nya sendiri (`bff84ba127`
+"fix(android): restore the render surface after app resume", satu-satunya
+commit Android di antara kedua nightly): `Renderer::
+suspend_android_surface()`/`resume_android_surface()` di `gfx.rs`
+(drop kedua slot surface + join thread pemegang surface lama, buat
+surface baru di window winit yang sama + resize + tangani device-lost),
+`suspended()`/`resumed()` cabang Android di `Game`/`Loading`/`Missing`/
+`App`/`Split` (termasuk compositor splitscreen), `pause_for_android_
+suspend()`, dan guard idle/about_to_wait saat window hilang. Semua itu
+lebih lengkap dari patch lifecycle tulisan sendiri di pin lama
+(`adopt_window` dkk), jadi tidak ada yang dipertahankan dari sana.
 
-- `Renderer::adopt_window()` di `gfx.rs`: ganti window, buang
-  spare/surface lama, buat surface baru.
-- `Game`/`Loading`/`Missing`: `suspended()` melepas surface,
-  `window = None`, control flow Wait; `resumed()` cabang Android
-  mengadopsi window pengganti dan resize. `App` dan `Split` meneruskan
-  `suspended()`; splitscreen dengan surfaces non-kosong dicatat sebagai
-  belum ditangani di Android (Tahap 2 mengasumsikan kosong di HP).
-- Guard idle/about_to_wait: saat suspended (window None) tunggu resume,
-  jangan tick/render ke surface yang sudah diambil Android.
-- Sentuh-sebagai-mouse sementara: jari pertama = pointer mouse
-  (down = klik kiri, move = gerak cursor, up/cancel = lepas), jari lain
-  diabaikan. Ini bukan kontrol sentuh Minecraft; kontrol penuh Tahap 3/4.
+Yang tersisa, karena upstream masih hanya mencatat `WindowEvent::Touch`
+sebagai `last_input` dan menu hanya mengerti mouse:
+
+- `touch_as_mouse()` + `PRIMARY_TOUCH` di `window_handler.rs`: jari
+  pertama = pointer mouse (down = klik kiri, move = gerak cursor,
+  up/cancel = lepas), jari lain diabaikan.
+- Hook-nya di tiga tempat: `Game::handle_window_event_as`,
+  `Loading::window_event`, `Missing::window_event`.
+
+Ini bukan kontrol sentuh Minecraft; kontrol penuh Tahap 3/4 tulisan
+sendiri. Patch ini 3 file, +70/−0.
 
 ## Verifikasi
 
@@ -87,6 +98,13 @@ git -C upstream/horizon rev-parse HEAD   # harus pin di atas, tree bersih
 bash app/tools/apply-patches.sh          # --check + apply berurutan
 ```
 
-Hasil verifikasi persiapan Tahap 2: keempat patch apply bersih berurutan
-ke pin (25 file berubah, +412/−4832), lalu clone dikembalikan ke pin
-bersih. Compile pertama di Actions yang membuktikan sisanya.
+Hasil verifikasi rebase 2026-12-28 ke nightly `050b304`: patch
+0001–0003 versi lama apply bersih apa adanya; patch 0004 versi lama
+gagal persis di 4 file (`loading_screen.rs`, `no_resources.rs`,
+`split/mod.rs`, `window_handler.rs`) karena lifecycle upstream sudah
+masuk. Sesudah 0004 dirampingkan jadi sentuh-sebagai-mouse saja,
+keempat patch apply bersih berurutan ke tree bersih nightly baru
+(23 file berubah, +224/−4832; penghapusan Starling sama persis).
+Clone utama tetap di pin lama bersih untuk rollback; verifikasi jalan
+di worktree terpisah. Compile Actions berikutnya yang membuktikan
+sisanya — belum diklaim boot.

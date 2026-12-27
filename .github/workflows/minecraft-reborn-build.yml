@@ -13,15 +13,20 @@
 # workflow_dispatch stays as a manual fallback (audio / prepare / assemble).
 #
 # Compile-first design (2026-12-27): build-apk compiles and packages an
-# UNSIGNED APK with no secrets at all, so the first compile runs from the
-# push immediately. Signing is the separate sign-apk job and only runs
-# when all four repository secrets below exist; until then it is skipped
-# with a clear message and never fails the compile. There is no debug
-# key, no keystore is created in CI, and no silent fallback:
-#   MINECRAFT_KEYSTORE_BASE64    base64 of Ben's signing keystore file
-#   MINECRAFT_KEYSTORE_PASSWORD  keystore password
-#   MINECRAFT_KEY_ALIAS          key alias inside the keystore
-#   MINECRAFT_KEY_PASSWORD       key password
+# UNSIGNED APK with no secrets at all. Signing is the separate sign-apk
+# job, redesigned 2026-12-27 so Ben fills ONE secret only:
+#   MINECRAFT_KEYSTORE_PASSWORD  a password of Ben's own choosing
+#                                (long letters+numbers advised)
+#   MINECRAFT_KEY_ALIAS          optional; empty/placeholder = minecraft
+# MINECRAFT_KEYSTORE_BASE64 / MINECRAFT_KEY_PASSWORD are NOT used any
+# more; no base64 keystore paste. The keystore is created ONCE in CI
+# (keytool RSA 2048), encrypted AES-256-CBC/PBKDF2 with Ben's password,
+# and stored as release asset minecraft-signing-key/minecraft.jks.enc;
+# later runs download+decrypt it and never regenerate while it exists.
+# While the password secret is empty or still the placeholder
+# "isi-nanti", signing is skipped with a clear message and the compile
+# is never failed. RISK: the encrypted asset lives in this repo's
+# releases, so its security rests entirely on Ben's password strength.
 # Azure app id is NOT used in Tahap 2 and must not be added to the repo.
 #
 # prepare-facts / assemble-check read Ben's own Minecraft files from a
@@ -237,47 +242,56 @@ jobs:
             echo "- Size: $(stat -c%s "$apk") bytes"
             echo "- SHA-256: $(sha256sum "$apk" | cut -d' ' -f1)"
             echo "- UNSIGNED: not installable as the final app. The sign-apk job"
-            echo "  produces Minecraft-$BUILD_NUMBER.apk once all four MINECRAFT_*"
-            echo "  secrets exist; until then signing is skipped, compile is not failed."
+            echo "  produces Minecraft-$BUILD_NUMBER.apk once Ben sets the ONE"
+            echo "  MINECRAFT_KEYSTORE_PASSWORD secret to his own password;"
+            echo "  until then signing is skipped, compile is not failed."
             echo "- Not yet proven: boot/title screen on Ben's Note 20. See minecraft-reborn-horizon/app/TESTING.md."
           } >> "$GITHUB_STEP_SUMMARY"
 
   sign-apk:
-    name: Sign APK with Ben's keystore (skipped until secrets exist)
+    name: Sign APK (one password secret; skipped until Ben sets it)
     needs: build-apk
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # Creating/downloading the encrypted-keystore release asset needs
+    # write access to releases; every other job stays contents: read.
+    permissions:
+      contents: write
     env:
       BUILD_NUMBER: ${{ needs.build-apk.outputs.build_number }}
+      SIGNING_TAG: minecraft-signing-key
+      SIGNING_ASSET: minecraft.jks.enc
     steps:
-      - name: Check signing secrets (skip signing, never fail compile)
+      - name: Check Ben's signing password (skip signing, never fail compile)
         id: secrets
         env:
-          MINECRAFT_KEYSTORE_BASE64: ${{ secrets.MINECRAFT_KEYSTORE_BASE64 }}
           MINECRAFT_KEYSTORE_PASSWORD: ${{ secrets.MINECRAFT_KEYSTORE_PASSWORD }}
           MINECRAFT_KEY_ALIAS: ${{ secrets.MINECRAFT_KEY_ALIAS }}
-          MINECRAFT_KEY_PASSWORD: ${{ secrets.MINECRAFT_KEY_PASSWORD }}
         run: |
-          missing=""
-          [ -n "$MINECRAFT_KEYSTORE_BASE64" ] || missing="$missing MINECRAFT_KEYSTORE_BASE64"
-          [ -n "$MINECRAFT_KEYSTORE_PASSWORD" ] || missing="$missing MINECRAFT_KEYSTORE_PASSWORD"
-          [ -n "$MINECRAFT_KEY_ALIAS" ] || missing="$missing MINECRAFT_KEY_ALIAS"
-          [ -n "$MINECRAFT_KEY_PASSWORD" ] || missing="$missing MINECRAFT_KEY_PASSWORD"
-          if [ -n "$missing" ]; then
+          # ONE secret Ben fills himself: MINECRAFT_KEYSTORE_PASSWORD, a
+          # password of his own choosing (long letters+numbers advised).
+          # Alias is fixed to "minecraft" unless the alias secret holds a
+          # real value. MINECRAFT_KEYSTORE_BASE64 / MINECRAFT_KEY_PASSWORD
+          # are no longer used; no base64 keystore paste is needed.
+          alias="$MINECRAFT_KEY_ALIAS"
+          if [ -z "$alias" ] || [ "$alias" = "isi-nanti" ]; then alias="minecraft"; fi
+          echo "alias=$alias" >> "$GITHUB_OUTPUT"
+          if [ -z "$MINECRAFT_KEYSTORE_PASSWORD" ] || [ "$MINECRAFT_KEYSTORE_PASSWORD" = "isi-nanti" ]; then
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Signing skipped: secret(s) not installed yet:$missing"
+            echo "::notice::Signing skipped: MINECRAFT_KEYSTORE_PASSWORD is still empty/placeholder (isi-nanti). Ben only has to edit that ONE secret to a password of his choosing."
             {
               echo "## Signing skipped (compile already done)"
-              echo "- Missing secret(s):$missing"
+              echo "- Ben: edit ONE secret, MINECRAFT_KEYSTORE_PASSWORD, to a"
+              echo "  password of your choosing (long letters+numbers). That is all."
+              echo "- No base64 keystore paste: the keystore is created once in CI,"
+              echo "  encrypted with that password, and reused from the"
+              echo "  minecraft-signing-key release asset on later runs."
               echo "- Artifact Minecraft-$BUILD_NUMBER-unsigned.apk is the unsigned"
               echo "  compile proof; it is NOT installable as the final app."
-              echo "- Install all four MINECRAFT_* secrets, then re-run: signing"
-              echo "  produces Minecraft-$BUILD_NUMBER.apk with Ben's keystore."
-              echo "- No debug key was used and no keystore was created in CI."
             } >> "$GITHUB_STEP_SUMMARY"
           else
             echo "available=true" >> "$GITHUB_OUTPUT"
-            echo "All four signing secrets present (values not printed)."
+            echo "Signing password present (value not printed), alias: $alias"
           fi
 
       - name: Check out this project
@@ -293,6 +307,13 @@ jobs:
           name: Minecraft-${{ env.BUILD_NUMBER }}-unsigned
           path: minecraft-reborn-horizon/dist
 
+      - name: Java 17 for keytool (CI only, never in the app)
+        if: steps.secrets.outputs.available == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
       - name: Android SDK build-tools and NDK (pinned)
         if: steps.secrets.outputs.available == 'true'
         run: |
@@ -304,30 +325,86 @@ jobs:
           test -d "$NDK_HOME" || { echo "::error::pinned NDK missing at $NDK_HOME"; exit 1; }
           echo "ANDROID_NDK_HOME=$NDK_HOME" >> "$GITHUB_ENV"
 
-      - name: Sign APK with Ben's keystore
+      - name: Get or create the signing keystore (encrypted release asset)
         if: steps.secrets.outputs.available == 'true'
         env:
-          MINECRAFT_KEYSTORE_BASE64: ${{ secrets.MINECRAFT_KEYSTORE_BASE64 }}
-          MINECRAFT_KEYSTORE_PASSWORD: ${{ secrets.MINECRAFT_KEYSTORE_PASSWORD }}
-          MINECRAFT_KEY_ALIAS: ${{ secrets.MINECRAFT_KEY_ALIAS }}
-          MINECRAFT_KEY_PASSWORD: ${{ secrets.MINECRAFT_KEY_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_PASSWORD: ${{ secrets.MINECRAFT_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ steps.secrets.outputs.alias }}
+        run: |
+          # Keystore lifecycle (one-password design, 2026-12-27):
+          # - Asset minecraft.jks.enc exists on release tag
+          #   minecraft-signing-key: download + decrypt with Ben's
+          #   password. NEVER regenerate while the asset exists, or
+          #   updates would need an uninstall.
+          # - No asset yet: create the keystore ONCE here (keytool,
+          #   RSA 2048, long validity, key password = store password),
+          #   encrypt it AES-256-CBC/PBKDF2 with Ben's password, and
+          #   store ONLY the encrypted file as that release asset.
+          # RISK, stated plainly: the encrypted asset sits in this
+          # repo's releases, so its security rests entirely on the
+          # strength of Ben's password. Use a long letters+numbers
+          # password. Changing the password later does NOT re-encrypt
+          # the asset: decryption then fails loudly below and the old
+          # password (or deleting the asset, which changes the signing
+          # key and forces uninstall) is required.
+          keystore="$RUNNER_TEMP/minecraft.jks"
+          enc="$RUNNER_TEMP/$SIGNING_ASSET"
+          if gh release view "$SIGNING_TAG" --json assets \
+               --jq '.assets[].name' 2>/dev/null | grep -qx "$SIGNING_ASSET"; then
+            echo "Encrypted keystore asset exists: downloading, not regenerating."
+            gh release download "$SIGNING_TAG" --pattern "$SIGNING_ASSET" \
+              --dir "$RUNNER_TEMP" --clobber
+            if ! openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+                   -in "$enc" -out "$keystore" -pass env:SIGNING_PASSWORD; then
+              echo "::error::Cannot decrypt $SIGNING_ASSET with MINECRAFT_KEYSTORE_PASSWORD. Password changed or wrong; keystore NOT regenerated."
+              exit 1
+            fi
+          else
+            echo "No encrypted keystore asset yet: creating keystore once in CI."
+            keytool -genkeypair -v \
+              -keystore "$keystore" -storetype PKCS12 \
+              -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 \
+              -validity 36500 \
+              -storepass:env SIGNING_PASSWORD -keypass:env SIGNING_PASSWORD \
+              -dname "CN=Minecraft, O=Mojang, C=ID"
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+              -in "$keystore" -out "$enc" -pass env:SIGNING_PASSWORD
+            if ! gh release view "$SIGNING_TAG" >/dev/null 2>&1; then
+              gh release create "$SIGNING_TAG" \
+                --title "Minecraft signing key (encrypted)" \
+                --notes "minecraft.jks.enc: signing keystore encrypted AES-256-CBC/PBKDF2 with Ben's MINECRAFT_KEYSTORE_PASSWORD secret. Do not delete: deleting changes the signing key and forces uninstall. Security rests on password strength; use a long letters+numbers password." \
+                --prerelease
+            fi
+            gh release upload "$SIGNING_TAG" "$enc" --clobber
+            echo "Encrypted keystore stored as $SIGNING_TAG/$SIGNING_ASSET."
+          fi
+          # Prove the keystore opens and holds the alias before signing.
+          keytool -list -keystore "$keystore" -storetype PKCS12 \
+            -storepass:env SIGNING_PASSWORD -alias "$KEY_ALIAS" >/dev/null
+          echo "Keystore ready, alias $KEY_ALIAS verified (no values printed)."
+
+      - name: Sign APK
+        if: steps.secrets.outputs.available == 'true'
+        env:
+          SIGNING_PASSWORD: ${{ secrets.MINECRAFT_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ steps.secrets.outputs.alias }}
         run: |
           SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
           unsigned="minecraft-reborn-horizon/dist/Minecraft-$BUILD_NUMBER-unsigned.apk"
           signed="minecraft-reborn-horizon/dist/Minecraft-$BUILD_NUMBER.apk"
           test -f "$unsigned" || { echo "::error::unsigned artifact missing: $unsigned"; exit 1; }
-          keystore="$RUNNER_TEMP/minecraft.keystore"
-          trap 'rm -f "$keystore"' EXIT
-          printf '%s' "$MINECRAFT_KEYSTORE_BASE64" | base64 -d > "$keystore"
+          keystore="$RUNNER_TEMP/minecraft.jks"
+          trap 'rm -f "$keystore" "$RUNNER_TEMP/$SIGNING_ASSET"' EXIT
+          test -f "$keystore" || { echo "::error::keystore missing after get-or-create step"; exit 1; }
           # zipalign already ran before signing (package-apk.sh unsigned
           # mode); apksigner signs the aligned APK, order stays correct.
-          KEYSTORE_PASSWORD="$MINECRAFT_KEYSTORE_PASSWORD" \
-          KEY_PASSWORD="$MINECRAFT_KEY_PASSWORD" \
+          # Key password = store password by construction.
           "$SDK_ROOT/build-tools/34.0.0/apksigner" sign \
             --ks "$keystore" \
-            --ks-pass env:KEYSTORE_PASSWORD \
-            --ks-key-alias "$MINECRAFT_KEY_ALIAS" \
-            --key-pass env:KEY_PASSWORD \
+            --ks-pass env:SIGNING_PASSWORD \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass env:SIGNING_PASSWORD \
             --out "$signed" \
             "$unsigned"
           "$SDK_ROOT/build-tools/34.0.0/apksigner" verify --verbose "$signed"
@@ -352,7 +429,9 @@ jobs:
           apk="minecraft-reborn-horizon/dist/Minecraft-$BUILD_NUMBER.apk"
           {
             echo "## Minecraft-$BUILD_NUMBER.apk (signed)"
-            echo "- Signed with Ben's keystore from the four MINECRAFT_* secrets."
+            echo "- Signed with the CI-created keystore (alias from MINECRAFT_KEY_ALIAS or minecraft),"
+            echo "  stored encrypted as $SIGNING_TAG/$SIGNING_ASSET, decrypted with"
+            echo "  Ben's one MINECRAFT_KEYSTORE_PASSWORD secret. No base64 paste."
             echo "- Size: $(stat -c%s "$apk") bytes"
             echo "- SHA-256: $(sha256sum "$apk" | cut -d' ' -f1)"
             echo "- Not yet proven: boot/title screen on Ben's Note 20. See minecraft-reborn-horizon/app/TESTING.md."

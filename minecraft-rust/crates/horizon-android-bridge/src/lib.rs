@@ -254,6 +254,14 @@ mod android_entry {
         unsafe {
             let fd = CRASH_FD.load(std::sync::atomic::Ordering::SeqCst);
             if fd >= 0 {
+                // Tes #69 (27 Des 2026): handler versi ini tidak
+                // menulis apa pun (crash log tidak berubah, tidak ada
+                // Fatal signal di logcat) padahal proses mati di
+                // run_with berulang. Jadi tulis bertahap: baris
+                // sinyal dulu persis gaya #68 yang terbukti menulis,
+                // baru baris detail fault addr. Handler jalan di
+                // altstack (lihat install) supaya stack utama yang
+                // habis tidak ikut membunuh handler.
                 let mut buf = [0u8; 192];
                 let mut pos = 0usize;
                 let mut push = |bytes: &[u8], buf: &mut [u8; 192], pos: &mut usize| {
@@ -265,6 +273,11 @@ mod android_entry {
                     }
                 };
                 push(b"CRASH sinyal ", &mut buf, &mut pos);
+                push_dec(sig as i64, &mut buf, &mut pos);
+                push(b"\n", &mut buf, &mut pos);
+                libc_write(fd, buf.as_ptr(), pos);
+                pos = 0;
+                push(b"CRASH detail sinyal ", &mut buf, &mut pos);
                 push_dec(sig as i64, &mut buf, &mut pos);
                 if !info.is_null() {
                     let code = (info.add(8) as *const i32).read_unaligned();
@@ -339,6 +352,8 @@ mod android_entry {
         fn libc_signal(sig: i32, handler: usize) -> usize;
         #[link_name = "sigaction"]
         fn libc_sigaction(sig: i32, act: *const u8, old: *mut u8) -> i32;
+        #[link_name = "sigaltstack"]
+        fn libc_sigaltstack(ss: *const u8, old: *mut u8) -> i32;
         #[link_name = "raise"]
         fn libc_raise(sig: i32) -> i32;
         #[link_name = "open"]
@@ -351,14 +366,29 @@ mod android_entry {
         let fd = unsafe { libc_open(path.as_ptr(), 0o1 | 0o100 | 0o2000, 0o644) };
         if fd >= 0 {
             CRASH_FD.store(fd, std::sync::atomic::Ordering::SeqCst);
+            // Altstack 64 KiB: handler tetap punya stack walau stack
+            // thread android_main habis (dugaan stack overflow di
+            // run_with, tes #68/#69). stack_t bionic arm64: ss_sp 0,
+            // ss_flags 8, ss_size 16. SA_ONSTACK = 0x08000000.
+            static mut ALTSTACK: [u8; 65536] = [0; 65536];
+            let mut ss = [0u8; 24];
+            ss[0..8].copy_from_slice(
+                &(std::ptr::addr_of_mut!(ALTSTACK) as usize).to_ne_bytes(),
+            );
+            ss[16..24].copy_from_slice(&65536usize.to_ne_bytes());
+            let alt_rc = unsafe { libc_sigaltstack(ss.as_ptr(), std::ptr::null_mut()) };
+            native_log(
+                game_dir,
+                &format!("sigaltstack rc={alt_rc} untuk handler crash"),
+            );
             for sig in [4, 6, 7, 8, 11] {
                 // SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGSEGV.
                 // struct sigaction bionic arm64: handler 0,
                 // sa_mask 8..136, sa_flags 136, sa_restorer 144.
-                // SA_SIGINFO = 4.
+                // SA_SIGINFO = 4, SA_ONSTACK = 0x08000000.
                 let mut act = [0u8; 152];
                 act[0..8].copy_from_slice(&(crash_handler as usize).to_ne_bytes());
-                act[136..140].copy_from_slice(&4i32.to_ne_bytes());
+                act[136..140].copy_from_slice(&(4i32 | 0x0800_0000).to_ne_bytes());
                 unsafe { libc_sigaction(sig, act.as_ptr(), std::ptr::null_mut()) };
             }
             native_log(game_dir, "handler crash terpasang (SIGILL/SIGABRT/SIGBUS/SIGFPE/SIGSEGV)");

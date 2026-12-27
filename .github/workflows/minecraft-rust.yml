@@ -4,7 +4,7 @@ on:
 permissions:
   contents: write
 env:
-  HORIZON_NIGHTLY_TAG: nightly-source/2026-12-24-ee172b7
+  HORIZON_NIGHTLY_TAG: nightly-source/2026-12-25-0342a42
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -13,6 +13,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Ekstrak zip proyek
         run: |
+          if [ -f minecraft-rust/minecraft-rust.zip ]; then
+            unzip -q -o minecraft-rust/minecraft-rust.zip
+          fi
           # Sisa komponen Java lama (authlib-injector dll) tidak ikut APK.
           rm -rf minecraft-rust/zalith1/ZalithLauncher/src/main/assets/components
           test -d minecraft-rust/zalith1
@@ -25,32 +28,20 @@ jobs:
           ! grep -rin "zalith" minecraft-rust/zalith1/ZalithLauncher/src/main/res/values*/strings.xml
       - name: Clone Horizon Nightly persis (engine original, tertanam di APK)
         run: |
+          # Tag nightly-source tidak ada di repo git; source resmi ada di
+          # asset horizon-source.tar.gz release nightly (termasuk mods/).
           curl -sL https://github.com/horizon-rust/horizon/releases/download/nightly/horizon-source.tar.gz -o /tmp/horizon-source.tar.gz
           mkdir -p minecraft-rust/horizon-nightly
-            tar -xzf /tmp/horizon-source.tar.gz -C minecraft-rust/horizon-nightly --strip-components=1
+          tar -xzf /tmp/horizon-source.tar.gz -C minecraft-rust/horizon-nightly --strip-components=1
           cd minecraft-rust/horizon-nightly
           test -d mods/horizon/src/test/java/dev/horizonlab/parity
           test -f research-lock.json
           # Seam Android saja (AndroidApp winit + antrean input kontrol
           # Zalith + args env); isi engine tetap original Nightly.
-          git apply --reject ../patches/horizon-android-seam.patch || true
-          sed -i 's/android-native-activity/android-game-activity/g' crates/horizon-client/Cargo.toml
-          grep -q "android-game-activity" crates/horizon-client/Cargo.toml
-          ! grep -rn "android-native-activity" crates/*/Cargo.toml
-          cp ../patches/android_seam.rs crates/horizon-client/src/android_seam.rs
-          ls crates/horizon-client/src/android_seam.rs || git apply --include='crates/horizon-client/src/android_seam.rs' ../patches/horizon-android-seam.patch
-          grep -q android_seam crates/horizon-client/src/lib.rs || sed -i 's|^pub mod game;|pub mod android_seam;\npub mod game;|' crates/horizon-client/src/lib.rs
-          sed -i 's|horizon-game = { path = "../horizon-game" }|horizon-game = { path = "../horizon-game", default-features = false, features = ["audio", "horizon-extras", "system-allocator"] }|' crates/horizon-official/Cargo.toml
-          
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            minecraft-rust/horizon-nightly/target
-            /tmp/mc-prepare
-          key: minecraft-rust-${{ hashFiles('minecraft-rust/horizon-nightly/Cargo.lock') }}
-          restore-keys: minecraft-rust-
+          git apply ../patches/horizon-android-seam.patch
+          grep -q 'main: give_menu_look' crates/horizon-game/src/lib.rs
+          grep -A2 'Android seam: the shell runs the engine' crates/horizon-guest-stack/src/lib.rs | grep -q 'return Ok(())'
+          git diff --stat
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -71,25 +62,24 @@ jobs:
           urllib.request.urlretrieve(version['assetIndex']['url'], '/tmp/mc-prepare/assets/indexes/26.4.1.json')
           import os
           for lib in version.get('libraries', []):
-              artifact = (lib.get('downloads') or {}).get('artifact')
-              if not artifact or not artifact.get('path') or not artifact.get('url'):
+              art = lib.get('downloads', {}).get('artifact')
+              if not art:
                   continue
-              dest = '/tmp/mc-prepare/libraries/' + artifact['path']
+              dest = '/tmp/mc-prepare/libraries/' + art['path']
               os.makedirs(os.path.dirname(dest), exist_ok=True)
-              if not os.path.exists(dest):
-                  urllib.request.urlretrieve(artifact['url'], dest)
+              urllib.request.urlretrieve(art['url'], dest)
           index = json.load(open('/tmp/mc-prepare/assets/indexes/26.4.1.json'))
           for obj in index.get('objects', {}).values():
               h = obj['hash']
               dest = f'/tmp/mc-prepare/assets/objects/{h[:2]}/{h}'
+              if os.path.exists(dest):
+                  continue
               os.makedirs(os.path.dirname(dest), exist_ok=True)
-              if not os.path.exists(dest):
-                  urllib.request.urlretrieve(f'https://resources.download.minecraft.net/{h[:2]}/{h}', dest)
-          print('libraries dan asset objects terunduh')
-          print('client/server/asset index terunduh')
+              urllib.request.urlretrieve(f'https://resources.download.minecraft.net/{h[:2]}/{h}', dest)
+          print('client/server/asset index/libraries/objects terunduh')
           PY
           cd minecraft-rust/horizon-nightly
-          cargo run --release -p horizon-prepare -- --prepare \
+          cargo run --release -p horizon-prepare -- \
             --client-jar /tmp/mc-prepare/client.jar \
             --server-jar /tmp/mc-prepare/server.jar \
             --version-json /tmp/mc-prepare/26.4.1.json \
@@ -98,10 +88,11 @@ jobs:
             --root . \
             --output /tmp/horizon-resources-26.4.1
           ls /tmp/horizon-resources-26.4.1 | head -40
-          cd /tmp/horizon-resources-26.4.1 && zip -qr /tmp/horizon-tables.zip . -x 'assets/*' 'data/*'
-
-          cd "$GITHUB_WORKSPACE" && mkdir -p minecraft-rust/zalith1/ZalithLauncher/src/main/assets && cp /tmp/horizon-tables.zip minecraft-rust/zalith1/ZalithLauncher/src/main/assets/horizon-tables.zip && ls -lh minecraft-rust/zalith1/ZalithLauncher/src/main/assets/horizon-tables.zip
-
+          mkdir -p ../zalith1/ZalithLauncher/src/main/assets
+          cd /tmp/horizon-resources-26.4.1
+          zip -qr "$GITHUB_WORKSPACE/minecraft-rust/zalith1/ZalithLauncher/src/main/assets/horizon-tables.zip" \
+            -x "assets/*" "data/*"
+          ls -lh "$GITHUB_WORKSPACE/minecraft-rust/zalith1/ZalithLauncher/src/main/assets/horizon-tables.zip"
       # SDK sudah terpasang di runner ubuntu; JANGAN pakai
       # android-actions/setup-android (gagal "Failed to find package
       # 'tools'" di proyek Horizon, run 50611254827). Pakai sdkmanager
@@ -146,11 +137,6 @@ jobs:
             -in minecraft-rust/ci/zalith1-horizon-release.keystore.enc \
             -out /tmp/zalith1-release.keystore -pass env:HORIZON_KEYSTORE_PASSWORD
           chmod 600 /tmp/zalith1-release.keystore
-      - name: Setup Java 17 untuk Gradle
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
       - name: Build APK release (label Minecraft)
         working-directory: minecraft-rust/zalith1
         env:
@@ -178,5 +164,5 @@ jobs:
         run: |
           gh release create "minecraft-rust-${{ github.run_number }}" /tmp/minecraft.apk \
             --title "Minecraft Rust ${{ github.run_number }}" \
-            --notes "Horizon Nightly 2026-12-24-ee172b7 tertanam, Minecraft 26.4.1" || \
+            --notes "Horizon Nightly 2026-12-25-0342a42 tertanam, Minecraft 26.4.1" || \
           gh release upload "minecraft-rust-${{ github.run_number }}" /tmp/minecraft.apk --clobber

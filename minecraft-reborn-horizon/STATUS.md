@@ -79,8 +79,9 @@ Terakhir diperbarui: 2026-12-27 malam (run 52102117257 commit 301bac1: cargo che
   secret belum lengkap = signing dilewati dengan pesan jelas menyebut
   yang kurang, compile tidak digagalkan. Tidak ada debug key, tidak ada
   keystore dibuat di CI, tidak ada fallback diam-diam. Job
-  `pack-facts` dan `assemble-check` dari file Ben lewat release asset
-  privat repo sendiri. Tanpa aset Minecraft di repo.
+  `prepare-facts`/`assemble-check`: lihat seksi Jalur resources di
+  bawah (download resmi Mojang di dalam CI, tanpa upload file Mojang).
+  Tanpa aset Minecraft di repo.
 - `tools/` (apply-patches, package-apk, verify-apk), `TESTING.md`
   (checklist Tahap 2 + daftar tes ulang), `README.md`.
 - Audio mati default Tahap 2 (feature `audio` off; cpal Android belum
@@ -242,11 +243,11 @@ build_number, password apksigner lewat env. Payload disinkronkan
    masuk repo/push/artifact publik) dan sudah dikemas siap CI:
    `private-assets/minecraft-inputs.tar.gz` (566.409.439 B, sha256
    `ce351c65e7040a1b38e01734fcbf16c23e8b0364876a9ef677dcf201afc1d6da`,
-   isi `minecraft/` + `server.jar`, 5.887 entri). Sisa langkahnya
-   hanya transfer ke CI: upload tarball itu sebagai asset release
-   privat/draft repo Ben, isi tag-nya ke input workflow, hapus release
-   sesudah facts jadi; atau taruh hasil facts/assemble langsung ke
-   folder `input/` HP sesuai READ-ME.
+   isi `minecraft/` + `server.jar`, 5.887 entri). Tarball itu TIDAK
+   di-upload ke mana pun: repo `efxd29/build-anything` publik, dan jalur
+   resources yang dipilih (seksi di bawah) tidak membutuhkannya lagi --
+   CI download file terpin yang sama dari CDN resmi Mojang, paket HP
+   dikemas lokal dari salinan privat ini.
 3. Package id: **selesai, `com.mojang`**. HP target: sudah diketahui.
    Azure app id: belum diberikan, tidak dibutuhkan Tahap 2, jangan
    ditulis di repo.
@@ -311,3 +312,149 @@ di dalam APK hanya perlu untuk extractNativeLibs=false). Tradeoff
 tercatat: backtrace crash kehilangan file:line (lokasi panic tetap);
 split-debuginfo ditinjau lagi di Tahap 5. Ukuran hasil perbaikan belum
 terbukti sampai compile berikutnya.
+
+
+## Install HP pertama: paket tidak valid (2026-12-27 22:09 WITA)
+
+Ben install `Minecraft-6.apk` (64,14 MB, run 52111710054 signed sukses)
+→ "Aplikasi tidak diinstal karena paket tampaknya tidak valid".
+
+Audit konfigurasi: urutan zipalign→apksigner benar, apksigner verify
+--verbose hijau di CI, minSdk 26/targetSdk 33, hasCode=false +
+NativeActivity lib_name=minecraft benar, .so deflated +
+extractNativeLibs=true sah, versionCode 6. Penyebab paling terbukti:
+app lama package `com.mojang` yang sama dari project Minecraft
+sebelumnya masih terinstall di HP dengan kunci signing berbeda;
+kunci CI baru ini pertama kali dibuat, jadi Android menolak update
+beda tanda tangan sebagai paket tidak valid. Fix di HP: uninstall
+app Minecraft lama (com.mojang) dulu, baru install Minecraft-6.apk.
+Verify CI diperkuat apksigner verify --verbose --print-certs supaya
+digest sertifikat tercatat tiap build. Belum terbukti sampai Ben
+uninstall + install ulang.
+
+## Jalur resources dipilih + diimplementasikan (2026-12-27 malam)
+
+Fakta pemicu: Minecraft-6 terinstall+terbuka di Note 20, layar
+"No prepared game files", resources kosong. Tiga pilihan dievaluasi:
+
+1. **Input terenkripsi ke CI: ditolak.** Repo publik; ciphertext
+   566 MB di release tetap distribusi file Mojang yang keamanannya
+   bergantung password, dan koordinator tidak tahu password secret Ben
+   untuk mengenkripsi (mengarang password dilarang). Lebih buruk dari
+   pilihan terpilih di semua sisi.
+2. **Paket input siap HP: DIPILIH, digabung download resmi di CI.**
+   Bukti kunci: (a) version JSON Ben memuat URL resmi piston-data
+   client/server + asset index piston-meta, semua SHA-1 cocok
+   research-lock pin (manifest `2e78ccd2...`, client `c51ee711...`,
+   server `20079a47...`, index 36 `0ce67b61...`), jadi CI Ben bisa
+   download file terpin persis dari Mojang sendiri -- tidak ada file
+   Mojang di-upload ke repo/release/artifact publik, tidak ada secret
+   baru, tidak ada langkah Ben untuk facts. (b) Facts = tabel hitungan
+   saja, tanpa kode/aset/jar Mojang (docs/prepare-without-java.md),
+   jadi artifact facts boleh; assembled resources berisi aset Mojang
+   jadi job assemble-check sekarang verify-only, upload-nya dihapus.
+   (c) Assemble di HP hanya menyalin subset asset store
+   panorama/fonts/packs/languages: 159 objek, 99.813.372 byte (bukan
+   5.404 objek/485 MB; sounds 384 MB terpisah, audio mati Tahap 2).
+   Paket zip input (jar+index 36+subset, tanpa facts) sudah dibangun
+   dan terverifikasi lokal: 60.559.073 byte, sha256
+   `f568cdee...beadf`, di `private-assets/` (jangan kirim versi
+   no-facts ini ke Ben). Sesudah CI facts jadi, koordinator menjalankan
+   `app/tools/make-input-package.py --facts <facts.zip>` menghasilkan
+   paket lengkap, mengirimnya ke Ben privat, Ben ekstrak satu zip ke
+   `0/games/com.mojang/` lalu buka app (Minecraft-6 yang sudah
+   terinstall sudah bisa; APK baru tidak wajib untuk title).
+3. **Download otomatis di app dari Mojang: ditunda, bukan ditolak.**
+   Benar untuk jangka panjang (update/circle), tapi malam ini berarti
+   kode downloader+TLS+sha1 baru, siklus compile baru, dan gerbang
+   kepemilikan (login Microsoft/Azure id belum ada; aset tidak boleh
+   terbuka tanpa kepemilikan). Paket pilihan 2 sampai title lebih
+   cepat dengan APK yang sudah terbukti terbuka.
+
+Perubahan: workflow `prepare-facts`/`assemble-check` download resmi
+via `app/tools/fetch-mojang-inputs.py` (seleksi libraries linux
+terbukti persis 67 file salinan privat Ben; dry-run lokal cocok pin:
+client 42.629.497, server 64.187.408, libraries 84.617.606/67,
+objects all 485.393.412/5.404, subset assemble 99.813.372/159),
+dispatch default prepare+assemble true, input `build_apk` untuk run
+prepare-saja, `prepare_inputs_release` dihapus. Shell index diperbaiki
+26.json (contoh docs upstream) -> 36.json (id asli 26.4.1; shell lama
+tetap menerima satu JSON apa pun, jadi Minecraft-6 tidak rusak).
+Workflow duplikat basi `app/.github/workflows/build.yml` dihapus
+(kanonis payload root repo; duplikat itu masih memuat upload resources
+Mojang). Belum terbukti: run CI prepare/assemble pertama, facts size,
+assemble+title di HP. Risiko dicatat: artifact facts di repo publik
+bisa diunduh siapa pun yang login selama belum dihapus koordinator
+(tabel hitungan saja; keputusan publish facts upstream masih terbuka,
+jadi hapus artifact segera sesudah paket dibuat); paket HP berisi file
+Mojang milik Ben, kirim privat saja dan link-nya jangan disebar.
+
+## Jalur C: login + download pertama (2026-12-27 malam, kode saja)
+
+Modul terpisah `app/src/account.rs` + `app/src/download.rs` +
+`app/ACCOUNT-DOWNLOAD.md`, wiring tipis di `lib.rs` (template config
+Azure, store akun, log `first-run state`, session/`--name` ke engine;
+tidak ada download otomatis, menu Jalur B yang menggambar + memicu).
+Microsoft device-code mengikuti pola launcher desktop Horizon resmi di
+pin (devicecode → polling → Xbox → XSTS → Minecraft → entitlements →
+profil, refresh <1 jam, session file sekali-baca 0600 persis format
+desktop). Ely.by via API resmi authserver.ely.by (authenticate/refresh/
+invalidate, 2FA `password:token`, password tidak disimpan); offline =
+username tervalidasi. Token tersegel ChaCha20-Poly1305 di storage
+internal (0600), `accounts.json` hanya data publik. Download pertama
+hanya untuk Microsoft pemilik Java Edition yang diverifikasi segar ke
+Minecraft services sebelum fetch; Ely.by/offline ditolak di modul dan
+jalurnya import file sendiri. Sumber hanya Mojang resmi (piston-meta
+terpin SHA-1 research-lock, piston-data, resources.download), tiap file
+cek ukuran+SHA-1, `.part`+Range resume, scope Essential (subset assemble
+panorama/font/packs/bahasa) sebelum Full (semua objek+sounds),
+libraries Java tidak diunduh. Assemble shell sekarang juga menerima
+jar+index hasil download. Azure app id Ben BELUM diberikan: konfigurasi
+`0/games/com.mojang/config/microsoft-client-id.txt` (dibuat berisi
+instruksi) atau variabel build `MINECRAFT_MSA_CLIENT_ID`, tidak ditulis
+di repo; app juga harus lolos review Mojang. Belum terbukti: compile
+Actions dengan dependency baru, login Microsoft/Ely.by asli, download +
+resume nyata di HP, session diterima engine/join online-mode, server
+online-mode Ely.by (butuh session service engine, belum dibuat —
+Ely.by/offline launch `--name`). Detail + risiko: ACCOUNT-DOWNLOAD.md.
+
+
+## Jalur B: menu launcher dari inventaris APK acuan (2026-12-27 malam, kode saja)
+
+APK acuan Zalith Reborn `1.4.4.0-TOWO` diunduh hanya untuk inventaris
+tampilan/fitur (330.065.344 byte, SHA-256
+`29d9a74e...48f8e`, lokal di `reference/`, tidak ikut payload/push).
+Checklist bukti `MENU-INVENTORY.md`: **314 item** — 107 implemented,
+4 implemented-editor, 1 implemented-launcher, 61 adapted, 78 stored-not-applied,
+35 not yet, 28 PRD-excluded. Tidak ada klaim screenshot-match/100%.
+
+Menu Rust baru `app/src/menu.rs` dirender software-framebuffer lewat
+`ANativeWindow_lock` + polling android-activity yang sudah dilink winit;
+tidak consume winit event loop sebelum game, tidak tambah egui/wgpu kedua.
+Layar: Home, Account, Settings 5 tab/62 setting, Version list/manager/config
+(satu entri nightly 26.4.1), Download resource/world/shader, Files, .hmod,
+Control Manager/Editor, Custom Background/Mouse, About, Controller Remap,
+Logs, notice/dialog, keyboard layar sendiri. Akun memakai store Jalur C
+(Microsoft device-code + cancel, Ely.by + 2FA, offline), bukan store kedua.
+First-run final (penegasan Ben 22:26): install -> layar login -> sesudah
+login Microsoft pemilik download Mojang Essential jalan OTOMATIS di layar
+download khusus (fase/file/byte/% dari `download::Progress`, cancel/resume)
+-> selesai langsung assemble + masuk game, tanpa tekan Launch Game lagi dan
+tanpa paket manual. Facts dibundel di dalam APK sebagai asset oleh CI
+(`build-apk` needs `prepare-facts`, cache per pin+versi) dan diekstrak app
+ke internal storage; paket input manual hanya jembatan tes title screen.
+Azure app id diinjeksikan dari repository variable
+`MINECRAFT_MSA_CLIENT_ID` (tidak di repo); kosong = Microsoft
+not-configured. Ely.by/offline tidak bisa download file Mojang: sesudah
+login mereka diarahkan tambah Microsoft pemilik atau import file sendiri;
+bila akun Microsoft pemilik juga tersimpan, download tetap otomatis lalu
+main sebagai akun terpilih. Render distance + worker threads diterapkan; setting lain yang
+belum menyentuh engine ditandai stored-not-applied di inventaris.
+
+Belum terbukti: compile Actions untuk menu/dependency langsung
+`flate2`/`png` + API android-activity/NativeWindow, menu tampil/sentuh di
+Note 20, login/download asli, Play masuk Horizon sesudah menu. Belum dibuat:
+overlay sentuh/virtual mouse/gyro/gesture/hotbar/floating game menu di
+dalam game, banyak efek setting engine, filter/kategori/sort/detail/
+dependency download, search world online, SAF/share/browser intent.
+Compile hanya Actions; tidak compile lokal, tidak push dari jalur ini.

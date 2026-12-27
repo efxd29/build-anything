@@ -82,3 +82,42 @@ Tidak ditemukan asumsi API yang salah secara fungsional. Satu bug nyata
 (panic unwind) ditemukan dan diperbaiki sebelum compile pertama, plus
 celah verifikasi/pinning ditutup. Sisanya adalah risiko compile pertama
 yang memang hanya bisa diputuskan GitHub Actions + tes HP, bukan audit.
+
+
+## Addendum menu Jalur B (2026-12-27 malam)
+
+- Menu tidak compile lokal (PRD). Risiko pertama di Actions: API persis
+  android-activity 0.6.1 (`native_window`, `NativeWindow::ptr`, varian
+  `MainEvent::Resume`, input event/action/keycode), FFI
+  `ANativeWindow_lock/unlockAndPost/setBuffersGeometry/getWidth/getHeight`,
+  dan borrow/layout kode menu 4 ribu baris.
+- Dependency langsung baru hanya `flate2` + `png`; `ureq`/`serde_json`
+  sudah dependency Jalur C. Semua ada di graph pin, tetapi workflow seed
+  `Cargo.lock` dari upstream lalu `cargo generate-lockfile` + `--locked`:
+  resolusi feature/version tetap harus dibuktikan run Actions.
+- Risiko runtime: polling menu sebelum winit event loop game, format/stride
+  framebuffer RGBA/RGB565, suspend/resume window, sentuh/scroll/long-press,
+  thread auth/download, dan Play sesudah menu. Semua butuh tes Note 20.
+- Inventaris jujur di `MENU-INVENTORY.md` (314 item): in-game overlay,
+  virtual mouse, gyro, gesture, hotbar, floating game menu, dan 78 setting/
+  perilaku stored-not-applied belum selesai; jangan klaim menu 100%.
+
+## Addendum first-run final + facts terbundel (2026-12-27 22:26)
+
+- `AndroidApp::asset_manager().open(&CString)` + `Read` untuk ekstrak
+  `assets/horizon-facts-26.4.1.zip`: nama method mengikuti docs
+  android-activity 0.6 (AssetManager aplikasi, lifetime static), tetapi
+  tipe persis `ndk::asset::AssetManager/Asset` tidak dinamai di kode;
+  tetap harus dibuktikan compile Actions + tes HP.
+- Workflow: `build-apk` sekarang `needs: prepare-facts`, facts di-cache
+  per pin+versi, dibundel `package-apk.sh` (`FACTS_PATH`) dan diverifikasi
+  `EXPECT_FACTS=1`. Kegagalan prepare-facts (download Mojang/Java exporter)
+  sekarang memblokir APK final dengan sengaja: APK tanpa facts akan
+  memaksa paket manual, yang Ben larang sebagai cara final.
+- Azure app id dari repository variable `MINECRAFT_MSA_CLIENT_ID` masuk
+  lewat `option_env!`; `app/build.rs` menyatakan
+  `rerun-if-env-changed` supaya ganti variable tidak memakai cache lama.
+  Variable kosong = Microsoft not-configured, bukan compile gagal.
+- Ukuran facts belum terukur: APK bertambah sebesar facts zip (stored).
+  Keputusan publish facts upstream masih terbuka; facts hanya tabel
+  hitungan tanpa kode/aset/jar Mojang, pemakaian pribadi sesuai PRD.

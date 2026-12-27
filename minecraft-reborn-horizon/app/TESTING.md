@@ -31,12 +31,18 @@ bawah dan dites lagi di setiap build berikutnya.
 - [ ] App terbuka landscape, tidak force-close.
 - [ ] Layar no-resources upstream tampil jelas (bukan hitam, bukan
       crash diam).
-- [ ] `Android/data/com.mojang/files/Minecraft/input/READ-ME.txt` ada dan
-      isinya sesuai path nyata di HP.
-- [ ] Log ada dan bisa diambil:
-      `.../Minecraft/home/logs/shell.log` dan `latest.log`.
-- [ ] Folder `game/`, `home/`, `input/` terbentuk di
-      `Android/data/com.mojang/files/Minecraft/`.
+- [ ] Folder user terbentuk di `/storage/emulated/0/games/com.mojang/`
+      berisi `logs/`, `crash-reports/`, `resourcepacks/`, `hmods/`,
+      `input/`; `input/READ-ME.txt` ada dan isinya sesuai path nyata.
+- [ ] Log ada dan bisa diambil dari `games/com.mojang/logs/`:
+      `shell.log` dan `latest.log`.
+- [ ] Kalau all-files access belum diberi: app tetap terbuka (tidak
+      crash), folder fallback
+      `Android/data/com.mojang/files/games/com.mojang/` terbentuk dengan
+      subfolder sama, dan log + READ-ME menyebut alasan fallback-nya.
+- [ ] Data besar (resources hasil assemble, saves) ada di storage
+      internal app, bukan di folder eksternal; folder eksternal tetap
+      kecil.
 
 ## C. Resources jalur B (facts + file Ben, assemble di HP)
 
@@ -56,7 +62,7 @@ Isi `input/` sesuai READ-ME: `horizon-facts-26.4.1.zip`,
 - [ ] Resources rusak/kurang: log menyebut persis yang hilang, layar
       no-resources tampil, tidak crash loop.
 
-## E. Sentuh dan lifecycle (jembatan Tahap 2, bukan kontrol Reborn)
+## E. Sentuh dan lifecycle (jembatan Tahap 2, bukan kontrol sentuh Minecraft)
 
 - [ ] Sentuh tombol title bekerja sebagai klik mouse (jari pertama).
 - [ ] Seret jari menggerakkan cursor; lepas jari melepas klik.
@@ -74,7 +80,7 @@ Isi `input/` sesuai READ-ME: `horizon-facts-26.4.1.zip`,
 - Audio mati di build Tahap 2 default (feature `audio` off; cpal Android
   belum terbukti). Diamnya game bukan bug Tahap 2 dan bukan bukti audio
   jalan. Build dengan input `audio=true` dites terpisah.
-- Keyboard layar, kontrol Reborn, login Microsoft, multiplayer: belum
+- Keyboard layar, kontrol sentuh Minecraft, login Microsoft, multiplayer: belum
   ada, bukan kriteria Tahap 2.
 - Splitscreen di HP: belum ditangani.
 

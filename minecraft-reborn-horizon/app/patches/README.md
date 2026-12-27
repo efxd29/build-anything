@@ -27,7 +27,7 @@ dan test-nya) karena PRD melarang 0% port Android pihak lain. Termasuk:
 
 Sesudah patch ini, grep "Adapted from Starling" di tree ter-patch hanya
 menyisakan komentar di file pengganti yang menjelaskan penghapusan.
-Kontrol sentuh Reborn ditulis sendiri di Tahap 3/4; patch 0004 hanya
+Kontrol sentuh Minecraft ditulis sendiri di Tahap 3/4; patch 0004 hanya
 memberi jembatan sentuh-sebagai-mouse sementara untuk title screen.
 
 ## 0002-android-event-loop-and-argv.patch
@@ -76,7 +76,7 @@ patch ini wajib ditinjau dan bagian lifecycle-nya dibuang/diganti.
   jangan tick/render ke surface yang sudah diambil Android.
 - Sentuh-sebagai-mouse sementara: jari pertama = pointer mouse
   (down = klik kiri, move = gerak cursor, up/cancel = lepas), jari lain
-  diabaikan. Ini bukan kontrol Reborn; kontrol penuh Tahap 3/4.
+  diabaikan. Ini bukan kontrol sentuh Minecraft; kontrol penuh Tahap 3/4.
 
 ## Verifikasi
 

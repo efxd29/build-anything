@@ -1,6 +1,6 @@
-# STATUS — Minecraft (Zalith Reborn + Horizon)
+# STATUS — Minecraft
 
-Terakhir diperbarui: 2026-12-27 malam (audit risiko compile pertama selesai, payload siap, belum dipush).
+Terakhir diperbarui: 2026-12-27 malam (compile pertama GAGAL, fix siap push commit susulan).
 
 ## Tahap
 - **Tahap 1 (riset + rencana port): selesai** — `PORT-PLAN.md`.
@@ -38,8 +38,19 @@ Terakhir diperbarui: 2026-12-27 malam (audit risiko compile pertama selesai, pay
 
 ## Yang siap push (di `app/`)
 - `src/lib.rs` — shell dari nol: cdylib `android_main` NativeActivity,
-  folder `Android/data/com.mojang/files/Minecraft/{game,home,input}`,
-  log/crash ke `home/logs` + `home/crash-reports`, `input/READ-ME.txt`,
+  folder eksternal user `/storage/emulated/0/games/com.mojang/`
+  (`logs/`, `crash-reports/`, `resourcepacks/`, `hmods/`, `input/`,
+  juga `--home` engine; perintah Ben 2026-12-27, konsep ZaRust: folder
+  eksternal kecil, data download/assemble + game dir besar di storage
+  internal app, `game/resourcepacks`+`game/mods` internal di-symlink
+  ke eksternal bila bisa), log/crash ke `logs/` + `crash-reports/`
+  eksternal, `input/READ-ME.txt` tiap start. Android 13 scoped
+  storage + NativeActivity `hasCode=false` tidak bisa minta izin
+  runtime: `MANAGE_EXTERNAL_STORAGE` dideklarasikan di manifest
+  supaya Ben bisa memberi all-files access di Settings; sebelum
+  diberi, shell fallback ke
+  `Android/data/com.mojang/files/games/com.mojang/` (subfolder sama)
+  dan mencatat alasan di log + READ-ME, tidak crash,
   assemble resources tanpa Java (jalur facts+jar+index) atau
   pre-assembled `input/resources`, layar no-resources upstream + log
   jelas bila resources belum ada, injeksi argv/path, stack sendiri
@@ -88,8 +99,32 @@ sesudah seed lockfile + `cargo check` graph app sebenarnya, validasi
 build_number, password apksigner lewat env. Payload disinkronkan
 (20 file termasuk COMPILE-AUDIT.md).
 
+## Compile pertama: GAGAL (2026-12-27 malam) + fix
+- Push pertama masuk main sebagai commit `3244673`; Actions run
+  `52099399441`, job `build-apk` gagal di step Cargo check (4m8s):
+  `error[E0433]: unresolved crate jni` di `app/src/lib.rs:50`
+  (`use jni::objects::{GlobalRef, JObject};`).
+- Root cause: shell versi terpush memakai crate `jni` (akses activity
+  untuk izin storage/folder eksternal) tapi `app/Cargo.toml` tidak
+  mendeklarasikan dependency `jni` — audit statis melewatkannya karena
+  fokus asumsi API, bukan kelengkapan dependency terhadap import.
+- Fix (sudah di app/ + payload, siap commit susulan): pemakaian `jni`
+  dihapus total, bukan ditambah dependency. Folder eksternal baru
+  `/storage/emulated/0/games/com.mojang` (perintah Ben 2026-12-27)
+  tidak butuh JNI: `MANAGE_EXTERNAL_STORAGE` dideklarasikan di
+  manifest, Ben memberi all-files access di Settings, sebelum diberi
+  shell fallback ke folder app-specific dan mencatat alasannya.
+  Grep membuktikan nol `jni::`/`use jni` di app/src + payload, dan
+  semua crate yang dipakai lib.rs (winit, libc, horizon-game,
+  horizon-prepare, horizon-client) terdeklarasi di Cargo.toml.
+  Catatan versi bila suatu saat JNI benar-benar dibutuhkan:
+  android-activity 0.6.1 di Cargo.lock pin memakai jni 0.22.5
+  (lock juga memuat jni 0.21.1 dari dependency lain) — jangan tebak.
+- Commit susulan yang sama membawa perubahan branding Minecraft/Mojang
+  dan folder `0/games/com.mojang` yang belum terpush.
+
 ## Belum terbukti
-1. Compile pertama di Actions: konfigurasi persis app ini (game +
+1. Compile di Actions sesudah fix jni: konfigurasi persis app ini (game +
    extras/friends, prepare, mod-host/wasmtime, audio cpal off default)
    belum pernah di-compile Android di mana pun; upstream hanya client
    `--no-default-features`. Link cdylib + DT_NEEDED nyata juga belum.
@@ -177,3 +212,13 @@ diunduh dari internet — disalin dari VPS Instabox Ben sendiri via SSH
 atas perintah Ben, disimpan privat di `private-assets/` (gitignored),
 Azure app id tidak dikarang, `PRD.md` tidak diubah
 (sha256 `882ad5c2…c050`).
+
+## Branding (perintah Ben 2026-12-27 malam)
+Semua branding Zalith Reborn/Zalith Launcher di app dibersihkan: nama
+app Minecraft, package `com.mojang` (satu-satunya identifier com.*,
+tidak ada com.* lain di app/payload), komentar manifest/Cargo/icon/
+patch/workflow diganti Minecraft. `PRD.md` Ben tidak diubah; sebutan
+Zalith Reborn di PRD/PORT-PLAN/COMPILE-AUDIT adalah konteks acuan
+menu, bukan branding app. Kandidat rename sesudah push selesai:
+folder `minecraft-reborn-horizon` dan workflow
+`minecraft-reborn-build.yml` (belum di-rename, push lagi jalan).

@@ -6,7 +6,11 @@
 //! no Java or Kotlin in this app; the only entry point is [`android_main`].
 //!
 //! What this shell does, in order:
-//! 1. Resolves the app folders (internal data, external app-specific files).
+//! 1. Resolves the app folders: big downloaded/assembled data stays in
+//!    internal app storage; the small user-facing folder is
+//!    `/storage/emulated/0/games/com.mojang` (logs, crash-reports,
+//!    resourcepacks, hmods, input), falling back to the app-specific
+//!    external folder when Android refuses the shared path.
 //! 2. Opens the shell log + panic hook so a failed boot is never a silent
 //!    black screen (PRD section 8).
 //! 3. Prepares resources: uses a pre-assembled `input/resources/` folder if
@@ -88,18 +92,61 @@ fn unix_seconds() -> u64 {
         .unwrap_or(0)
 }
 
-/// The folders this shell owns. `game_dir`/`home` live in external
-/// app-specific storage when available so Ben can reach saves and logs with
-/// a file manager or USB without any storage permission; assembled
-/// resources (tens of thousands of small files) stay internal for speed.
+/// Shared external folder Ben asked for (2026-12-27): logs, resource
+/// packs, `.hmod` files and input live here where a file manager reaches
+/// them, while the big downloaded/assembled data stays in internal app
+/// storage (the ZaRust split: small external folder, big internal data).
+const SHARED_EXTERNAL: &str = "/storage/emulated/0/games/com.mojang";
+
+/// The folders this shell owns.
+///
+/// - `external` (`/storage/emulated/0/games/com.mojang` when Android
+///   allows it): `logs/`, `crash-reports/`, `resourcepacks/`, `hmods/`,
+///   `input/`. This is also the engine `--home`, so its own
+///   `logs/latest.log` and `crash-reports/` land in the same place.
+/// - `game_dir` and `resources` stay in internal app storage: saves and
+///   the tens of thousands of assembled resource files are the big data,
+///   and internal storage is fast and always writable.
+/// - `game_dir/resourcepacks` and `game_dir/mods` are symlinks to the
+///   external `resourcepacks/` and `hmods/` when the filesystem allows
+///   it, so the engine reads user packs/mods from the external folder.
+///
+/// Android 13 scoped storage: a NativeActivity with `hasCode="false"`
+/// cannot ask for a runtime permission or open the all-files-access
+/// settings screen by itself, so writing the shared path may be refused
+/// until Ben grants all-files access in system Settings. That refusal is
+/// never a crash: the shell falls back to the app-specific external
+/// folder (`Android/data/com.mojang/files/games/com.mojang`, same
+/// subfolders, no permission needed) and records why in the log and in
+/// `input/READ-ME.txt`.
 struct Folders {
     internal: PathBuf,
-    /// `Android/data/com.mojang/files/Minecraft` (or internal fallback).
+    /// User-facing root: shared `games/com.mojang` or the fallback.
     external: PathBuf,
+    /// True when `external` is the shared path, false on fallback.
+    external_shared: bool,
+    /// Why the fallback was taken (empty when shared worked).
+    external_note: String,
     game_dir: PathBuf,
     home: PathBuf,
     input: PathBuf,
     resources: PathBuf,
+}
+
+/// Creates `root` plus the user subfolders and proves writability with a
+/// probe file (a folder can exist yet refuse writes under scoped
+/// storage). Returns the first error verbatim for the log.
+fn prepare_external(root: &Path) -> Result<(), String> {
+    for sub in ["logs", "crash-reports", "resourcepacks", "hmods", "input"] {
+        let dir = root.join(sub);
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    let probe = root.join(".write-test");
+    fs::write(&probe, b"minecraft")
+        .map_err(|e| format!("cannot write {}: {e}", probe.display()))?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
 }
 
 impl Folders {
@@ -110,34 +157,82 @@ impl Folders {
         let internal = app
             .internal_data_path()
             .ok_or("Android gave no internal data path")?;
-        let external_root = app.external_data_path().unwrap_or_else(|| internal.clone());
-        let external = external_root.join("Minecraft");
+        let shared = PathBuf::from(SHARED_EXTERNAL);
+        let (external, external_shared, external_note) = match prepare_external(&shared) {
+            Ok(()) => (shared, true, String::new()),
+            Err(shared_err) => {
+                // Fallback: same games/com.mojang shape inside the
+                // app-specific external folder, which needs no
+                // permission; internal storage is the last resort.
+                let base = app.external_data_path().unwrap_or_else(|| internal.clone());
+                let fallback = base.join("games").join("com.mojang");
+                prepare_external(&fallback).map_err(|fallback_err| {
+                    format!(
+                        "shared folder refused ({shared_err}) and fallback {}                          also failed: {fallback_err}",
+                        fallback.display()
+                    )
+                })?;
+                let note = format!(
+                    "shared folder {SHARED_EXTERNAL} is not writable yet                      ({shared_err}); using {} instead. Grant Minecraft                      all-files access in Android Settings > Apps >                      Minecraft > Permissions to use the shared folder.",
+                    fallback.display()
+                );
+                (fallback, false, note)
+            }
+        };
         let folders = Self {
-            game_dir: external.join("game"),
-            home: external.join("home"),
+            game_dir: internal.join("game"),
+            home: external.clone(),
             input: external.join("input"),
             resources: internal.join("resources").join(MINECRAFT_VERSION),
             internal,
             external,
+            external_shared,
+            external_note,
         };
         for dir in [
-            &folders.external,
             &folders.game_dir,
-            &folders.home,
-            &folders.home.join("logs"),
-            &folders.home.join("crash-reports"),
-            &folders.input,
             &folders.internal.join("resources"),
         ] {
             fs::create_dir_all(dir)
                 .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
+        folders.link_user_folders();
         Ok(folders)
+    }
+
+    /// Points the engine's pack/mod folders at the external ones.
+    /// Best-effort: if a symlink cannot be made (or a real folder is
+    /// already there), the engine simply uses its internal folder and
+    /// the external folder stays for manual file management; either way
+    /// it is logged, never fatal.
+    fn link_user_folders(&self) {
+        for (link_name, target) in [
+            ("resourcepacks", self.external.join("resourcepacks")),
+            ("mods", self.external.join("hmods")),
+        ] {
+            let link = self.game_dir.join(link_name);
+            if link.symlink_metadata().is_ok() {
+                continue;
+            }
+            #[cfg(unix)]
+            match std::os::unix::fs::symlink(&target, &link) {
+                Ok(()) => eprintln!(
+                    "Minecraft shell: {} -> {}",
+                    link.display(),
+                    target.display()
+                ),
+                Err(e) => eprintln!(
+                    "Minecraft shell: cannot link {} -> {}: {e};                      the engine will use its internal {link_name} folder",
+                    link.display(),
+                    target.display()
+                ),
+            }
+        }
     }
 }
 
 fn install_log_and_panic_hook(folders: &Folders) {
-    let log_path = folders.home.join("logs").join("shell.log");
+    let log_path = folders.external.join("logs").join("shell.log");
     match OpenOptions::new().create(true).append(true).open(&log_path) {
         Ok(file) => {
             if let Ok(mut slot) = SHELL_LOG.lock() {
@@ -147,7 +242,7 @@ fn install_log_and_panic_hook(folders: &Folders) {
         Err(e) => eprintln!("Minecraft shell: cannot open {}: {e}", log_path.display()),
     }
     if let Ok(mut slot) = CRASH_DIR.lock() {
-        *slot = Some(folders.home.join("crash-reports"));
+        *slot = Some(folders.external.join("crash-reports"));
     }
     // Chain the previous hook so the panic still reaches logcat, and write a
     // file Ben can send. The engine installs its own crash reporting later
@@ -171,10 +266,27 @@ fn install_log_and_panic_hook(folders: &Folders) {
 /// Writes the human-readable input instructions next to where the files go,
 /// every start, so the folder explains itself on the phone.
 fn write_input_readme(folders: &Folders) {
+    let shared_note = if folders.external_shared {
+        String::new()
+    } else {
+        format!("\nNOTE: {}\n", folders.external_note)
+    };
     let text = format!(
         "Minecraft (Horizon {MINECRAFT_VERSION} nightly {HORIZON_PIN})\n\
+         {shared_note}\
          \n\
-         Put ONE of these here, then reopen the app:\n\
+         User folder (logs, resourcepacks, hmods, input):\n\
+         \x20  {external}\n\
+         \x20  logs/           shell.log + latest.log\n\
+         \x20  crash-reports/  crash files to send back\n\
+         \x20  resourcepacks/  put resource pack .zip files here\n\
+         \x20  hmods/          put .hmod files here\n\
+         \x20  input/          this folder, see below\n\
+         \n\
+         Big game data (downloaded/assembled resources, saves) stays in\n\
+         internal app storage on purpose, so this folder stays small.\n\
+         \n\
+         Put ONE of these in input/, then reopen the app:\n\
          \n\
          A) A pre-assembled resources folder (from the assemble CI job):\n\
          \x20  input/resources/horizon-resources.json  (+ the rest of that folder)\n\
@@ -183,15 +295,8 @@ fn write_input_readme(folders: &Folders) {
          \x20  input/horizon-facts-{MINECRAFT_VERSION}.zip   (from the pack-facts CI job)\n\
          \x20  input/{MINECRAFT_VERSION}.jar                  (your client jar)\n\
          \x20  input/assets/indexes/{ASSET_INDEX_NAME}        (your asset index)\n\
-         \x20  input/assets/objects/...                       (your asset store)\n\
-         \n\
-         This folder on the phone is:\n\
-         \x20  {}\n\
-         Game folder (saves, options.txt): {}\n\
-         Logs: {}\\logs\\shell.log and latest.log\n",
-        folders.input.display(),
-        folders.game_dir.display(),
-        folders.home.display(),
+         \x20  input/assets/objects/...                       (your asset store)\n",
+        external = folders.external.display(),
     );
     let _ = fs::write(folders.input.join("READ-ME.txt"), text);
 }
@@ -374,7 +479,7 @@ fn inject_launch_environment(folders: &Folders, resources: &Path) -> Result<(), 
         std::env::set_var(ARGS_ENV, joined);
         std::env::set_var("HORIZON_HOME", &folders.home);
         std::env::set_var("HOME", &folders.external);
-        std::env::set_var("XDG_DATA_HOME", folders.external.join(".local/share"));
+        std::env::set_var("XDG_DATA_HOME", folders.internal.join(".local/share"));
         // Keep the worker pool phone-sized until Tahap 3 tuning measures it
         // (crates/horizon-threads/src/lib.rs:52-64 at the pin reads this cap;
         // the Note 20 has 8 cores).
@@ -500,12 +605,16 @@ fn android_main(app: AndroidApp) {
     write_input_readme(&folders);
     log_line(&format!(
         "starting Minecraft shell: Horizon {MINECRAFT_VERSION} nightly {HORIZON_PIN}, \
-         internal={}, external={}, game={}, home={}",
+         internal={}, external={} (shared={}), game={}, home={}",
         folders.internal.display(),
         folders.external.display(),
+        folders.external_shared,
         folders.game_dir.display(),
         folders.home.display()
     ));
+    if !folders.external_note.is_empty() {
+        log_line(&folders.external_note);
+    }
     let resources = prepare_resources(&folders);
     if let Err(e) = inject_launch_environment(&folders, &resources) {
         log_line(&format!("cannot inject launch arguments: {e}"));

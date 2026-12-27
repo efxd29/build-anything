@@ -4,6 +4,8 @@
 #   - android:hasCode="false"
 #   - no .dex, .jar or .class entry anywhere in the APK
 #   - lib/arm64-v8a/libminecraft.so is present and exports android_main
+#   - EXPECT_FACTS=1: assets/horizon-facts-26.4.1.zip is bundled (final
+#     first-run flow; without it the player would need a manual package)
 # Usage: verify-apk.sh <apk> [unsigned|signed]
 #   unsigned: compile-proof artifact; zipalign is checked, apksigner is
 #             NOT run, and the APK must carry no signature entries.
@@ -34,6 +36,11 @@ echo "$ENTRIES" | grep -qx 'lib/arm64-v8a/libminecraft.so' \
   || fail "lib/arm64-v8a/libminecraft.so missing"
 echo "$ENTRIES" | grep -qx 'AndroidManifest.xml' \
   || fail "AndroidManifest.xml missing"
+if [ "${EXPECT_FACTS:-0}" = "1" ]; then
+  echo "$ENTRIES" | grep -qx 'assets/horizon-facts-26.4.1.zip' \
+    || fail "assets/horizon-facts-26.4.1.zip missing (facts not bundled)"
+  echo "verify-apk: bundled Horizon facts asset present"
+fi
 
 echo "verify-apk: badging"
 BADGING="$("$AAPT2" dump badging "$APK")"
@@ -65,7 +72,7 @@ echo "$XMLTREE" | grep -A2 'android.app.lib_name' | grep -q '"minecraft"' \
 echo "verify-apk: zipalign + signature ($MODE)"
 "$BUILD_TOOLS/zipalign" -c -p 4 "$APK" || fail "zipalign check failed"
 if [ "$MODE" = "signed" ]; then
-  "$BUILD_TOOLS/apksigner" verify "$APK" || fail "apksigner verify failed"
+  "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK" || fail "apksigner verify failed"
 else
   # Unsigned compile-proof artifact: no apksigner, and it must not carry
   # JAR-signature entries (a signed APK must never pass as unsigned).

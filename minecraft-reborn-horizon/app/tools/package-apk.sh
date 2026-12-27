@@ -16,6 +16,10 @@
 #   ANDROID_SDK_ROOT (or ANDROID_HOME) with build-tools + platforms/android-33
 #   VERSION_CODE (numbered build), VERSION_NAME
 #   LIB_PATH (path to libminecraft.so), OUT_APK
+#   FACTS_PATH (optional here, required by the final workflow):
+#     horizon-facts-<version>.zip bundled as an APK asset so first run
+#     is login -> download -> game with no manual package. Computed
+#     tables only; no Mojang code/assets/jars.
 #   signed mode only: KEYSTORE_PATH, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD
 set -euo pipefail
 
@@ -70,6 +74,17 @@ echo "package-apk: aapt2 link manifest (package com.mojang, versionCode $VERSION
   --version-code "$VERSION_CODE" \
   --version-name "$VERSION_NAME" \
   "$WORK/res.zip"
+
+if [ -n "${FACTS_PATH:-}" ]; then
+  [ -f "$FACTS_PATH" ] || { echo "package-apk: FACTS_PATH missing: $FACTS_PATH" >&2; exit 1; }
+  facts_name="$(basename "$FACTS_PATH")"
+  echo "package-apk: add assets/$facts_name (bundled Horizon facts, stored)"
+  mkdir -p "$WORK/stage/assets"
+  cp "$FACTS_PATH" "$WORK/stage/assets/$facts_name"
+  # Stored, not deflated: the facts archive is already a zip; the app
+  # streams it out through AAssetManager on first run.
+  (cd "$WORK/stage" && zip -q -0 -r "$WORK/unsigned.apk" assets)
+fi
 
 echo "package-apk: add lib/arm64-v8a/libminecraft.so (deflated)"
 mkdir -p "$WORK/stage/lib/arm64-v8a"

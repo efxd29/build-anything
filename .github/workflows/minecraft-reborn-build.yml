@@ -1,0 +1,532 @@
+# Minecraft (Zalith Reborn + Horizon) — Tahap 2 build.
+#
+# Compile happens ONLY here, on Ben's GitHub Actions (PRD section 5).
+# Layout in efxd29/build-anything (shared multi-project repo, branch main):
+#   .github/workflows/minecraft-reborn-build.yml   <- this file (repo root)
+#   minecraft-reborn-horizon/{PRD.md,PORT-PLAN.md,STATUS.md,app/...}
+# The pinned official Horizon checkout is created inside the project folder
+# at minecraft-reborn-horizon/upstream/horizon during the run (never pushed),
+# so app/Cargo.toml path dependencies (../upstream/horizon/...) resolve.
+#
+# Trigger: a push to main that touches this project (or this workflow) runs
+# build-apk from that same push — no separate dispatch needed.
+# workflow_dispatch stays as a manual fallback (audio / prepare / assemble).
+#
+# Compile-first design (2026-12-27): build-apk compiles and packages an
+# UNSIGNED APK with no secrets at all, so the first compile runs from the
+# push immediately. Signing is the separate sign-apk job and only runs
+# when all four repository secrets below exist; until then it is skipped
+# with a clear message and never fails the compile. There is no debug
+# key, no keystore is created in CI, and no silent fallback:
+#   MINECRAFT_KEYSTORE_BASE64    base64 of Ben's signing keystore file
+#   MINECRAFT_KEYSTORE_PASSWORD  keystore password
+#   MINECRAFT_KEY_ALIAS          key alias inside the keystore
+#   MINECRAFT_KEY_PASSWORD       key password
+# Azure app id is NOT used in Tahap 2 and must not be added to the repo.
+#
+# prepare-facts / assemble-check read Ben's own Minecraft files from a
+# release asset in this same repository — never from the repo tree. Upload
+# one asset named minecraft-inputs.tar.gz containing:
+#   minecraft/   a played-once Java Edition 26.4.1 install
+#                (versions/26.4.1/, libraries/, assets/)
+#   server.jar   the 26.4.1 server jar Ben downloaded himself
+# to a draft/private release, pass its tag as prepare_inputs_release, and
+# delete the release after the facts are made. Facts/resources artifacts
+# are private and short-retention for the same reason.
+
+name: Minecraft Tahap 2
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "minecraft-reborn-horizon/**"
+      - ".github/workflows/minecraft-reborn-build.yml"
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: "APK number (Minecraft-<number>.apk); empty = run number"
+        required: false
+        type: string
+        default: ""
+      audio:
+        description: "Build with cpal audio (unproven on Android; default off for first title-screen build)"
+        required: false
+        type: boolean
+        default: false
+      run_prepare:
+        description: "Also run pack-facts from Ben's uploaded Minecraft inputs"
+        required: false
+        type: boolean
+        default: false
+      run_assemble:
+        description: "Also assemble + check resources (needs run_prepare in the same run)"
+        required: false
+        type: boolean
+        default: false
+      prepare_inputs_release:
+        description: "Release tag holding minecraft-inputs.tar.gz (Ben's own files, private repo only)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: minecraft-tahap2-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PROJECT_DIR: "minecraft-reborn-horizon"
+  HORIZON_PIN: "0342a42bd8279d6d5ba4b06ef6f3271b797f5667"
+  MINECRAFT_VERSION: "26.4.1"
+  # Must match upstream tools/ci/rust-version at the pin; verified in-job.
+  RUST_VERSION: "1.99.1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-apk:
+    name: Compile + package unsigned APK (arm64, NativeActivity, no dex)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    outputs:
+      build_number: ${{ steps.number.outputs.build_number }}
+    steps:
+      - name: Check out this project
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve build number
+        id: number
+        env:
+          BUILD_NUMBER_INPUT: ${{ inputs.build_number }}
+        run: |
+          number="${BUILD_NUMBER_INPUT:-$GITHUB_RUN_NUMBER}"
+          case "$number" in
+            ''|*[!0-9]*) echo "::error::build_number '$number' is not numeric"; exit 1 ;;
+          esac
+          [ "$number" -ge 1 ] && [ "$number" -le 2100000000 ] \
+            || { echo "::error::build_number $number out of versionCode range"; exit 1; }
+          echo "BUILD_NUMBER=$number" >> "$GITHUB_ENV"
+          echo "build_number=$number" >> "$GITHUB_OUTPUT"
+          echo "Build number: $number"
+
+      - name: Check out pinned official Horizon nightly
+        uses: actions/checkout@v4
+        with:
+          repository: horizon-rust/horizon
+          ref: ${{ env.HORIZON_PIN }}
+          path: minecraft-reborn-horizon/upstream/horizon
+          persist-credentials: false
+
+      - name: Verify pin and Rust version
+        run: |
+          head="$(git -C "$PROJECT_DIR/upstream/horizon" rev-parse HEAD)"
+          [ "$head" = "$HORIZON_PIN" ] || { echo "::error::upstream HEAD $head != pin $HORIZON_PIN"; exit 1; }
+          upstream_rust="$(cat "$PROJECT_DIR/upstream/horizon/tools/ci/rust-version")"
+          [ "$upstream_rust" = "$RUST_VERSION" ] || {
+            echo "::error::workflow RUST_VERSION=$RUST_VERSION but pin tools/ci/rust-version=$upstream_rust"
+            exit 1
+          }
+          grep -q 'VERSION_ID: &str = "26.4.1"' "$PROJECT_DIR/upstream/horizon/crates/horizon-core/src/version.rs" \
+            || { echo "::error::pin does not target Minecraft 26.4.1"; exit 1; }
+          echo "Pin $HORIZON_PIN, Minecraft $MINECRAFT_VERSION, Rust $RUST_VERSION"
+
+      - name: Apply registered Android patches
+        run: bash "$PROJECT_DIR/app/tools/apply-patches.sh"
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: minecraft-android-arm64
+          workspaces: |
+            minecraft-reborn-horizon/app
+            minecraft-reborn-horizon/upstream/horizon
+
+      - name: Android SDK platform and build-tools
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "SDK_ROOT=$SDK_ROOT"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          # Pinned NDK + build-tools (audit 2026-12-27): never float on
+          # whatever the runner image preinstalls.
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-33" "build-tools;34.0.0" "ndk;27.2.12479018"
+          NDK_HOME="$SDK_ROOT/ndk/27.2.12479018"
+          test -d "$NDK_HOME" || { echo "::error::pinned NDK missing at $NDK_HOME"; exit 1; }
+          echo "NDK_HOME=$NDK_HOME"
+          echo "ANDROID_NDK_HOME=$NDK_HOME" >> "$GITHUB_ENV"
+
+      - name: Cargo check (upstream Android package set, no default features)
+        working-directory: minecraft-reborn-horizon/upstream/horizon
+        run: |
+          ndk_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$ndk_bin/aarch64-linux-android26-clang"
+          export CXX_aarch64_linux_android="$ndk_bin/aarch64-linux-android26-clang++"
+          export AR_aarch64_linux_android="$ndk_bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android26-clang"
+          cargo check --locked --target aarch64-linux-android --no-default-features \
+            -p horizon-threads -p horizon-system -p horizon-client-input \
+            -p horizon-client-render -p horizon-client
+
+      - name: Build libminecraft.so (release, arm64)
+        working-directory: minecraft-reborn-horizon/app
+        env:
+          AUDIO: ${{ inputs.audio }}
+        run: |
+          ndk_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$ndk_bin/aarch64-linux-android26-clang"
+          export CXX_aarch64_linux_android="$ndk_bin/aarch64-linux-android26-clang++"
+          export AR_aarch64_linux_android="$ndk_bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android26-clang"
+          # Seed the app lockfile from the pin's so registry versions match
+          # upstream exactly, resolve the shell's own entries once, then
+          # build --locked so nothing drifts (audit 2026-12-27).
+          [ -f Cargo.lock ] || cp ../upstream/horizon/Cargo.lock Cargo.lock
+          cargo generate-lockfile
+          features=""
+          if [ "$AUDIO" = "true" ]; then features="--features audio"; fi
+          echo "audio feature: $AUDIO"
+          # Check the REAL app graph (shell + game + extras + prepare +
+          # mod-host/wasmtime), not only the upstream subset: first
+          # compile signal for everything the build actually links.
+          cargo check --locked --target aarch64-linux-android $features
+          cargo build --locked --release --target aarch64-linux-android $features
+          ls -lh target/aarch64-linux-android/release/libminecraft.so
+
+      - name: Package unsigned APK (compile proof, no secrets needed)
+        run: |
+          mkdir -p $PROJECT_DIR/dist
+          SIGN_MODE=unsigned \
+          LIB_PATH="$PWD/minecraft-reborn-horizon/app/target/aarch64-linux-android/release/libminecraft.so" \
+          OUT_APK="$PWD/minecraft-reborn-horizon/dist/Minecraft-$BUILD_NUMBER-unsigned.apk" \
+          VERSION_CODE="$BUILD_NUMBER" \
+          VERSION_NAME="$MINECRAFT_VERSION-$BUILD_NUMBER" \
+            bash $PROJECT_DIR/app/tools/package-apk.sh
+
+      - name: Verify unsigned APK (com.mojang, hasCode=false, no dex/jar/class)
+        run: bash $PROJECT_DIR/app/tools/verify-apk.sh "$PROJECT_DIR/dist/Minecraft-$BUILD_NUMBER-unsigned.apk" unsigned
+
+      - name: Upload unsigned APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Minecraft-${{ env.BUILD_NUMBER }}-unsigned
+          path: minecraft-reborn-horizon/dist/Minecraft-${{ env.BUILD_NUMBER }}-unsigned.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Summary
+        env:
+          AUDIO: ${{ inputs.audio }}
+        run: |
+          apk="$PROJECT_DIR/dist/Minecraft-$BUILD_NUMBER-unsigned.apk"
+          {
+            echo "## Minecraft-$BUILD_NUMBER-unsigned.apk (UNSIGNED compile proof)"
+            echo "- Horizon pin: $HORIZON_PIN (nightly 2026-12-25, Minecraft $MINECRAFT_VERSION)"
+            echo "- Package: com.mojang, NativeActivity, hasCode=false, verified no .dex/.jar/.class"
+            echo "- Audio (cpal) feature: $AUDIO"
+            echo "- Patches: $(ls "$PROJECT_DIR"/app/patches/[0-9]*.patch | xargs -n1 basename | tr '\n' ' ')"
+            echo "- Size: $(stat -c%s "$apk") bytes"
+            echo "- SHA-256: $(sha256sum "$apk" | cut -d' ' -f1)"
+            echo "- UNSIGNED: not installable as the final app. The sign-apk job"
+            echo "  produces Minecraft-$BUILD_NUMBER.apk once all four MINECRAFT_*"
+            echo "  secrets exist; until then signing is skipped, compile is not failed."
+            echo "- Not yet proven: boot/title screen on Ben's Note 20. See minecraft-reborn-horizon/app/TESTING.md."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  sign-apk:
+    name: Sign APK with Ben's keystore (skipped until secrets exist)
+    needs: build-apk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BUILD_NUMBER: ${{ needs.build-apk.outputs.build_number }}
+    steps:
+      - name: Check signing secrets (skip signing, never fail compile)
+        id: secrets
+        env:
+          MINECRAFT_KEYSTORE_BASE64: ${{ secrets.MINECRAFT_KEYSTORE_BASE64 }}
+          MINECRAFT_KEYSTORE_PASSWORD: ${{ secrets.MINECRAFT_KEYSTORE_PASSWORD }}
+          MINECRAFT_KEY_ALIAS: ${{ secrets.MINECRAFT_KEY_ALIAS }}
+          MINECRAFT_KEY_PASSWORD: ${{ secrets.MINECRAFT_KEY_PASSWORD }}
+        run: |
+          missing=""
+          [ -n "$MINECRAFT_KEYSTORE_BASE64" ] || missing="$missing MINECRAFT_KEYSTORE_BASE64"
+          [ -n "$MINECRAFT_KEYSTORE_PASSWORD" ] || missing="$missing MINECRAFT_KEYSTORE_PASSWORD"
+          [ -n "$MINECRAFT_KEY_ALIAS" ] || missing="$missing MINECRAFT_KEY_ALIAS"
+          [ -n "$MINECRAFT_KEY_PASSWORD" ] || missing="$missing MINECRAFT_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Signing skipped: secret(s) not installed yet:$missing"
+            {
+              echo "## Signing skipped (compile already done)"
+              echo "- Missing secret(s):$missing"
+              echo "- Artifact Minecraft-$BUILD_NUMBER-unsigned.apk is the unsigned"
+              echo "  compile proof; it is NOT installable as the final app."
+              echo "- Install all four MINECRAFT_* secrets, then re-run: signing"
+              echo "  produces Minecraft-$BUILD_NUMBER.apk with Ben's keystore."
+              echo "- No debug key was used and no keystore was created in CI."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "All four signing secrets present (values not printed)."
+          fi
+
+      - name: Check out this project
+        if: steps.secrets.outputs.available == 'true'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download unsigned APK artifact
+        if: steps.secrets.outputs.available == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: Minecraft-${{ env.BUILD_NUMBER }}-unsigned
+          path: minecraft-reborn-horizon/dist
+
+      - name: Android SDK build-tools and NDK (pinned)
+        if: steps.secrets.outputs.available == 'true'
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-33" "build-tools;34.0.0" "ndk;27.2.12479018"
+          NDK_HOME="$SDK_ROOT/ndk/27.2.12479018"
+          test -d "$NDK_HOME" || { echo "::error::pinned NDK missing at $NDK_HOME"; exit 1; }
+          echo "ANDROID_NDK_HOME=$NDK_HOME" >> "$GITHUB_ENV"
+
+      - name: Sign APK with Ben's keystore
+        if: steps.secrets.outputs.available == 'true'
+        env:
+          MINECRAFT_KEYSTORE_BASE64: ${{ secrets.MINECRAFT_KEYSTORE_BASE64 }}
+          MINECRAFT_KEYSTORE_PASSWORD: ${{ secrets.MINECRAFT_KEYSTORE_PASSWORD }}
+          MINECRAFT_KEY_ALIAS: ${{ secrets.MINECRAFT_KEY_ALIAS }}
+          MINECRAFT_KEY_PASSWORD: ${{ secrets.MINECRAFT_KEY_PASSWORD }}
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          unsigned="minecraft-reborn-horizon/dist/Minecraft-$BUILD_NUMBER-unsigned.apk"
+          signed="minecraft-reborn-horizon/dist/Minecraft-$BUILD_NUMBER.apk"
+          test -f "$unsigned" || { echo "::error::unsigned artifact missing: $unsigned"; exit 1; }
+          keystore="$RUNNER_TEMP/minecraft.keystore"
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$MINECRAFT_KEYSTORE_BASE64" | base64 -d > "$keystore"
+          # zipalign already ran before signing (package-apk.sh unsigned
+          # mode); apksigner signs the aligned APK, order stays correct.
+          KEYSTORE_PASSWORD="$MINECRAFT_KEYSTORE_PASSWORD" \
+          KEY_PASSWORD="$MINECRAFT_KEY_PASSWORD" \
+          "$SDK_ROOT/build-tools/34.0.0/apksigner" sign \
+            --ks "$keystore" \
+            --ks-pass env:KEYSTORE_PASSWORD \
+            --ks-key-alias "$MINECRAFT_KEY_ALIAS" \
+            --key-pass env:KEY_PASSWORD \
+            --out "$signed" \
+            "$unsigned"
+          "$SDK_ROOT/build-tools/34.0.0/apksigner" verify --verbose "$signed"
+          ls -lh "$signed"
+
+      - name: Verify signed APK (com.mojang, hasCode=false, no dex/jar/class)
+        if: steps.secrets.outputs.available == 'true'
+        run: bash $PROJECT_DIR/app/tools/verify-apk.sh "minecraft-reborn-horizon/dist/Minecraft-$BUILD_NUMBER.apk" signed
+
+      - name: Upload signed APK artifact
+        if: steps.secrets.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Minecraft-${{ env.BUILD_NUMBER }}
+          path: minecraft-reborn-horizon/dist/Minecraft-${{ env.BUILD_NUMBER }}.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Summary (signed)
+        if: steps.secrets.outputs.available == 'true'
+        run: |
+          apk="minecraft-reborn-horizon/dist/Minecraft-$BUILD_NUMBER.apk"
+          {
+            echo "## Minecraft-$BUILD_NUMBER.apk (signed)"
+            echo "- Signed with Ben's keystore from the four MINECRAFT_* secrets."
+            echo "- Size: $(stat -c%s "$apk") bytes"
+            echo "- SHA-256: $(sha256sum "$apk" | cut -d' ' -f1)"
+            echo "- Not yet proven: boot/title screen on Ben's Note 20. See minecraft-reborn-horizon/app/TESTING.md."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  prepare-facts:
+    name: pack-facts from Ben's Minecraft files
+    if: ${{ inputs.run_prepare }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out this project
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Require the private inputs release
+        env:
+          TAG: ${{ inputs.prepare_inputs_release }}
+        run: |
+          if [ -z "$TAG" ]; then
+            echo "::error::prepare_inputs_release is empty."
+            echo "Upload minecraft-inputs.tar.gz (minecraft/ + server.jar, Ben's own files)"
+            echo "to a private/draft release in this repository and pass its tag."
+            echo "Minecraft assets are never taken from the repo tree or downloaded here."
+            exit 1
+          fi
+
+      - name: Check out pinned official Horizon nightly
+        uses: actions/checkout@v4
+        with:
+          repository: horizon-rust/horizon
+          ref: ${{ env.HORIZON_PIN }}
+          path: minecraft-reborn-horizon/upstream/horizon
+          persist-credentials: false
+
+      - name: Java 25 for the vanilla exporters (CI only, never in the app)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Download Ben's inputs from the private release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.prepare_inputs_release }}
+        run: |
+          mkdir -p "$PROJECT_DIR/inputs"
+          gh release download "$TAG" --pattern 'minecraft-inputs.tar.gz' --dir "$PROJECT_DIR/inputs"
+          tar -xzf "$PROJECT_DIR/inputs/minecraft-inputs.tar.gz" -C "$PROJECT_DIR/inputs"
+          test -d "$PROJECT_DIR/inputs/minecraft" || { echo "::error::inputs/minecraft missing in tarball"; exit 1; }
+          test -f "$PROJECT_DIR/inputs/server.jar" || { echo "::error::inputs/server.jar missing in tarball"; exit 1; }
+          ls "$PROJECT_DIR/inputs"
+
+      - name: Build horizon-prepare (host)
+        working-directory: minecraft-reborn-horizon/upstream/horizon
+        run: cargo build --release --locked -p horizon-prepare
+
+      - name: Prepare resources and pack facts
+        run: |
+          prepare="$PWD/$PROJECT_DIR/upstream/horizon/target/release/horizon-prepare"
+          "$prepare" --prepare --complete \
+            --root "$PWD/$PROJECT_DIR/upstream/horizon" \
+            --minecraft-dir "$PWD/$PROJECT_DIR/inputs/minecraft" \
+            --server-jar "$PWD/$PROJECT_DIR/inputs/server.jar" \
+            --output "$PWD/$PROJECT_DIR/prepared/$MINECRAFT_VERSION"
+          "$prepare" --check \
+            --root "$PWD/$PROJECT_DIR/upstream/horizon" \
+            --output "$PWD/$PROJECT_DIR/prepared/$MINECRAFT_VERSION"
+          mkdir -p "$PROJECT_DIR/dist"
+          "$prepare" pack-facts \
+            --resources "$PWD/$PROJECT_DIR/prepared/$MINECRAFT_VERSION" \
+            --out "$PWD/$PROJECT_DIR/dist/horizon-facts-$MINECRAFT_VERSION.zip"
+          echo "prepared size: $(du -sb "$PROJECT_DIR/prepared" | cut -f1) bytes, $(find "$PROJECT_DIR/prepared" -type f | wc -l) files"
+          echo "facts size: $(stat -c%s "$PROJECT_DIR/dist/horizon-facts-$MINECRAFT_VERSION.zip") bytes"
+          sha256sum "$PROJECT_DIR/dist/horizon-facts-$MINECRAFT_VERSION.zip"
+          {
+            echo "## horizon-facts-$MINECRAFT_VERSION.zip"
+            echo "- Prepared output: $(du -sb "$PROJECT_DIR/prepared" | cut -f1) bytes, $(find "$PROJECT_DIR/prepared" -type f | wc -l) files"
+            echo "- Facts: $(stat -c%s "$PROJECT_DIR/dist/horizon-facts-$MINECRAFT_VERSION.zip") bytes"
+            echo "- SHA-256: $(sha256sum "$PROJECT_DIR/dist/horizon-facts-$MINECRAFT_VERSION.zip" | cut -d' ' -f1)"
+            echo "- Delete the inputs release now that facts exist."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload facts artifact (private, short retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-facts-${{ env.MINECRAFT_VERSION }}
+          path: minecraft-reborn-horizon/dist/horizon-facts-${{ env.MINECRAFT_VERSION }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  assemble-check:
+    name: Assemble resources without Java and check them
+    if: ${{ inputs.run_assemble }}
+    needs: prepare-facts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out this project
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned official Horizon nightly
+        uses: actions/checkout@v4
+        with:
+          repository: horizon-rust/horizon
+          ref: ${{ env.HORIZON_PIN }}
+          path: minecraft-reborn-horizon/upstream/horizon
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Download facts artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: horizon-facts-${{ env.MINECRAFT_VERSION }}
+          path: minecraft-reborn-horizon/dist
+
+      - name: Download Ben's inputs from the private release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.prepare_inputs_release }}
+        run: |
+          mkdir -p "$PROJECT_DIR/inputs"
+          gh release download "$TAG" --pattern 'minecraft-inputs.tar.gz' --dir "$PROJECT_DIR/inputs"
+          tar -xzf "$PROJECT_DIR/inputs/minecraft-inputs.tar.gz" -C "$PROJECT_DIR/inputs"
+          test -f "$PROJECT_DIR/inputs/minecraft/versions/$MINECRAFT_VERSION/$MINECRAFT_VERSION.jar" \
+            || { echo "::error::client jar inputs/minecraft/versions/$MINECRAFT_VERSION/$MINECRAFT_VERSION.jar missing"; exit 1; }
+          ls "$PROJECT_DIR/inputs/minecraft/assets/indexes/"
+
+      - name: Build horizon-prepare (host)
+        working-directory: minecraft-reborn-horizon/upstream/horizon
+        run: cargo build --release --locked -p horizon-prepare
+
+      - name: Assemble and check
+        run: |
+          prepare="$PWD/$PROJECT_DIR/upstream/horizon/target/release/horizon-prepare"
+          index="$(ls "$PROJECT_DIR/inputs/minecraft/assets/indexes/"*.json | head -n 1)"
+          echo "asset index: $index"
+          "$prepare" assemble \
+            --facts "$PWD/$PROJECT_DIR/dist/horizon-facts-$MINECRAFT_VERSION.zip" \
+            --client-jar "$PWD/$PROJECT_DIR/inputs/minecraft/versions/$MINECRAFT_VERSION/$MINECRAFT_VERSION.jar" \
+            --asset-index "$PWD/$index" \
+            --output "$PWD/$PROJECT_DIR/assembled/resources"
+          "$prepare" --check \
+            --root "$PWD/$PROJECT_DIR/upstream/horizon" \
+            --output "$PWD/$PROJECT_DIR/assembled/resources"
+          echo "assembled size: $(du -sb "$PROJECT_DIR/assembled" | cut -f1) bytes, $(find "$PROJECT_DIR/assembled" -type f | wc -l) files"
+          mkdir -p "$PROJECT_DIR/dist"
+          tar -czf "$PROJECT_DIR/dist/minecraft-resources-$MINECRAFT_VERSION.tar.gz" -C "$PROJECT_DIR/assembled" resources
+          sha256sum "$PROJECT_DIR/dist/minecraft-resources-$MINECRAFT_VERSION.tar.gz"
+          {
+            echo "## Assembled resources (no Java)"
+            echo "- Size: $(du -sb "$PROJECT_DIR/assembled" | cut -f1) bytes, $(find "$PROJECT_DIR/assembled" -type f | wc -l) files"
+            echo "- Contains Ben's Minecraft assets: private artifact, 3-day retention."
+            echo "- On the phone: extract so input/resources/horizon-resources.json exists"
+            echo "  under Android/data/com.mojang/files/Minecraft/input/, or use the"
+            echo "  facts+jar+index route and let the app assemble itself."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload assembled resources artifact (private, short retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: minecraft-resources-${{ env.MINECRAFT_VERSION }}
+          path: minecraft-reborn-horizon/dist/minecraft-resources-${{ env.MINECRAFT_VERSION }}.tar.gz
+          if-no-files-found: error
+          retention-days: 3

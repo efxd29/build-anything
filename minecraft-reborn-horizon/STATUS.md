@@ -1,0 +1,179 @@
+# STATUS — Minecraft (Zalith Reborn + Horizon)
+
+Terakhir diperbarui: 2026-12-27 malam (audit risiko compile pertama selesai, payload siap, belum dipush).
+
+## Tahap
+- **Tahap 1 (riset + rencana port): selesai** — `PORT-PLAN.md`.
+- **Persiapan Tahap 2: selesai di sisi kode/dokumen, belum terbukti.**
+  Scaffold app + patch + workflow siap push ke GitHub Actions Ben.
+  **Belum ada compile sama sekali, belum tes HP, tidak diklaim bisa
+  boot.** Tahap 2 baru lolos kalau Horizon 26.4.1 tampil sampai title
+  screen di HP Ben (`app/TESTING.md`).
+- Tahap berikutnya tidak dimulai sebelum tahap sebelumnya terbukti
+  (PRD §6).
+
+## Pin (dibekukan dan diverifikasi)
+- Nightly resmi: **Nightly 2026-12-25**, commit
+  `0342a42bd8279d6d5ba4b06ef6f3271b797f5667`, tag permanen
+  `nightly-source/2026-12-25-0342a42` terkonfirmasi `git ls-remote`
+  menunjuk commit itu; itu tag `nightly-source/*` terbaru yang terbaca.
+- Di pin terverifikasi: Minecraft 26.4.1, protocol 779, data version
+  5141, Java prepare 25 (`crates/horizon-core/src/version.rs`,
+  `research-lock.json`), Rust `1.99.1` (`tools/ci/rust-version`),
+  winit 0.30.13 + android-activity 0.6.1 + wgpu 31.0.1 (Cargo.lock pin),
+  CI upstream `android-arm64.yml` hanya `cargo check` no-default-features.
+- Clone resmi `upstream/horizon/` sudah dikembalikan ke pin bersih
+  sesudah patch dibuat dan diverifikasi apply. Clone tidak ikut dipush.
+- Diff main audit (`d586e2f`) ↔ pin: pin ancestor main, jarak 659
+  commit, 2336 file. File kunci rencana tidak berubah. Selisih yang
+  mengubah rencana (addendum `PORT-PLAN.md` §7):
+  1. **Suspend/resume surface Android belum ada di pin** — masuk main
+     sesudah pin (`bff84ba127`). Tidak di-cherry-pick (nightly-only);
+     patch lifecycle ditulis sendiri (0004), ditinjau/dibuang saat
+     nightly berikutnya membawa perbaikan upstream.
+  2. Baris `target_os = "android"` di `crates/`: pin 53, main 93.
+  3. SDL3 belum ada di pin (ditambah di main); tidak relevan, controllers
+     dimatikan.
+  4. Modul adaptasi Starling identik pin↔main.
+
+## Yang siap push (di `app/`)
+- `src/lib.rs` — shell dari nol: cdylib `android_main` NativeActivity,
+  folder `Android/data/com.mojang/files/Minecraft/{game,home,input}`,
+  log/crash ke `home/logs` + `home/crash-reports`, `input/READ-ME.txt`,
+  assemble resources tanpa Java (jalur facts+jar+index) atau
+  pre-assembled `input/resources`, layar no-resources upstream + log
+  jelas bila resources belum ada, injeksi argv/path, stack sendiri
+  128+8+16 MiB ditukar di thread `android_main`.
+- `AndroidManifest.xml` — package **`com.mojang`** (keputusan Ben
+  2026-12-27, dipakai langsung, bukan placeholder), `hasCode=false`,
+  NativeActivity landscape, minSdk 26, targetSdk 33 (HP Ben Note 20
+  SM-N980F, Android 13, arm64, Exynos 990 — dari memory).
+- `patches/0001–0004` + `patches/README.md` — keluarkan modul Starling,
+  event loop Android + injeksi argv, inspeksi guest stack Android,
+  lifecycle suspend/resume + sentuh-sebagai-mouse sementara. Keempatnya
+  terverifikasi apply berurutan ke pin bersih (25 file, +412/−4832).
+- Workflow root repo `.github/workflows/minecraft-reborn-build.yml`
+  (sumber awal `app/.github/workflows/build.yml`, disesuaikan ke layout
+  subfolder di payload) — **compile-first sejak 2026-12-27 malam**:
+  job `build-apk` jalan dari push tanpa secret apa pun (checkout pin,
+  patch, cargo check graph app, build release `aarch64-linux-android`
+  NDK API 26, packaging unsigned aapt2/zipalign tanpa Gradle, verify
+  mode unsigned tanpa apksigner: tanpa `.dex/.jar/.class` +
+  `hasCode=false` + package `com.mojang`), artifact
+  `Minecraft-<nomor>-unsigned.apk` = bukti compile, summary menyatakan
+  belum bisa diinstall final. Signing job terpisah `sign-apk`
+  (needs build-apk): hanya jalan kalau 4 secret `MINECRAFT_*` ada,
+  menghasilkan `Minecraft-<nomor>.apk` signed + verify mode signed;
+  secret belum lengkap = signing dilewati dengan pesan jelas menyebut
+  yang kurang, compile tidak digagalkan. Tidak ada debug key, tidak ada
+  keystore dibuat di CI, tidak ada fallback diam-diam. Job
+  `pack-facts` dan `assemble-check` dari file Ben lewat release asset
+  privat repo sendiri. Tanpa aset Minecraft di repo.
+- `tools/` (apply-patches, package-apk, verify-apk), `TESTING.md`
+  (checklist Tahap 2 + daftar tes ulang), `README.md`.
+- Audio mati default Tahap 2 (feature `audio` off; cpal Android belum
+  pernah dicek upstream). Workflow punya input untuk mencobanya.
+
+## Audit compile pertama (2026-12-27 malam, `COMPILE-AUDIT.md`)
+Audit statis berbasis source pin selesai, tanpa compile lokal. Asumsi
+API (AndroidApp path/Clone, visibilitas helper, signature assemble,
+feature unification, patch vendored, build.rs discovery, let-chains)
+terbukti benar dari source/dokumen resmi. Satu bug nyata ditemukan dan
+diperbaiki sebelum compile: `resume_unwind` di dalam guest stack
+menyeberangi asm = UB, sekarang payload panic dibawa keluar lewat slot
+(`app/src/lib.rs`). Juga diperbaiki: verify-apk cek
+`ANativeActivity_onCreate` + nilai lib_name + DT_NEEDED + zipalign/
+apksigner, pin NDK 27.2.12479018 + build-tools 34.0.0, build `--locked`
+sesudah seed lockfile + `cargo check` graph app sebenarnya, validasi
+build_number, password apksigner lewat env. Payload disinkronkan
+(20 file termasuk COMPILE-AUDIT.md).
+
+## Belum terbukti
+1. Compile pertama di Actions: konfigurasi persis app ini (game +
+   extras/friends, prepare, mod-host/wasmtime, audio cpal off default)
+   belum pernah di-compile Android di mana pun; upstream hanya client
+   `--no-default-features`. Link cdylib + DT_NEEDED nyata juga belum.
+2. Boot/title screen di HP: stack hasil mmap, wgpu Vulkan/GLES Exynos
+   990, lifecycle surface, path external storage, assemble ±23 ribu file.
+3. Ukuran resources hasil prepare/assemble belum terukur (sounds
+   ±380 MB terpisah, opsional).
+4. Audio Android, keyboard layar, kontrol Reborn, login — tahap lanjut.
+
+## Kebutuhan Ben persis sebelum build pertama
+1. **Keystore signing baru khusus project ini sudah dibuat**
+   2026-12-27: PKCS12 di `private-signing/minecraft.jks` (privat,
+   `.gitignore`, tidak masuk payload), alias `minecraft`, RSA 2048,
+   sertifikat SHA-256 fingerprint
+   `EC:14:A3:FF:52:43:14:4C:B3:74:A6:2B:F4:68:29:0F:1A:87:9F:4D:DE:63:EA:B3:DC:16:EA:0E:2B:4D:DD:27`,
+   terverifikasi bisa dibuka dengan password-nya. Empat secret siap
+   dipasang parent dari `private-signing/secrets/`
+   (`MINECRAFT_KEYSTORE_BASE64`, `MINECRAFT_KEYSTORE_PASSWORD`,
+   `MINECRAFT_KEY_ALIAS`, `MINECRAFT_KEY_PASSWORD`); nilai rahasia tidak
+   ditulis di dokumen ini. Secret ini TIDAK lagi memblokir compile
+   pertama: tanpa secret, compile jalan dan menghasilkan artifact
+   unsigned, job signing dilewati terang-terangan; secret hanya
+   dibutuhkan untuk APK signed final. Tidak ada fallback debug key.
+   Keystore yang sama dipakai terus supaya update menimpa tanpa
+   uninstall, jangan dibuat ulang.
+2. **File Java Edition 26.4.1 milik Ben: SUDAH diambil** 2026-12-27
+   malam dari VPS Instabox Ben via SSH langsung (rute yang Ben namai,
+   bukan RDC/panel; baca+salin saja, tidak ada yang dijalankan/diubah di
+   VPS). Sumber di VPS: instalasi
+   `~/.local/share/rustlaunchermc/horizon/minecraft/` (client
+   `versions/26.4.1/26.4.1.jar`+`.json`, `assets/indexes/36.json` +
+   `assets/objects/`, `libraries/`) dan
+   `~/.local/share/rustlaunchermc/horizon/server-jars/26.4.1.jar`.
+   Catatan: `~/.minecraft/versions/26.4.1/` di VPS hanya berisi
+   `26.4.1.json` (client jar belum terunduh di sana; 26.3 lengkap di
+   sana) — yang dipakai salinan lengkap di atas. Verifikasi cocok
+   persis `research-lock.json` pin + version json (id `26.4.1`, assets
+   `36`): client sha1 `c51ee711a01fe08367403248f57ab6be85b372ac`
+   (42.629.497 B), server sha1
+   `20079a472e74225dc17f924ae69eb7710b372f58` (64.187.408 B), asset
+   index 36 sha1 `0ce67b61b37acccf33b9851b92095c2b8343f9a9`
+   (626.816 B); sha256 lokal = sha256 sumber VPS untuk keempat file
+   kunci. Asset objects lengkap: 5.404/5.404 objek index ada, ukuran
+   semua cocok, total 485.393.412 B; libraries 67 file
+   (84.617.606 B, sama dengan sumber). Tersalin ke folder privat
+   `private-assets/` (total 677.502.683 B, di-`.gitignore`, jangan
+   masuk repo/push/artifact publik) dan sudah dikemas siap CI:
+   `private-assets/minecraft-inputs.tar.gz` (566.409.439 B, sha256
+   `ce351c65e7040a1b38e01734fcbf16c23e8b0364876a9ef677dcf201afc1d6da`,
+   isi `minecraft/` + `server.jar`, 5.887 entri). Sisa langkahnya
+   hanya transfer ke CI: upload tarball itu sebagai asset release
+   privat/draft repo Ben, isi tag-nya ke input workflow, hapus release
+   sesudah facts jadi; atau taruh hasil facts/assemble langsung ke
+   folder `input/` HP sesuai READ-ME.
+3. Package id: **selesai, `com.mojang`**. HP target: sudah diketahui.
+   Azure app id: belum diberikan, tidak dibutuhkan Tahap 2, jangan
+   ditulis di repo.
+
+## Langkah parent
+1. Payload siap push ada di `push-payload/` (struktur persis repo tujuan:
+   `.github/workflows/minecraft-reborn-build.yml` di root repo +
+   `minecraft-reborn-horizon/{PRD.md,PORT-PLAN.md,STATUS.md,app/...}` di
+   branch `main`), daftar file/hash di `PUSH-MANIFEST.md` (di luar
+   payload). Push SATU commit lewat cloud browser ke
+   `efxd29/build-anything`; jangan dispatch terpisah — trigger push
+   (path `minecraft-reborn-horizon/**` + workflow itu sendiri) langsung
+   menjalankan `build-apk` dari push yang sama. `workflow_dispatch`
+   hanya cadangan manual. Jangan push clone upstream, aset Minecraft,
+   atau keystore.
+2. Compile pertama TIDAK menunggu secret: push langsung menjalankan
+   `build-apk` (unsigned) lalu `sign-apk` yang dilewati terang-terangan
+   kalau 4 secret belum terpasang. Pasang 4 secret keystore dari
+   `private-signing/secrets/` kapan pun Ben siap (keystore sudah dibuat,
+   lihat Kebutuhan 1) supaya run berikutnya menghasilkan APK signed
+   final; tanpa fallback debug key.
+3. Pantau compile, laporkan hasil apa adanya; artifact unsigned adalah
+   bukti compile saja (belum bisa diinstall final), artifact signed
+   `Minecraft-<nomor>.apk` ke Ben untuk tes `app/TESTING.md`.
+
+## Batas dipatuhi
+Tidak compile/check/build lokal, tidak push, tidak sentuh
+server/panel/RDC, tidak buka ZaRust/project lama/port Android lain
+(modul Starling dikeluarkan, bukan dipakai), aset Minecraft tidak
+diunduh dari internet — disalin dari VPS Instabox Ben sendiri via SSH
+atas perintah Ben, disimpan privat di `private-assets/` (gitignored),
+Azure app id tidak dikarang, `PRD.md` tidak diubah
+(sha256 `882ad5c2…c050`).

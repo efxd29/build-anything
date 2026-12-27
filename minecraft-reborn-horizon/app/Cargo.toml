@@ -1,0 +1,87 @@
+# Minecraft (Zalith Reborn + Horizon) — Android shell, written from scratch.
+#
+# Tahap 2 scope: boot the pinned official Horizon nightly (26.4.1,
+# commit 0342a42bd8279d6d5ba4b06ef6f3271b797f5667) to its title screen in a
+# NativeActivity with hasCode="false". No Java/Kotlin anywhere in this app.
+#
+# This crate is its own workspace root on purpose: the engine crates are path
+# dependencies into ../upstream/horizon (checked out at the pin and patched
+# with patches/*.patch in CI), so the [patch.crates-io] table below repeats
+# the upstream workspace's vendored patches (upstream Cargo.toml:116-141 at
+# the pin). Without repeating it here, Cargo would silently build the
+# unpatched crates.io wgpu-hal/naga/pp-rs/libmimalloc-sys.
+[workspace]
+members = ["."]
+resolver = "2"
+
+[package]
+name = "minecraft-android"
+version = "0.2.0"
+edition = "2024"
+# Same floor as the upstream workspace (upstream Cargo.toml:98-101);
+# CI builds with the exact toolchain upstream pins in tools/ci/rust-version
+# (1.99.1 at the pin).
+rust-version = "1.95"
+license = "LGPL-3.0-or-later"
+description = "Minecraft Android shell: NativeActivity host for the pinned Horizon nightly"
+publish = false
+
+[lib]
+name = "minecraft"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[features]
+default = []
+# Sound output (cpal). OFF for the first Tahap 2 build: upstream's Android CI
+# checks with --no-default-features, so the cpal Android backend has never
+# been compile-checked upstream (PORT-PLAN.md section 3.0). The workflow can
+# turn this on with its `audio` input; the result is reported either way.
+# Title screen does not require sound; Tahap 3 does.
+audio = ["horizon-game/audio"]
+
+[dependencies]
+# The game entry the platform runs (crates/horizon-game/src/lib.rs:54-65 at
+# the pin). default-features = false keeps `controllers` (gilrs +
+# horizon-dualsense/hidapi, desktop-only) out of the Android build.
+# `horizon-extras` stays on so the menus match the desktop game
+# (crates/horizon-client/Cargo.toml:154-160 at the pin).
+horizon-game = { path = "../upstream/horizon/crates/horizon-game", default-features = false, features = ["horizon-extras"] }
+# For the in-app, Java-free `assemble` of prepared resources from the
+# player's own client jar + asset index + facts archive
+# (docs/prepare-without-java.md at the pin). Only facts::assemble is called;
+# the Java exporter paths in this crate are never invoked on the phone.
+horizon-prepare = { path = "../upstream/horizon/crates/horizon-prepare" }
+# The AndroidApp registry the shell fills before horizon_game::main()
+# (patch 0002). horizon-client re-exports nothing for this; entry is public.
+horizon-client = { path = "../upstream/horizon/crates/horizon-client", default-features = false, features = ["horizon-extras"] }
+# Same winit the engine uses (0.30.13, crates/horizon-client/Cargo.toml:63
+# and :122-123 at the pin), with the NativeActivity backend upstream chose.
+# The AndroidApp type must come through winit's re-export so its
+# android-activity glue version always matches winit's (winit 0.30 docs,
+# "Android" section).
+winit = { version = "0.30.13", features = ["android-native-activity"] }
+# mmap/mprotect for the guest-sized stack the game runs on (src/lib.rs).
+libc = "0.2"
+
+[patch.crates-io]
+# Verbatim paths from the upstream workspace root at the pin
+# (Cargo.toml:126-141): wgpu-hal, naga, pp-rs and libmimalloc-sys carry
+# Horizon patches that must be in the Android build too (GLES depth/stencil
+# blit, Vulkan device errors).
+wgpu-hal = { path = "../upstream/horizon/third_party/wgpu-hal" }
+naga = { path = "../upstream/horizon/third_party/naga" }
+pp-rs = { path = "../upstream/horizon/third_party/pp-rs" }
+libmimalloc-sys = { path = "../upstream/horizon/third_party/libmimalloc-sys" }
+
+[profile.release]
+# Upstream release is thin LTO + 1 codegen unit (Cargo.toml:189-191 at the
+# pin). 16 units keeps the first CI builds tractable; revisit for the
+# Tahap 5 performance pass, do not silently ship slower than desktop.
+lto = "thin"
+codegen-units = 16
+# Line tables so crash reports keep file:line (upstream profile.dev does the
+# same for backtraces, Cargo.toml:144-147 at the pin).
+debug = "line-tables-only"
+strip = false
+panic = "unwind"

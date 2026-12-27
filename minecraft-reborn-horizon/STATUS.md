@@ -1,6 +1,6 @@
 # STATUS — Minecraft
 
-Terakhir diperbarui: 2026-12-27 malam (compile pertama GAGAL, fix siap push commit susulan).
+Terakhir diperbarui: 2026-12-27 malam (compile kedua GAGAL run 52100579005, snippet error tidak ditemukan di kode lokal/payload/pin terpatch — lihat seksi Compile kedua).
 
 ## Tahap
 - **Tahap 1 (riset + rencana port): selesai** — `PORT-PLAN.md`.
@@ -122,6 +122,40 @@ build_number, password apksigner lewat env. Payload disinkronkan
   (lock juga memuat jni 0.21.1 dari dependency lain) — jangan tebak.
 - Commit susulan yang sama membawa perubahan branding Minecraft/Mojang
   dan folder `0/games/com.mojang` yang belum terpush.
+
+## Compile kedua: GAGAL (2026-12-27 malam) — E0107 EventLoop generik
+- Commit main `48089f2`, Actions run `52100579005`, step cargo check
+  upstream package set `--no-default-features` sesudah patch 0001-0004:
+  fix jni terbukti lewat. Error ASLI dari log mentah:
+  `error[E0107] missing generics for struct EventLoop` di
+  `crates/horizon-client/src/entry.rs:27:32`,
+  `Result<winit::event_loop::EventLoop, ...>` expected 1 generic.
+  (Catatan E0507 sebelumnya salah kutip dari laporan parent, diabaikan
+  dan diganti seksi ini.)
+- Root cause: patch 0002 menulis return type `build_event_loop` sebagai
+  `EventLoop` tanpa generik. winit 0.30.13 `EventLoop<T>` tidak punya
+  default T (beda dari `ApplicationHandler<T = ()>`), jadi signature
+  eksplisit wajib menyebut T. Call site upstream `EventLoop::new()`
+  tidak kena karena T ter-infer dari `run_app(&mut app)`.
+- Bukti T = `()`, bukan tebakan: semua pemanggil `build_event_loop`
+  menjalankan app yang `impl ApplicationHandler` tanpa generik di pin
+  (loading_screen.rs:684 `App`, no_resources.rs:102 `Missing`,
+  window_handler.rs:617 `Game`, split/mod.rs:644 `Split`,
+  app_hook.rs:10 `GameApp: ApplicationHandler`), tidak ada
+  `user_event`/`EventLoopProxy` di runtime, dan upstream sendiri
+  menulis `EventLoop<()>` eksplisit (native_hooks/shared.rs:7122,
+  set_pointer_tests.rs:23, shader_pack_looks_tests.rs:115).
+- Fix: patch 0002 return type jadi
+  `Result<winit::event_loop::EventLoop<()>, winit::error::EventLoopError>`
+  (app/ + payload sinkron). Grep membuktikan tidak ada `EventLoop`
+  tanpa generik lain di app/src + patch. Verifikasi: patch 0001-0004
+  apply berurutan bersih ke pin `0342a42` di worktree sementara,
+  entry.rs:27 hasil apply memuat `EventLoop<()>`. Compile lokal tidak
+  dijalankan (PRD: Actions saja); bukti compile menunggu run berikutnya.
+- Warning unused width/height/s, spawn_worker, Status, must_use spawn:
+  warning upstream Android-cfg, bukan dead code shell. Tidak diubah:
+  mengubah upstream di luar patch terdaftar demi warning melanggar
+  disiplin patch.
 
 ## Belum terbukti
 1. Compile di Actions sesudah fix jni: konfigurasi persis app ini (game +

@@ -92,7 +92,7 @@ new file mode 100644
 index 0000000..5ecc280
 --- /dev/null
 +++ b/environment/native/environment.go
-@@ -0,0 +1,659 @@
+@@ -0,0 +1,706 @@
 +// Package native implements environment.ProcessEnvironment with a native
 +// process group per server instead of a Docker container (PRD Pelican §5).
 +// Panel API, Docker/image/egg naming and events are unchanged.
@@ -327,6 +327,7 @@ index 0000000..5ecc280
 +	if dir := javaBinDir(e.meta.Image); dir != "" {
 +		cmd.Env = append(cmd.Env, "PATH="+dir+":"+os.Getenv("PATH"))
 +	}
++	cmd.Env = append(cmd.Env, fd0GuardEnv(e.meta.Image, env)...)
 +	// Console parity with the Docker environment (Tty + attached stdin):
 +	// give the server a PTY as its controlling terminal, not pipes.
 +	// With pipe stdin the Java 8 runtime lost fd 0 before the extension
@@ -388,6 +389,52 @@ index 0000000..5ecc280
 +		e.SetState(environment.ProcessOfflineState)
 +	}()
 +	return nil
++}
++
++// fd0GuardEnv returns a JAVA_TOOL_OPTIONS entry loading the fd0guard
++// javaagent for java_8 servers, or nil for every other image.
++//
++// Proven on device 2026-12-27: the Android Java 8 network init path
++// (InetAddress.getLocalHost(), also inside Minecraft 1.16.5) executes
++// close(0) and then opens /proc/net/ipv6_route (EACCES). The next jar
++// the extension classloader opens (lib/ext/nashorn.jar) lands on fd 0,
++// so the console reader executes jar bytes as commands (1352
++// "Unknown or incomplete command" lines) and say/stop never arrive.
++// Pipe stdin and PTY controlling terminal are both affected; the PTY
++// alone does not fix it. The agent replaces System.in with /dev/tty
++// in premain, before network init, so the console reader is immune
++// to fd 0 being closed and reused. Existing JAVA_TOOL_OPTIONS (panel
++// env wins over the Wings service env, same order as cmd.Env) is
++// preserved and the agent is appended.
++func fd0GuardEnv(image string, env []string) []string {
++	m := javaImageRe.FindStringSubmatch(strings.ToLower(image))
++	if m == nil || m[1] != "8" {
++		return nil
++	}
++	agent := os.Getenv("PELICAN_FD0GUARD_JAR")
++	if agent == "" {
++		if exe, err := os.Executable(); err == nil {
++			agent = filepath.Join(filepath.Dir(exe), "fd0guard.jar")
++		}
++	}
++	if agent == "" {
++		return nil
++	}
++	if _, err := os.Stat(agent); err != nil {
++		log.WithField("error", err).Warn("environment/native: fd0guard.jar missing, java_8 console will break on network init")
++		return nil
++	}
++	opts := os.Getenv("JAVA_TOOL_OPTIONS")
++	for _, kv := range env {
++		if strings.HasPrefix(kv, "JAVA_TOOL_OPTIONS=") {
++			opts = strings.TrimPrefix(kv, "JAVA_TOOL_OPTIONS=")
++		}
++	}
++	opts = strings.TrimSpace(opts)
++	if opts != "" {
++		opts += " "
++	}
++	return []string{"JAVA_TOOL_OPTIONS=" + opts + "-javaagent:" + agent}
 +}
 +
 +// consoleIO is the server console: parent is the Wings end (write

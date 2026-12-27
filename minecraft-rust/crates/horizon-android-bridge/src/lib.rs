@@ -374,34 +374,18 @@ mod android_entry {
         }
         native_log(&config.game_dir, "menyerahkan AndroidApp ke seam, menjalankan engine");
         horizon_client::android_seam::set_android_app(app);
-        native_log(&config.game_dir, "TAHAP AndroidApp tersimpan, masuk thread engine");
-        // run_main desktop menolak Android: inspect_current guest
-        // stack jatuh ke "stack inspection is unsupported on this
-        // platform" (terbukti abort loop #48-#50 sebelum register).
-        // Shell menjalankan engine di thread ber-stack persis
-        // kebutuhan guest stack Horizon: 128 MiB + 8 MiB headroom.
-        let stage_dir = config.game_dir.clone();
-        let engine = std::thread::Builder::new()
-            .name("horizon-engine".to_string())
-            .stack_size(136 * 1024 * 1024)
-            .spawn(move || {
-                native_log(&stage_dir, "TAHAP di thread engine, register official");
-                horizon_official::register();
-                native_log(&stage_dir, "TAHAP register official selesai, masuk horizon_game::main");
-                horizon_game::main();
-                native_log(&stage_dir, "TAHAP horizon_game::main selesai");
-            });
-        match engine {
-            Ok(handle) => {
-                let _ = handle.join();
-            }
-            Err(error) => {
-                native_log(&config.game_dir, &format!("TAHAP GAGAL spawn thread engine: {error}"));
-                loop {
-                    std::thread::park();
-                }
-            }
-        }
+        native_log(&config.game_dir, "TAHAP AndroidApp tersimpan, engine di thread android_main");
+        // GameActivity mewajibkan poll events dari thread utama
+        // android_main. Terbukti di tes #67 Note 20: engine di
+        // thread spawn 136 MiB panic di android-activity
+        // game_activity/mod.rs:463 "Application tried to poll
+        // events from non-main thread" sesudah entry::prepare
+        // lolos. Jadi engine jalan langsung di thread ini.
+        native_log(&config.game_dir, "TAHAP register official");
+        horizon_official::register();
+        native_log(&config.game_dir, "TAHAP register official selesai, masuk horizon_game::main");
+        horizon_game::main();
+        native_log(&config.game_dir, "TAHAP horizon_game::main selesai");
         native_log(&config.game_dir, "engine selesai/keluar dari run_main");
     }
 }

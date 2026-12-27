@@ -242,37 +242,93 @@ mod android_entry {
     // supaya perilaku crash Android tidak berubah.
     static CRASH_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
-    extern "C" fn crash_handler(sig: i32) {
+    // Tes #68 (27 Des 2026): panic poll thread sembuh, engine tembus
+    // main_with + "Horizon 0.1.0" + wasm cache, lalu mati SIGSEGV
+    // berulang (layar putih, proses :game restart loop). Handler ini
+    // menulis fault addr + si_code + PC + SP dari siginfo/ucontext
+    // arm64 supaya akar (stack overflow vs null deref) terbukti,
+    // bukan ditebak. Layout: siginfo si_code di offset 8, si_addr
+    // di offset 16; ucontext arm64 uc_mcontext mulai 168:
+    // fault_address 168, regs 176..424, sp 424, pc 432.
+    extern "C" fn crash_handler(sig: i32, info: *const u8, ctx: *const u8) {
         unsafe {
             let fd = CRASH_FD.load(std::sync::atomic::Ordering::SeqCst);
             if fd >= 0 {
-                let mut buf = [0u8; 64];
-                let prefix = b"CRASH sinyal ";
-                buf[..prefix.len()].copy_from_slice(prefix);
-                let mut pos = prefix.len();
-                let mut n = sig;
-                let mut digits = [0u8; 12];
-                let mut d = 0;
-                if n == 0 {
-                    digits[d] = b'0';
-                    d += 1;
+                let mut buf = [0u8; 192];
+                let mut pos = 0usize;
+                let mut push = |bytes: &[u8], buf: &mut [u8; 192], pos: &mut usize| {
+                    for b in bytes {
+                        if *pos < buf.len() {
+                            buf[*pos] = *b;
+                            *pos += 1;
+                        }
+                    }
+                };
+                push(b"CRASH sinyal ", &mut buf, &mut pos);
+                push_dec(sig as i64, &mut buf, &mut pos);
+                if !info.is_null() {
+                    let code = (info.add(8) as *const i32).read_unaligned();
+                    let addr = (info.add(16) as *const usize).read_unaligned();
+                    push(b" code ", &mut buf, &mut pos);
+                    push_dec(code as i64, &mut buf, &mut pos);
+                    push(b" addr 0x", &mut buf, &mut pos);
+                    push_hex(addr, &mut buf, &mut pos);
                 }
-                while n > 0 {
-                    digits[d] = b'0' + (n % 10) as u8;
-                    n /= 10;
-                    d += 1;
+                if !ctx.is_null() {
+                    let sp = (ctx.add(424) as *const usize).read_unaligned();
+                    let pc = (ctx.add(432) as *const usize).read_unaligned();
+                    push(b" sp 0x", &mut buf, &mut pos);
+                    push_hex(sp, &mut buf, &mut pos);
+                    push(b" pc 0x", &mut buf, &mut pos);
+                    push_hex(pc, &mut buf, &mut pos);
                 }
-                while d > 0 {
-                    d -= 1;
-                    buf[pos] = digits[d];
-                    pos += 1;
-                }
-                buf[pos] = b'\n';
-                pos += 1;
+                push(b"\n", &mut buf, &mut pos);
                 libc_write(fd, buf.as_ptr(), pos);
             }
             libc_signal(sig, 0); // SIG_DFL
             libc_raise(sig);
+        }
+    }
+
+    fn push_dec(mut n: i64, buf: &mut [u8; 192], pos: &mut usize) {
+        if n < 0 {
+            if *pos < buf.len() {
+                buf[*pos] = b'-';
+                *pos += 1;
+            }
+            n = -n;
+        }
+        let mut digits = [0u8; 20];
+        let mut d = 0;
+        if n == 0 {
+            digits[d] = b'0';
+            d += 1;
+        }
+        while n > 0 {
+            digits[d] = b'0' + (n % 10) as u8;
+            n /= 10;
+            d += 1;
+        }
+        while d > 0 {
+            d -= 1;
+            if *pos < buf.len() {
+                buf[*pos] = digits[d];
+                *pos += 1;
+            }
+        }
+    }
+
+    fn push_hex(n: usize, buf: &mut [u8; 192], pos: &mut usize) {
+        let mut started = false;
+        for shift in (0..16).rev() {
+            let nib = ((n >> (shift * 4)) & 0xf) as u8;
+            if nib != 0 || started || shift == 0 {
+                started = true;
+                if *pos < buf.len() {
+                    buf[*pos] = if nib < 10 { b'0' + nib } else { b'a' + nib - 10 };
+                    *pos += 1;
+                }
+            }
         }
     }
 
@@ -281,6 +337,8 @@ mod android_entry {
         fn libc_write(fd: i32, buf: *const u8, count: usize) -> isize;
         #[link_name = "signal"]
         fn libc_signal(sig: i32, handler: usize) -> usize;
+        #[link_name = "sigaction"]
+        fn libc_sigaction(sig: i32, act: *const u8, old: *mut u8) -> i32;
         #[link_name = "raise"]
         fn libc_raise(sig: i32) -> i32;
         #[link_name = "open"]
@@ -294,8 +352,14 @@ mod android_entry {
         if fd >= 0 {
             CRASH_FD.store(fd, std::sync::atomic::Ordering::SeqCst);
             for sig in [4, 6, 7, 8, 11] {
-                // SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGSEGV
-                unsafe { libc_signal(sig, crash_handler as usize) };
+                // SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGSEGV.
+                // struct sigaction bionic arm64: handler 0,
+                // sa_mask 8..136, sa_flags 136, sa_restorer 144.
+                // SA_SIGINFO = 4.
+                let mut act = [0u8; 152];
+                act[0..8].copy_from_slice(&(crash_handler as usize).to_ne_bytes());
+                act[136..140].copy_from_slice(&4i32.to_ne_bytes());
+                unsafe { libc_sigaction(sig, act.as_ptr(), std::ptr::null_mut()) };
             }
             native_log(game_dir, "handler crash terpasang (SIGILL/SIGABRT/SIGBUS/SIGFPE/SIGSEGV)");
         } else {
@@ -325,6 +389,12 @@ mod android_entry {
             ),
         );
         install_crash_handler(&config.game_dir);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let sp: usize;
+            unsafe { std::arch::asm!("mov {}, sp", out(reg) sp) };
+            native_log(&config.game_dir, &format!("android_main sp awal 0x{sp:x}"));
+        }
         // Panic native ikut tercatat di file yang sama.
         let panic_dir = config.game_dir.clone();
         let previous_hook = std::panic::take_hook();

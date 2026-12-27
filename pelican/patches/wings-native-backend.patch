@@ -89,10 +89,10 @@ index d670aa5..25a3ea6 100644
  	release, err := osrelease.Read()
 diff --git a/environment/native/environment.go b/environment/native/environment.go
 new file mode 100644
-index 0000000..c693e93
+index 0000000..5ecc280
 --- /dev/null
 +++ b/environment/native/environment.go
-@@ -0,0 +1,553 @@
+@@ -0,0 +1,659 @@
 +// Package native implements environment.ProcessEnvironment with a native
 +// process group per server instead of a Docker container (PRD Pelican §5).
 +// Panel API, Docker/image/egg naming and events are unchanged.
@@ -112,6 +112,7 @@ index 0000000..c693e93
 +	"sync"
 +	"syscall"
 +	"time"
++	"unsafe"
 +
 +	"emperror.dev/errors"
 +	"github.com/apex/log"
@@ -326,25 +327,29 @@ index 0000000..c693e93
 +	if dir := javaBinDir(e.meta.Image); dir != "" {
 +		cmd.Env = append(cmd.Env, "PATH="+dir+":"+os.Getenv("PATH"))
 +	}
-+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-+	stdin, err := cmd.StdinPipe()
++	// Console parity with the Docker environment (Tty + attached stdin):
++	// give the server a PTY as its controlling terminal, not pipes.
++	// With pipe stdin the Java 8 runtime lost fd 0 before the extension
++	// classloader opened its jars, so nashorn.jar landed on fd 0 and the
++	// Minecraft console reader executed jar bytes as commands while
++	// SendCommand hit a broken pipe (era java_8 Vanilla/Fabric/Forge
++	// 1.16.5, 2026-12-27; java_17 on the same pipe code was normal).
++	console, err := openConsole()
 +	if err != nil {
 +		return err
 +	}
-+	pr, pw, err := os.Pipe()
-+	if err != nil {
-+		return err
-+	}
-+	cmd.Stdout = pw
-+	cmd.Stderr = pw
++	cmd.Stdin = console.stdinFile()
++	cmd.Stdout = console.child
++	cmd.Stderr = console.child
++	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: console.pty, Ctty: 0}
 +	if err := cmd.Start(); err != nil {
-+		_ = pr.Close()
-+		_ = pw.Close()
++		console.closeAll()
 +		e.SetState(environment.ProcessStoppingState)
 +		e.SetState(environment.ProcessOfflineState)
 +		return errors.Wrap(err, "environment/native: failed to start server process")
 +	}
-+	_ = pw.Close()
++	console.closeChild()
++	stdin := console.parent
 +	done := make(chan struct{})
 +	e.mu.Lock()
 +	e.cmd = cmd
@@ -358,7 +363,7 @@ index 0000000..c693e93
 +	e.lastCpuAt = time.Time{}
 +	e.statsMu.Unlock()
 +
-+	go e.pumpOutput(pr)
++	go e.pumpOutput(console.output())
 +	go e.pollResources(done)
 +	go func() {
 +		err := cmd.Wait()
@@ -368,7 +373,13 @@ index 0000000..c693e93
 +		}
 +		e.mu.Lock()
 +		e.exitCode = code
++		if e.stdin == stdin {
++			e.stdin = nil
++		}
 +		e.mu.Unlock()
++		// Unblock pumpOutput: a PTY master read may not EOF on its own
++		// once the slave side is gone.
++		_ = stdin.Close()
 +		close(done)
 +		if e.State() != environment.ProcessStoppingState {
 +			log.WithField("server", e.Id).WithField("exit_code", code).Info("server process exited")
@@ -377,6 +388,101 @@ index 0000000..c693e93
 +		e.SetState(environment.ProcessOfflineState)
 +	}()
 +	return nil
++}
++
++// consoleIO is the server console: parent is the Wings end (write
++// commands, read output), child becomes fd 0/1/2 of the server.
++type consoleIO struct {
++	parent *os.File
++	child  *os.File
++	pty    bool
++	// Pipe fallback only: parent is the stdin write end, output is read
++	// from outR, and child is the stdout/stderr write end. The child's
++	// stdin is then a pipe read end handed over via childIn.
++	outR    *os.File
++	childIn *os.File
++}
++
++func (c *consoleIO) stdinFile() *os.File {
++	if c.pty {
++		return c.child
++	}
++	return c.childIn
++}
++func (c *consoleIO) output() *os.File {
++	if c.pty {
++		return c.parent
++	}
++	return c.outR
++}
++func (c *consoleIO) closeChild() {
++	if c.child != nil {
++		_ = c.child.Close()
++	}
++	if c.childIn != nil {
++		_ = c.childIn.Close()
++	}
++}
++func (c *consoleIO) closeAll() {
++	c.closeChild()
++	if c.parent != nil {
++		_ = c.parent.Close()
++	}
++	if c.outR != nil {
++		_ = c.outR.Close()
++	}
++}
++
++// Linux/Android PTY ioctls (asm-generic values, same on arm64).
++const (
++	tiocgptn   = 0x80045430 // TIOCGPTN: get PTY number
++	tiocsptlck = 0x40045431 // TIOCSPTLCK: lock/unlock PTY slave
++	tiocswinsz = 0x5414     // TIOCSWINSZ
++)
++
++func ioctlPtr(fd uintptr, req uintptr, ptr unsafe.Pointer) error {
++	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, req, uintptr(ptr))
++	if errno != 0 {
++		return errno
++	}
++	return nil
++}
++
++// openConsole allocates a PTY pair. If /dev/ptmx is unavailable it
++// falls back to the previous pipes so the server still starts; the
++// fallback is logged because the Java 8 console defect then remains.
++func openConsole() (*consoleIO, error) {
++	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
++	if err == nil {
++		var unlock int32
++		var num uint32
++		err = ioctlPtr(master.Fd(), tiocsptlck, unsafe.Pointer(&unlock))
++		if err == nil {
++			err = ioctlPtr(master.Fd(), tiocgptn, unsafe.Pointer(&num))
++		}
++		if err == nil {
++			var slave *os.File
++			slave, err = os.OpenFile(fmt.Sprintf("/dev/pts/%d", num), os.O_RDWR|syscall.O_NOCTTY, 0)
++			if err == nil {
++				winsz := struct{ rows, cols, x, y uint16 }{24, 80, 0, 0}
++				_ = ioctlPtr(slave.Fd(), tiocswinsz, unsafe.Pointer(&winsz))
++				return &consoleIO{parent: master, child: slave, pty: true}, nil
++			}
++		}
++		_ = master.Close()
++	}
++	log.WithField("error", err).Warn("environment/native: PTY console unavailable, falling back to pipes")
++	inR, inW, err := os.Pipe()
++	if err != nil {
++		return nil, err
++	}
++	outR, outW, err := os.Pipe()
++	if err != nil {
++		_ = inR.Close()
++		_ = inW.Close()
++		return nil, err
++	}
++	return &consoleIO{parent: inW, child: outW, outR: outR, childIn: inR}, nil
 +}
 +
 +func (e *Environment) pumpOutput(r io.Reader) {

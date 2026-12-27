@@ -48,10 +48,10 @@ Total inventoried items: **314**.
 
 | # | Item | Status | Evidence / reason |
 |---:|---|---|---|
-| 14 | Full-screen background | Implemented | Custom PNG or blocky background in `draw` `app/src/menu.rs:1510`. |
-| 15 | Top bar title | Implemented | Minecraft branding only. |
-| 16 | Top bar download button | Implemented | DL button opens Download. |
-| 17 | Top bar settings button | Implemented | SET button opens Settings. |
+| 14 | Full-screen background | Implemented | Custom PNG or plain dark gradient (checkerboard removed after Note 20 screenshot 2026-12-28). |
+| 15 | Top bar title | Implemented | Minecraft branding only; title + version one baseline, opaque top bar (overlap fixed 2026-12-28, unproven on phone). |
+| 16 | Top bar download button | Implemented | Labelled Download button opens Download (was DL). |
+| 17 | Top bar settings button | Implemented | Labelled Settings button opens Settings (was SET). |
 | 18 | Home left menu: About | Implemented | About Minecraft row. |
 | 19 | Home left menu: Manage Control Layouts | Implemented | Opens Control Manager. |
 | 20 | Home left menu: Open main directory | Adapted | Opens internal file browser at external user folder. |
@@ -64,7 +64,7 @@ Total inventoried items: **314**.
 | 27 | Launch Game button | Implemented | First-run auto login/download gate + Play outcome; lib extracts bundled facts and launches Horizon. |
 | 28 | Account card below Play | Implemented | Selected account/no-account card opens Account. |
 | 29 | No-premium launch warning | Implemented | Tip dialog with Return / Ignore and continue. |
-| 30 | Resources-not-ready note | Implemented | State-specific first-run note on Home; first run opens login/download automatically. |
+| 30 | Resources-not-ready note | Implemented | State-specific note + tappable Add Microsoft/Import buttons on Home; persistent first-run panel with exact import path + Check Imported Files on Account (dead-end fixed 2026-12-28, unproven on phone). |
 | 31 | Cancel game download | Implemented | Cancel button while Mojang download runs. |
 
 ### Account (23)
@@ -427,3 +427,12 @@ Total inventoried items: **314**.
 3. Download filters/categories/sort/platform/detail/dependencies are partial; world online search needs a configured world platform, local world zip install works in code.
 4. File/background/mouse/control import uses drop folders instead of Android SAF/share/browser intents because the app is NativeActivity `hasCode=false`.
 5. Appearance is layout-traced, not screenshot-proven; compile and phone behaviour are unproven until Actions + Note 20 test.
+
+## Phone-proven (2026-12-28, Minecraft-10, Note 20 screenshot)
+
+Menu opens, Account screen renders, offline account creation +
+selection works ("SSSN" selected). Download, assemble, title screen,
+Microsoft/Ely.by live login: NOT proven. The screenshot also proved a
+first-run dead end (dismissible ownership dialog + stale toast, import
+never detected by the menu); fixed in code the same night, awaiting
+compile + phone retest (see STATUS.md / TESTING.md section I).

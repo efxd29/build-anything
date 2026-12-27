@@ -164,3 +164,27 @@ dinyatakan beres.
       extracted`), bukan dari `input/`.
 - [ ] Screenshot tiap layar dibandingkan inventaris; catat beda layout,
       teks kepotong, tombol tidak bisa disentuh, scroll melawan tap.
+
+## I. Terbukti di HP + tes ulang dead-end first-run (2026-12-28)
+
+Terbukti dari screenshot Ben (Minecraft-10, Note 20, 01:18 WITA):
+- [x] Menu terbuka landscape, layar Account tampil, tombol Microsoft/
+      Offline Account + Return terlihat.
+- [x] Akun offline dibuat + terpilih ("SSSN", highlight hijau, Delete).
+- [ ] Download Mojang / assemble / title screen: BELUM terbukti.
+
+Tes ulang build berikutnya (bug screenshot 2026-12-28):
+- [ ] Offline terpilih + resources kosong: panel permanen tampil
+      (Add Microsoft Account / Import Own Files / Check Imported
+      Files + path persis), tidak ada teks "LOGIN TO DOWNLOAD..."
+      basi, menutup dialog tidak menghilangkan langkah berikutnya.
+- [ ] Judul MINECRAFT + versi tidak bertumpuk; tombol atas terbaca
+      Download/Settings; latar bukan checkerboard.
+- [ ] Import file sendiri lengkap ke path yang ditampilkan, tap Check
+      Imported Files: assemble jalan, masuk game sebagai akun offline
+      terpilih. Copy saat app tertutup lalu buka app: langsung
+      assemble + masuk game. Copy belum lengkap: pesan menyebut persis
+      yang kurang.
+- [ ] Tambah Microsoft pemilik saat offline terpilih: download
+      otomatis jalan, sesudah selesai main sebagai akun offline itu,
+      tanpa download ulang pada Play berikutnya.

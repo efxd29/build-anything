@@ -171,6 +171,20 @@ impl Canvas {
         for para in text.split('\n') {
             let mut line = String::new();
             for word in para.split(' ') {
+                // Hard-break words longer than a line (folder paths), so
+                // they wrap instead of running off the panel edge.
+                let mut word = word;
+                while word.chars().count() > max_chars {
+                    if !line.is_empty() {
+                        self.text(x, cy, &line, scale, c);
+                        cy += 7 * scale;
+                        line.clear();
+                    }
+                    let cut: String = word.chars().take(max_chars).collect();
+                    self.text(x, cy, &cut, scale, c);
+                    cy += 7 * scale;
+                    word = &word[cut.len()..];
+                }
                 if line.chars().count() + word.chars().count() + 1 > max_chars && !line.is_empty() {
                     self.text(x, cy, &line, scale, c);
                     cy += 7 * scale;
@@ -256,8 +270,8 @@ fn glyph_rows(ch: char) -> [&'static str; 5] {
         'J' => ["..#", "..#", "..#", "#.#", ".#."],
         'K' => ["#.#", "#.#", "##.", "#.#", "#.#"],
         'L' => ["#..", "#..", "#..", "#..", "###"],
-        'M' => ["#.#", "###", "###", "#.#", "#.#"],
-        'N' => ["#.#", "###", "###", "#.#", "#.#"],
+        'M' => ["#.#", "###", "#.#", "#.#", "#.#"],
+        'N' => ["#.#", "###", "###", "###", "#.#"],
         'O' => [".#.", "#.#", "#.#", "#.#", ".#."],
         'P' => ["##.", "#.#", "##.", "#..", "#.."],
         'Q' => [".#.", "#.#", "#.#", "##.", ".##"],
@@ -266,7 +280,7 @@ fn glyph_rows(ch: char) -> [&'static str; 5] {
         'T' => ["###", ".#.", ".#.", ".#.", ".#."],
         'U' => ["#.#", "#.#", "#.#", "#.#", "###"],
         'V' => ["#.#", "#.#", "#.#", "#.#", ".#."],
-        'W' => ["#.#", "#.#", "###", "###", "#.#"],
+        'W' => ["#.#", "#.#", "#.#", "###", "#.#"],
         'X' => ["#.#", "#.#", ".#.", "#.#", "#.#"],
         'Y' => ["#.#", "#.#", ".#.", ".#.", ".#."],
         'Z' => ["###", "..#", ".#.", "#..", "###"],
@@ -1170,6 +1184,8 @@ enum Action {
     CancelGameDownload,
     ResumeGameDownload,
     ImportOwnFiles,
+    CheckImport,
+    OpenInputFolder,
     FileRoot(usize),
     FileOpen(usize),
     FileUp,
@@ -1311,6 +1327,9 @@ struct Menu {
     game_progress: Option<download::Progress>,
     game_download_error: String,
     auto_launch_after_download: bool,
+    restore_account_id: Option<String>,
+    import_ready: bool,
+    tick: u64,
     status: String,
     progress: Option<String>,
     dialog: Option<Dialog>,
@@ -1539,33 +1558,50 @@ fn draw(menu: &mut Menu, canvas: &mut Canvas) {
         canvas.image(Rect::new(0, 0, w, h), img);
         canvas.rect(Rect::new(0, 0, w, h), (0, 0, 0, 70));
     } else {
-        let block = (w / 24).max(16);
-        for by in 0..(h / block + 1) {
-            for bx in 0..(w / block + 1) {
-                let shade = ((bx * 7 + by * 13) % 5) as u8 * 4;
-                let base = if light { 226 } else { 20 };
-                canvas.rect(
-                    Rect::new(bx * block, by * block, block, block),
-                    (base + shade, base + shade + 4, base + shade + 9, 255),
-                );
-            }
+        // Plain dark gradient. The old block pattern read as a broken
+        // checkerboard on the Note 20 (screenshot 2026-12-28); the
+        // reference background is an image, and a custom PNG still
+        // replaces this.
+        let band = (h / 24).max(8);
+        for by in 0..(h / band + 1) {
+            let shade = (by * 2).min(14) as u8;
+            let base = if light { 226 } else { 18 };
+            canvas.rect(
+                Rect::new(0, by * band, w, band),
+                (base + shade, base + shade + 4, base + shade + 9, 255),
+            );
         }
     }
-    let top_h = (h * 9 / 100).max(44);
+    let top_h = (h * 10 / 100).clamp(56, 96);
     let mut d = Draw { c: canvas, buttons: Vec::new(), pressed: menu.pressed, pal, s };
-    // Top bar (activity_launcher: title, download, settings).
-    d.c.rect(Rect::new(0, 0, w, top_h), d.pal.top);
-    d.c.text(16, (top_h - 10 * s) / 2, "MINECRAFT", s * 2, d.pal.text);
-    let icon_w = top_h;
+    // Top bar (activity_launcher: title, download, settings). Opaque, so
+    // nothing behind it shows through the title; title and version share
+    // one baseline and never overlap (screenshot 2026-12-28).
+    let top_col = (d.pal.top.0, d.pal.top.1, d.pal.top.2, 255);
+    d.c.rect(Rect::new(0, 0, w, top_h), top_col);
+    let title_scale = if 5 * s * 2 <= top_h - 14 { s * 2 } else { s };
+    let title_y = (top_h - 5 * title_scale) / 2;
+    d.c.text(16, title_y, "MINECRAFT", title_scale, d.pal.text);
+    let version_x = 16 + d.c.text_w("MINECRAFT", title_scale) + 18;
+    let btn_w = 176;
+    if version_x + d.c.text_w(menu.ctx.version, s) < w - 2 * btn_w - 32 {
+        d.c.text(
+            version_x,
+            title_y + 5 * title_scale - 5 * s,
+            menu.ctx.version,
+            s,
+            d.pal.subtext,
+        );
+    }
     d.button(
-        Rect::new(w - 2 * icon_w - 8, 4, icon_w - 8, top_h - 8),
-        "DL",
+        Rect::new(w - 2 * btn_w - 16, 6, btn_w, top_h - 12),
+        "Download",
         Action::OpenDownload,
         BtnStyle::Item,
     );
     d.button(
-        Rect::new(w - icon_w, 4, icon_w - 8, top_h - 8),
-        "SET",
+        Rect::new(w - btn_w - 8, 6, btn_w, top_h - 12),
+        "Settings",
         Action::OpenSettings,
         BtnStyle::Item,
     );
@@ -1596,8 +1632,9 @@ fn draw(menu: &mut Menu, canvas: &mut Canvas) {
         d.c.text(12, h - 34 + (34 - 5 * s) / 2, progress, s, d.pal.text);
     } else if !menu.status.is_empty() {
         let first = menu.status.lines().next().unwrap_or_default().to_string();
-        d.c.rect(Rect::new(0, h - 30, w, 30), (0, 0, 0, 150));
-        d.c.text(12, h - 30 + (30 - 5 * s) / 2, &first, s, WHITE);
+        let bar_h = (7 * s).max(30);
+        d.c.rect(Rect::new(0, h - bar_h, w, bar_h), (0, 0, 0, 190));
+        d.c.text(12, h - bar_h + (bar_h - 5 * s) / 2, &first, s, WHITE);
     }
     if menu.notice {
         draw_notice(menu, &mut d, w, h);
@@ -1659,8 +1696,9 @@ fn draw_home(menu: &mut Menu, d: &mut Draw, area: Rect) {
                 "Microsoft sign-in is not configured in this build yet (Azure app id missing).".into()
             }
             FirstRunState::NeedsOwnership { account_name, kind } => format!(
-                "The selected {} account ({account_name}) cannot download Mojang files. Select an owning Microsoft account or import your own files.",
-                kind.label()
+                "{account_name} ({}) cannot download Mojang files. Add an owning Microsoft account (download automatic, play as {account_name}) or import your own files into {}.",
+                kind.label(),
+                import_dir(menu).display()
             ),
             FirstRunState::ReadyToDownload { resumable } => {
                 if resumable {
@@ -1677,9 +1715,24 @@ fn draw_home(menu: &mut Menu, d: &mut Draw, area: Rect) {
             }
         };
         if !note_text.is_empty() {
-            let note = Rect::new(14, area.y + area.h - 92, menu_w, 78);
-            d.c.rect(note, (120, 84, 20, 220));
+            // Note plus the same tappable next steps as the Account
+            // panel, so Home is never a text-only dead end either.
+            let note = Rect::new(14, area.y + area.h - 168, menu_w, 154);
+            d.c.rect(note, (120, 84, 20, 255));
             d.c.wrapped(note.x + 10, note.y + 8, note.w - 20, &note_text, d.s, WHITE);
+            let bw = (menu_w - 28) / 2;
+            d.button(
+                Rect::new(24, note.y + note.h - 62, bw, 52),
+                "Add Microsoft Account",
+                Action::AddMicrosoft,
+                BtnStyle::Primary,
+            );
+            d.button(
+                Rect::new(32 + bw, note.y + note.h - 62, bw, 52),
+                "Import Own Files",
+                Action::ImportOwnFiles,
+                BtnStyle::Item,
+            );
         }
     }
     // Right play panel (play_layout).
@@ -1772,6 +1825,138 @@ fn draw_account(menu: &mut Menu, d: &mut Draw, area: Rect) {
             );
         }
         y += 82;
+    }
+    // Persistent first-run panel: while Minecraft files are missing
+    // this screen always shows the next tappable step. Before this the
+    // only explanation was a dismissible dialog; closing it left a
+    // stale "LOGIN TO DOWNLOAD..." line and no visible way forward
+    // (Ben's Note 20 screenshot, 2026-12-28, offline account selected).
+    if !menu.ctx.resources_ready {
+        let (imported, missing) = import_status(menu);
+        let state = menu.first_run_state();
+        let selected = menu.accounts.get(menu.selected_account);
+        let (title, body) = if imported {
+            (
+                "Your Files Are Ready".to_string(),
+                format!(
+                    "Imported Java Edition files found in {}. Tap Assemble & Play: resources assemble on this phone and the game starts{}.",
+                    import_dir(menu).display(),
+                    selected
+                        .map(|a| format!(" as {}", a.name))
+                        .unwrap_or_default()
+                ),
+            )
+        } else {
+            match &state {
+                FirstRunState::ReadyToAssemble => (
+                    "Download Complete".into(),
+                    "Minecraft files are downloaded. Tap Assemble & Play and the game starts.".into(),
+                ),
+                FirstRunState::ReadyToDownload { resumable } => (
+                    "Download Minecraft".into(),
+                    if *resumable {
+                        "A Microsoft account that can download is saved. Tap Download Minecraft to resume from the files already on this phone; afterwards the game starts automatically.".into()
+                    } else {
+                        "A Microsoft account is saved. Tap Download Minecraft: files download from Mojang automatically, then the game starts.".into()
+                    },
+                ),
+                FirstRunState::MicrosoftNotConfigured => (
+                    "Minecraft Files Needed".into(),
+                    format!(
+                        "Microsoft sign-in is not configured yet (Azure app id missing), so automatic download cannot start. Either tap Add Microsoft Account to enter the Azure app id, or import your own Java Edition files into {}\n({}.jar + assets/indexes/36.json + assets/objects/; still missing: {}), then tap Check Imported Files.",
+                        import_dir(menu).display(),
+                        menu.ctx.version,
+                        missing.join(", ")
+                    ),
+                ),
+                FirstRunState::NeedsOwnership { account_name, kind } => (
+                    "Minecraft Files Needed".into(),
+                    format!(
+                        "{account_name} ({}) is ready to play, but Minecraft files are not on this phone yet and {} accounts cannot download Mojang files.\n1) Add Microsoft Account (owns Java Edition): download starts automatically, then you play as {account_name}, no re-download.\n2) Import Own Files into {}\n({}.jar + assets/indexes/36.json + assets/objects/; still missing: {}), then Check Imported Files.",
+                        kind.label(),
+                        kind.label(),
+                        import_dir(menu).display(),
+                        menu.ctx.version,
+                        missing.join(", ")
+                    ),
+                ),
+                FirstRunState::DownloadedNeedsFacts => (
+                    "Minecraft Files Downloaded".into(),
+                    "Files are downloaded, but the bundled Horizon facts archive could not be read, so resources cannot assemble yet. Update/reinstall this app build.".into(),
+                ),
+                _ => (
+                    "Download Minecraft".into(),
+                    format!(
+                        "Log in above. A Microsoft account that owns Java Edition downloads Minecraft automatically and the game starts. Ely.by/offline accounts play after the files exist: add that Microsoft account, or import your own Java Edition files into {}\n({}.jar + assets/indexes/36.json + assets/objects/).",
+                        import_dir(menu).display(),
+                        menu.ctx.version
+                    ),
+                ),
+            }
+        };
+        let panel_h = (area.h * 46 / 100).clamp(240, 360);
+        let panel = Rect::new(14, area.y + area.h - panel_h - 12, left_w - 14, panel_h);
+        d.c.rect(panel, (52, 44, 24, 255));
+        d.c.border(panel, d.pal.accent, 2);
+        d.c.text(panel.x + 14, panel.y + 10, &title, d.s + 1, WHITE);
+        d.c.wrapped(
+            panel.x + 14,
+            panel.y + 16 + 7 * d.s,
+            panel.w - 28,
+            &body,
+            d.s,
+            WHITE,
+        );
+        let btn_y = panel.y + panel.h - 72;
+        if imported || matches!(state, FirstRunState::ReadyToAssemble) {
+            let bw = (panel.w - 36) / 2;
+            d.button(
+                Rect::new(panel.x + 14, btn_y, bw, 58),
+                "Assemble & Play",
+                Action::Play,
+                BtnStyle::Primary,
+            );
+            d.button(
+                Rect::new(panel.x + 22 + bw, btn_y, bw, 58),
+                "Import Own Files",
+                Action::ImportOwnFiles,
+                BtnStyle::Item,
+            );
+        } else if matches!(state, FirstRunState::ReadyToDownload { .. }) {
+            let bw = (panel.w - 36) / 2;
+            d.button(
+                Rect::new(panel.x + 14, btn_y, bw, 58),
+                "Download Minecraft",
+                Action::ResumeGameDownload,
+                BtnStyle::Primary,
+            );
+            d.button(
+                Rect::new(panel.x + 22 + bw, btn_y, bw, 58),
+                "Import Own Files",
+                Action::ImportOwnFiles,
+                BtnStyle::Item,
+            );
+        } else {
+            let bw = (panel.w - 44) / 3;
+            d.button(
+                Rect::new(panel.x + 14, btn_y, bw, 58),
+                "Add Microsoft Account",
+                Action::AddMicrosoft,
+                BtnStyle::Primary,
+            );
+            d.button(
+                Rect::new(panel.x + 22 + bw, btn_y, bw, 58),
+                "Import Own Files",
+                Action::ImportOwnFiles,
+                BtnStyle::Item,
+            );
+            d.button(
+                Rect::new(panel.x + 30 + 2 * bw, btn_y, bw, 58),
+                "Check Imported Files",
+                Action::CheckImport,
+                BtnStyle::Item,
+            );
+        }
     }
     let panel = right_panel(d, area);
     let inner = panel.inset(16);
@@ -2748,15 +2933,97 @@ fn go(menu: &mut Menu, screen: Screen) {
     }
 }
 
+/// What the player's own imported Java Edition files look like right
+/// now: ready to assemble, or the exact pieces still missing. This is
+/// the same layout lib.rs assembles from (`input/<version>.jar` +
+/// `input/assets/indexes/<id>.json` + `input/assets/objects/...`, or a
+/// pre-assembled `input/resources/`), checked in the menu so importing
+/// is never a dead end: before this, the menu never looked at `input/`,
+/// so even a complete import bounced back to the ownership dialog and
+/// Play could never reach the assemble in lib.rs.
+fn import_status(menu: &Menu) -> (bool, Vec<String>) {
+    let input = menu.ctx.external.join("input");
+    if input.join("resources/horizon-resources.json").is_file() {
+        return (true, Vec::new());
+    }
+    let mut missing = Vec::new();
+    let jar = input.join(format!("{}.jar", menu.ctx.version));
+    if !jar.is_file() {
+        missing.push(format!("{}.jar", menu.ctx.version));
+    }
+    let indexes = input.join("assets/indexes");
+    let index_ok = indexes.join("36.json").is_file() || {
+        let jsons: Vec<_> = fs::read_dir(&indexes)
+            .map(|r| {
+                r.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|e| e == "json"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        jsons.len() == 1
+    };
+    if !index_ok {
+        missing.push("assets/indexes/36.json".into());
+    }
+    if count_files_capped(&input.join("assets/objects"), 1) == 0 {
+        missing.push("assets/objects/ (asset store)".into());
+    }
+    if !menu.ctx.facts_present {
+        missing.push(format!("horizon-facts-{}.zip", menu.ctx.version));
+    }
+    (missing.is_empty(), missing)
+}
+
+fn count_files_capped(dir: &Path, cap: usize) -> usize {
+    let mut count = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if let Ok(entries) = fs::read_dir(&d) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    count += 1;
+                    if count >= cap {
+                        return count;
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+fn import_dir(menu: &Menu) -> PathBuf {
+    menu.ctx.external.join("input")
+}
+
 fn microsoft_download_account(menu: &Menu) -> Option<Account> {
     // The account that plays and the account that may download Mojang's
     // files are separate: an Ely.by/offline player with an owning
     // Microsoft account also saved still downloads automatically, then
     // plays as the selected account.
-    menu.accounts
-        .get(menu.selected_account)
-        .filter(|a| a.kind == AccountKind::Microsoft)
-        .cloned()
+    // A Microsoft account already known to own Java Edition wins over
+    // one known not to; unknown accounts are tried (the download gate
+    // re-verifies ownership with Mojang before fetching anything).
+    let known_owner = AccountStore::open(&menu.ctx.internal).ok().and_then(|store| {
+        menu.accounts
+            .iter()
+            .find(|a| {
+                a.kind == AccountKind::Microsoft
+                    && matches!(store.last_known_owns_java(a), Some((true, _)))
+            })
+            .cloned()
+    });
+    known_owner
+        .or_else(|| {
+            menu.accounts
+                .get(menu.selected_account)
+                .filter(|a| a.kind == AccountKind::Microsoft)
+                .cloned()
+        })
         .or_else(|| {
             menu.accounts
                 .iter()
@@ -2767,11 +3034,15 @@ fn microsoft_download_account(menu: &Menu) -> Option<Account> {
 
 fn show_ownership_needed(menu: &mut Menu, account_name: &str, kind: AccountKind) {
     go(menu, Screen::Account);
+    menu.status.clear();
     menu.confirm(
         "Download Minecraft",
         format!(
-            "Login complete: {account_name} ({}). Mojang's files can only be downloaded by a Microsoft account that owns Java Edition. Add that Microsoft account and the download starts automatically, or import your own Java Edition files.",
-            kind.label()
+            "Login complete: {account_name} ({}). Minecraft files are not on this phone yet, and {} accounts cannot download Mojang files.\n\n1) Add a Microsoft account that owns Java Edition: the download then starts automatically, and you still play as {account_name}.\n\n2) Or import your own Java Edition files into:\n{}\n({}.jar + assets/indexes/36.json + assets/objects/) and tap Check Imported Files.",
+            kind.label(),
+            kind.label(),
+            import_dir(menu).display(),
+            menu.ctx.version
         ),
         vec![
             ("Return", Action::None),
@@ -2783,11 +3054,14 @@ fn show_ownership_needed(menu: &mut Menu, account_name: &str, kind: AccountKind)
 
 fn show_microsoft_not_configured(menu: &mut Menu) {
     go(menu, Screen::Account);
+    menu.status.clear();
     menu.confirm(
         "Microsoft Account",
         format!(
-            "Microsoft sign-in is not configured in this build yet. The Azure app id belongs in the build variable MINECRAFT_MSA_CLIENT_ID, or on this device in:\n{}\n\nEly.by/offline login still works, but Mojang files then need an owning Microsoft account or your own imported Java Edition files.",
-            crate::account::client_id_config_path(&menu.ctx.external).display()
+            "Microsoft sign-in is not configured in this build yet. The Azure app id belongs in the build variable MINECRAFT_MSA_CLIENT_ID, or on this device in:\n{}\n\nEly.by/offline login still works. For the game files, either enter the Azure app id and add an owning Microsoft account (download then starts automatically), or import your own Java Edition files into:\n{}\n({}.jar + assets/indexes/36.json + assets/objects/) and tap Check Imported Files.",
+            crate::account::client_id_config_path(&menu.ctx.external).display(),
+            import_dir(menu).display(),
+            menu.ctx.version
         ),
         vec![
             ("Return", Action::None),
@@ -2819,11 +3093,34 @@ fn begin_first_run(menu: &mut Menu) {
     if menu.ctx.resources_ready {
         return;
     }
+    // Own files imported while the app was closed: assemble and play
+    // straight away (lib.rs runs the assemble), as the selected account.
+    let (imported, _) = import_status(menu);
+    menu.import_ready = imported;
+    if imported && !menu.accounts.is_empty() {
+        // Auto-assemble once per imported jar: if assemble failed last
+        // open (incomplete object subset), reopening must land on the
+        // panel with a manual Assemble & Play retry, not loop straight
+        // back into the no-resources screen.
+        let jar = import_dir(menu).join(format!("{}.jar", menu.ctx.version));
+        let stamp = fs::metadata(&jar).map(|m| m.len()).unwrap_or(0).to_string();
+        let marker = menu.ctx.external.join("config/import-auto-attempt.txt");
+        if fs::read_to_string(&marker).map(|t| t.trim().to_string()).ok().as_deref()
+            != Some(stamp.as_str())
+        {
+            let _ = fs::create_dir_all(marker.parent().unwrap_or(&menu.ctx.external));
+            let _ = fs::write(&marker, &stamp);
+            finish_play(menu);
+            return;
+        }
+        go(menu, Screen::Account);
+        return;
+    }
     match menu.first_run_state() {
         FirstRunState::Ready | FirstRunState::ReadyToAssemble => {}
         FirstRunState::NeedsAccount => {
             go(menu, Screen::Account);
-            menu.toast("Login to download Minecraft automatically");
+            menu.status.clear();
         }
         FirstRunState::MicrosoftNotConfigured => show_microsoft_not_configured(menu),
         FirstRunState::ReadyToDownload { .. } => start_game_download(menu, true),
@@ -2850,6 +3147,12 @@ fn begin_first_run(menu: &mut Menu) {
 /// it never waits for a separate Launch Game press.
 fn after_login(menu: &mut Menu, account: &Account) {
     menu.reload_accounts();
+    menu.status.clear();
+    if !menu.ctx.resources_ready && import_status(menu).0 {
+        menu.auth_status = format!("Login Complete: {}", account.name);
+        finish_play(menu);
+        return;
+    }
     if menu.ctx.resources_ready {
         menu.toast(format!("Login Complete: {}", account.name));
         return;
@@ -2862,7 +3165,7 @@ fn after_login(menu: &mut Menu, account: &Account) {
         FirstRunState::ReadyToDownload { .. } => start_game_download(menu, true),
         FirstRunState::NeedsAccount => {
             go(menu, Screen::Account);
-            menu.toast("Login to download Minecraft automatically");
+            menu.status.clear();
         }
         FirstRunState::MicrosoftNotConfigured => show_microsoft_not_configured(menu),
         FirstRunState::NeedsOwnership { account_name, kind } => {
@@ -2879,6 +3182,10 @@ fn after_login(menu: &mut Menu, account: &Account) {
 }
 
 fn start_play(menu: &mut Menu) {
+    if !menu.ctx.resources_ready && import_status(menu).0 {
+        finish_play(menu);
+        return;
+    }
     if !menu.ctx.resources_ready {
         match menu.first_run_state() {
             FirstRunState::Ready | FirstRunState::ReadyToAssemble => {}
@@ -2888,7 +3195,7 @@ fn start_play(menu: &mut Menu) {
             }
             FirstRunState::NeedsAccount => {
                 go(menu, Screen::Account);
-                menu.toast("Login to download Minecraft automatically");
+                menu.status.clear();
                 return;
             }
             FirstRunState::MicrosoftNotConfigured => {
@@ -3059,6 +3366,15 @@ fn handle_action(menu: &mut Menu, action: Action) {
             menu.save_settings();
         }
         Action::AddMicrosoft => {
+            // Adding an owning Microsoft account only to download must
+            // not switch who plays: remember an Ely.by/offline player
+            // and restore them after sign-in (download still automatic,
+            // then play as them, no re-download).
+            menu.restore_account_id = menu
+                .accounts
+                .get(menu.selected_account)
+                .filter(|a| a.kind != AccountKind::Microsoft)
+                .map(|a| a.id());
             match crate::account::microsoft_client_id(&menu.ctx.external) {
                 None => menu.open_keyboard(
                     "Microsoft Account - Azure app id (stored only on this device)",
@@ -3095,10 +3411,52 @@ fn handle_action(menu: &mut Menu, action: Action) {
         }
         Action::ResumeGameDownload => start_game_download(menu, true),
         Action::ImportOwnFiles => {
+            let (ready, missing) = import_status(menu);
+            if ready {
+                finish_play(menu);
+            } else {
+                menu.confirm(
+                    "Import Own Java Edition Files",
+                    format!(
+                        "Copy your own Minecraft {} Java Edition files into this folder:\n{}\n\nNeeded there:\n{}.jar\nassets/indexes/36.json\nassets/objects/ (the asset store)\n\nStill missing now: {}\n\nWhen the copy finishes, tap Check Imported Files: resources assemble automatically and the game starts as your selected account. Reopening the app also detects them.",
+                        menu.ctx.version,
+                        import_dir(menu).display(),
+                        menu.ctx.version,
+                        missing.join(", ")
+                    ),
+                    vec![
+                        ("Return", Action::None),
+                        ("Open Input Folder", Action::OpenInputFolder),
+                        ("Check Imported Files", Action::CheckImport),
+                    ],
+                );
+            }
+        }
+        Action::CheckImport => {
+            let (ready, missing) = import_status(menu);
+            menu.import_ready = ready;
+            if ready {
+                finish_play(menu);
+            } else {
+                menu.confirm(
+                    "Import Own Java Edition Files",
+                    format!(
+                        "Not complete yet in:\n{}\n\nStill missing: {}\n\nCopy those from your own Java Edition install, then check again.",
+                        import_dir(menu).display(),
+                        missing.join(", ")
+                    ),
+                    vec![
+                        ("Return", Action::None),
+                        ("Open Input Folder", Action::OpenInputFolder),
+                        ("Check Again", Action::CheckImport),
+                    ],
+                );
+            }
+        }
+        Action::OpenInputFolder => {
             menu.file_root = 0;
             menu.file_cwd = PathBuf::from("input");
             go(menu, Screen::Files);
-            menu.toast("Import fallback: put your own Java Edition files in input/ (see READ-ME.txt), then reopen the app");
         }
         Action::AddOffline => {
             menu.open_keyboard("Offline Account - Username", String::new(), false, KbTarget::OfflineName)
@@ -4038,6 +4396,15 @@ fn poll_channels(menu: &mut Menu) {
         );
     }
     if let Some(account) = logged_in {
+        if account.kind == AccountKind::Microsoft {
+            if let Some(restore_id) = menu.restore_account_id.take() {
+                if let Ok(mut store) = AccountStore::open(&menu.ctx.internal) {
+                    let _ = store.select(&restore_id);
+                }
+            }
+        } else {
+            menu.restore_account_id = None;
+        }
         after_login(menu, &account);
     }
 
@@ -4181,6 +4548,9 @@ pub fn run(app: &AndroidApp, ctx: Context) -> Outcome {
         game_progress: None,
         game_download_error: String::new(),
         auto_launch_after_download: false,
+        restore_account_id: None,
+        import_ready: false,
+        tick: 0,
         status: String::new(),
         progress: None,
         dialog: None,
@@ -4222,6 +4592,24 @@ pub fn run(app: &AndroidApp, ctx: Context) -> Outcome {
             return Outcome::Exit;
         }
         poll_channels(&mut menu);
+        menu.tick += 1;
+        // While the first-run panel is up, notice imported files
+        // appearing (copy finishing in another app) within ~2 seconds
+        // and refresh the panel to Assemble & Play. No auto-launch
+        // mid-copy: reopen/Resume auto-plays, here it is one tap.
+        if menu.tick % 40 == 0
+            && !menu.ctx.resources_ready
+            && matches!(menu.screen, Screen::Account | Screen::Home)
+        {
+            let ready = import_status(&menu).0;
+            if ready != menu.import_ready {
+                menu.import_ready = ready;
+                menu.dirty = true;
+                if ready {
+                    menu.toast("Imported files found: tap Assemble & Play");
+                }
+            }
+        }
         app.poll_events(Some(Duration::from_millis(50)), |event| {
             match event {
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
@@ -4236,6 +4624,16 @@ pub fn run(app: &AndroidApp, ctx: Context) -> Outcome {
                 }
                 PollEvent::Main(MainEvent::Resume { .. }) => {
                     menu.dirty = true;
+                    // Returned from a file manager after copying own
+                    // files in: detect and assemble+play automatically.
+                    if !menu.ctx.resources_ready
+                        && menu.dialog.is_none()
+                        && menu.keyboard.is_none()
+                        && !menu.accounts.is_empty()
+                        && import_status(&menu).0
+                    {
+                        finish_play(&mut menu);
+                    }
                 }
                 _ => {}
             }

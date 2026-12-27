@@ -32,10 +32,24 @@ Nol Java/Kotlin: satu cdylib Rust (`libminecraft.so`) di belakang
 
 ## Folder di HP
 
-`Android/data/com.mojang/files/Minecraft/` berisi `game/`, `home/`
-(log di `home/logs/`), dan `input/` (taruh file Ben di sini; app menulis
-`input/READ-ME.txt` tiap start). Resources hasil assemble disimpan di
-storage internal app.
+Konsep ZaRust (perintah Ben 2026-12-27): folder eksternal kecil,
+data download besar di internal app.
+
+- Eksternal user: `/storage/emulated/0/games/com.mojang/` berisi
+  `logs/` (shell.log + latest.log), `crash-reports/`, `resourcepacks/`,
+  `hmods/`, dan `input/` (app menulis `input/READ-ME.txt` tiap start).
+  Folder ini juga `--home` engine. `game/resourcepacks` dan `game/mods`
+  di internal di-symlink ke `resourcepacks/` dan `hmods/` eksternal
+  bila filesystem mengizinkan.
+- Internal app: game dir (saves/options) dan resources hasil
+  download/assemble — data besarnya di sini, folder eksternal tetap
+  kecil.
+- Android 13 scoped storage: NativeActivity `hasCode=false` tidak bisa
+  minta izin runtime; `MANAGE_EXTERNAL_STORAGE` dideklarasikan supaya
+  Ben bisa memberi all-files access di Settings. Sebelum diberi, shell
+  fallback ke `Android/data/com.mojang/files/games/com.mojang/`
+  (subfolder sama, tanpa izin) dan mencatat alasannya di log +
+  READ-ME, tidak crash.
 
 ## Batas
 

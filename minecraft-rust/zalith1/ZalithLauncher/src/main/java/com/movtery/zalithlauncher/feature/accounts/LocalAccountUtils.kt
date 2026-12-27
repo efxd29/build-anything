@@ -12,11 +12,8 @@ class LocalAccountUtils {
     companion object {
         @JvmStatic
         fun checkUsageAllowed(listener: CheckResultListener) {
-            if (AccountsManager.hasMicrosoftAccount()) {
-                listener.onUsageAllowed()
-            } else {
-                listener.onUsageDenied()
-            }
+            // Akun offline bawaan: tanpa warning premium (perintah Ben).
+            listener.onUsageAllowed()
         }
 
         @JvmStatic

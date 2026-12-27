@@ -22,7 +22,10 @@ bawah dan dites lagi di setiap build berikutnya.
 - [ ] Tanpa secret keystore, compile tetap jalan dan menghasilkan
       artifact `Minecraft-<nomor>-unsigned.apk` (bukti compile, belum bisa
       diinstall final); job signing dilewati dengan pesan jelas menyebut
-      secret yang kurang, tanpa APK debug-key dan tanpa keystore buatan CI.
+      password belum diisi Ben, tanpa APK debug-key. Signing cukup
+      SATU secret MINECRAFT_KEYSTORE_PASSWORD pilihan Ben; keystore
+      dibuat sekali di CI terenkripsi asset minecraft-signing-key/
+      minecraft.jks.enc, run berikut tidak generate ulang.
 - [ ] Dengan 4 secret `MINECRAFT_*` terpasang, job signing menghasilkan
       `Minecraft-<nomor>.apk` signed dari keystore Ben.
 

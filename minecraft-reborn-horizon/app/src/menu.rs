@@ -804,6 +804,10 @@ fn save_controls(path: &Path, buttons: &[ControlButton]) {
             b.toggle as u8, b.swipeable as u8, b.passthru as u8,
             b.forward_lock as u8, b.finger_tracking as u8,
             b.in_game as u8, b.in_menu as u8,
+            // 8th flag: orientation (0 Free, 1 Up, 2 Down, 3 Left,
+            // 4 Right). load_controls reads it from flags[7]; the
+            // orientation= line below stays for older layout files.
+            b.orientation,
         ));
         text.push_str(&format!("orientation={}\n", b.orientation));
     }
@@ -850,7 +854,9 @@ fn load_controls(path: &Path) -> Vec<ControlButton> {
             finger_tracking: flags[4] != 0,
             in_game: flags[5] != 0,
             in_menu: flags[6] != 0,
-            orientation: 0,
+            // flags[7] is orientation in current files; older files
+            // have only 7 flags and set it via the orientation= line.
+            orientation: flags.get(7).copied().unwrap_or(0) as usize,
         });
     }
     if out.is_empty() {

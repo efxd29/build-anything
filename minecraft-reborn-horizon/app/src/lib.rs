@@ -1,7 +1,7 @@
 //! Minecraft — Android shell + launcher menu, written from scratch.
 //!
 //! Hosts the pinned official Horizon nightly (26.4.1, commit
-//! `050b30414bdb49c022cc73e0bcdee6af25f6ea6a`) inside Android's built-in
+//! `32847fd831fbc510add5a2596e3350a8df2d0790`) inside Android's built-in
 //! `NativeActivity` (`hasCode="false"`, see `AndroidManifest.xml`). There is
 //! no Java or Kotlin in this app; the only entry point is [`android_main`].
 //!
@@ -69,7 +69,7 @@ mod menu;
 
 /// The pinned nightly this shell boots. Keep in sync with the workflow's
 /// `HORIZON_PIN` and STATUS.md; the facts archive name derives from it.
-const HORIZON_PIN: &str = "050b30414bdb49c022cc73e0bcdee6af25f6ea6a";
+const HORIZON_PIN: &str = "32847fd831fbc510add5a2596e3350a8df2d0790";
 const MINECRAFT_VERSION: &str = "26.4.1";
 /// Asset index id for 26.4.1: the version JSON names assets "36"
 /// (sha1 pinned in research-lock.json), so the file is

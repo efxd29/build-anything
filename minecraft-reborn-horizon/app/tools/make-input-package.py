@@ -21,7 +21,7 @@ import json
 import os
 import zipfile
 
-# Pin: upstream research-lock.json at nightly 050b304 (Minecraft 26.4.1).
+# Pin: upstream research-lock.json at nightly 32847fd (Minecraft 26.4.1).
 CLIENT_SHA1 = "c51ee711a01fe08367403248f57ab6be85b372ac"
 INDEX_SHA1 = "0ce67b61b37acccf33b9851b92095c2b8343f9a9"
 INDEX_ID = "36"

@@ -322,6 +322,24 @@ server {
         proxy_connect_timeout 5s;
         proxy_read_timeout 5s;
     }
+    # Same-origin Wings file transfer proxy (upload/download/backup):
+    # browser-direct node FQDN URLs are Tailscale-only and CORS-blocked
+    # from a local-IP origin, so route them through the panel host.
+    # NOTE: rewrite+proxy_pass without URI; the $1 capture form breaks
+    # the signed token query (Wings 401), proven on device 2026-12-27.
+    location ~ ^/wings-file/(upload/file|download/file|download/backup)\$ {
+        rewrite ^/wings-file/(.*)\$ /\$1 break;
+        proxy_pass http://127.0.0.1:$WINGS_PORT;
+        proxy_http_version 1.1;
+        proxy_set_header Origin http://100.100.10.10:$PANEL_PORT;
+        proxy_set_header Host 100.100.10.10:$WINGS_PORT;
+        client_max_body_size 512m;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_connect_timeout 10s;
+        proxy_send_timeout 3600s;
+        proxy_read_timeout 3600s;
+    }
     location / { try_files \$uri \$uri/ /index.php?\$query_string; }
     location ~ \.php\$ {
         include fastcgi_params;

@@ -1,0 +1,123 @@
+--- a/app/Http/Controllers/Api/Client/Servers/FileUploadController.php
++++ b/app/Http/Controllers/Api/Client/Servers/FileUploadController.php
+@@ -51,9 +51,12 @@
+             ->setClaims(['server_uuid' => $server->uuid])
+             ->handle($server->node, $user->id . $server->uuid);
+ 
++        // Same-origin via panel nginx /wings-file proxy: the node FQDN is the
++        // Tailscale address, unreachable/CORS-blocked from a local-IP browser.
+         return sprintf(
+-            '%s/upload/file?token=%s',
+-            $server->node->getConnectionAddress(),
++            '%s://%s/wings-file/upload/file?token=%s',
++            request()->getScheme(),
++            request()->getHttpHost(),
+             $token->toString()
+         );
+     }
+--- a/app/Http/Controllers/Api/Client/Servers/FileController.php
++++ b/app/Http/Controllers/Api/Client/Servers/FileController.php
+@@ -108,8 +108,9 @@
+             'object' => 'signed_url',
+             'attributes' => [
+                 'url' => sprintf(
+-                    '%s/download/file?token=%s',
+-                    $server->node->getConnectionAddress(),
++                    '%s://%s/wings-file/download/file?token=%s',
++                    request()->getScheme(),
++                    request()->getHttpHost(),
+                     $token->toString()
+                 ),
+             ],
+--- a/app/Filament/Server/Resources/Files/Pages/DownloadFiles.php
++++ b/app/Filament/Server/Resources/Files/Pages/DownloadFiles.php
+@@ -52,7 +52,7 @@
+             ->property('file', $path)
+             ->log();
+ 
+-        redirect()->away($server->node->getConnectionAddress() . '/download/file?token=' . $token->toString());
++        redirect()->away(request()->getScheme() . '://' . request()->getHttpHost() . '/wings-file/download/file?token=' . $token->toString());
+     }
+ 
+     protected function authorizeAccess(): void
+--- a/app/Extensions/BackupAdapter/Schemas/WingsBackupSchema.php
++++ b/app/Extensions/BackupAdapter/Schemas/WingsBackupSchema.php
+@@ -62,7 +62,7 @@
+ 
+     public function getDownloadLink(Backup $backup, User $user): string
+     {
+-        return $this->createLink($backup, $user, CarbonImmutable::now()->addMinutes(15));
++        return $this->createLink($backup, $user, CarbonImmutable::now()->addMinutes(15), true);
+     }
+ 
+     /**
+@@ -74,7 +74,7 @@
+         return $this->createLink($backup, null, CarbonImmutable::now()->addMinutes($minutes));
+     }
+ 
+-    private function createLink(Backup $backup, ?User $user, CarbonImmutable $expiresAt): string
++    private function createLink(Backup $backup, ?User $user, CarbonImmutable $expiresAt, bool $browser = false): string
+     {
+         $node = $backup->sourceNode();
+         $serverUuid = $backup->sourceServerUuid();
+@@ -96,6 +96,13 @@
+ 
+         $token = $service->handle($node, ($user->id ?? 'restore') . $serverUuid);
+ 
++        // Browser links go same-origin via the panel nginx /wings-file proxy
++        // so local-IP and Tailscale browsers behave identically; node-to-node
++        // restore links keep the direct node address.
++        if ($browser && request()->getHttpHost()) {
++            return request()->getScheme() . '://' . request()->getHttpHost() . '/wings-file/download/backup?token=' . $token->toString();
++        }
++
+         return $node->getConnectionAddress() . '/download/backup?token=' . $token->toString();
+     }
+ 
+--- a/app/Models/Server.php
++++ b/app/Models/Server.php
+@@ -744,7 +744,7 @@
+             $directory = null;
+         }
+ 
+-        $fqdn = $this->node->daemon_sftp_alias ?? $this->node->fqdn;
++        $fqdn = $this->node->daemon_sftp_alias ?? (request()->getHost() ?: $this->node->fqdn);
+ 
+         return 'sftp://' . rawurlencode($username) . '.' . $this->uuid_short . '@' . $fqdn . ':' . $this->node->daemon_sftp . $directory;
+     }
+--- a/app/Models/Allocation.php
++++ b/app/Models/Allocation.php
+@@ -149,7 +149,21 @@
+     protected function displayAddress(): Attribute
+     {
+         return Attribute::make(
+-            get: fn () => $this->show_port ? $this->address : $this->alias,
++            get: function () {
++                // A wildcard allocation is reachable on every route; show the
++                // host the user actually came in on (local IP or Tailscale)
++                // instead of the useless 0.0.0.0.
++                $host = $this->alias;
++                if (in_array($host, ['0.0.0.0', '::'], true) && request()->getHost()) {
++                    $host = request()->getHost();
++                }
++
++                if (!$this->show_port) {
++                    return $host;
++                }
++
++                return (is_ipv6($host) ? "[$host]" : $host) . ":$this->port";
++            },
+         );
+     }
+ 
+--- a/app/Data/Api/Client/ServerData.php
++++ b/app/Data/Api/Client/ServerData.php
+@@ -64,7 +64,7 @@
+             node: $model->node->name,
+             is_node_under_maintenance: $model->node->isUnderMaintenance(),
+             sftp_details: [
+-                'ip' => $model->node->fqdn,
++                'ip' => $model->node->daemon_sftp_alias ?? ($request->getHost() ?: $model->node->fqdn),
+                 'alias' => $model->node->daemon_sftp_alias,
+                 'port' => $model->node->daemon_sftp,
+             ],

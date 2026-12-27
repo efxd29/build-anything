@@ -42,7 +42,9 @@ echo "$BADGING" | grep -q "^package: name='com.mojang'" \
   || fail "package id is not com.mojang"
 
 echo "verify-apk: manifest xmltree"
-XMLTREE="$("$AAPT2" dump xmltree "$APK" AndroidManifest.xml)"
+# build-tools 34.0.0 syntax: aapt2 dump xmltree --file <file> <apk>
+# (run 52102117257 failed here: "dump xmltree: missing required flag --file").
+XMLTREE="$("$AAPT2" dump xmltree --file AndroidManifest.xml "$APK")"
 echo "$XMLTREE" | grep -i 'hasCode' || true
 # aapt2 prints hasCode as a boolean attribute; accept the false spellings it
 # emits across build-tools versions, reject true or absence.

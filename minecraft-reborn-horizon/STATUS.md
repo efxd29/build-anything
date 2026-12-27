@@ -1,12 +1,13 @@
 # STATUS — Minecraft
 
-Terakhir diperbarui: 2026-12-27 malam (compile kedua GAGAL run 52100579005, snippet error tidak ditemukan di kode lokal/payload/pin terpatch — lihat seksi Compile kedua).
+Terakhir diperbarui: 2026-12-27 malam (run 52102117257 commit 301bac1: cargo check + build release + package unsigned SUKSES, verify APK gagal sintaks aapt2 dump xmltree — fix sudah masuk, lihat seksi Compile ketiga).
 
 ## Tahap
 - **Tahap 1 (riset + rencana port): selesai** — `PORT-PLAN.md`.
 - **Persiapan Tahap 2: selesai di sisi kode/dokumen, belum terbukti.**
   Scaffold app + patch + workflow siap push ke GitHub Actions Ben.
-  **Belum ada compile sama sekali, belum tes HP, tidak diklaim bisa
+  **Compile/build/package unsigned sudah terbukti (run 52102117257),
+  verify hijau + belum tes HP, tidak diklaim bisa
   boot.** Tahap 2 baru lolos kalau Horizon 26.4.1 tampil sampai title
   screen di HP Ben (`app/TESTING.md`).
 - Tahap berikutnya tidak dimulai sebelum tahap sebelumnya terbukti
@@ -157,11 +158,33 @@ build_number, password apksigner lewat env. Payload disinkronkan
   mengubah upstream di luar patch terdaftar demi warning melanggar
   disiplin patch.
 
+## Compile ketiga: cargo check + build + package SUKSES, verify GAGAL sintaks (2026-12-27 malam) + fix
+- Commit main `301bac1`, Actions run `52102117257`: cargo check
+  SUKSES, build release `libminecraft.so` SUKSES, package unsigned
+  `Minecraft-3-unsigned.apk` SUKSES. Step Verify gagal 1 detik:
+  `dump xmltree: missing required flag --file` di
+  `app/tools/verify-apk.sh`.
+- Root cause: sintaks lama `aapt2 dump xmltree "$APK" AndroidManifest.xml`
+  salah untuk build-tools 34.0.0; bentuk benarnya
+  `aapt2 dump xmltree --file AndroidManifest.xml "$APK"`.
+- Fix: baris xmltree di `verify-apk.sh` diganti bentuk `--file`
+  (app/ + payload sinkron, `bash -n` OK). Audit semua panggilan
+  aapt2/apksigner/zipalign lain di `verify-apk.sh` + `package-apk.sh`
+  + workflow: `dump badging <apk>`, `compile --dir/-o`,
+  `link -o/-I/--manifest/--version-code/--version-name`,
+  `zipalign -f/-c -p 4`, `apksigner sign --ks/--ks-pass env:/
+  --ks-key-alias/--key-pass env:/--out`, `apksigner verify [--verbose]`
+  — semuanya sintaks benar; compile/link/zipalign/package sudah
+  terbukti jalan di run ini, badging terbukti lewat sebelum xmltree.
+  Tidak ada panggilan lain yang perlu diubah.
+- Bukti compile konfigurasi persis app ini sekarang ada (check +
+  release + package); yang belum terbukti: verify hijau penuh
+  (hasCode/lib_name/exports/DT_NEEDED) menunggu run berikutnya,
+  signing, dan boot/title screen di HP.
+
 ## Belum terbukti
-1. Compile di Actions sesudah fix jni: konfigurasi persis app ini (game +
-   extras/friends, prepare, mod-host/wasmtime, audio cpal off default)
-   belum pernah di-compile Android di mana pun; upstream hanya client
-   `--no-default-features`. Link cdylib + DT_NEEDED nyata juga belum.
+1. Verify APK hijau penuh sesudah fix xmltree + signing signed;
+   compile/build/package unsigned sudah terbukti run 52102117257.
 2. Boot/title screen di HP: stack hasil mmap, wgpu Vulkan/GLES Exynos
    990, lifecycle surface, path external storage, assemble ±23 ribu file.
 3. Ukuran resources hasil prepare/assemble belum terukur (sounds

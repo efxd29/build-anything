@@ -1,0 +1,246 @@
+diff --git a/app/Filament/Components/Actions/UploadIcon.php b/app/Filament/Components/Actions/UploadIcon.php
+index 454fbd547..7e389f19f 100644
+--- a/app/Filament/Components/Actions/UploadIcon.php
++++ b/app/Filament/Components/Actions/UploadIcon.php
+@@ -3,6 +3,7 @@
+ namespace App\Filament\Components\Actions;
+ 
+ use App\Enums\TablerIcon;
++use App\Models\Server;
+ use App\Models\Traits\HasIcon;
+ use App\Services\Helpers\ExternalUrlFetcher;
+ use Exception;
+@@ -23,6 +24,9 @@ class UploadIcon extends Action
+     /** The largest icon that is downloaded from a link, the same as an uploaded one. */
+     public const MAX_ICON_BYTES = 256 * 1024;
+ 
++    /** Server icons may have any resolution; they are auto-converted to 64x64. */
++    public const MAX_SERVER_ICON_BYTES = 32 * 1024 * 1024;
++
+     /** @var string[] */
+     protected ?array $iconFormats = null;
+ 
+@@ -89,11 +93,11 @@ class UploadIcon extends Action
+                                 ->previewable()
+                                 ->openable(false)
+                                 ->downloadable(false)
+-                                ->maxSize(256)
++                                ->maxSize(fn ($record) => $record instanceof Server ? intdiv(self::MAX_SERVER_ICON_BYTES, 1024) : 256)
+                                 ->maxFiles(1)
+                                 ->columnSpanFull()
+                                 ->alignCenter()
+-                                ->imageEditor()
++                                ->imageEditor(fn ($record) => !($record instanceof Server))
+                                 ->image()
+                                 ->acceptedFileTypes(fn () => $this->getIconFormats())
+                                 ->saveUploadedFileUsing(fn (TemporaryUploadedFile $file, $record) => $record->writeIcon($file->getClientOriginalExtension(), $file->getContent())),
+@@ -106,9 +110,10 @@ class UploadIcon extends Action
+                 $this->validateIconUrl($data['icon_url'], $fetcher);
+ 
+                 // One byte past the limit tells an icon that is too large from one that fits.
+-                $content = $fetcher->fetch($data['icon_url'], self::MAX_ICON_BYTES + 1, deadline: 5);
++                $maxBytes = $record instanceof Server ? self::MAX_SERVER_ICON_BYTES : self::MAX_ICON_BYTES;
++                $content = $fetcher->fetch($data['icon_url'], $maxBytes + 1, deadline: 15);
+ 
+-                throw_if($content === null || strlen($content) > self::MAX_ICON_BYTES, new Exception(trans('admin/egg.import.invalid_url')));
++                throw_if($content === null || strlen($content) > $maxBytes, new Exception(trans('admin/egg.import.invalid_url')));
+ 
+                 // Icons are public, so only store what is an image, with the extension of
+                 // the format it is in rather than the one the link names.
+diff --git a/app/Models/Traits/HasIcon.php b/app/Models/Traits/HasIcon.php
+index 795207fbe..8acfb8aa1 100644
+--- a/app/Models/Traits/HasIcon.php
++++ b/app/Models/Traits/HasIcon.php
+@@ -50,6 +50,14 @@ trait HasIcon
+ 
+         throw_if(is_null($normalizedExtension), new Exception(trans('admin/egg.import.unknown_extension', ['extension' => $extension])));
+ 
++        // Server icons are always stored as an exact 64x64 PNG. The source may
++        // have any resolution: it is centre-cropped square, resized in
++        // progressive high-quality steps, and encoded losslessly so no
++        // recompression quality is lost. An already-correct PNG is untouched.
++        if (static::RESOURCE_NAME === 'server') {
++            [$normalizedExtension, $data] = $this->convertServerIcon($data);
++        }
++
+         $fileName = static::getIconStoragePath() . "/$this->uuid.$normalizedExtension";
+ 
+         throw_unless(Storage::disk('public')->put($fileName, $data), new Exception(trans('admin/egg.import.could_not_write')));
+@@ -67,4 +75,85 @@ trait HasIcon
+ 
+         return $fileName;
+     }
++
++    /** @return array{string, string} */
++    protected function convertServerIcon(string $data): array
++    {
++        $info = @getimagesizefromstring($data);
++        throw_if(!is_array($info), new Exception(trans('admin/egg.import.invalid_url')));
++
++        if ($info[0] === 64 && $info[1] === 64 && ($info['mime'] ?? null) === 'image/png') {
++            return ['png', $data];
++        }
++
++        $image = @imagecreatefromstring($data);
++        throw_if($image === false, new Exception(trans('admin/egg.import.invalid_url')));
++
++        // Phone JPEGs carry their rotation in EXIF; GD ignores it, so apply it
++        // before cropping or a portrait icon would come out sideways.
++        if (($info['mime'] ?? null) === 'image/jpeg' && function_exists('exif_read_data')) {
++            $exif = @exif_read_data('data://image/jpeg;base64,' . base64_encode($data));
++            $orientation = is_array($exif) ? (int) ($exif['Orientation'] ?? 1) : 1;
++            $image = match ($orientation) {
++                2 => tap($image, fn ($i) => imageflip($i, IMG_FLIP_HORIZONTAL)),
++                3 => imagerotate($image, 180, 0) ?: $image,
++                4 => tap($image, fn ($i) => imageflip($i, IMG_FLIP_VERTICAL)),
++                5 => tap(imagerotate($image, -90, 0) ?: $image, fn ($i) => imageflip($i, IMG_FLIP_HORIZONTAL)),
++                6 => imagerotate($image, -90, 0) ?: $image,
++                7 => tap(imagerotate($image, 90, 0) ?: $image, fn ($i) => imageflip($i, IMG_FLIP_HORIZONTAL)),
++                8 => imagerotate($image, 90, 0) ?: $image,
++                default => $image,
++            };
++        }
++
++        $width = imagesx($image);
++        $height = imagesy($image);
++        $side = min($width, $height);
++        $x = intdiv($width - $side, 2);
++        $y = intdiv($height - $side, 2);
++
++        $current = imagecreatetruecolor($side, $side);
++        imagealphablending($current, false);
++        imagesavealpha($current, true);
++        imagefill($current, 0, 0, imagecolorallocatealpha($current, 0, 0, 0, 127));
++        imagecopy($current, $image, 0, 0, $x, $y, $side, $side);
++        imagedestroy($image);
++
++        // Halve repeatedly instead of one giant jump: each resampled step
++        // averages a small neighbourhood, which keeps edges and detail far
++        // better than a single 4000px -> 64px resample. Upscaling a small
++        // icon is one resampled step, the smoothest GD can do.
++        $currentSide = $side;
++        while ($currentSide > 128) {
++            $nextSide = max(128, intdiv($currentSide, 2));
++            $next = imagecreatetruecolor($nextSide, $nextSide);
++            imagealphablending($next, false);
++            imagesavealpha($next, true);
++            imagefill($next, 0, 0, imagecolorallocatealpha($next, 0, 0, 0, 127));
++            imagecopyresampled($next, $current, 0, 0, 0, 0, $nextSide, $nextSide, $currentSide, $currentSide);
++            imagedestroy($current);
++            $current = $next;
++            $currentSide = $nextSide;
++        }
++
++        if ($currentSide !== 64) {
++            $final = imagecreatetruecolor(64, 64);
++            imagealphablending($final, false);
++            imagesavealpha($final, true);
++            imagefill($final, 0, 0, imagecolorallocatealpha($final, 0, 0, 0, 127));
++            imagecopyresampled($final, $current, 0, 0, 0, 0, 64, 64, $currentSide, $currentSide);
++            imagedestroy($current);
++            $current = $final;
++        }
++
++        ob_start();
++        // PNG is lossless at every compression level; 9 only makes it smaller.
++        imagepng($current, null, 9, PNG_ALL_FILTERS);
++        $png = (string) ob_get_clean();
++        imagedestroy($current);
++
++        throw_if($png === '', new Exception(trans('admin/egg.import.could_not_write')));
++
++        return ['png', $png];
++    }
+ }
+diff --git a/resources/js/file-uploader.js b/resources/js/file-uploader.js
+index 5dcdbde69..a01a9ba35 100644
+--- a/resources/js/file-uploader.js
++++ b/resources/js/file-uploader.js
+@@ -87,6 +87,79 @@ const dispatchUpload = (el, serverUuid, basePath, { files, directories }) => {
+     );
+ };
+ 
++
++/**
++ * Minecraft only accepts a 64x64 `server-icon.png` in the server root, so an
++ * upload of that exact file is converted here, whatever its resolution: the
++ * image is centre-cropped square, halved in progressive high-quality steps
++ * (far cleaner than one giant shrink), and encoded as lossless PNG. A file
++ * that is already a 64x64 PNG is uploaded byte-for-byte untouched.
++ */
++const convertServerIcon = async (item) => {
++    const directory = '/' + [item.basePath, item.path]
++        .flatMap((part) => String(part ?? '').split('/'))
++        .filter((part) => part !== '' && part !== '.')
++        .join('/');
++
++    if (directory !== '/' || item.file.name.toLowerCase() !== 'server-icon.png') {
++        return item.file;
++    }
++
++    let bitmap;
++    try {
++        bitmap = await createImageBitmap(item.file, { imageOrientation: 'from-image' });
++    } catch {
++        return item.file;
++    }
++
++    if (bitmap.width === 64 && bitmap.height === 64 && item.file.type === 'image/png') {
++        bitmap.close();
++        return item.file;
++    }
++
++    const side = Math.min(bitmap.width, bitmap.height);
++    let canvas = document.createElement('canvas');
++    canvas.width = side;
++    canvas.height = side;
++    let ctx = canvas.getContext('2d');
++    ctx.imageSmoothingEnabled = true;
++    ctx.imageSmoothingQuality = 'high';
++    ctx.drawImage(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side, 0, 0, side, side);
++    bitmap.close();
++
++    let currentSide = side;
++    while (currentSide > 128) {
++        const nextSide = Math.max(128, Math.floor(currentSide / 2));
++        const next = document.createElement('canvas');
++        next.width = nextSide;
++        next.height = nextSide;
++        const nextCtx = next.getContext('2d');
++        nextCtx.imageSmoothingEnabled = true;
++        nextCtx.imageSmoothingQuality = 'high';
++        nextCtx.drawImage(canvas, 0, 0, nextSide, nextSide);
++        canvas = next;
++        currentSide = nextSide;
++    }
++
++    if (currentSide !== 64) {
++        const final = document.createElement('canvas');
++        final.width = 64;
++        final.height = 64;
++        const finalCtx = final.getContext('2d');
++        finalCtx.imageSmoothingEnabled = true;
++        finalCtx.imageSmoothingQuality = 'high';
++        finalCtx.drawImage(canvas, 0, 0, 64, 64);
++        canvas = final;
++    }
++
++    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
++    if (!blob) {
++        return item.file;
++    }
++
++    return new File([blob], 'server-icon.png', { type: 'image/png', lastModified: item.file.lastModified });
++};
++
+ document.addEventListener('alpine:init', () => {
+     Alpine.data('fileUploader', (config) => ({
+         queue: [],
+@@ -154,6 +227,7 @@ document.addEventListener('alpine:init', () => {
+             }
+ 
+             for (const item of files) {
++                item.file = await convertServerIcon(item);
+                 const limit = await this.uploadSizeLimit(item.serverUuid);
+                 const tooLarge = limit !== null && item.file.size > limit;
+ 

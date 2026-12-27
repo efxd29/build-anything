@@ -192,21 +192,32 @@ build_number, password apksigner lewat env. Payload disinkronkan
 4. Audio Android, keyboard layar, kontrol Reborn, login — tahap lanjut.
 
 ## Kebutuhan Ben persis sebelum build pertama
-1. **Keystore signing baru khusus project ini sudah dibuat**
-   2026-12-27: PKCS12 di `private-signing/minecraft.jks` (privat,
-   `.gitignore`, tidak masuk payload), alias `minecraft`, RSA 2048,
-   sertifikat SHA-256 fingerprint
-   `EC:14:A3:FF:52:43:14:4C:B3:74:A6:2B:F4:68:29:0F:1A:87:9F:4D:DE:63:EA:B3:DC:16:EA:0E:2B:4D:DD:27`,
-   terverifikasi bisa dibuka dengan password-nya. Empat secret siap
-   dipasang parent dari `private-signing/secrets/`
-   (`MINECRAFT_KEYSTORE_BASE64`, `MINECRAFT_KEYSTORE_PASSWORD`,
-   `MINECRAFT_KEY_ALIAS`, `MINECRAFT_KEY_PASSWORD`); nilai rahasia tidak
-   ditulis di dokumen ini. Secret ini TIDAK lagi memblokir compile
-   pertama: tanpa secret, compile jalan dan menghasilkan artifact
-   unsigned, job signing dilewati terang-terangan; secret hanya
-   dibutuhkan untuk APK signed final. Tidak ada fallback debug key.
-   Keystore yang sama dipakai terus supaya update menimpa tanpa
-   uninstall, jangan dibuat ulang.
+1. **Signing satu-password (redesain 2026-12-27 malam, menggantikan
+   jalur 4-secret/base64):** Ben cukup mengedit SATU secret repo
+   `MINECRAFT_KEYSTORE_PASSWORD` (sudah dibuat parent dengan isi
+   sementara `isi-nanti`) menjadi password pilihannya sendiri —
+   disarankan panjang huruf+nomor. Alias tetap `minecraft`
+   (`MINECRAFT_KEY_ALIAS` hanya dipakai bila isinya bukan
+   placeholder/kosong). `MINECRAFT_KEYSTORE_BASE64` dan
+   `MINECRAFT_KEY_PASSWORD` TIDAK dipakai lagi, Ben tidak perlu paste
+   base64 apa pun. Keystore dibuat SEKALI di CI (keytool RSA 2048,
+   validitas 36500 hari, key password = store password), dienkripsi
+   `openssl enc -aes-256-cbc -pbkdf2 -iter 200000` dengan password
+   Ben, disimpan sebagai asset release `minecraft-signing-key/
+   minecraft.jks.enc` via `GITHUB_TOKEN` (job sign-apk saja yang
+   `contents: write`); run berikutnya download+dekripsi dan TIDAK
+   generate ulang selama asset ada, supaya update menimpa tanpa
+   uninstall. Password masih `isi-nanti`/kosong = signing dilewati
+   pesan jelas, compile tidak gagal. **Risiko dicatat terbuka: asset
+   terenkripsi berada di release repo ini, keamanannya bergantung
+   penuh pada kekuatan password Ben** — password panjang huruf+nomor
+   wajib disarankan. Mengganti password sesudah asset dibuat tidak
+   mengenkripsi ulang: dekripsi gagal terang (keystore tidak
+   di-generate ulang diam-diam); menghapus asset = kunci signing
+   berubah = uninstall wajib. Keystore lama
+   `private-signing/minecraft.jks` TIDAK dipakai jalur ini dan tidak
+   disentuh. Belum terbukti: run signing pertama sesudah Ben mengisi
+   password aslinya.
 2. **File Java Edition 26.4.1 milik Ben: SUDAH diambil** 2026-12-27
    malam dari VPS Instabox Ben via SSH langsung (rute yang Ben namai,
    bukan RDC/panel; baca+salin saja, tidak ada yang dijalankan/diubah di
@@ -251,12 +262,13 @@ build_number, password apksigner lewat env. Payload disinkronkan
    menjalankan `build-apk` dari push yang sama. `workflow_dispatch`
    hanya cadangan manual. Jangan push clone upstream, aset Minecraft,
    atau keystore.
-2. Compile pertama TIDAK menunggu secret: push langsung menjalankan
-   `build-apk` (unsigned) lalu `sign-apk` yang dilewati terang-terangan
-   kalau 4 secret belum terpasang. Pasang 4 secret keystore dari
-   `private-signing/secrets/` kapan pun Ben siap (keystore sudah dibuat,
-   lihat Kebutuhan 1) supaya run berikutnya menghasilkan APK signed
-   final; tanpa fallback debug key.
+2. Compile tidak menunggu secret: push menjalankan `build-apk`
+   (unsigned) lalu `sign-apk` yang dilewati terang-terangan selama
+   `MINECRAFT_KEYSTORE_PASSWORD` masih `isi-nanti`. Ben mengedit SATU
+   secret itu ke password pilihannya (panjang huruf+nomor) kapan pun
+   siap; run berikutnya membuat keystore sekali di CI + asset
+   terenkripsi, lalu menghasilkan APK signed final. Tanpa paste
+   base64, tanpa fallback debug key.
 3. Pantau compile, laporkan hasil apa adanya; artifact unsigned adalah
    bukti compile saja (belum bisa diinstall final), artifact signed
    `Minecraft-<nomor>.apk` ke Ben untuk tes `app/TESTING.md`.

@@ -1,55 +1,37 @@
 diff --git a/app/Filament/Server/Widgets/ServerConsole.php b/app/Filament/Server/Widgets/ServerConsole.php
-index 09b5f26..e7022d5 100644
+index 09b5f263f..5e1635194 100644
 --- a/app/Filament/Server/Widgets/ServerConsole.php
 +++ b/app/Filament/Server/Widgets/ServerConsole.php
-@@ -67,6 +67,24 @@ class ServerConsole extends Widget
+@@ -67,10 +67,13 @@ class ServerConsole extends Widget
  
      protected function getSocket(): string
      {
-+        // Route-aware socket: the node FQDN (Tailscale) is unreachable from a
-+        // browser that reached the panel through the Cloudflare tunnel, and
-+        // an https page cannot open ws:// anyway. When the panel is opened
-+        // via a trycloudflare host, point the console at the Wings tunnel
-+        // (host written by the tunnel starter); when opened via a local /
-+        // LAN / Tailscale IP, point it at that same IP. Anything else keeps
-+        // the original node-address behaviour.
-+        $host = request()->getHost();
-+        if (str_ends_with($host, '.trycloudflare.com')) {
-+            $tunnelHost = trim((string) @file_get_contents(base_path('../wings-tunnel-host.txt')));
-+            if (preg_match('/^[a-z0-9-]+\.trycloudflare\.com$/', $tunnelHost)) {
-+                return 'wss://' . $tunnelHost . sprintf('/api/servers/%s/ws', $this->server->uuid);
-+            }
-+        }
-+        if ($host === 'localhost' || filter_var($host, FILTER_VALIDATE_IP)) {
-+            return 'ws://' . $host . ':' . $this->server->node->daemon_connect . sprintf('/api/servers/%s/ws', $this->server->uuid);
-+        }
-+
-         $socket = str_replace(['https://', 'http://'], ['wss://', 'ws://'], $this->server->node->getConnectionAddress());
-         $socket .= sprintf('/api/servers/%s/ws', $this->server->uuid);
+-        $socket = str_replace(['https://', 'http://'], ['wss://', 'ws://'], $this->server->node->getConnectionAddress());
+-        $socket .= sprintf('/api/servers/%s/ws', $this->server->uuid);
+-
+-        return $socket;
++        // Same-origin socket via the panel nginx /wings-ws proxy: Wings
++        // rejects browser Origins it was not started with (LAN IP changes,
++        // tunnel hosts), and restarting Wings would disturb running
++        // servers. The proxy rewrites Origin to the allowed panel origin;
++        // the JWT is still verified by Wings itself.
++        $scheme = (request()->isSecure() || str_ends_with(request()->getHost(), '.trycloudflare.com')) ? 'wss' : 'ws';
++        return $scheme . '://' . request()->getHttpHost() . sprintf('/wings-ws/api/servers/%s/ws', $this->server->uuid);
+     }
  
+     protected function authorizeSendCommand(): bool
 diff --git a/app/Http/Controllers/Api/Client/Servers/WebsocketController.php b/app/Http/Controllers/Api/Client/Servers/WebsocketController.php
-index e63c424..759f3e4 100644
+index e63c424ec..c9b203103 100644
 --- a/app/Http/Controllers/Api/Client/Servers/WebsocketController.php
 +++ b/app/Http/Controllers/Api/Client/Servers/WebsocketController.php
-@@ -63,7 +63,20 @@ class WebsocketController extends ClientApiController
+@@ -63,7 +63,9 @@ class WebsocketController extends ClientApiController
              ])
              ->handle($node, $user->id . $server->uuid);
  
 -        $socket = str_replace(['https://', 'http://'], ['wss://', 'ws://'], $node->getConnectionAddress());
-+        // Route-aware socket, same rule as the console widget: tunnel
-+        // browsers get the Wings tunnel over wss, IP browsers get that IP,
-+        // anything else keeps the original node address.
-+        $host = $request->getHost();
-+        $tunnelHost = str_ends_with($host, '.trycloudflare.com')
-+            ? trim((string) @file_get_contents(base_path('../wings-tunnel-host.txt')))
-+            : '';
-+        if (preg_match('/^[a-z0-9-]+\.trycloudflare\.com$/', $tunnelHost)) {
-+            $socket = 'wss://' . $tunnelHost;
-+        } elseif ($host === 'localhost' || filter_var($host, FILTER_VALIDATE_IP)) {
-+            $socket = 'ws://' . $host . ':' . $node->daemon_connect;
-+        } else {
-+            $socket = str_replace(['https://', 'http://'], ['wss://', 'ws://'], $node->getConnectionAddress());
-+        }
++        // Same-origin socket via panel nginx /wings-ws proxy (see console widget).
++        $scheme = ($request->isSecure() || str_ends_with($request->getHost(), '.trycloudflare.com')) ? 'wss' : 'ws';
++        $socket = $scheme . '://' . $request->getHttpHost() . '/wings-ws';
  
          return new JsonResponse([
              'data' => [

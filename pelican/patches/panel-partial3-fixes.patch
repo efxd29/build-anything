@@ -1,0 +1,132 @@
+diff --git a/app/Livewire/NodeClientConnectivity.php b/app/Livewire/NodeClientConnectivity.php
+--- a/app/Livewire/NodeClientConnectivity.php
++++ b/app/Livewire/NodeClientConnectivity.php
+@@ -37,7 +37,15 @@
+         // Checked on every render, as the snapshot only holds the node id and access can be taken away while the list is open.
+         abort_unless(user()?->can('viewAny', Node::class) && user()->accessibleNodes()->whereKey($this->node->id)->exists(), 404);
+ 
+-        $httpUrl = $this->node->getConnectionAddress();
++        // Same-origin check via the panel nginx /wings-health proxy (to
++        // Wings /api/system on this device): the browser may sit on an
++        // https tunnel where the node FQDN over http is mixed content /
++        // unreachable, and restarting Wings to change its CORS origins
++        // would disturb running servers. Wings still answers 401 without
++        // auth, which is exactly the proof of life the blade expects; a
++        // dead Wings makes nginx answer 502, which the blade treats as
++        // offline.
++        $httpUrl = '/wings-health';
+ 
+         $wsUrl = null;
+         $wsToken = null;
+@@ -59,8 +67,11 @@
+                 ])
+                 ->handle($this->node, $user->id . $server->uuid)->toString();
+ 
+-            $wsUrl = str_replace(['https://', 'http://'], ['wss://', 'ws://'], $this->node->getConnectionAddress());
+-            $wsUrl .= sprintf('/api/servers/%s/ws', $server->uuid);
++            // Same-origin socket via the panel nginx /wings-ws proxy, the
++            // same route the server console uses; the JWT is still
++            // verified by Wings itself.
++            $scheme = (request()->isSecure() || str_ends_with(request()->getHost(), '.trycloudflare.com')) ? 'wss' : 'ws';
++            $wsUrl = $scheme . '://' . request()->getHttpHost() . sprintf('/wings-ws/api/servers/%s/ws', $server->uuid);
+         }
+ 
+         return view('livewire.node-client-connectivity', [
+diff --git a/app/Filament/Server/Resources/Schedules/ScheduleResource.php b/app/Filament/Server/Resources/Schedules/ScheduleResource.php
+--- a/app/Filament/Server/Resources/Schedules/ScheduleResource.php
++++ b/app/Filament/Server/Resources/Schedules/ScheduleResource.php
+@@ -4,6 +4,7 @@
+ 
+ use App\Enums\ScheduleFrequency;
+ use App\Enums\ScheduleStatus;
++use App\Enums\SubuserPermission;
+ use App\Enums\TablerIcon;
+ use App\Facades\Activity;
+ use App\Filament\Components\Actions\ImportScheduleAction;
+@@ -30,6 +31,7 @@
+ use Filament\Actions\DeleteAction;
+ use Filament\Actions\EditAction;
+ use Filament\Actions\ViewAction;
++use Filament\Facades\Filament;
+ use Filament\Forms\Components\Field;
+ use Filament\Forms\Components\Select;
+ use Filament\Forms\Components\TextInput;
+@@ -88,9 +90,15 @@
+                     ->columnSpanFull()
+                     ->autocomplete(false)
+                     ->columnSpanFull()
++                    ->helperText(fn (?Schedule $schedule) => $schedule?->exists ? trans('server/schedule.name_autosave_hint') : null)
++                    ->extraInputAttributes(['x-on:keydown.enter.prevent' => '$el.blur()'])
+                     // Sync on blur so adding a task (separate relation-manager
+                     // component) does not re-render this form over unsaved edits.
++                    // On the edit page the rename also autosaves on blur/Enter,
++                    // like the server name/description in Settings, so leaving
++                    // without clicking Save no longer silently loses it.
+                     ->live(onBlur: true)
++                    ->afterStateUpdated(fn ($state, ?Schedule $schedule) => static::autosaveName($state, $schedule))
+                     ->required(),
+                 Toggle::make('only_when_online')
+                     ->label(trans('server/schedule.only_online'))
+@@ -438,4 +446,49 @@
+     {
+         return trans('server/schedule.title');
+     }
++
++    /**
++     * Persist a schedule rename as soon as the name field loses focus
++     * (blur or Enter), instead of only when the Save action is clicked.
++     * No-op on the create page, where the record does not exist yet.
++     */
++    public static function autosaveName(mixed $state, ?Schedule $schedule): void
++    {
++        if (!$schedule?->exists || !is_string($state)) {
++            return;
++        }
++
++        $name = trim($state);
++
++        if ($name === '' || $name === $schedule->name) {
++            return;
++        }
++
++        abort_unless(user()?->can(SubuserPermission::ScheduleUpdate, Filament::getTenant()), 403);
++
++        $original = $schedule->name;
++
++        try {
++            $schedule->forceFill([
++                'name' => $name,
++            ])->saveOrFail();
++
++            Activity::event('server:schedule.update')
++                ->subject($schedule)
++                ->property(['old' => $original, 'new' => $name])
++                ->log();
++
++            Notification::make()
++                ->title(trans('server/schedule.notification_name'))
++                ->body(fn () => $original . ' -> ' . $name)
++                ->success()
++                ->send();
++        } catch (Throwable $exception) {
++            Notification::make()
++                ->title(trans('server/schedule.notification_name_failed'))
++                ->body($exception->getMessage())
++                ->danger()
++                ->send();
++        }
++    }
+ }
+diff --git a/lang/en/server/schedule.php b/lang/en/server/schedule.php
+--- a/lang/en/server/schedule.php
++++ b/lang/en/server/schedule.php
+@@ -9,6 +9,9 @@
+     'import' => 'Import Schedule',
+     'export' => 'Export Schedule',
+     'name' => 'Name',
++    'name_autosave_hint' => 'Saved automatically when you leave the field or press Enter',
++    'notification_name' => 'Updated Schedule Name',
++    'notification_name_failed' => 'Failed to update schedule name',
+     'cron' => 'Cron',
+     'status' => 'Status',
+     'schedule_status' => [

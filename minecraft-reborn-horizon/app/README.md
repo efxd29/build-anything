@@ -1,7 +1,7 @@
 # app/ — Android shell + launcher menu
 
 Shell Android tulisan sendiri untuk Horizon desktop resmi (pin nightly
-2026-12-25, `0342a42bd8279d6d5ba4b06ef6f3271b797f5667`, Minecraft 26.4.1).
+2026-12-27, `050b30414bdb49c022cc73e0bcdee6af25f6ea6a`, Minecraft 26.4.1).
 Nol Java/Kotlin: satu cdylib Rust (`libminecraft.so`) di belakang
 `android.app.NativeActivity` dengan `hasCode=false`, package `com.mojang`.
 

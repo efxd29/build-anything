@@ -613,9 +613,6 @@ fn fetch_one(file: &FileSpec, cancel: &AtomicBool, bytes: &AtomicU64) -> Result<
     // 206 continues the prefix; 200 means the server ignored Range and
     // sends the whole file, so the prefix is discarded.
     let append = have > 0 && response.status() == 206;
-    if !append {
-        have = 0;
-    }
     let mut out = fs::OpenOptions::new()
         .write(true)
         .create(true)

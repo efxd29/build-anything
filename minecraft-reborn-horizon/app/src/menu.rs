@@ -215,7 +215,7 @@ fn load_image(path: &Path) -> Option<Image> {
     if bytes.starts_with(b"\x89PNG") {
         let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
         let mut reader = decoder.read_info().ok()?;
-        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let mut buf = vec![0u8; reader.output_buffer_size()?];
         let info = reader.next_frame(&mut buf).ok()?;
         let (w, h) = (info.width as i32, info.height as i32);
         let mut px = Vec::with_capacity((w * h) as usize);
@@ -330,7 +330,7 @@ struct NativeWindowBuffer {
 }
 
 #[link(name = "android")]
-extern "C" {
+unsafe extern "C" {
     fn ANativeWindow_lock(
         window: *mut std::ffi::c_void,
         buffer: *mut NativeWindowBuffer,
@@ -1153,6 +1153,7 @@ enum Action {
     SettingStep(usize, i32),
     SettingChoice(usize),
     SettingAction(usize),
+    #[allow(dead_code)]
     Scroll(i32),
     DownloadTab(usize),
     DownloadSearch,
@@ -1220,12 +1221,14 @@ enum BtnStyle {
     Danger,
     Tab,
     TabActive,
+    #[allow(dead_code)]
     Plain,
 }
 
 struct Btn {
     rect: Rect,
     action: Action,
+    #[allow(dead_code)]
     label: String,
 }
 
@@ -1254,9 +1257,13 @@ enum KbTarget {
     CustomInfo,
     MemoryText,
     ControlName,
+    #[allow(dead_code)]
     LayoutName,
+    #[allow(dead_code)]
     LayoutAuthor,
+    #[allow(dead_code)]
     LayoutDesc,
+    #[allow(dead_code)]
     LayoutVersion,
 }
 
@@ -1707,7 +1714,7 @@ fn draw_home(menu: &mut Menu, d: &mut Draw, area: Rect) {
         );
     }
     if !menu.auth_status.is_empty() {
-        d.c.wrapped(inner.x, inner.y + 300, inner.w, &menu.auth_status.clone(), d.s, d.pal.subtext);
+        d.c.wrapped(inner.x, inner.y + 300, inner.w, &menu.auth_status, d.s, d.pal.subtext);
     }
 }
 
@@ -1777,7 +1784,7 @@ fn draw_account(menu: &mut Menu, d: &mut Draw, area: Rect) {
         d.c.wrapped(inner.x, inner.y + 246, inner.w, &text, d.s + 1, d.pal.text);
     }
     if !menu.auth_status.is_empty() {
-        d.c.wrapped(inner.x, inner.y + 336, inner.w, &menu.auth_status.clone(), d.s, d.pal.subtext);
+        d.c.wrapped(inner.x, inner.y + 336, inner.w, &menu.auth_status, d.s, d.pal.subtext);
     }
 }
 
@@ -1891,7 +1898,7 @@ fn draw_version(menu: &mut Menu, d: &mut Draw, area: Rect) {
             );
             d.button(
                 Rect::new(inner.x, inner.y + 10, inner.w, 58),
-                if menu.version_query.is_empty() { "Search" } else { &menu.version_query.clone() },
+                if menu.version_query.is_empty() { "Search" } else { &menu.version_query },
                 Action::VersionConfigField("search"),
                 BtnStyle::Item,
             );
@@ -2006,7 +2013,7 @@ fn draw_game_download(menu: &mut Menu, d: &mut Draw, area: Rect) {
         d.c.text(inner.x, y + 26, &bytes, d.s, d.pal.subtext);
         y += 70;
     } else if !menu.game_download_error.is_empty() {
-        d.c.wrapped(inner.x, y, inner.w, &menu.game_download_error.clone(), d.s, d.pal.text);
+        d.c.wrapped(inner.x, y, inner.w, &menu.game_download_error, d.s, d.pal.text);
         y += 110;
     } else {
         d.c.wrapped(
@@ -2068,7 +2075,7 @@ fn draw_download(menu: &mut Menu, d: &mut Draw, area: Rect) {
     let list_w = area.w - rail_w - 28;
     d.button(
         Rect::new(14, area.y + 12, list_w - 170, 58),
-        if menu.download_query.is_empty() { "Search Name" } else { &menu.download_query.clone() },
+        if menu.download_query.is_empty() { "Search Name" } else { &menu.download_query },
         Action::DownloadSearch,
         BtnStyle::Item,
     );
@@ -2604,8 +2611,8 @@ fn draw_dialog(menu: &mut Menu, d: &mut Draw, w: i32, h: i32) {
     let rect = Rect::new(w / 4, h / 4, w / 2, h / 2);
     d.c.rect(Rect::new(0, 0, w, h), (0, 0, 0, 160));
     d.c.rect(rect, d.pal.card);
-    d.c.text(rect.x + 20, rect.y + 18, &dialog.title.clone(), d.s + 1, d.pal.text);
-    d.c.wrapped(rect.x + 20, rect.y + 62, rect.w - 40, &dialog.body.clone(), d.s, d.pal.text);
+    d.c.text(rect.x + 20, rect.y + 18, &dialog.title, d.s + 1, d.pal.text);
+    d.c.wrapped(rect.x + 20, rect.y + 62, rect.w - 40, &dialog.body, d.s, d.pal.text);
     let labels = dialog.buttons.clone();
     let bw = (rect.w - 40) / labels.len().max(1) as i32;
     for (i, label) in labels.iter().enumerate() {
@@ -2626,7 +2633,7 @@ fn draw_keyboard(menu: &mut Menu, d: &mut Draw, w: i32, h: i32) {
     let panel = Rect::new(w / 20, h / 12, w * 18 / 20, h * 10 / 12);
     d.c.rect(Rect::new(0, 0, w, h), (0, 0, 0, 170));
     d.c.rect(panel, d.pal.card);
-    d.c.text(panel.x + 16, panel.y + 12, &kb.title.clone(), d.s, d.pal.text);
+    d.c.text(panel.x + 16, panel.y + 12, &kb.title, d.s, d.pal.text);
     let shown = if kb.mask {
         "*".repeat(kb.value.chars().count())
     } else {
@@ -4226,7 +4233,11 @@ pub fn run(app: &AndroidApp, ctx: Context) -> Outcome {
                 }
                 _ => {}
             }
-            app.input_events(|input| {
+            // android-activity 0.6.1 has no input_events(callback);
+            // the lending iterator is the only input API.
+            if let Ok(mut iter) = app.input_events_iter() {
+              loop {
+                let read_input = iter.next(|input| {
                 match input {
                     InputEvent::MotionEvent(motion) => {
                         if motion.pointer_count() == 0 {
@@ -4262,11 +4273,12 @@ pub fn run(app: &AndroidApp, ctx: Context) -> Outcome {
                                         let canvas_w = (w - rail_w).max(1) as f32;
                                         let top_h = (h * 9 / 100).max(44);
                                         let canvas_h = (h - top_h).max(1) as f32;
+                                        let snapping = menu.setting_bool("button_snapping");
                                         if let Some(b) = menu.controls.get_mut(i) {
                                             b.x = (x as f32 / canvas_w - b.w / 2.0).clamp(0.0, 0.98);
                                             b.y = ((y - top_h) as f32 / canvas_h - b.h / 2.0)
                                                 .clamp(0.0, 0.98);
-                                            if menu.setting_bool("button_snapping") {
+                                            if snapping {
                                                 b.x = (b.x * 50.0).round() / 50.0;
                                                 b.y = (b.y * 50.0).round() / 50.0;
                                             }
@@ -4355,7 +4367,12 @@ pub fn run(app: &AndroidApp, ctx: Context) -> Outcome {
                     _ => {}
                 }
                 InputStatus::Handled
-            });
+                });
+                if !read_input {
+                    break;
+                }
+              }
+            }
         });
         if menu.window_ready && menu.dirty {
             if let Some((w, h)) = window_size(app) {

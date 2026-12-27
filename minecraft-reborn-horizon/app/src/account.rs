@@ -432,6 +432,7 @@ impl AccountStore {
 
     /// Refreshes the stored Ely.by session (`/auth/refresh`); Ely.by
     /// rotates the access token. A refused refresh means sign in again.
+    #[allow(dead_code)]
     pub fn refresh_elyby(&mut self, account: &Account) -> Result<(), String> {
         let client_token = self.ely_client_token()?;
         let current = self

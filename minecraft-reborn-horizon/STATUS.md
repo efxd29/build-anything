@@ -481,3 +481,24 @@ snapping sekarang dihitung sebelum `get_mut`), dan dead_code
 (refresh_elyby, Action::Scroll, KbTarget::Layout*, BtnStyle::Plain,
 Btn.label) diberi `#[allow(dead_code)]`. Belum terbukti: compile Actions
 berikutnya. Tidak compile lokal, tidak push dari jalur ini.
+
+## Compile kedelapan: GAGAL 1 error (2026-12-27 malam, run #8) + fix
+
+Satu error: `menu.rs:799` format string `save_controls` punya 20
+placeholder, 19 argumen. Root cause: kolom flags formatnya 8 slot,
+argumennya cuma 7 bool (toggle/swipeable/passthru/forward_lock/
+finger_tracking/in_game/in_menu); field ke-8 yang hilang adalah
+`orientation` (0 Free, 1 Up, 2 Down, 3 Left, 4 Right) — satu-satunya
+field `ControlButton` yang belum masuk baris utama (sebelumnya cuma
+baris `orientation=` terpisah). Fix bukan hapus placeholder:
+`save_controls` sekarang menulis `b.orientation` sebagai flags[7],
+`load_controls` membacanya dari `flags.get(7)` (file lama 7 flags
+tetap kebaca, baris `orientation=` tetap dihormati dan menimpa dengan
+nilai sama). Data kontrol round-trip penuh: nama, 4 keycode,
+geometri, style, 7 bool, orientation.
+
+Audit semua format macro di `app/src/*.rs` (format!/writeln!/eprintln!/
+panic!/assert! dengan string literal): 227 macro, sesudah fix
+0 mismatch placeholder vs argumen. assert_eq!/matches!/json! tidak
+memakai format string. Verifikasi statis saja; belum terbukti compile
+Actions berikutnya. Tidak compile lokal, tidak push dari jalur ini.

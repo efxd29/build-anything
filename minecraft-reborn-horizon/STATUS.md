@@ -279,3 +279,23 @@ Zalith Reborn di PRD/PORT-PLAN/COMPILE-AUDIT adalah konteks acuan
 menu, bukan branding app. Kandidat rename sesudah push selesai:
 folder `minecraft-reborn-horizon` dan workflow
 `minecraft-reborn-build.yml` (belum di-rename, push lagi jalan).
+
+## Audit ukuran APK (2026-12-27 malam, run 52106451982)
+APK unsigned pertama 1.222.599.790 byte. Penyebab terbukti dari
+konfigurasi (artifact tidak diunduh): APK hanya manifest+res kecil +
+satu `libminecraft.so` yang disimpan TANPA kompresi (`zip -0` di
+package-apk.sh), jadi ukuran APK = ukuran .so. .so sebesar itu karena
+`strip = false` + `debug = "line-tables-only"` mempertahankan symtab
+penuh graph ~80 crate (wasmtime/wgpu/naga termasuk), dan
+`codegen-units = 16` (upstream release: 1) melemahkan DCE antar-unit.
+Bukan aset terbundel: package-apk.sh hanya memasukkan lib/, tidak ada
+aset Minecraft di APK. Artifact zip ~270 MB membuktikan isinya sangat
+kompresibel (symtab/line-tables), bukan kode mesin murni.
+Perbaikan diterapkan (perilaku game tidak berubah): profile.release
+`strip = "symbols"`, `debug = 0`, `codegen-units = 1` (persis upstream),
+dan package-apk.sh deflate `zip -9` (sah karena
+`extractNativeLibs=true`, installer mengekstrak .so; alignment halaman
+di dalam APK hanya perlu untuk extractNativeLibs=false). Tradeoff
+tercatat: backtrace crash kehilangan file:line (lokasi panic tetap);
+split-debuginfo ditinjau lagi di Tahap 5. Ukuran hasil perbaikan belum
+terbukti sampai compile berikutnya.

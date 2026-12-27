@@ -71,12 +71,15 @@ echo "package-apk: aapt2 link manifest (package com.mojang, versionCode $VERSION
   --version-name "$VERSION_NAME" \
   "$WORK/res.zip"
 
-echo "package-apk: add lib/arm64-v8a/libminecraft.so (stored, page-aligned by zipalign)"
+echo "package-apk: add lib/arm64-v8a/libminecraft.so (deflated)"
 mkdir -p "$WORK/stage/lib/arm64-v8a"
 cp "$LIB_PATH" "$WORK/stage/lib/arm64-v8a/libminecraft.so"
-# -0 store + zipalign -p: page-aligned stored .so (valid with
-# extractNativeLibs=true; the installer extracts it, alignment is kept).
-(cd "$WORK/stage" && zip -q -0 -r "$WORK/unsigned.apk" lib)
+# Deflate, not store: manifest sets extractNativeLibs=true, so the
+# installer extracts the .so at install time and page alignment inside
+# the APK is not needed (that only matters for extractNativeLibs=false
+# direct mmap). Stored made the first APK 1,222,599,790 bytes while the
+# same bytes deflated to a ~270 MB artifact zip (run 52106451982).
+(cd "$WORK/stage" && zip -q -9 -r "$WORK/unsigned.apk" lib)
 
 echo "package-apk: zipalign"
 "$ZIPALIGN" -f -p 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"

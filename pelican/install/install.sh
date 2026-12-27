@@ -299,6 +299,29 @@ server {
     root $ROOT/panel/public;
     index index.php;
     client_max_body_size 100m;
+    # Same-origin console websocket proxy: Wings rejects browser Origins it
+    # was not started with (LAN IP/tunnel), restart would disturb servers.
+    location ~ ^/wings-ws(/api/servers/[^/]+/ws)\$ {
+        proxy_pass http://127.0.0.1:$WINGS_PORT\$1;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Origin http://100.100.10.10:$PANEL_PORT;
+        proxy_set_header Host 127.0.0.1:$WINGS_PORT;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+    # Same-origin Wings health proxy for the node Reachable check:
+    # browser on https tunnel cannot fetch the node FQDN over http.
+    # Wings /api/system requires auth, so this only ever relays its 401.
+    location = /wings-health {
+        proxy_pass http://127.0.0.1:$WINGS_PORT/api/system;
+        proxy_http_version 1.1;
+        proxy_set_header Origin http://100.100.10.10:$PANEL_PORT;
+        proxy_set_header Host 127.0.0.1:$WINGS_PORT;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 5s;
+    }
     location / { try_files \$uri \$uri/ /index.php?\$query_string; }
     location ~ \.php\$ {
         include fastcgi_params;
@@ -443,7 +466,7 @@ if (!App\Models\DatabaseHost::where('host', '127.0.0.1')->where('port', 3306)->e
         'name' => 'MariaDB Note20', 'host' => '127.0.0.1', 'port' => 3306,
         'username' => 'pelican',
         'password' => trim(file_get_contents(getenv('HOME') . '/pelican/mariadb/dbhost-password.txt')),
-        'max_databases' => 0,
+        'max_databases' => null,
         'node_ids' => App\Models\Node::pluck('id')->all(),
     ]);
     echo "[install] Database Host MariaDB Note20 dibuat\n";

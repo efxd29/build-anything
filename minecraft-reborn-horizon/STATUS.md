@@ -458,3 +458,26 @@ overlay sentuh/virtual mouse/gyro/gesture/hotbar/floating game menu di
 dalam game, banyak efek setting engine, filter/kategori/sort/detail/
 dependency download, search world online, SAF/share/browser intent.
 Compile hanya Actions; tidak compile lokal, tidak push dari jalur ini.
+
+## Compile ketujuh: GAGAL (2026-12-27 22:34 WITA, run 52123609553, commit cb668bb) + fix
+
+pack-facts sukses (artifact horizon-facts-26.4.1 3,76 MB), build-apk
+gagal di Build libminecraft.so, sign-apk skipped, tidak ada artifact APK.
+Error dari log: menu.rs:218 `output_buffer_size()` (png 0.18 mengembalikan
+`Option<usize>`, sekarang `?`), menu.rs:4229 `app.input_events` tidak ada
+di android-activity 0.6.1 (sekarang `input_events_iter()` + `iter.next()`
+sesuai contoh docs.rs crate itu), menu.rs:1894/2071 temporary
+`&menu.…_query.clone()` di cabang else (sekarang borrow field langsung,
+pola sama dibersihkan di auth_status/game_download_error/dialog/keyboard),
+warning download.rs:617 assignment `have = 0` tidak pernah dibaca (dihapus).
+Satu error yang dilaporkan sebagai menu.rs:799 `rect.w / 3` expected u32
+tidak ditemukan di file yang dipush (baris 799 adalah format string
+save_controls, tidak ada ekspresi `rect.w / 3` di seluruh menu.rs; semua
+pembagian lebar i32÷i32). Audit statis penuh menu/account/download/lib
+menemukan dan memperbaiki error berikutnya sebelum compile ulang:
+`unsafe extern "C"` wajib di edition 2024 (menu.rs:333), borrow E0502
+editor drag (`menu.setting_bool` saat `menu.controls` terpinjam mutabel,
+snapping sekarang dihitung sebelum `get_mut`), dan dead_code
+(refresh_elyby, Action::Scroll, KbTarget::Layout*, BtnStyle::Plain,
+Btn.label) diberi `#[allow(dead_code)]`. Belum terbukti: compile Actions
+berikutnya. Tidak compile lokal, tidak push dari jalur ini.

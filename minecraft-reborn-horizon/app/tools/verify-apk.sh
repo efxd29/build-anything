@@ -108,8 +108,25 @@ if [ -n "$NM" ]; then
     if [ -n "$candidate" ] && [ -x "$candidate" ]; then READELF="$candidate"; break; fi
   done
   [ -n "$READELF" ] || fail "cannot verify DT_NEEDED without readelf"
-  "$READELF" -h "$WORK/lib/arm64-v8a/libminecraft.so" | grep -q 'AArch64' \
-    || fail "libminecraft.so is not AArch64"
+  # AArch64 check from the ELF header bytes directly, NOT
+  # `readelf -h | grep -q AArch64`: with pipefail, grep -q exits on the
+  # Machine line while readelf is still writing, readelf dies with
+  # SIGPIPE (141) and the pipeline "fails" despite the match. That race
+  # false-failed runs #5 and #9 while run #6 passed by luck.
+  # ELF: e_ident[EI_CLASS]=2 (64-bit), [EI_DATA]=1 (little-endian),
+  # e_machine (offset 18, u16 LE) = 183 (EM_AARCH64).
+  ELF_HDR="$(od -An -tu1 -N20 "$WORK/lib/arm64-v8a/libminecraft.so" | tr -s ' ')"
+  echo "verify-apk: ELF header bytes:$ELF_HDR"
+  # shellcheck disable=SC2086
+  set -- $ELF_HDR
+  [ "${1:-}" = "127" ] && [ "${2:-}" = "69" ] && [ "${3:-}" = "76" ] && [ "${4:-}" = "70" ] \
+    || fail "libminecraft.so is not an ELF file"
+  [ "${5:-}" = "2" ] || fail "libminecraft.so is not ELF64 (EI_CLASS=${5:-?})"
+  [ "${6:-}" = "1" ] || fail "libminecraft.so is not little-endian (EI_DATA=${6:-?})"
+  E_MACHINE=$(( ${19:-0} + ${20:-0} * 256 ))
+  [ "$E_MACHINE" = "183" ] \
+    || fail "libminecraft.so is not AArch64 (e_machine=$E_MACHINE, want 183)"
+  echo "verify-apk: libminecraft.so ELF64 LE e_machine=183 (AArch64) OK"
   NEEDED="$("$READELF" -d "$WORK/lib/arm64-v8a/libminecraft.so" | grep NEEDED || true)"
   echo "$NEEDED"
   # Only Android system libraries may be needed; anything else (notably

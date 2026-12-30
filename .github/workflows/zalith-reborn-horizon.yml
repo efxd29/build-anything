@@ -142,8 +142,7 @@ jobs:
 
   build-engine:
     name: Compile Horizon engine libminecraft.so (arm64)
-    # Facts first: the final APK bundles horizon-facts-26.4.1.zip as an
-    # asset (login -> download -> game, no manual package).
+    # Facts first: the final APK bundles horizon-facts-26.4.1.zip as an asset.
     needs: prepare-facts
     runs-on: ubuntu-24.04
     timeout-minutes: 240
@@ -229,13 +228,24 @@ jobs:
           sudo fallocate -l 8G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile || true
           df -h /; free -h
 
+      - name: Audit no old shell sources (menu/account/download removed total)
+        run: |
+          for f in menu.rs account.rs download.rs; do
+            test ! -e "$PROJECT_DIR/app/src/$f" || {
+              echo "::error::old shell source still present: app/src/$f"; exit 1; }
+          done
+          test ! -e "$PROJECT_DIR/app/build.rs" || {
+            echo "::error::old build.rs still present"; exit 1; }
+          if grep -RInE 'mod (menu|account|download);|menu::|account::|download::' \
+               "$PROJECT_DIR/app/src/lib.rs"; then
+            echo "::error::lib.rs still references removed shell modules"; exit 1
+          fi
+          echo "audit OK: Play boots Horizon directly, no shell modules"
+
       - name: Build libminecraft.so (release, arm64)
         working-directory: zalith-reborn-horizon/app
         env:
           AUDIO: "false"
-          # Ben's Azure app id from the repository variable (never in
-          # the repo tree). Empty = not configured yet.
-          MINECRAFT_MSA_CLIENT_ID: ${{ vars.MINECRAFT_MSA_CLIENT_ID }}
         run: |
           ndk_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_aarch64_linux_android="$ndk_bin/aarch64-linux-android26-clang"
@@ -243,7 +253,7 @@ jobs:
           export AR_aarch64_linux_android="$ndk_bin/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android26-clang"
           # Seed the app lockfile from the pin's so registry versions match
-          # upstream exactly, resolve the shell's own entries once, then
+          # upstream exactly, resolve this crate's entries once, then
           # build --locked so nothing drifts (audit 2026-12-27).
           [ -f Cargo.lock ] || cp ../upstream/horizon/Cargo.lock Cargo.lock
           cargo generate-lockfile
@@ -535,8 +545,8 @@ jobs:
             echo "- SHA-256: $(sha256sum "$final" | cut -d' ' -f1)"
             echo "- NOT published, no release asset for this APK, server untouched."
             echo "- Unproven until phone test: apktool rebuild baseline, splash empty-list advance,"
-            echo "  menu resume without renderer libs, first install over stock Reborn (signing key differs, uninstall first),"
-            echo "  Play -> shell menu -> login -> download -> game. The .so still shows our own"
-            echo "  shell menu before the game."
+            echo "  menu resume without renderer libs, splash bypass to menu, first install over stock Reborn (signing key differs, uninstall first),"
+            echo "  Play -> Horizon game directly (no intermediate menu/account/download page;"
+            echo "  splash Agree/install page bypassed straight to the Reborn menu)."
             echo "- Detail: zalith-reborn-horizon/README.md"
           } >> "$GITHUB_STEP_SUMMARY"

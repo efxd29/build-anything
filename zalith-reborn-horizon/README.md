@@ -30,7 +30,9 @@ Project BARU terpisah total dari workflow Minecraft lama (order Ben
   (prepare-facts -> build-engine -> plant-reborn). Artifact saja,
   tidak publish, server tidak disentuh.
 
-Gap jujur: `.so` masih membawa menu shell sendiri (login/download)
-sebelum game; token login menu Reborn tidak diteruskan ke engine;
-menu dan engine belum berbagi folder; Play->game belum terbukti
-sampai tes HP Ben.
+Play langsung Horizon: menu/account/download shell lama dihapus
+total dari `.so` (2026-12-31), halaman splash Agree/install
+di-bypass langsung ke menu Reborn. Resources yang sudah ada di HP
+dipakai lagi; tanpa resources di HP, Horizon menampilkan layar
+no-resources-nya sendiri. Menu dan engine belum berbagi folder;
+Play->game belum terbukti sampai tes HP Ben.

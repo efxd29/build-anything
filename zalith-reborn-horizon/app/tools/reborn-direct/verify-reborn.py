@@ -14,7 +14,7 @@ Prints size + SHA-256. Signing itself is verified by apksigner in the
 workflow before this runs.
 
 Usage:
-    verify-reborn.py --apk Minecraft-Reborn-14.apk \
+    verify-reborn.py --apk ZalithReborn-7.apk \
         --badging badging.txt --xmltree xmltree.txt
 """
 import argparse
@@ -68,6 +68,18 @@ def main():
         fail("Horizon 26.4.1 version registration missing from menu dex; "
              "Version Management would be empty")
     print("verify-reborn: Horizon 26.4.1 version registration in dex")
+
+    # Old shell total-removed (Ben 2026-12-31): its menu/account/
+    # download strings must not exist in the engine .so. Play boots
+    # Horizon directly, no intermediate page.
+    with zipfile.ZipFile(args.apk) as zf:
+        so = zf.read("lib/arm64-v8a/libminecraft.so")
+    for banned in (b"Minecraft shell", b"microsoft-client-id",
+                   b"shell.log", b"Agree and Install"):
+        if banned in so:
+            fail(f"old shell string {banned!r} still in libminecraft.so; "
+                 "shell not removed total")
+    print("verify-reborn: no old shell strings in libminecraft.so")
 
     components = [e for e in entries if e.startswith("assets/components/")]
     if components:

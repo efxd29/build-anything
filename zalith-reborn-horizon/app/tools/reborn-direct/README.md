@@ -25,8 +25,8 @@ Actions saja), server tidak disentuh.
   versionCode 142420+nomor build, versionName `1.4.4.0-TOWO`),
   resources/branding tidak disentuh, smali Tier 1
   (`LauncherActivity.event(LaunchGameEvent)` → `startActivity`
-  NativeActivity langsung), `SplashActivity.initItems` daftar
-  kosong, strip `assets/components/**` + lib renderer/pojavexec/
+  NativeActivity langsung), `SplashActivity.onCreate` bypass halaman
+  Agree/install langsung ke menu Reborn, strip `assets/components/**` + lib renderer/pojavexec/
   non-arm64, tanam `lib/arm64-v8a/libminecraft.so` +
   `assets/horizon-facts-26.4.1.zip`. Idempotent; gagal keras kalau
   pola smali/manifest hasil audit tidak ketemu persis.
@@ -35,15 +35,12 @@ Actions saja), server tidak disentuh.
   `assets/components`/JRE/LWJGL/pojavexec/renderer/non-arm64, `.so`
   dan facts ada, ukuran + sha256 dicetak.
 
-Job CI-nya `reborn-direct` di
-`.github/workflows/minecraft-reborn-build.yml`: `needs: build-apk`
-(ambil `.so` + facts dari artifact unsigned), JDK 17, apktool
-2.12.1 ter-pin, decode → patch → rebuild → zipalign → sign dengan
-mekanisme yang sama persis seperti job `sign-apk` (satu secret
-`MINECRAFT_KEYSTORE_PASSWORD`, keystore terenkripsi di release asset
-`minecraft-signing-key/minecraft.jks.enc`, tidak bikin key baru) →
-verify → artifact `Minecraft-Reborn-<nomor>.apk` saja. Bukan
-release, bukan publish.
+Job CI-nya `plant-reborn` di
+`.github/workflows/zalith-reborn-horizon.yml` (workflow project ini
+sendiri): ambil `.so` + facts dari artifact `build-engine` run yang
+sama, JDK 17, apktool 2.12.1 ter-pin, decode → patch → rebuild →
+zipalign → sign keystore project ini sendiri → verify → artifact
+`ZalithReborn-<nomor>.apk` saja. Bukan release, bukan publish.
 
 ## Keputusan yang diambil (plain)
 
@@ -64,29 +61,25 @@ release, bukan publish.
 - **Menu dan engine belum berbagi folder**: engine memakai
   `/storage/emulated/0/games/com.movtery.zalithlauncher`; home menu Reborn tetap di
   folder app-nya sendiri (`getLauncherHome` tidak dipatch).
-- **`.so` masih membawa menu shell kita sendiri** (home, akun
-  Microsoft/Ely.by/offline, settings, download Mojang otomatis
-  sesudah login pemilik) sebelum masuk game. Jadi Play di menu
-  Reborn → menu shell → game, belum Play langsung title screen.
-  Mengubah shell itu pekerjaan terpisah, bukan payload ini.
+- **Play langsung Horizon** (2026-12-31, order Ben bersihin total):
+  menu/account/download shell lama dihapus total dari `.so`
+  (`menu.rs`/`account.rs`/`download.rs`/`build.rs` dibuang, audit CI
+  gagal kalau masih ada). Play di menu Reborn → Horizon game
+  langsung, tanpa halaman perantara. Resources yang sudah ada di HP
+  dipakai lagi; tanpa resources, Horizon menampilkan layar
+  no-resources-nya sendiri.
 - **StringFog/branding**: tidak disentuh sama sekali; semua teks
   Zalith Reborn asli tetap seperti APK stok.
-- Keluar dari game mematikan proses `:game` saja (shell memang
+- Keluar dari game mematikan proses `:game` saja (lib.rs memang
   `process::exit`); proses menu `:launcher` tetap hidup, Play bisa
   ditekan lagi masuk proses `:game` baru.
 
 ## Belum terbukti (wajib tes HP, jangan diklaim beres)
 
-1. Baseline apktool decode→rebuild APK ini sendiri belum pernah
-   terbukti install/jalan (nama res teracak, multidex 3, StringFog,
-   resource shrinking). Build pertama bisa gagal di rebuild atau
-   crash saat boot; itu risiko nomor satu payload ini.
-2. Splash dengan daftar install kosong: apakah adapter 0-item
-   lanjut ke menu atau macet di splash.
-3. `Renderers.init`/`PluginLoader` di `BaseActivity.onResume`
+1. Splash bypass: buka app langsung menu Reborn tanpa halaman
+   Agree/install (patch onCreate → toMain).
+2. `Renderers.init`/`PluginLoader` di `BaseActivity.onResume`
    tanpa lib renderer.
-4. Login Microsoft menu (package asli, jadi ikatannya sama seperti stok); token menu tidak
-   diteruskan ke engine (memang tidak ada jalurnya di APK ini).
-5. Play → NativeActivity → shell menu → login → download → game
-   di Note 20 Ben, termasuk grant MANAGE_EXTERNAL_STORAGE manual
-   untuk folder `games/com.movtery.zalithlauncher`.
+3. Play → NativeActivity → Horizon game langsung di HP Ben,
+   termasuk grant MANAGE_EXTERNAL_STORAGE manual untuk folder
+   `games/com.movtery.zalithlauncher`.

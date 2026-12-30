@@ -6,7 +6,7 @@ patch terdaftar di folder ini, diterapkan berurutan ke pin bersih
 `nightly-source/2026-12-29-fbf1ec3`, Minecraft 26.4.1, protocol 779)
 oleh `app/tools/apply-patches.sh`. Patch 0001/0003 diregenerasi untuk
 pin ini 2026-12-30 (0002/0004 apply bersih apa adanya; lihat
-`minecraft-reborn-direct/REBASE-fbf1ec3.md` di workspace Ben, tidak
+catatan rebase di workspace Ben, tidak
 ikut ter-push). Pin sebelumnya `32847fd831fbc510add5a2596e3350a8df2d0790` (nightly
 2026-12-27, Minecraft-13) tetap jadi titik rollback: satu entri versi
 26.4.1, isinya yang diganti; patch versi pin lama ada di riwayat repo. Script itu menolak jalan kalau
@@ -19,7 +19,7 @@ Urutan wajib: 0001 → 0002 → 0003 → 0004.
 
 Mengeluarkan modul yang berheader "Adapted from Starling"
 (`touch`, `keypad`, `android_runtime`, `android_gamepad` beserta submodul
-dan test-nya) karena PRD melarang 0% port Android pihak lain. Termasuk:
+dan test-nya), 0% port Android pihak lain. Termasuk:
 
 - hapus 13 file modul/test tersebut (termasuk submodul baru
   `touch/holds.rs` di nightly ini: tanpa header Starling sendiri, tapi
@@ -54,13 +54,13 @@ itu, jadi patch ini menanganinya sekalian:
 
 Sesudah patch ini, grep "Adapted from Starling" di tree ter-patch hanya
 menyisakan komentar di file pengganti yang menjelaskan penghapusan.
-Kontrol sentuh Minecraft ditulis sendiri di Tahap 3/4; patch 0004 hanya
+Kontrol sentuh ditulis sendiri; patch 0004 hanya
 memberi jembatan sentuh-sebagai-mouse sementara untuk title screen.
 
 ## 0002-android-event-loop-and-argv.patch
 
 - Registry `AndroidApp` di `horizon-client/src/entry.rs`:
-  `pub fn set_android_app(app)` dipanggil shell sebelum
+  `pub fn set_android_app(app)` dipanggil lib.rs sebelum
   `horizon_game::main()`.
 - `build_event_loop()`: di Android memakai
   `EventLoop::builder().with_android_app(app).build()` (wajib menurut
@@ -68,13 +68,13 @@ memberi jembatan sentuh-sebagai-mouse sementara untuk title screen.
   `EventLoop::new()` seperti semula. Tiga call site upstream
   (`loading_screen.rs`, `resource_loader.rs`, `no_resources.rs`) diganti
   ke helper ini, jadi hanya satu event loop per proses.
-- Injeksi argv: Android tidak punya argv proses, jadi shell menulis
+- Injeksi argv: Android tidak punya argv proses, jadi lib.rs menulis
   argumen (`--game-dir`, `--home`, `--resources`, `--fullscreen`, satu
   per baris) ke env `MINECRAFT_ANDROID_ARGS`; `prepare()` menambahkannya
   sesudah command line asli, hanya di Android. Di nightly ini upstream
   menambah helper host command line untuk iOS (`entry::set_args`/
   `entry::args()`, `prepare()` sekarang membaca `args()`); injeksi env
-  dipertahankan apa adanya sesudah `args()` — kontrak shell tidak
+  dipertahankan apa adanya sesudah `args()` — kontrak lib.rs tidak
   berubah dan `set_args` tidak dipakai.
 
 ## 0003-android-guest-stack-inspection.patch
@@ -115,7 +115,7 @@ sebagai `last_input` dan menu hanya mengerti mouse:
 - Hook-nya di tiga tempat: `Game::handle_window_event_as`,
   `Loading::window_event`, `Missing::window_event`.
 
-Ini bukan kontrol sentuh Minecraft; kontrol penuh Tahap 3/4 tulisan
+Ini bukan kontrol sentuh penuh; kontrol penuh tulisan
 sendiri. Patch ini 3 file, +70/−0.
 
 ## Verifikasi

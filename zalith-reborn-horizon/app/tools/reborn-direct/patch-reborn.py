@@ -37,22 +37,18 @@ What it does, in order:
    while the Play button and menu stay byte-identical. Original method
    annotations (EventBus @Subscribe) are preserved. No finish(): the
    menu process (:launcher) stays alive behind the :game process, and
-   the shell exits its own process when the game ends, so Play can be
-   pressed again into a fresh :game process.
-   Known consequence (audit): menu Microsoft login no longer gates
-   Play, and there is no token hand-off from menu login to the engine
-   in this APK; the shell inside libminecraft.so does its own
-   login -> Mojang download -> game flow.
+   the engine exits its own process when the game ends, so Play can be
+   pressed again into a fresh :game process. Play boots Horizon
+   directly: libminecraft.so has no intermediate menu/account/download
+   page (removed total 2026-12-31 at Ben's order).
 
-4. Splash unpack gate (audit section 4, the main stripping trap):
-   SplashActivity.initItems() built the install list from
-   Components.entries + Jre.entries; with assets/components/** gone
-   that list must be empty or the splash can stick before toMain().
-   The body is replaced with assigning an empty list to the same
-   field(s) the original assigned (discovered from its iput-object
-   instructions; ArrayList fields get a new ArrayList, List fields
-   Collections.emptyList()). Whether a 0-item adapter then advances
-   to the menu is UNPROVEN until Ben's phone test.
+4. Splash Agree/install page bypass (Ben 2026-12-31: no Agree page):
+   SplashActivity.onCreate is replaced with super.onCreate + toMain()
+   + return. The original onCreate inflated the Agree and Install
+   page, checked storage, and waited for the install list; with the
+   Java runtime stripped there is nothing to install, so opening the
+   app goes straight to the original Reborn menu (LauncherActivity),
+   exactly where the original completion callback (toMain) went.
 
 5. Strip the Java runtime (audit section 5): assets/components/**
    (4x JRE + LWJGL + caciocavallo + login agents, 213.3 MiB compressed)
@@ -93,9 +89,9 @@ What it does, in order:
 
 6. Plant the engine: lib/arm64-v8a/libminecraft.so (verified ELF64
    little-endian AArch64) and assets/horizon-facts-26.4.1.zip (the
-   shell reads its facts archive from the host APK's assets).
+   engine reads its facts archive from the host APK's assets).
 
-Folder note: the engine's user folder is hardcoded in the shell to
+Folder note: the engine's user folder is hardcoded in lib.rs to
 /storage/emulated/0/games/com.movtery.zalithlauncher (MANAGE_EXTERNAL_STORAGE is
 already declared by Reborn; the grant is manual in Android Settings).
 The Reborn menu's own home folder (ZalithReborn under app storage) is
@@ -374,109 +370,39 @@ def patch_tier1(decoded):
 
 
 def patch_splash(decoded):
-    # Audited shape (run 52659146375 failure): items is a final List
-    # field filled via List.add in initItems (never iput-assigned), and
-    # initItems ends by constructing InstallableAdapter(items, lambda)
-    # into the installableAdapter field. onCreate then requires that
-    # adapter, and the Agree button calls adapter.startAllTasks(),
-    # whose empty-list path never fires onAllTasksCompleted -- so an
-    # empty list alone would stick on the splash. Keep the adapter
-    # construction, drop only the Components/Jre filling loops, and
-    # make startAllTasks complete immediately when empty.
+    # Bypass the Agree and Install splash page total: onCreate goes
+    # straight to toMain() (the original completion destination,
+    # LauncherActivity menu). Audited onCreate markers: initItems,
+    # setupViews, handleInitialStoragePermissionCheck. toMain must
+    # exist in the same class (private final toMain()V).
     path = find_smali(
         decoded, "com/movtery/zalithlauncher/ui/activity/SplashActivity.smali")
+    text = open(path, encoding="utf-8").read()
+    if ".method private final toMain()V" not in text:
+        fail("splash toMain()V not found; refusing to bypass a different build")
 
-    def body(annotations, original):
-        items = re.search(
-            r"iget-object\s+\w+,\s*p0,\s*"
-            r"(Lcom/movtery/zalithlauncher/ui/activity/SplashActivity;"
-            r"->[\w$]+:Ljava/util/List;)", original)
-        adapter = re.search(
-            r"iput-object\s+\w+,\s*p0,\s*"
-            r"(Lcom/movtery/zalithlauncher/ui/activity/SplashActivity;"
-            r"->[\w$]+:Lcom/movtery/zalithlauncher/ui/activity/"
-            r"InstallableAdapter;)", original)
-        lam = re.search(
-            r"new-instance\s+\w+,\s*"
-            r"(Lcom/movtery/zalithlauncher/ui/activity/"
-            r"SplashActivity\$\$ExternalSyntheticLambda\d+;)", original)
-        if not (items and adapter and lam):
-            fail("splash initItems: audited items/adapter/lambda shape "
-                 f"not found (items={bool(items)} adapter={bool(adapter)} "
-                 f"lambda={bool(lam)}); refusing to patch a different build")
-        print(f"patch-reborn: splash items={items.group(1)} "
-              f"adapter={adapter.group(1)} lambda={lam.group(1)}")
+    def body(annotations, _original):
         return [
-            "    .locals 3\n", *annotations,
-            "    # reborn-direct: empty install list (no JRE/LWJGL assets),\n",
-            "    # adapter still constructed exactly as the original tail.\n",
-            f"    iget-object v0, p0, {items.group(1)}\n",
-            "    invoke-interface {v0}, Ljava/util/List;->clear()V\n",
-            "    new-instance v0, Lcom/movtery/zalithlauncher/ui/activity/"
-            "InstallableAdapter;\n",
-            f"    iget-object v1, p0, {items.group(1)}\n",
-            f"    new-instance v2, {lam.group(1)}\n",
-            f"    invoke-direct {{v2, p0}}, {lam.group(1)}"
-            "-><init>(Lcom/movtery/zalithlauncher/ui/activity/"
-            "SplashActivity;)V\n",
-            "    invoke-direct {v0, v1, v2}, "
-            "Lcom/movtery/zalithlauncher/ui/activity/InstallableAdapter;"
-            "-><init>(Ljava/util/List;Lcom/movtery/zalithlauncher/ui/"
-            "activity/InstallableAdapter$TaskCompletionListener;)V\n",
-            f"    iput-object v0, p0, {adapter.group(1)}\n",
+            "    .locals 0\n", *annotations,
+            "    # reborn-direct splash-bypass: no Agree/install page,\n",
+            "    # straight to the original Reborn menu.\n",
+            "    invoke-super {p0, p1}, "
+            "Lcom/movtery/zalithlauncher/ui/activity/BaseActivity;"
+            "->onCreate(Landroid/os/Bundle;)V\n",
+            "    invoke-direct {p0}, "
+            "Lcom/movtery/zalithlauncher/ui/activity/SplashActivity;"
+            "->toMain()V\n",
             "    return-void\n",
         ]
 
     replace_method(
         path,
-        r"\.method .* initItems\(\)V$",
-        ["Components;", "Jre;", "UnpackComponentsTask", "UnpackJreTask"],
+        r"\.method protected onCreate\(Landroid/os/Bundle;\)V$",
+        ["initItems", "setupViews", "handleInitialStoragePermissionCheck"],
         body,
-        "splash SplashActivity.initItems",
+        "splash SplashActivity.onCreate bypass",
     )
 
-    # Empty adapter must complete: prepend an isEmpty check to
-    # startAllTasks that fires the listener (toMain) and returns.
-    apath = find_smali(
-        decoded,
-        "com/movtery/zalithlauncher/ui/activity/InstallableAdapter.smali")
-    text = open(apath, encoding="utf-8").read()
-    if "reborn-direct empty-complete" in text:
-        print("patch-reborn: adapter startAllTasks already patched")
-        return
-    lines = text.splitlines(keepends=True)
-    for start, end, header, mbody in split_methods(text):
-        if re.match(r"\.method .* startAllTasks\(\)V$", header):
-            body_text = "".join(mbody)
-            if "InstallableItem;->isFinished" not in body_text:
-                fail("adapter startAllTasks: audited marker missing")
-            insert_at = start + 1
-            while insert_at < end and ".locals" not in lines[insert_at]:
-                insert_at += 1
-            guard = [
-                "    # reborn-direct empty-complete: no install tasks,\n",
-                "    # fire completion so splash advances to the menu.\n",
-                "    iget-object v0, p0, Lcom/movtery/zalithlauncher/ui/"
-                "activity/InstallableAdapter;->items:Ljava/util/List;\n",
-                "    invoke-interface {v0}, Ljava/util/List;->isEmpty()Z\n",
-                "    move-result v0\n",
-                "    if-eqz v0, :reborn_direct_not_empty\n",
-                "    iget-object v0, p0, Lcom/movtery/zalithlauncher/ui/"
-                "activity/InstallableAdapter;->listener:Lcom/movtery/"
-                "zalithlauncher/ui/activity/"
-                "InstallableAdapter$TaskCompletionListener;\n",
-                "    invoke-interface {v0}, Lcom/movtery/zalithlauncher/"
-                "ui/activity/InstallableAdapter$TaskCompletionListener;"
-                "->onAllTasksCompleted()V\n",
-                "    return-void\n",
-                "    :reborn_direct_not_empty\n",
-            ]
-            lines[insert_at + 1:insert_at + 1] = guard
-            open(apath, "w", encoding="utf-8").write("".join(lines))
-            print("patch-reborn: adapter startAllTasks empty-complete patched")
-            count("adapter_startAllTasks")
-            return
-    fail("adapter startAllTasks: method not found")
 
 # ------------------------------------------------- boot native-load trap
 # Classes whose <clinit> loadLibrary()s a stripped Java-runtime lib.

@@ -1,60 +1,28 @@
-//! Minecraft — Android shell + launcher menu, written from scratch.
+//! Zalith Reborn Horizon — engine entry planted into original Zalith Reborn.
 //!
-//! Hosts the pinned official Horizon nightly (26.4.1, commit
-//! `fbf1ec3bd1fa6b7749fb4e9c66f58f94a2e6c5b6`) inside Android's built-in
-//! `NativeActivity` (`hasCode="false"`, see `AndroidManifest.xml`). There is
-//! no Java or Kotlin in this app; the only entry point is [`android_main`].
+//! Play in the original Reborn menu starts this NativeActivity, and
+//! `android_main` boots the pinned official Horizon desktop nightly
+//! (26.4.1, commit `fbf1ec3bd1fa6b7749fb4e9c66f58f94a2e6c5b6`) directly:
+//! no intermediate menu, account, or download page in this library.
 //!
-//! What this shell does, in order:
-//! 1. Resolves the app folders: big downloaded/assembled data stays in
-//!    internal app storage; the small user-facing folder is
-//!    `/storage/emulated/0/games/com.movtery.zalithlauncher` (logs, crash-reports,
-//!    resourcepacks, hmods, input), falling back to the app-specific
-//!    external folder when Android refuses the shared path.
-//! 2. Opens the shell log + panic hook so a failed boot is never a silent
-//!    black screen (PRD section 8).
-//! 3. Extracts the Horizon facts archive bundled inside the APK
-//!    (`assets/horizon-facts-26.4.1.zip`, computed tables only, generated
-//!    by Ben's CI) into internal storage. The player never handles it;
-//!    an `input/` copy is only a test fallback.
-//! 4. Runs the launcher menu (`src/menu.rs`) before the game. First run
-//!    is install -> login -> automatic Mojang download -> assemble ->
-//!    game, with no manual package step; after that it is the full menu:
-//!    home, nightly version, accounts, settings, control layouts, files,
-//!    downloads and the own on-screen keyboard. Play returns here.
-//! 5. Prepares resources: uses a pre-assembled `input/resources/` folder if
-//!    present, else runs Horizon's Java-free `assemble`
-//!    (`horizon_prepare::facts::assemble`, docs/prepare-without-java.md at
-//!    the pin) from the bundled facts + the client jar and asset index
-//!    downloaded from Mojang for the owning Microsoft account (or the
-//!    player's own imported `input/` files). If neither is there, it logs
-//!    exactly what is missing and still starts the game so Horizon's own
-//!    no-resources screen is shown instead of a crash.
-//! 6. Injects the launch arguments the desktop launcher would pass
-//!    (`--game-dir`, `--home`, `--resources`, `--fullscreen`) through the
-//!    environment variable patch 0002 teaches `entry::prepare` to read,
-//!    because Android gives a NativeActivity no process argv
-//!    (crates/horizon-client/src/entry.rs:24-51 at the pin reads
-//!    `env::args_os`).
-//! 7. Registers the `AndroidApp` with the engine (patch 0002) so every
-//!    `EventLoop::new()` inside the engine is built with
-//!    `.with_android_app(app)`; winit 0.30 panics on Android without it
-//!    (winit `EventLoopBuilder::build` docs, Android platform note).
-//! 8. Runs `horizon_game::main()` on a guest-sized stack (see
-//!    [`run_on_guest_stack`]) on this same thread, so winit's event loop
-//!    stays on the `android_main` thread android-activity created.
-//! 9. Ends the process when the game returns: winit 0.30 allows one event
-//!    loop per process, and Android may call `android_main` again in the
-//!    same process for a new activity, which could never build a second
-//!    loop. Exiting makes the next open a fresh process.
+//! Boot order:
+//! 1. Resolve folders: big data in internal app storage; user folder
+//!    `/storage/emulated/0/games/com.movtery.zalithlauncher`, falling
+//!    back to the app-specific external folder when Android refuses it.
+//! 2. Open the engine log + panic hook.
+//! 3. Extract the bundled Horizon facts archive from APK assets.
+//! 4. Prepare resources from files already on the phone: a
+//!    pre-assembled `input/resources/`, previously assembled internal
+//!    resources, or Java-free assemble from `input/` / previously
+//!    downloaded client jar + asset index already in internal storage.
+//!    With none present, log what is missing and still start Horizon
+//!    so its own no-resources screen shows instead of a crash.
+//! 5. Inject launch arguments (`--game-dir`, `--home`, `--resources`,
+//!    `--fullscreen`) via the environment patch 0002 reads, register
+//!    the AndroidApp (patch 0002), run `horizon_game::main()` on a
+//!    guest-sized stack, then end the :game process (one winit event
+//!    loop per process; next Play starts a fresh process).
 #![forbid(unsafe_op_in_unsafe_fn)]
-
-// Jalur C: accounts (Microsoft device-code / Ely.by / offline) and the
-// first download of the player's own Mojang files. Separate modules so
-// the menu shell (Jalur B) renders their state without owning the flows;
-// see ACCOUNT-DOWNLOAD.md.
-mod account;
-mod download;
 
 use std::ffi::{CString, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -65,9 +33,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use winit::platform::android::activity::AndroidApp;
 
-mod menu;
 
-/// The pinned nightly this shell boots. Keep in sync with the workflow's
+/// The pinned nightly this engine entry boots. Keep in sync with the workflow's
 /// `HORIZON_PIN` and STATUS.md; the facts archive name derives from it.
 const HORIZON_PIN: &str = "fbf1ec3bd1fa6b7749fb4e9c66f58f94a2e6c5b6";
 const MINECRAFT_VERSION: &str = "26.4.1";
@@ -75,30 +42,30 @@ const MINECRAFT_VERSION: &str = "26.4.1";
 /// (sha1 pinned in research-lock.json), so the file is
 /// `assets/indexes/36.json` -- not the 26.json example name in upstream
 /// docs/prepare-without-java.md. If the player's index has another name,
-/// the shell also accepts any single `*.json` in `input/assets/indexes/`.
+/// the engine entry also accepts any single `*.json` in `input/assets/indexes/`.
 const ASSET_INDEX_NAME: &str = "36.json";
 
 /// Guest stack the engine requires: 128 MiB guest + 8 MiB host headroom
 /// (crates/horizon-guest-stack/src/guest_stack_constants.rs at the pin).
 /// The `android_main` thread's own stack is far smaller, and upstream's
 /// `prepare_main` refuses to start below the requirement, so the game runs
-/// on a stack this shell maps itself.
+/// on a stack this engine entry maps itself.
 const GUEST_STACK_BYTES: usize = 128 * 1024 * 1024;
 const HOST_HEADROOM: usize = 8 * 1024 * 1024;
 const STACK_BYTES: usize = GUEST_STACK_BYTES + HOST_HEADROOM + 16 * 1024 * 1024;
 
 /// Environment variable patch 0002 reads: one launch argument per line.
 /// Paths therefore must not contain a newline; app-specific Android paths
-/// never do, and the shell checks before injecting.
-const ARGS_ENV: &str = "MINECRAFT_ANDROID_ARGS";
+/// never do, and the engine entry checks before injecting.
+const ARGS_ENV: &str = "ZALITH_REBORN_HORIZON_ARGS";
 
-static SHELL_LOG: Mutex<Option<File>> = Mutex::new(None);
+static ENGINE_LOG: Mutex<Option<File>> = Mutex::new(None);
 static CRASH_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 fn log_line(message: &str) {
     // stderr goes to logcat on Android; the file is what Ben can send back.
-    eprintln!("Minecraft shell: {message}");
-    if let Ok(mut slot) = SHELL_LOG.lock()
+    eprintln!("Zalith Reborn Horizon: {message}");
+    if let Ok(mut slot) = ENGINE_LOG.lock()
         && let Some(file) = slot.as_mut()
     {
         let _ = writeln!(file, "[{}] {message}", unix_seconds());
@@ -119,7 +86,7 @@ fn unix_seconds() -> u64 {
 /// storage (small external folder, big internal data).
 const SHARED_EXTERNAL: &str = "/storage/emulated/0/games/com.movtery.zalithlauncher";
 
-/// The folders this shell owns.
+/// The folders this engine entry owns.
 ///
 /// - `external` (`/storage/emulated/0/games/com.movtery.zalithlauncher` when Android
 ///   allows it): `logs/`, `crash-reports/`, `resourcepacks/`, `hmods/`,
@@ -136,7 +103,7 @@ const SHARED_EXTERNAL: &str = "/storage/emulated/0/games/com.movtery.zalithlaunc
 /// cannot ask for a runtime permission or open the all-files-access
 /// settings screen by itself, so writing the shared path may be refused
 /// until Ben grants all-files access in system Settings. That refusal is
-/// never a crash: the shell falls back to the app-specific external
+/// never a crash: the engine entry falls back to the app-specific external
 /// folder (`Android/data/com.movtery.zalithlauncher/files/games/com.movtery.zalithlauncher`, same
 /// subfolders, no permission needed) and records why in the log and in
 /// `input/READ-ME.txt`.
@@ -250,12 +217,12 @@ impl Folders {
             #[cfg(unix)]
             match std::os::unix::fs::symlink(&target, &link) {
                 Ok(()) => eprintln!(
-                    "Minecraft shell: {} -> {}",
+                    "Zalith Reborn Horizon: {} -> {}",
                     link.display(),
                     target.display()
                 ),
                 Err(e) => eprintln!(
-                    "Minecraft shell: cannot link {} -> {}: {e};                      the engine will use its internal {link_name} folder",
+                    "Zalith Reborn Horizon: cannot link {} -> {}: {e};                      the engine will use its internal {link_name} folder",
                     link.display(),
                     target.display()
                 ),
@@ -265,14 +232,14 @@ impl Folders {
 }
 
 fn install_log_and_panic_hook(folders: &Folders) {
-    let log_path = folders.external.join("logs").join("shell.log");
+    let log_path = folders.external.join("logs").join("horizon.log");
     match OpenOptions::new().create(true).append(true).open(&log_path) {
         Ok(file) => {
-            if let Ok(mut slot) = SHELL_LOG.lock() {
+            if let Ok(mut slot) = ENGINE_LOG.lock() {
                 *slot = Some(file);
             }
         }
-        Err(e) => eprintln!("Minecraft shell: cannot open {}: {e}", log_path.display()),
+        Err(e) => eprintln!("Zalith Reborn Horizon: cannot open {}: {e}", log_path.display()),
     }
     if let Ok(mut slot) = CRASH_DIR.lock() {
         *slot = Some(folders.external.join("crash-reports"));
@@ -280,74 +247,35 @@ fn install_log_and_panic_hook(folders: &Folders) {
     // Chain the previous hook so the panic still reaches logcat, and write a
     // file Ben can send. The engine installs its own crash reporting later
     // (crates/horizon-client-render/src/crash.rs at the pin); this hook only
-    // covers the shell and anything before that.
+    // covers the engine entry and anything before that.
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let backtrace = std::backtrace::Backtrace::force_capture();
-        let text = format!("Minecraft shell panic: {info}\n{backtrace}\n");
-        log_line(&text);
-        if let Ok(slot) = CRASH_DIR.lock()
-            && let Some(dir) = slot.as_ref()
-        {
-            let path = dir.join(format!("shell-panic-{}.txt", unix_seconds()));
-            let _ = fs::write(&path, &text);
-        }
-        previous(info);
-    }));
-}
-
-/// Writes the human-readable input instructions next to where the files go,
-/// every start, so the folder explains itself on the phone.
-fn write_input_readme(folders: &Folders) {
-    let shared_note = if folders.external_shared {
-        String::new()
-    } else {
-        format!("\nNOTE: {}\n", folders.external_note)
-    };
-    let text = format!(
-        "Minecraft (Horizon {MINECRAFT_VERSION} nightly {HORIZON_PIN})\n\
+        let text = format!(
+        "Zalith Reborn Horizon {MINECRAFT_VERSION} nightly {HORIZON_PIN}\n\
          {shared_note}\
          \n\
          User folder (logs, resourcepacks, hmods, input):\n\
          \x20  {external}\n\
-         \x20  logs/           shell.log + latest.log\n\
+         \x20  logs/           horizon.log + latest.log\n\
          \x20  crash-reports/  crash files to send back\n\
          \x20  resourcepacks/  put resource pack .zip files here\n\
          \x20  hmods/          put .hmod files here\n\
-         \x20  input/          this folder, see below\n\
+         \x20  input/          import folder, see below\n\
          \n\
-         Big game data (downloaded/assembled resources, saves) stays in\n\
-         internal app storage on purpose, so this folder stays small.\n\
+         Play in the Reborn menu starts Horizon directly. Resources\n\
+         already assembled on this phone are reused as-is.\n\
          \n\
-         Normal first run needs nothing here: open the app, log in with\n\
-         a Microsoft account that owns Java Edition, Minecraft downloads\n\
-         from Mojang automatically (resumable), resources assemble on the\n\
-         phone from the facts archive bundled in the app, and the game\n\
-         starts. Ely.by/offline accounts play once files are present but\n\
-         cannot download Mojang files.\n\
+         If resources are not on the phone yet, put ONE of these in\n\
+         input/, then press Play again:\n\
          \n\
-         input/ below is only a manual test/import fallback. Put ONE of\n\
-         these in input/, then reopen the app:\n\
+         A) A pre-assembled resources folder:\n\
+         \x20  input/resources/horizon-resources.json  (+ the rest)\n\
          \n\
-         A) A pre-assembled resources folder (copied in by hand):\n\
-         \x20  input/resources/horizon-resources.json  (+ the rest of that folder)\n\
-         \n\
-         B) The three assemble inputs from your own Minecraft Java Edition:\n\
-         \x20  input/horizon-facts-{MINECRAFT_VERSION}.zip   (only if this build has no bundled facts)\n\
-         \x20  input/{MINECRAFT_VERSION}.jar                  (your client jar)\n\
-         \x20  input/assets/indexes/{ASSET_INDEX_NAME}        (your asset index)\n\
-         \x20  input/assets/objects/...                       (asset store; the\n\
-         \x20    panorama/fonts/packs/languages subset assemble copies is enough,\n\
-         \x20    sounds come later)\n\
-         \n\
-         Accounts and first download:\n\
-         \x20  config/microsoft-client-id.txt  your own Azure app id (see the\n\
-         \x20                                  instructions inside that file)\n\
-         \x20  Signing in with a Microsoft account that owns Java Edition\n\
-         \x20  downloads Minecraft {MINECRAFT_VERSION} from Mojang automatically\n\
-         \x20  (resumable). Ely.by and offline accounts play the same once the\n\
-         \x20  files are on the phone, but cannot download Mojang's files:\n\
-         \x20  import your own Java Edition files above instead.\n",
+         B) Assemble inputs from your own Minecraft Java Edition:\n\
+         \x20  input/{MINECRAFT_VERSION}.jar\n\
+         \x20  input/assets/indexes/{ASSET_INDEX_NAME}\n\
+         \x20  input/assets/objects/...\n",
         external = folders.external.display(),
     );
     let _ = fs::write(folders.input.join("READ-ME.txt"), text);
@@ -375,10 +303,7 @@ fn facts_path(folders: &Folders) -> PathBuf {
 }
 
 /// Extracts `assets/horizon-facts-<version>.zip` from the APK into
-/// internal storage (once; later starts reuse it). This is what removes
-/// the manual input package from the final flow: CI generates the facts
-/// tables, packages them into the APK, and the player only logs in and
-/// downloads Mojang's files for their own account. Returns true when a
+/// internal storage (once; later starts reuse it). Returns true when a
 /// facts archive (bundled or manual fallback) is present afterwards.
 fn ensure_bundled_facts(app: &AndroidApp, folders: &Folders) -> bool {
     let dest = bundled_facts_path(folders);
@@ -467,6 +392,36 @@ fn find_asset_index(input: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Client jar already present in internal storage from an earlier
+/// install (standard versions/<version>/<version>.jar layout).
+fn internal_client_jar(internal: &Path) -> PathBuf {
+    internal
+        .join("minecraft")
+        .join("versions")
+        .join(MINECRAFT_VERSION)
+        .join(format!("{MINECRAFT_VERSION}.jar"))
+}
+
+/// Asset index already present in internal storage, if any.
+fn internal_asset_index(internal: &Path) -> Option<PathBuf> {
+    let indexes = internal.join("minecraft").join("assets").join("indexes");
+    let named = indexes.join(ASSET_INDEX_NAME);
+    if named.is_file() {
+        return Some(named);
+    }
+    let mut jsons: Vec<PathBuf> = fs::read_dir(&indexes)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    jsons.sort();
+    match jsons.len() {
+        1 => jsons.pop(),
+        _ => None,
+    }
+}
+
 /// Makes sure prepared resources exist and returns the folder to pass as
 /// `--resources`. Never fails the boot: with nothing usable it returns the
 /// internal resources path anyway and lets the engine show its own
@@ -489,19 +444,18 @@ fn prepare_resources(folders: &Folders) -> PathBuf {
         ));
         return folders.resources.clone();
     }
-    // B) Assemble here, without Java, from the player's own files: either
-    // imported through input/, or downloaded from Mojang by an owning
-    // Microsoft account into internal storage (download.rs). Imported
-    // files win when both exist; either way the same assemble runs and
-    // no account kind re-downloads anything.
+    // B) Assemble here, without Java, from files already on the phone:
+    // imported through input/, or a client jar + asset index already
+    // present in internal storage from an earlier install. Imported
+    // files win when both exist.
     let facts = facts_path(folders);
     let imported_jar = folders.input.join(format!("{MINECRAFT_VERSION}.jar"));
     let (client_jar, asset_index) = if imported_jar.is_file() {
         (imported_jar, find_asset_index(&folders.input))
-    } else if download::download_complete(&folders.internal) {
+    } else if internal_client_jar(&folders.internal).is_file() {
         (
-            download::client_jar(&folders.internal),
-            download::asset_index(&folders.internal),
+            internal_client_jar(&folders.internal),
+            internal_asset_index(&folders.internal),
         )
     } else {
         (imported_jar, find_asset_index(&folders.input))
@@ -606,9 +560,6 @@ fn prepare_resources(folders: &Folders) -> PathBuf {
 fn inject_launch_environment(
     folders: &Folders,
     resources: &Path,
-    account_args: &[String],
-    extra_args: &[String],
-    worker_threads: u32,
 ) -> Result<(), String> {
     let mut args: Vec<OsString> = vec![
         "--game-dir".into(),
@@ -619,11 +570,6 @@ fn inject_launch_environment(
         resources.as_os_str().to_owned(),
         "--fullscreen".into(),
     ];
-    // Jalur C: `--session-file` for Microsoft, `--name` for Ely.by/offline
-    // (account::AccountStore::launch_args). Empty with no account.
-    args.extend(account_args.iter().map(OsString::from));
-    // Menu choices that map to engine arguments (render distance today).
-    args.extend(extra_args.iter().map(OsString::from));
     let mut joined = String::new();
     for arg in &args {
         let text = arg
@@ -636,18 +582,16 @@ fn inject_launch_environment(
         joined.push('\n');
     }
     // SAFETY: set before any engine thread starts; android_main is the only
-    // thread running shell code at this point. Edition 2024 makes set_var
+    // thread running engine entry code at this point. Edition 2024 makes set_var
     // unsafe because other threads may read the environment concurrently.
     unsafe {
         std::env::set_var(ARGS_ENV, joined);
         std::env::set_var("HORIZON_HOME", &folders.home);
         std::env::set_var("HOME", &folders.external);
         std::env::set_var("XDG_DATA_HOME", folders.internal.join(".local/share"));
-        // Keep the worker pool phone-sized until Tahap 3 tuning measures it
-        // (crates/horizon-threads/src/lib.rs:52-64 at the pin reads this cap;
-        // the Note 20 has 8 cores).
+        // Keep the worker pool phone-sized (6 of 8 cores).
         if std::env::var_os("HORIZON_WORKER_THREADS").is_none() {
-            std::env::set_var("HORIZON_WORKER_THREADS", worker_threads.to_string());
+            std::env::set_var("HORIZON_WORKER_THREADS", "6");
         }
     }
     // The game folder is also the working directory, as the desktop
@@ -744,7 +688,7 @@ unsafe fn run_on_guest_stack(body: impl FnOnce()) {
 
 #[cfg(not(target_arch = "aarch64"))]
 unsafe fn run_on_guest_stack(body: impl FnOnce()) {
-    // The Tahap 2 target is arm64 only (Note 20). Other ABIs run on the
+    // The target is arm64 only. Other ABIs run on the
     // caller's stack and will likely fail the engine's stack check loudly
     // instead of silently corrupting memory.
     log_line("warning: no guest-stack switch for this CPU architecture");
@@ -760,14 +704,14 @@ fn android_main(app: AndroidApp) {
     let folders = match Folders::resolve(&app) {
         Ok(folders) => folders,
         Err(e) => {
-            eprintln!("Minecraft shell: {e}");
+            eprintln!("Zalith Reborn Horizon: {e}");
             std::process::exit(1);
         }
     };
     install_log_and_panic_hook(&folders);
     write_input_readme(&folders);
     log_line(&format!(
-        "starting Minecraft shell: Horizon {MINECRAFT_VERSION} nightly {HORIZON_PIN}, \
+        "starting Zalith Reborn Horizon: Horizon {MINECRAFT_VERSION} nightly {HORIZON_PIN}, \
          internal={}, external={} (shared={}), game={}, home={}",
         folders.internal.display(),
         folders.external.display(),
@@ -778,66 +722,11 @@ fn android_main(app: AndroidApp) {
     if !folders.external_note.is_empty() {
         log_line(&folders.external_note);
     }
-    // Final first-run flow: bundled facts extract here, then the menu
-    // opens on login when resources are missing and starts the Mojang
-    // download automatically after an owning Microsoft login (Jalur C
-    // enforces ownership before fetching). No manual package step.
-    account::ensure_client_id_template(&folders.external);
-    let facts_present = ensure_bundled_facts(&app, &folders);
-    let resources_ready = has_manifest(&folders.resources)
-        || has_manifest(&folders.input.join("resources"));
-    let launch = match menu::run(
-        &app,
-        menu::Context {
-            internal: folders.internal.clone(),
-            external: folders.external.clone(),
-            game_dir: folders.game_dir.clone(),
-            resources_ready,
-            facts_present,
-            external_shared: folders.external_shared,
-            version: MINECRAFT_VERSION,
-            pin: HORIZON_PIN,
-        },
-    ) {
-        menu::Outcome::Play(launch) => launch,
-        menu::Outcome::Exit => {
-            log_line("menu closed without launching; ending the process");
-            std::process::exit(0);
-        }
-    };
-    menu::draw_message(
-        &app,
-        "Launch Game",
-        "Preparing resources and starting the game. Do not close the app.",
-    );
-    let client_id = account::microsoft_client_id(&folders.external);
-    let mut account_args: Vec<String> = Vec::new();
-    match account::AccountStore::open(&folders.internal) {
-        Ok(mut store) => {
-            let state = download::first_run_state(
-                &folders.internal,
-                &store,
-                client_id.is_some(),
-                resources_ready,
-                facts_present,
-            );
-            log_line(&format!("first-run state at launch: {state:?}"));
-            account_args = store.launch_args(
-                &folders.internal,
-                client_id.as_deref(),
-                &|line| log_line(line),
-            );
-        }
-        Err(e) => log_line(&format!("accounts unavailable: {e}; launching without one")),
-    }
+    // Play goes straight to Horizon: extract bundled facts, prepare
+    // resources from files already on the phone, boot the game.
+    let _facts_present = ensure_bundled_facts(&app, &folders);
     let resources = prepare_resources(&folders);
-    if let Err(e) = inject_launch_environment(
-        &folders,
-        &resources,
-        &account_args,
-        &launch.extra_args,
-        launch.worker_threads,
-    ) {
+    if let Err(e) = inject_launch_environment(&folders, &resources) {
         log_line(&format!("cannot inject launch arguments: {e}"));
         std::process::exit(1);
     }

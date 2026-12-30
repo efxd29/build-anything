@@ -552,6 +552,9 @@ def patch_horizon_version(decoded):
              "handleRefreshOperation")
     # Registers at the anchor: v0=0, v1=versionsHome, p1=force flag.
     # v3..v6 are free here (reused by the listing loop afterwards).
+    # Smali const-string needs a double-quoted literal; json.dumps
+    # produces exactly that, with the JSON's own quotes backslash-escaped.
+    horizon_version_json_literal = json.dumps(HORIZON_VERSION_JSON)
     inject = anchor + f"""
     # reborn-direct horizon-version: register the embedded Horizon
     # nightly as an installed version before the original listing.
@@ -568,7 +571,7 @@ def patch_horizon_version(decoded):
     if-nez v5, :reborn_direct_horizon_done
     new-instance v5, Ljava/io/FileWriter;
     invoke-direct {{v5, v4}}, Ljava/io/FileWriter;-><init>(Ljava/io/File;)V
-    const-string v6, '{HORIZON_VERSION_JSON}'
+    const-string v6, {horizon_version_json_literal}
     invoke-virtual {{v5, v6}}, Ljava/io/FileWriter;->write(Ljava/lang/String;)V
     invoke-virtual {{v5}}, Ljava/io/FileWriter;->close()V
     :reborn_direct_horizon_try_end

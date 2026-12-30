@@ -252,11 +252,33 @@ fn install_log_and_panic_hook(folders: &Folders) {
     std::panic::set_hook(Box::new(move |info| {
         let backtrace = std::backtrace::Backtrace::force_capture();
         let text = format!(
+            "Zalith Reborn Horizon {MINECRAFT_VERSION} nightly {HORIZON_PIN}\n{info}\n{backtrace}\n"
+        );
+        log_line(&text);
+        if let Ok(slot) = CRASH_DIR.lock()
+            && let Some(dir) = slot.as_ref()
+        {
+            let _ = fs::create_dir_all(dir);
+            let _ = fs::write(dir.join(format!("crash-{}.txt", unix_seconds())), &text);
+        }
+        previous(info);
+    }));
+}
+
+fn write_input_readme(folders: &Folders) {
+    let shared_note = if folders.external_shared {
+        "Shared user folder is in use.".to_string()
+    } else if folders.external_note.is_empty() {
+        "App-specific external folder is in use.".to_string()
+    } else {
+        folders.external_note.clone()
+    };
+    let text = format!(
         "Zalith Reborn Horizon {MINECRAFT_VERSION} nightly {HORIZON_PIN}\n\
          {shared_note}\
          \n\
          User folder (logs, resourcepacks, hmods, input):\n\
-         \x20  {external}\n\
+         \x20  {external}\
          \x20  logs/           horizon.log + latest.log\n\
          \x20  crash-reports/  crash files to send back\n\
          \x20  resourcepacks/  put resource pack .zip files here\n\

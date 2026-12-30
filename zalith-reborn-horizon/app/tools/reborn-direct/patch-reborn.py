@@ -67,6 +67,17 @@ What it does, in order:
    MainActivity/JavaGUILauncherActivity manifest entries and the
    Pojav dex stay for now (audit: menu still references them).
 
+5b. Boot native-load trap (phone crash 2026-12-30, ZalithReborn-2
+   "terus berhenti" on open): PojavApplication.attachBaseContext ->
+   LocaleHelper.setLocale -> LauncherPreferences.loadPreferences ->
+   JREUtils.parseJavaArguments, and JREUtils.<clinit> loadLibrary()s
+   exithook/pojavexec/pojavexec_awt -- all stripped in step 5, so
+   class init died with UnsatisfiedLinkError before the splash.
+   The clinit loadLibrary calls for stripped libs are removed in
+   JREUtils, AWTInputBridge and CallbackBridge (their native methods
+   belong to the deleted Java runtime and Play no longer reaches
+   them; pure-Java helpers like parseJavaArguments keep working).
+
 6. Plant the engine: lib/arm64-v8a/libminecraft.so (verified ELF64
    little-endian AArch64) and assets/horizon-facts-26.4.1.zip (the
    shell reads its facts archive from the host APK's assets).
@@ -454,6 +465,46 @@ def patch_splash(decoded):
             return
     fail("adapter startAllTasks: method not found")
 
+# ------------------------------------------------- boot native-load trap
+# Classes whose <clinit> loadLibrary()s a stripped Java-runtime lib.
+# JREUtils is touched at boot (attachBaseContext -> LocaleHelper ->
+# LauncherPreferences.loadPreferences -> parseJavaArguments), so its
+# clinit killed ZalithReborn-2 on open. The other two are the same
+# trap one menu tap later. Remove only the loadLibrary call pairs;
+# the rest of each clinit (buffers/fields) stays byte-identical.
+BOOT_LOAD_CLASSES = (
+    ("net/kdt/pojavlaunch/utils/JREUtils.smali",
+     ("exithook", "pojavexec", "pojavexec_awt")),
+    ("net/kdt/pojavlaunch/AWTInputBridge.smali", ("pojavexec_awt",)),
+    ("org/lwjgl/glfw/CallbackBridge.smali", ("pojavexec",)),
+)
+
+
+def patch_boot_native_loads(decoded):
+    for relpath, libs in BOOT_LOAD_CLASSES:
+        path = find_smali(decoded, relpath)
+        text = open(path, encoding="utf-8").read()
+        if "reborn-direct boot-load" in text:
+            print(f"patch-reborn: {relpath} boot loads already removed")
+            continue
+        for lib in libs:
+            pattern = re.compile(
+                r"[ \t]*const-string (v\d+), \"" + re.escape(lib) + r"\"\n"
+                r"(?:[ \t]*\n|[ \t]*\.line \d+\n)*"
+                r"[ \t]*invoke-static \{\1\}, "
+                r"Ljava/lang/System;->loadLibrary\(Ljava/lang/String;\)V\n")
+            text, n = pattern.subn(
+                f"    # reborn-direct boot-load: loadLibrary(\"{lib}\") "
+                "removed, lib stripped with the Java runtime\n", text)
+            if n != 1:
+                fail(f"{relpath}: expected exactly one clinit "
+                     f"loadLibrary(\"{lib}\") pair, found {n}")
+            count("boot_load_removed")
+        open(path, "w", encoding="utf-8").write(text)
+        print(f"patch-reborn: {relpath} stripped-lib loads removed: "
+              f"{', '.join(libs)}")
+
+
 # ---------------------------------------------------------------- strip/plant
 def strip_and_plant(decoded, lib_path, facts_path):
     removed_bytes = 0
@@ -548,6 +599,7 @@ def main():
     patch_manifest(args.decoded, args.version_code, args.version_name)
     patch_tier1(args.decoded)
     patch_splash(args.decoded)
+    patch_boot_native_loads(args.decoded)
     strip_and_plant(args.decoded, args.lib, args.facts)
 
     if report["warnings"]:

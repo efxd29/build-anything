@@ -124,6 +124,10 @@ env:
   # Must match upstream tools/ci/rust-version at the pin; verified in-job.
   RUST_VERSION: "1.99.1"
   CARGO_TERM_COLOR: always
+  # exit143 run 52650644431: cap parallel rustc (runner OOM/SIGTERM),
+  # no incremental artifacts in CI.
+  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   build-apk:
@@ -193,6 +197,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: minecraft-android-arm64
+          save-always: true
           workspaces: |
             minecraft-reborn-horizon/app
             minecraft-reborn-horizon/upstream/horizon
@@ -211,17 +216,11 @@ jobs:
           echo "NDK_HOME=$NDK_HOME"
           echo "ANDROID_NDK_HOME=$NDK_HOME" >> "$GITHUB_ENV"
 
-      - name: Cargo check (upstream Android package set, no default features)
-        working-directory: minecraft-reborn-horizon/upstream/horizon
+      - name: Free runner disk and add swap (OOM guard)
         run: |
-          ndk_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export CC_aarch64_linux_android="$ndk_bin/aarch64-linux-android26-clang"
-          export CXX_aarch64_linux_android="$ndk_bin/aarch64-linux-android26-clang++"
-          export AR_aarch64_linux_android="$ndk_bin/llvm-ar"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android26-clang"
-          cargo check --locked --target aarch64-linux-android --no-default-features \
-            -p horizon-threads -p horizon-system -p horizon-client-input \
-            -p horizon-client-render -p horizon-client
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/ndk/26* /opt/ghc /usr/local/share/boost || true
+          sudo fallocate -l 8G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile || true
+          df -h /; free -h
 
       - name: Build libminecraft.so (release, arm64)
         working-directory: minecraft-reborn-horizon/app
@@ -244,10 +243,9 @@ jobs:
           features=""
           if [ "$AUDIO" = "true" ]; then features="--features audio"; fi
           echo "audio feature: $AUDIO"
-          # Check the REAL app graph (shell + game + extras + prepare +
-          # mod-host/wasmtime), not only the upstream subset: first
-          # compile signal for everything the build actually links.
-          cargo check --locked --target aarch64-linux-android $features
+          # No separate cargo check: its artifacts are not reused by
+          # the release build and it doubled compile time/memory
+          # (exit143 run 52650644431). The build checks the same graph.
           cargo build --locked --release --target aarch64-linux-android $features
           ls -lh target/aarch64-linux-android/release/libminecraft.so
 

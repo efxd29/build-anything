@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Verify the reborn-direct APK contract before it becomes an artifact.
+
+Checks (fail hard on any):
+  - zip entries: lib/arm64-v8a/libminecraft.so present,
+    assets/horizon-facts-26.4.1.zip present, menu dex present
+    (classes.dex), NO assets/components/**, NO jre/lwjgl/pojavexec/
+    renderer/AWT/SDL native libs, NO non-arm64 lib ABI dirs;
+  - aapt2 badging: package com.movtery.zalithlauncher (original), label Zalith Reborn;
+  - aapt2 xmltree: android.app.NativeActivity declared with
+    android.app.lib_name="minecraft", SplashActivity still declared,
+    no hasCode=false (menu dex must stay loadable).
+Prints size + SHA-256. Signing itself is verified by apksigner in the
+workflow before this runs.
+
+Usage:
+    verify-reborn.py --apk Minecraft-Reborn-14.apk \
+        --badging badging.txt --xmltree xmltree.txt
+"""
+import argparse
+import hashlib
+import os
+import re
+import sys
+import zipfile
+
+BANNED_LIB_SUBSTRINGS = (
+    "pojavexec", "osmesa", "angle", "gl4es", "vulkan_freedreno",
+    "shaderc", "spirv", "shaderconv", "virgl", "awt", "unpack200",
+    "linkerhook", "exithook", "driver_helper", "sdl2", "sdl3",
+    "openal", "freetype", "imgui", "lwjgl",
+)
+
+
+def fail(msg):
+    print(f"verify-reborn: FAIL: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--apk", required=True)
+    ap.add_argument("--badging", required=True, help="aapt2 dump badging output file")
+    ap.add_argument("--xmltree", required=True,
+                    help="aapt2 dump xmltree --file AndroidManifest.xml output file")
+    args = ap.parse_args()
+
+    if not os.path.isfile(args.apk):
+        fail(f"APK missing: {args.apk}")
+    with zipfile.ZipFile(args.apk) as zf:
+        entries = zf.namelist()
+    entry_set = set(entries)
+    print(f"verify-reborn: {len(entries)} zip entries")
+
+    for required in ("AndroidManifest.xml", "resources.arsc", "classes.dex",
+                     "lib/arm64-v8a/libminecraft.so",
+                     "assets/horizon-facts-26.4.1.zip"):
+        if required not in entry_set:
+            fail(f"required entry missing: {required}")
+    print("verify-reborn: engine .so + facts asset + menu dex present")
+
+    components = [e for e in entries if e.startswith("assets/components/")]
+    if components:
+        fail(f"assets/components/ still present ({len(components)} entries, "
+             f"e.g. {components[0]}); Java runtime not stripped")
+    for banned_asset in ("assets/mod_data.txt", "assets/modpack_data.txt"):
+        if banned_asset in entry_set:
+            fail(f"{banned_asset} still present")
+    jre = [e for e in entries if re.search(r"(?i)(^|/)(jre[-_/]|lwjgl)", e)]
+    if jre:
+        fail(f"JRE/LWJGL entries still present: {jre[:5]}")
+
+    libs = [e for e in entries if e.startswith("lib/") and e.endswith(".so")]
+    print("verify-reborn: native libs:")
+    for lib in sorted(libs):
+        print(f"  {lib}")
+    for lib in libs:
+        if not lib.startswith("lib/arm64-v8a/"):
+            fail(f"non-arm64 native lib present: {lib}")
+        name = os.path.basename(lib).lower()
+        for banned in BANNED_LIB_SUBSTRINGS:
+            if banned in name:
+                fail(f"banned Java/renderer native lib present: {lib}")
+    print("verify-reborn: no assets/components, JRE, LWJGL, pojavexec, "
+          "renderer or non-arm64 libs")
+
+    badging = open(args.badging, encoding="utf-8", errors="replace").read()
+    if not re.search(r"^package: name='com\.movtery\.zalithlauncher'", badging, re.M):
+        fail("aapt2 badging package is not original com.movtery.zalithlauncher:\n" + badging[:500])
+    if "application-label:'Zalith Reborn'" not in badging:
+        fail("aapt2 badging application label is not original 'Zalith Reborn':\n" + badging[:500])
+    vc = re.search(r"versionCode='(\d+)'", badging)
+    if not vc or int(vc.group(1)) <= 142420:
+        fail(f"versionCode must exceed original Reborn 142420, got {vc.group(1) if vc else None}")
+    print(f"verify-reborn: badging package=com.movtery.zalithlauncher label=Zalith Reborn versionCode={vc.group(1)}")
+
+    xmltree = open(args.xmltree, encoding="utf-8", errors="replace").read()
+    if "android.app.NativeActivity" not in xmltree:
+        fail("NativeActivity not declared in manifest xmltree")
+    if "android.app.lib_name" not in xmltree:
+        fail("android.app.lib_name meta-data missing in manifest xmltree")
+    if not re.search(r'android\.app\.lib_name.{0,200}"minecraft"', xmltree, re.S):
+        fail('android.app.lib_name value is not "minecraft"')
+    if "SplashActivity" not in xmltree:
+        fail("SplashActivity (menu entry) missing from manifest xmltree")
+    if re.search(r"hasCode.*(false|=0x0\b)", xmltree, re.I):
+        fail("hasCode=false present; menu dex would not load")
+    if re.search(r"authorities.*com\.mojang", xmltree):
+        fail("provider authority uses com.mojang; original Reborn authorities must stay")
+    print("verify-reborn: NativeActivity + lib_name=minecraft declared, "
+          "SplashActivity kept, hasCode not false")
+
+    size = os.path.getsize(args.apk)
+    digest = hashlib.sha256()
+    with open(args.apk, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    print(f"verify-reborn: size {size} bytes")
+    print(f"verify-reborn: sha256 {digest.hexdigest()}")
+    print("verify-reborn: OK")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,36 @@
+# Zalith Reborn Horizon
+
+Project BARU terpisah total dari workflow Minecraft lama (order Ben
+2026-12-30, ulangi buruan, jangan campur).
+
+- Host: Zalith Reborn 1.4.4.0-TOWO ASLI dari
+  <https://appteka.store/apps/d4cr285417/download> (sha256 ter-pin
+  `29d9a74e…48f8e`). Package `com.movtery.zalithlauncher`, label/icon/
+  menu/authorities original — menggantikan Zalith Reborn terpasang,
+  BUKAN meng-update aplikasi Minecraft `com.mojang` lama.
+- Java dibuang total: `assets/components/**` (JRE/LWJGL/caciocavallo),
+  lib renderer/pojavexec/non-arm64 di-strip. Menu dex tetap.
+- Play: `LauncherActivity.event(LaunchGameEvent)` dipotong ke
+  `android.app.NativeActivity` (`:game`, `lib_name=minecraft`) yang
+  menjalankan Horizon desktop nightly `fbf1ec3` (2026-12-29,
+  Minecraft 26.4.1, protocol 779) hasil porting sendiri
+  (`app/patches/0001-0004`, tanpa portingan orang lain/Starling/
+  Horizon Android).
+- Folder engine: `/storage/emulated/0/games/com.movtery.zalithlauncher`.
+- versionCode `142420 + nomor build` (di atas asli 142420),
+  versionName `1.4.4.0-TOWO`, artifact `ZalithReborn-<nomor>.apk`.
+- Signing: keystore project ini sendiri
+  (tag `zalith-reborn-signing-key`, alias `zalithreborn`), password
+  dari secret `ZALITH_REBORN_KEYSTORE_PASSWORD` (fallback secret
+  lama kalau belum dibuat). Key bukan key developer asli, jadi
+  install pertama menimpa Reborn stok ditolak Android — uninstall
+  Reborn stok sekali dulu (data aplikasinya ikut hilang), sesudah
+  itu update normal.
+- Workflow sendiri: `.github/workflows/zalith-reborn-horizon.yml`
+  (prepare-facts -> build-engine -> plant-reborn). Artifact saja,
+  tidak publish, server tidak disentuh.
+
+Gap jujur: `.so` masih membawa menu shell sendiri (login/download)
+sebelum game; token login menu Reborn tidak diteruskan ke engine;
+menu dan engine belum berbagi folder; Play->game belum terbukti
+sampai tes HP Ben.

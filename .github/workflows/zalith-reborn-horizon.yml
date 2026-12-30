@@ -1,242 +1,535 @@
+# Zalith Reborn Horizon — project/workflow BARU, terpisah total dari
+# workflow Minecraft lama (Ben 2026-12-30: ulangi, jangan campur).
+# Host: Zalith Reborn 1.4.4.0-TOWO ASLI (package
+# com.movtery.zalithlauncher, label/icon/menu original) dari Appteka,
+# Java/JRE/LWJGL/Pojav dibuang, Play -> Horizon desktop nightly
+# fbf1ec3 (2026-12-29, Minecraft 26.4.1) porting sendiri tertanam
+# sebagai libminecraft.so. Artifact saja, tidak publish, server
+# tidak disentuh. Detail: zalith-reborn-horizon/README.md
+
 name: Zalith Reborn Horizon
+
 on:
+  push:
+    branches: [main]
+    paths:
+      - "zalith-reborn-horizon/**"
+      - ".github/workflows/zalith-reborn-horizon.yml"
   workflow_dispatch:
+    inputs:
+      build_number:
+        description: "APK number (ZalithReborn-<number>.apk); empty = run number"
+        required: false
+        type: string
+        default: ""
+
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: zalith-reborn-horizon-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
-  HORIZON_NIGHTLY_TAG: nightly-source/2026-12-27-050b304
+  PROJECT_DIR: "zalith-reborn-horizon"
+  HORIZON_PIN: "fbf1ec3bd1fa6b7749fb4e9c66f58f94a2e6c5b6"
+  REBORN_PAGE_URL: "https://appteka.store/apps/d4cr285417/download"
+  REBORN_APK_SHA256: "29d9a74e65a98363aeeac7f0321841644b0cf051153e6f6148a299a229c48f8e"
+  APKTOOL_VERSION: "2.12.1"
+  MINECRAFT_VERSION: "26.4.1"
+  RUST_VERSION: "1.99.1"
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
+
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  prepare-facts:
+    name: pack-facts (official Mojang download in CI, tables-only, bundled into APK)
+    # Every APK build needs facts bundled; a dispatch may still run
+    # prepare/assemble without building the APK.
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
-      - name: Clone Horizon Nightly persis (engine original, tertanam di APK)
-        run: |
-          set -x
-          # Tag nightly-source tidak ada di repo git; source resmi ada di
-          # asset horizon-source.tar.gz release nightly (termasuk mods/).
-          curl -sL https://github.com/horizon-rust/horizon/releases/download/nightly/horizon-source.tar.gz -o /tmp/horizon-source.tar.gz
-          rm -rf zalith-reborn-horizon/horizon-nightly
-          mkdir -p zalith-reborn-horizon/horizon-nightly
-          tar -xzf /tmp/horizon-source.tar.gz -C zalith-reborn-horizon/horizon-nightly --strip-components=1
-          cd zalith-reborn-horizon/horizon-nightly
-          test -d mods/horizon/src/test/java/dev/horizonlab/parity
-          test -f research-lock.json
-          # Seam Android saja (AndroidApp winit + antrean input kontrol
-          # Zalith + args env); isi engine tetap original Nightly.
-          patch -p1 < ../patches/horizon-android-seam.patch
-          grep -q 'pub fn stage_log' crates/horizon-client/src/android_seam.rs || cat >> crates/horizon-client/src/android_seam.rs <<'RS'
+      - name: Check out this project
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-          pub fn stage_log(message: &str) {
-              use std::io::Write;
-              eprintln!("HorizonNative: {message}");
-              if let Ok(home) = std::env::var("HORIZON_HOME") {
-                  let path = std::path::Path::new(&home).join("../horizon-native.log");
-                  if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                      let _ = writeln!(file, "TAHAP {message}");
-                      let _ = file.flush();
-                  }
-              }
-          }
-          RS
-          grep -q 'main: give_menu_look' crates/horizon-game/src/lib.rs
-          grep -A5 'Android seam: the shell runs the engine' crates/horizon-guest-stack/src/lib.rs | grep -q 'return Ok(())'
-          # Tes #68: SIGSEGV sesudah "Horizon 0.1.0" + wasm cache,
-          # sebelum frame. Log tahap entry::start membuktikan titik
-          # matinya (load mods vs run_with), bukan tebakan.
-          python3 - <<'PY'
-          import pathlib
-          p = pathlib.Path('crates/horizon-client/src/entry.rs')
-          s = p.read_text()
-          anchors = [
-              ('log::info!("Horizon {}", crash::version());',
-               'crate::android_seam::stage_log("start: sebelum load mods");'),
-              ('let (packages, _loaded_code) = load(&mut native, &launch);',
-               'crate::android_seam::stage_log("start: load mods selesai");'),
-          ]
-          for anchor, line in anchors:
-              assert s.count(anchor) == 1, anchor
-              s = s.replace(anchor, anchor + '\n    ' + line)
-          anchor = 'if let Err(error) = game::run_with(options, native, packages) {'
-          assert s.count(anchor) == 1, anchor
-          s = s.replace(anchor, 'crate::android_seam::stage_log("start: masuk run_with");\n    ' + anchor)
-          p.write_text(s)
-          print('stage log entry::start terpasang')
-          PY
-          grep -q 'start: masuk run_with' crates/horizon-client/src/entry.rs
-          # Tes #69: load mods selesai, mati di dalam run_with
-          # +-0,13 detik sesudah start, tanpa panic/sinyal tercatat.
-          # Log tahap run_with membuktikan titik matinya.
-          python3 - <<'PY'
-          import pathlib
-          p = pathlib.Path('crates/horizon-client/src/game.rs')
-          s = p.read_text()
-          anchors = [
-              ('let mut options = Options::read(options)?;',
-               'crate::android_seam::stage_log("run_with: options terbaca");'),
-              ('horizon_threads::catch_stop_signals();',
-               'crate::android_seam::stage_log("run_with: catch_stop_signals selesai");'),
-          ]
-          for anchor, line in anchors:
-              assert s.count(anchor) == 1, anchor
-              s = s.replace(anchor, anchor + '\n    ' + line)
-          anchor = 'run_event_loop(game)?;'
-          assert s.count(anchor) == 1, anchor
-          s = s.replace(anchor, 'crate::android_seam::stage_log("run_with: sebelum run_event_loop");\n    ' + anchor)
-          p.write_text(s)
-          p = pathlib.Path('crates/horizon-client/src/entry.rs')
-          s = p.read_text()
-          anchor = 'if let Err(error) = game::run_with(options, native, packages) {'
-          assert s.count(anchor) == 1, anchor
-          s = s.replace(anchor, anchor + '\n        crate::android_seam::stage_log(&format!("start: run_with error: {error}"));')
-          p.write_text(s)
-          print('stage log run_with terpasang')
-          PY
-          grep -q 'run_with: sebelum run_event_loop' crates/horizon-client/src/game.rs
-          # Tes #70: loop crash berhenti, proses hidup 100% CPU di
-          # android_main sesudah catch_stop_signals, layar putih,
-          # tahap event loop belum tercapai. Log tahap lebih rapat
-          # membuktikan titik macetnya di registrasi/run_loading.
-          python3 - <<'PY'
-          import pathlib
-          p = pathlib.Path('crates/horizon-client/src/game.rs')
-          s = p.read_text()
-          anchors = [
-              ('let mut early_settings = Settings::load(&Game::options_path());',
-               'crate::android_seam::stage_log("run_with: settings terbaca");'),
-              ('mods::install_registration_data(&vanilla_root)?;',
-               'crate::android_seam::stage_log("run_with: registration_data selesai");'),
-              ('mods::register_components(&vanilla_root)?;',
-               'crate::android_seam::stage_log("run_with: register_components selesai");'),
-              ('mods::freeze_declarations()?;',
-               'crate::android_seam::stage_log("run_with: freeze_declarations selesai");'),
-              ('activity::client_started(&options);',
-               'crate::android_seam::stage_log("run_with: client_started selesai");'),
-          ]
-          for anchor, line in anchors:
-              assert s.count(anchor) == 1, anchor
-              s = s.replace(anchor, anchor + '\n    ' + line)
-          anchor = 'return run_loading(options, early_settings, vanilla_root, None, started);'
-          assert s.count(anchor) == 1, anchor
-          s = s.replace(anchor, 'crate::android_seam::stage_log("run_with: masuk run_loading");\n        ' + anchor)
-          p.write_text(s)
-          p = pathlib.Path('crates/horizon-client/src/game/runtime/resource_loader.rs')
-          s = p.read_text()
-          anchors = [
-              ('horizon_client::gfx::expect_adapter();',
-               'crate::android_seam::stage_log("run_loading: mulai");'),
-              ('let menu = startup_menu::StartupMenu::new(&options, pack_error.as_deref())?;',
-               'crate::android_seam::stage_log("run_loading: loader+menu siap");'),
-          ]
-          for anchor, line in anchors:
-              assert s.count(anchor) == 1, anchor
-              s = s.replace(anchor, anchor + '\n    ' + line)
-          anchor = 'let result = crate::android_seam::event_loop()?.run_app(&mut app);'
-          assert s.count(anchor) == 1, anchor
-          s = s.replace(anchor, 'crate::android_seam::stage_log("run_loading: masuk run_app");\n    ' + anchor)
-          p.write_text(s)
-          print('stage log run_with rapat terpasang')
-          PY
-          grep -q 'run_with: masuk run_loading' crates/horizon-client/src/game.rs
-          grep -q 'run_loading: masuk run_app' crates/horizon-client/src/game/runtime/resource_loader.rs
-          git diff --stat
-      - uses: actions/setup-java@v4
+      - name: Check out pinned official Horizon nightly
+        uses: actions/checkout@v4
+        with:
+          repository: horizon-rust/horizon
+          ref: ${{ env.HORIZON_PIN }}
+          path: zalith-reborn-horizon/upstream/horizon
+          persist-credentials: false
+
+      - name: Cache Horizon facts by pin + version
+        id: facts-cache
+        uses: actions/cache@v4
+        with:
+          path: zalith-reborn-horizon/dist/horizon-facts-${{ env.MINECRAFT_VERSION }}.zip
+          key: horizon-facts-${{ env.HORIZON_PIN }}-${{ env.MINECRAFT_VERSION }}
+
+      - name: Java 25 for the vanilla exporters (CI only, never in the app)
+        if: steps.facts-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "25"
-      - name: Prepare tabel Horizon 26.4.1 (exporter Java asli)
+
+      - name: Install Rust
+        if: steps.facts-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Download pinned Minecraft files from Mojang's official CDN
+        if: steps.facts-cache.outputs.cache-hit != 'true'
         run: |
-          set -e
-          mkdir -p /tmp/mc-prepare/assets/indexes /tmp/mc-prepare/assets/objects
-          curl -sL https://piston-meta.mojang.com/mc/game/version_manifest_v2.json -o /tmp/mc-prepare/manifest.json
-          python3 - <<'PY'
-          import json, urllib.request
-          manifest = json.load(open('/tmp/mc-prepare/manifest.json'))
-          version_url = next(v['url'] for v in manifest['versions'] if v['id'] == '26.4.1')
-          urllib.request.urlretrieve(version_url, '/tmp/mc-prepare/26.4.1.json')
-          version = json.load(open('/tmp/mc-prepare/26.4.1.json'))
-          urllib.request.urlretrieve(version['downloads']['client']['url'], '/tmp/mc-prepare/client.jar')
-          urllib.request.urlretrieve(version['downloads']['server']['url'], '/tmp/mc-prepare/server.jar')
-          urllib.request.urlretrieve(version['assetIndex']['url'], '/tmp/mc-prepare/assets/indexes/26.4.1.json')
-          import os
-          for lib in version.get('libraries', []):
-              art = lib.get('downloads', {}).get('artifact')
-              if not art:
-                  continue
-              dest = '/tmp/mc-prepare/libraries/' + art['path']
-              os.makedirs(os.path.dirname(dest), exist_ok=True)
-              urllib.request.urlretrieve(art['url'], dest)
-          index = json.load(open('/tmp/mc-prepare/assets/indexes/26.4.1.json'))
-          for obj in index.get('objects', {}).values():
-              h = obj['hash']
-              dest = f'/tmp/mc-prepare/assets/objects/{h[:2]}/{h}'
-              if os.path.exists(dest):
-                  continue
-              os.makedirs(os.path.dirname(dest), exist_ok=True)
-              urllib.request.urlretrieve(f'https://resources.download.minecraft.net/{h[:2]}/{h}', dest)
-          print('client/server/asset index/libraries/objects terunduh')
-          PY
-          cd zalith-reborn-horizon/horizon-nightly
-          cargo run --release -p horizon-prepare -- --prepare \
-            --client-jar /tmp/mc-prepare/client.jar \
-            --server-jar /tmp/mc-prepare/server.jar \
-            --version-json /tmp/mc-prepare/26.4.1.json \
-            --assets-dir /tmp/mc-prepare/assets \
-            --libraries-dir /tmp/mc-prepare/libraries \
-            --root . \
-            --output /tmp/horizon-resources-26.4.1
-          cargo run --release -p horizon-prepare -- \
-            --client-jar /tmp/mc-prepare/client.jar \
-            --server-jar /tmp/mc-prepare/server.jar \
-            --version-json /tmp/mc-prepare/26.4.1.json \
-            --assets-dir /tmp/mc-prepare/assets \
-            --libraries-dir /tmp/mc-prepare/libraries \
-            --root . \
-            --output /tmp/horizon-resources-26.4.1
-          find /tmp/horizon-resources-26.4.1 -maxdepth 2 | head -60
-          mkdir -p "$GITHUB_WORKSPACE/zalith-reborn-horizon/out"
-          cd /tmp/horizon-resources-26.4.1
-          zip -qr "$GITHUB_WORKSPACE/zalith-reborn-horizon/out/horizon-tables.zip" . -x "assets/*" "data/*"
-          ls -lh "$GITHUB_WORKSPACE/zalith-reborn-horizon/out/horizon-tables.zip"
-      # SDK sudah terpasang di runner ubuntu; JANGAN pakai
-      # android-actions/setup-android (gagal "Failed to find package
-      # 'tools'" di proyek Horizon, run 50611254827). Pakai sdkmanager
-      # bawaan runner, cara yang terbukti di Madify/Pojav/Horizon.
-      - name: Setup Android SDK + NDK
+          # Public repo: Mojang files are downloaded INTO this workspace
+          # from the official hosts and verified against research-lock;
+          # they are never uploaded anywhere. --objects all because
+          # prepare --complete also copies the sounds and must pass --check.
+          python3 "$PROJECT_DIR/app/tools/fetch-mojang-inputs.py" \
+            --lock "$PROJECT_DIR/upstream/horizon/research-lock.json" \
+            --out "$PROJECT_DIR/inputs" \
+            --objects all
+          ls "$PROJECT_DIR/inputs" "$PROJECT_DIR/inputs/minecraft/assets/indexes"
+
+      - name: Build horizon-prepare (host)
+        if: steps.facts-cache.outputs.cache-hit != 'true'
+        working-directory: zalith-reborn-horizon/upstream/horizon
+        run: cargo build --release --locked -p horizon-prepare
+
+      - name: Prepare resources and pack facts
+        if: steps.facts-cache.outputs.cache-hit != 'true'
         run: |
-          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          SDKMANAGER=""
-          for cand in \
-            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
-            "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager \
-            "$SDK_ROOT/tools/bin/sdkmanager"; do
-            if [ -x "$cand" ]; then SDKMANAGER="$cand"; break; fi
-          done
-          if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager tidak ditemukan di $SDK_ROOT, unduh cmdline-tools resmi Google"
-            mkdir -p "$SDK_ROOT/cmdline-tools"
-            curl -sL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline-tools.zip
-            unzip -q /tmp/cmdline-tools.zip -d "$SDK_ROOT/cmdline-tools"
-            mv "$SDK_ROOT/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
-            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          prepare="$PWD/$PROJECT_DIR/upstream/horizon/target/release/horizon-prepare"
+          "$prepare" --prepare --complete \
+            --root "$PWD/$PROJECT_DIR/upstream/horizon" \
+            --minecraft-dir "$PWD/$PROJECT_DIR/inputs/minecraft" \
+            --server-jar "$PWD/$PROJECT_DIR/inputs/server.jar" \
+            --output "$PWD/$PROJECT_DIR/prepared/$MINECRAFT_VERSION"
+          "$prepare" --check \
+            --root "$PWD/$PROJECT_DIR/upstream/horizon" \
+            --output "$PWD/$PROJECT_DIR/prepared/$MINECRAFT_VERSION"
+          mkdir -p "$PROJECT_DIR/dist"
+          "$prepare" pack-facts \
+            --resources "$PWD/$PROJECT_DIR/prepared/$MINECRAFT_VERSION" \
+            --out "$PWD/$PROJECT_DIR/dist/horizon-facts-$MINECRAFT_VERSION.zip"
+          echo "prepared size: $(du -sb "$PROJECT_DIR/prepared" | cut -f1) bytes, $(find "$PROJECT_DIR/prepared" -type f | wc -l) files"
+          echo "facts size: $(stat -c%s "$PROJECT_DIR/dist/horizon-facts-$MINECRAFT_VERSION.zip") bytes"
+          sha256sum "$PROJECT_DIR/dist/horizon-facts-$MINECRAFT_VERSION.zip"
+          {
+            echo "## horizon-facts-$MINECRAFT_VERSION.zip (computed tables only)"
+            echo "- Prepared output: $(du -sb "$PROJECT_DIR/prepared" | cut -f1) bytes, $(find "$PROJECT_DIR/prepared" -type f | wc -l) files (stays in CI, contains Mojang assets, never uploaded)"
+            echo "- Facts: $(stat -c%s "$PROJECT_DIR/dist/horizon-facts-$MINECRAFT_VERSION.zip") bytes"
+            echo "- SHA-256: $(sha256sum "$PROJECT_DIR/dist/horizon-facts-$MINECRAFT_VERSION.zip" | cut -d' ' -f1)"
+            echo "- No Mojang code/assets/jars in the facts archive (upstream docs/prepare-without-java.md)."
+            echo "- plant-reborn bundles this archive inside the APK as"
+            echo "  assets/horizon-facts-$MINECRAFT_VERSION.zip; players never handle it."
+            echo "- Manual input package is only a test bridge, not the final flow."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload facts artifact (computed tables only; plant-reborn bundles it into the APK)
+        uses: actions/upload-artifact@v4
+        with:
+          name: zalith-reborn-facts-${{ env.MINECRAFT_VERSION }}
+          path: zalith-reborn-horizon/dist/horizon-facts-${{ env.MINECRAFT_VERSION }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
+
+  build-engine:
+    name: Compile Horizon engine libminecraft.so (arm64)
+    # Facts first: the final APK bundles horizon-facts-26.4.1.zip as an
+    # asset (login -> download -> game, no manual package).
+    needs: prepare-facts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    outputs:
+      build_number: ${{ steps.number.outputs.build_number }}
+    steps:
+      - name: Check out this project
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve build number
+        id: number
+        env:
+          BUILD_NUMBER_INPUT: ${{ inputs.build_number }}
+        run: |
+          number="${BUILD_NUMBER_INPUT:-$GITHUB_RUN_NUMBER}"
+          case "$number" in
+            ''|*[!0-9]*) echo "::error::build_number '$number' is not numeric"; exit 1 ;;
+          esac
+          [ "$number" -ge 1 ] && [ "$number" -le 2100000000 ] \
+            || { echo "::error::build_number $number out of versionCode range"; exit 1; }
+          echo "BUILD_NUMBER=$number" >> "$GITHUB_ENV"
+          echo "build_number=$number" >> "$GITHUB_OUTPUT"
+          echo "Build number: $number"
+
+      - name: Check out pinned official Horizon nightly
+        uses: actions/checkout@v4
+        with:
+          repository: horizon-rust/horizon
+          ref: ${{ env.HORIZON_PIN }}
+          path: zalith-reborn-horizon/upstream/horizon
+          persist-credentials: false
+
+      - name: Verify pin and Rust version
+        run: |
+          head="$(git -C "$PROJECT_DIR/upstream/horizon" rev-parse HEAD)"
+          [ "$head" = "$HORIZON_PIN" ] || { echo "::error::upstream HEAD $head != pin $HORIZON_PIN"; exit 1; }
+          upstream_rust="$(cat "$PROJECT_DIR/upstream/horizon/tools/ci/rust-version")"
+          [ "$upstream_rust" = "$RUST_VERSION" ] || {
+            echo "::error::workflow RUST_VERSION=$RUST_VERSION but pin tools/ci/rust-version=$upstream_rust"
+            exit 1
+          }
+          grep -q 'VERSION_ID: &str = "26.4.1"' "$PROJECT_DIR/upstream/horizon/crates/horizon-core/src/version.rs" \
+            || { echo "::error::pin does not target Minecraft 26.4.1"; exit 1; }
+          echo "Pin $HORIZON_PIN, Minecraft $MINECRAFT_VERSION, Rust $RUST_VERSION"
+
+      - name: Apply registered Android patches
+        run: bash "$PROJECT_DIR/app/tools/apply-patches.sh"
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: zalith-reborn-horizon-arm64
+          save-always: true
+          workspaces: |
+            zalith-reborn-horizon/app
+            zalith-reborn-horizon/upstream/horizon
+
+      - name: Android SDK platform and build-tools
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "SDK_ROOT=$SDK_ROOT"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          # Pinned NDK + build-tools (audit 2026-12-27): never float on
+          # whatever the runner image preinstalls.
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-33" "build-tools;34.0.0" "ndk;27.2.12479018"
+          NDK_HOME="$SDK_ROOT/ndk/27.2.12479018"
+          test -d "$NDK_HOME" || { echo "::error::pinned NDK missing at $NDK_HOME"; exit 1; }
+          echo "NDK_HOME=$NDK_HOME"
+          echo "ANDROID_NDK_HOME=$NDK_HOME" >> "$GITHUB_ENV"
+
+      - name: Free runner disk and add swap (OOM guard)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/ndk/26* /opt/ghc /usr/local/share/boost || true
+          sudo fallocate -l 8G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile || true
+          df -h /; free -h
+
+      - name: Build libminecraft.so (release, arm64)
+        working-directory: zalith-reborn-horizon/app
+        env:
+          AUDIO: "false"
+          # Ben's Azure app id from the repository variable (never in
+          # the repo tree). Empty = not configured yet.
+          MINECRAFT_MSA_CLIENT_ID: ${{ vars.MINECRAFT_MSA_CLIENT_ID }}
+        run: |
+          ndk_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$ndk_bin/aarch64-linux-android26-clang"
+          export CXX_aarch64_linux_android="$ndk_bin/aarch64-linux-android26-clang++"
+          export AR_aarch64_linux_android="$ndk_bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android26-clang"
+          # Seed the app lockfile from the pin's so registry versions match
+          # upstream exactly, resolve the shell's own entries once, then
+          # build --locked so nothing drifts (audit 2026-12-27).
+          [ -f Cargo.lock ] || cp ../upstream/horizon/Cargo.lock Cargo.lock
+          cargo generate-lockfile
+          features=""
+          if [ "$AUDIO" = "true" ]; then features="--features audio"; fi
+          echo "audio feature: $AUDIO"
+          # No separate cargo check: its artifacts are not reused by
+          # the release build and it doubled compile time/memory
+          # (exit143 run 52650644431). The build checks the same graph.
+          cargo build --locked --release --target aarch64-linux-android $features
+          ls -lh target/aarch64-linux-android/release/libminecraft.so
+
+      - name: Download bundled Horizon facts (from prepare-facts)
+        uses: actions/download-artifact@v4
+        with:
+          name: zalith-reborn-facts-${{ env.MINECRAFT_VERSION }}
+          path: zalith-reborn-horizon/dist
+
+      - name: Upload engine artifact (.so + facts for plant-reborn)
+        uses: actions/upload-artifact@v4
+        with:
+          name: zalith-reborn-engine-${{ env.BUILD_NUMBER }}
+          path: |
+            zalith-reborn-horizon/app/target/aarch64-linux-android/release/libminecraft.so
+            zalith-reborn-horizon/dist/horizon-facts-${{ env.MINECRAFT_VERSION }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  plant-reborn:
+    name: Plant Horizon engine into Reborn APK (menu kept, artifact only)
+    # libminecraft.so + facts come from the build-engine
+    # unsigned artifact of THIS run; the Reborn host APK is fetched
+    # from Appteka and hash-pinned. Output is an Actions artifact
+    # only (ZalithReborn-<number>.apk), never a release/publish,
+    # and no server is touched. See app/tools/reborn-direct/README.md
+    # for the seam, decisions and unproven gaps.
+    needs: build-engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # Downloading/creating this project own encrypted-keystore
+    # release asset needs write access to releases.
+    permissions:
+      contents: write
+    env:
+      BUILD_NUMBER: ${{ needs.build-engine.outputs.build_number }}
+      SIGNING_TAG: zalith-reborn-signing-key
+      SIGNING_ASSET: zalith-reborn.jks.enc
+    steps:
+      - name: Check out this project
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download engine artifact (.so + facts)
+        uses: actions/download-artifact@v4
+        with:
+          name: zalith-reborn-engine-${{ env.BUILD_NUMBER }}
+          path: zalith-reborn-horizon/dist/extracted
+
+      - name: Locate libminecraft.so and facts in engine artifact
+        run: |
+          find "$PROJECT_DIR/dist/extracted" -type f | sort
+          so="$(find "$PROJECT_DIR/dist/extracted" -name libminecraft.so | head -n1)"
+          facts="$(find "$PROJECT_DIR/dist/extracted" -name "horizon-facts-$MINECRAFT_VERSION.zip" | head -n1)"
+          test -n "$so" || { echo "::error::libminecraft.so not in engine artifact"; exit 1; }
+          test -n "$facts" || { echo "::error::facts zip not in engine artifact"; exit 1; }
+          mkdir -p "$PROJECT_DIR/dist/engine/lib/arm64-v8a" "$PROJECT_DIR/dist/engine/assets"
+          cp "$so" "$PROJECT_DIR/dist/engine/lib/arm64-v8a/libminecraft.so"
+          cp "$facts" "$PROJECT_DIR/dist/engine/assets/horizon-facts-$MINECRAFT_VERSION.zip"
+          ls -lh "$PROJECT_DIR/dist/engine/lib/arm64-v8a/libminecraft.so" "$PROJECT_DIR/dist/engine/assets/horizon-facts-$MINECRAFT_VERSION.zip"
+
+      - name: Java 17 for apktool/keytool (CI only, never in the app)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK build-tools (pinned, for zipalign/apksigner/aapt2)
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-33" "build-tools;34.0.0"
+          test -x "$SDK_ROOT/build-tools/34.0.0/zipalign" \
+            || { echo "::error::pinned build-tools missing"; exit 1; }
+
+      - name: Fetch Reborn APK from Appteka (signed link parsed fresh, sha256 pinned)
+        run: |
+          mkdir -p "$PROJECT_DIR/dist"
+          python3 "$PROJECT_DIR/app/tools/reborn-direct/fetch-reborn.py" \
+            --page-url "$REBORN_PAGE_URL" \
+            --sha256 "$REBORN_APK_SHA256" \
+            --out "$PROJECT_DIR/dist/reborn.apk"
+          ls -lh "$PROJECT_DIR/dist/reborn.apk"
+
+      - name: Download apktool (pinned version)
+        run: |
+          curl -fL --retry 3 -o "$RUNNER_TEMP/apktool.jar" \
+            "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
+          sha256sum "$RUNNER_TEMP/apktool.jar"
+          java -jar "$RUNNER_TEMP/apktool.jar" --version
+
+      - name: apktool decode Reborn APK
+        run: |
+          # First apktool rebuild of this APK is unproven (shrunken res
+          # names, multidex 3, StringFog): a failure here is the known
+          # baseline risk, reported as-is, not worked around silently.
+          java -Xmx4g -jar "$RUNNER_TEMP/apktool.jar" d -f \
+            "$PROJECT_DIR/dist/reborn.apk" \
+            -o "$PROJECT_DIR/dist/reborn-decoded"
+          ls "$PROJECT_DIR/dist/reborn-decoded"
+
+      - name: Patch Reborn tree (Tier 1 Play, splash, branding, strip, plant engine)
+        run: |
+          python3 "$PROJECT_DIR/app/tools/reborn-direct/patch-reborn.py" \
+            --decoded "$PROJECT_DIR/dist/reborn-decoded" \
+            --lib "$PWD/$PROJECT_DIR/dist/engine/lib/arm64-v8a/libminecraft.so" \
+            --facts "$PWD/$PROJECT_DIR/dist/engine/assets/horizon-facts-$MINECRAFT_VERSION.zip" \
+            --version-code "$((142420 + BUILD_NUMBER))" \
+            --version-name "1.4.4.0-TOWO" \
+            --report "$PROJECT_DIR/dist/reborn-patch-report.json"
+          cat "$PROJECT_DIR/dist/reborn-patch-report.json"
+
+      - name: apktool rebuild + zipalign
+        run: |
+          java -Xmx4g -jar "$RUNNER_TEMP/apktool.jar" b \
+            "$PROJECT_DIR/dist/reborn-decoded" \
+            -o "$PROJECT_DIR/dist/ZalithReborn-$BUILD_NUMBER-rebuilt.apk"
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          "$SDK_ROOT/build-tools/34.0.0/zipalign" -f -p 4 \
+            "$PROJECT_DIR/dist/ZalithReborn-$BUILD_NUMBER-rebuilt.apk" \
+            "$PROJECT_DIR/dist/ZalithReborn-$BUILD_NUMBER-aligned.apk"
+          ls -lh "$PROJECT_DIR/dist/ZalithReborn-$BUILD_NUMBER-aligned.apk"
+
+      - name: Check signing password (own secret, fallback old)
+        id: secrets
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.ZALITH_REBORN_KEYSTORE_PASSWORD || secrets.MINECRAFT_KEYSTORE_PASSWORD }}
+          ZALITH_REBORN_KEY_ALIAS: ${{ secrets.ZALITH_REBORN_KEY_ALIAS }}
+        run: |
+          alias="$ZALITH_REBORN_KEY_ALIAS"
+          if [ -z "$alias" ] || [ "$alias" = "isi-nanti" ]; then alias="zalithreborn"; fi
+          echo "alias=$alias" >> "$GITHUB_OUTPUT"
+          if [ -z "$KEYSTORE_PASSWORD" ] || [ "$KEYSTORE_PASSWORD" = "isi-nanti" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Signing skipped: ZALITH_REBORN_KEYSTORE_PASSWORD (and fallback) empty/placeholder. Uploading unsigned APK instead."
+          else
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "Signing password present (value not printed), alias: $alias"
           fi
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          export ANDROID_SDK_ROOT="$SDK_ROOT" ANDROID_HOME="$SDK_ROOT"
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
-            "platforms;android-34" "build-tools;34.0.0" "platform-tools" "ndk;25.2.9519653"
-          ls "$SDK_ROOT/platforms" "$SDK_ROOT/ndk"
-          printf "sdk.dir=%s\nndk.dir=%s/ndk/25.2.9519653\n" "$SDK_ROOT" "$SDK_ROOT" > /tmp/local.properties
-      - name: Build library native Horizon (arm64-v8a)
-        run: bash zalith-reborn-horizon/scripts/build-native.sh
-      - name: Terbitkan engine Horizon Nightly 050b304
+
+      # Keystore lifecycle: this project own tag/asset/alias
+      # (zalith-reborn-signing-key), encrypted with the password
+      # secret, never regenerated while the asset exists.
+      - name: Get or create the signing keystore (encrypted release asset)
+        if: steps.secrets.outputs.available == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          SIGNING_PASSWORD: ${{ secrets.ZALITH_REBORN_KEYSTORE_PASSWORD || secrets.MINECRAFT_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ steps.secrets.outputs.alias }}
         run: |
-          ls -lh zalith-reborn-horizon/out/
-          gh release create "zalith-reborn-horizon-${{ github.run_number }}" zalith-reborn-horizon/out/libhorizon_android.so zalith-reborn-horizon/out/horizon-tables.zip \
-            --title "Zalith Reborn Horizon ${{ github.run_number }}" \
-            --notes "Horizon Nightly 2026-12-27-050b304 original desktop, arm64-v8a, Minecraft 26.4.1" || \
-          gh release upload "zalith-reborn-horizon-${{ github.run_number }}" zalith-reborn-horizon/out/libhorizon_android.so zalith-reborn-horizon/out/horizon-tables.zip --clobber
+          keystore="$RUNNER_TEMP/zalith-reborn.jks"
+          enc="$RUNNER_TEMP/$SIGNING_ASSET"
+          if gh release view "$SIGNING_TAG" --json assets \
+               --jq '.assets[].name' 2>/dev/null | grep -qx "$SIGNING_ASSET"; then
+            echo "Encrypted keystore asset exists: downloading, not regenerating."
+            gh release download "$SIGNING_TAG" --pattern "$SIGNING_ASSET" \
+              --dir "$RUNNER_TEMP" --clobber
+            if ! openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+                   -in "$enc" -out "$keystore" -pass env:SIGNING_PASSWORD; then
+              echo "::error::Cannot decrypt $SIGNING_ASSET with the keystore password secret. Password changed or wrong; keystore NOT regenerated."
+              exit 1
+            fi
+          else
+            echo "No encrypted keystore asset yet: creating keystore once in CI."
+            keytool -genkeypair -v \
+              -keystore "$keystore" -storetype PKCS12 \
+              -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 \
+              -validity 36500 \
+              -storepass:env SIGNING_PASSWORD -keypass:env SIGNING_PASSWORD \
+              -dname "CN=Zalith Reborn, O=ZalithReborn, C=ID"
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+              -in "$keystore" -out "$enc" -pass env:SIGNING_PASSWORD
+            if ! gh release view "$SIGNING_TAG" >/dev/null 2>&1; then
+              gh release create "$SIGNING_TAG" \
+                --title "Zalith Reborn signing key (encrypted)" \
+                --notes "zalith-reborn.jks.enc: signing keystore encrypted AES-256-CBC/PBKDF2 with Ben's keystore password secret. Do not delete: deleting changes the signing key and forces uninstall. Security rests on password strength; use a long letters+numbers password." \
+                --prerelease
+            fi
+            gh release upload "$SIGNING_TAG" "$enc" --clobber
+            echo "Encrypted keystore stored as $SIGNING_TAG/$SIGNING_ASSET."
+          fi
+          keytool -list -keystore "$keystore" -storetype PKCS12 \
+            -storepass:env SIGNING_PASSWORD -alias "$KEY_ALIAS" >/dev/null
+          echo "Keystore ready, alias $KEY_ALIAS verified (no values printed)."
+
+      - name: Sign ZalithReborn APK
+        if: steps.secrets.outputs.available == 'true'
+        env:
+          SIGNING_PASSWORD: ${{ secrets.ZALITH_REBORN_KEYSTORE_PASSWORD || secrets.MINECRAFT_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ steps.secrets.outputs.alias }}
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          aligned="$PROJECT_DIR/dist/ZalithReborn-$BUILD_NUMBER-aligned.apk"
+          signed="$PROJECT_DIR/dist/ZalithReborn-$BUILD_NUMBER.apk"
+          keystore="$RUNNER_TEMP/zalith-reborn.jks"
+          trap 'rm -f "$keystore" "$RUNNER_TEMP/$SIGNING_ASSET"' EXIT
+          test -f "$keystore" || { echo "::error::keystore missing after get-or-create step"; exit 1; }
+          "$SDK_ROOT/build-tools/34.0.0/apksigner" sign \
+            --ks "$keystore" \
+            --ks-pass env:SIGNING_PASSWORD \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass env:SIGNING_PASSWORD \
+            --out "$signed" \
+            "$aligned"
+          "$SDK_ROOT/build-tools/34.0.0/apksigner" verify --verbose "$signed"
+          ls -lh "$signed"
+
+      - name: Keep unsigned ZalithReborn APK (only when signing skipped)
+        if: steps.secrets.outputs.available != 'true'
+        run: |
+          cp "$PROJECT_DIR/dist/ZalithReborn-$BUILD_NUMBER-aligned.apk" \
+             "$PROJECT_DIR/dist/ZalithReborn-$BUILD_NUMBER-unsigned.apk"
+          echo "::notice::ZalithReborn-$BUILD_NUMBER-unsigned.apk is UNSIGNED (not installable as the final app) because the signing password secret is not set."
+
+      - name: Verify ZalithReborn APK (label, NativeActivity, stripped, engine planted)
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          if [ -f "$PROJECT_DIR/dist/ZalithReborn-$BUILD_NUMBER.apk" ]; then
+            final="$PROJECT_DIR/dist/ZalithReborn-$BUILD_NUMBER.apk"
+          else
+            final="$PROJECT_DIR/dist/ZalithReborn-$BUILD_NUMBER-unsigned.apk"
+          fi
+          echo "verifying $final"
+          "$SDK_ROOT/build-tools/34.0.0/aapt2" dump badging "$final" \
+            > "$PROJECT_DIR/dist/reborn-badging.txt"
+          "$SDK_ROOT/build-tools/34.0.0/aapt2" dump xmltree \
+            --file AndroidManifest.xml "$final" \
+            > "$PROJECT_DIR/dist/reborn-xmltree.txt"
+          python3 "$PROJECT_DIR/app/tools/reborn-direct/verify-reborn.py" \
+            --apk "$final" \
+            --badging "$PROJECT_DIR/dist/reborn-badging.txt" \
+            --xmltree "$PROJECT_DIR/dist/reborn-xmltree.txt"
+
+      - name: Upload ZalithReborn APK artifact (signed)
+        if: steps.secrets.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZalithReborn-${{ env.BUILD_NUMBER }}
+          path: zalith-reborn-horizon/dist/ZalithReborn-${{ env.BUILD_NUMBER }}.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload ZalithReborn APK artifact (unsigned, signing skipped)
+        if: steps.secrets.outputs.available != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZalithReborn-${{ env.BUILD_NUMBER }}-unsigned
+          path: zalith-reborn-horizon/dist/ZalithReborn-${{ env.BUILD_NUMBER }}-unsigned.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Summary (reborn-direct)
+        run: |
+          if [ -f "$PROJECT_DIR/dist/ZalithReborn-$BUILD_NUMBER.apk" ]; then
+            final="$PROJECT_DIR/dist/ZalithReborn-$BUILD_NUMBER.apk"
+            state="signed with this project own keystore (zalith-reborn-signing-key)"
+          else
+            final="$PROJECT_DIR/dist/ZalithReborn-$BUILD_NUMBER-unsigned.apk"
+            state="UNSIGNED: signing password secret not set, not installable as final app"
+          fi
+          {
+            echo "## ZalithReborn-$BUILD_NUMBER.apk (artifact only)"
+            echo "- Horizon pin: $HORIZON_PIN (nightly 2026-12-29, Minecraft $MINECRAFT_VERSION, protocol 779)"
+            echo "- Host: Zalith Reborn 1.4.4.0-TOWO from Appteka, sha256 $REBORN_APK_SHA256 (audited file)"
+            echo "- Menu Reborn kept; Play -> android.app.NativeActivity (:game, lib_name=minecraft) via smali Tier 1"
+            echo "- Package com.movtery.zalithlauncher, label/icon Zalith Reborn ORIGINAL (replaces installed Reborn, not com.mojang Minecraft); versionCode 142420+build"
+            echo "- Stripped: assets/components/** (JRE/LWJGL), renderer/pojavexec/non-arm64 libs; planted lib/arm64-v8a/libminecraft.so + assets/horizon-facts-$MINECRAFT_VERSION.zip"
+            echo "- Engine folder: /storage/emulated/0/games/com.movtery.zalithlauncher (grant MANAGE_EXTERNAL_STORAGE manually in Settings)"
+            echo "- State: $state"
+            echo "- Size: $(stat -c%s "$final") bytes"
+            echo "- SHA-256: $(sha256sum "$final" | cut -d' ' -f1)"
+            echo "- NOT published, no release asset for this APK, server untouched."
+            echo "- Unproven until phone test: apktool rebuild baseline, splash empty-list advance,"
+            echo "  menu resume without renderer libs, first install over stock Reborn (signing key differs, uninstall first),"
+            echo "  Play -> shell menu -> login -> download -> game. The .so still shows our own"
+            echo "  shell menu before the game."
+            echo "- Detail: zalith-reborn-horizon/README.md"
+          } >> "$GITHUB_STEP_SUMMARY"

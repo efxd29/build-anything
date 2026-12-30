@@ -19,12 +19,23 @@ would be guessing, so the job stops here.
 Usage:
     fetch-reborn.py --out reborn.apk [--page-url URL] [--sha256 HEX]
                     [--page-html-file FILE]   (local parser test only)
+                    [--attempts N] [--retry-delay SECONDS]
+
+Transient Appteka failures (timeout, connection reset, HTTP 408/425/
+429/5xx, truncated download) are retried with exponential backoff.
+Every attempt re-fetches the download page, so an expired signed link
+is never reused. A complete download with the wrong SHA-256 is NOT
+retried: that is a different build than the audited one, fail hard.
 """
 import argparse
 import hashlib
 import html
+import http.client
+import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -34,6 +45,32 @@ USER_AGENT = (
     "Mozilla/5.0 (Linux; Android 13; SM-N980F) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
 )
+EXPECTED_BYTES = 330065344
+RETRY_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504}
+
+
+class TransientFetchError(Exception):
+    """Retryable network failure (timeout/reset/5xx/truncated)."""
+
+
+def is_transient(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in RETRY_HTTP_CODES
+    return isinstance(
+        exc,
+        (
+            urllib.error.URLError,
+            TimeoutError,
+            ConnectionError,
+            http.client.IncompleteRead,
+            http.client.RemoteDisconnected,
+        ),
+    )
+
+
+def backoff_seconds(delay, attempt):
+    # attempt is 1-based for the attempt that just failed.
+    return min(delay * (2 ** (attempt - 1)), 60)
 
 
 def fail(msg):
@@ -41,10 +78,15 @@ def fail(msg):
     sys.exit(1)
 
 
-def fetch_bytes(url, timeout=120):
+def fetch_bytes(url, timeout=45):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read(), resp.geturl()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read(), resp.geturl()
+    except Exception as exc:
+        if is_transient(exc):
+            raise TransientFetchError(str(exc)) from exc
+        raise
 
 
 def find_apk_link(page_html, page_url):
@@ -81,38 +123,18 @@ def find_apk_link(page_html, page_url):
     return chosen
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--out", required=True, help="where to write the APK")
-    ap.add_argument("--page-url", default=DEFAULT_PAGE)
-    ap.add_argument("--sha256", default=DEFAULT_SHA256)
-    ap.add_argument(
-        "--page-html-file",
-        help="read the download page from a local file instead of fetching "
-        "(parser test only; the APK itself is still downloaded)",
-    )
-    args = ap.parse_args()
 
-    if args.page_html_file:
-        with open(args.page_html_file, "r", encoding="utf-8", errors="replace") as fh:
-            page_html = fh.read()
-        page_url = args.page_url
-    else:
-        print(f"fetch-reborn: fetching {args.page_url}")
-        try:
-            body, page_url = fetch_bytes(args.page_url)
-        except Exception as exc:  # network shape unknown: report, stop
-            fail(f"cannot fetch download page: {exc}")
-        page_html = body.decode("utf-8", errors="replace")
-
-    apk_url = find_apk_link(page_html, page_url)
-
-    print("fetch-reborn: downloading APK (330065344 bytes expected)")
+def download_once(apk_url, part_path, expected_bytes):
+    """Download to part_path; return (total, sha256). Transient -> raise."""
     digest = hashlib.sha256()
     total = 0
     req = urllib.request.Request(apk_url, headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(req, timeout=600) as resp, open(args.out, "wb") as fh:
+        # timeout is socket inactivity, not total time: a stalled
+        # Appteka connection fails in 120s and gets retried fresh
+        # instead of hanging the job (run #5 timeout).
+        with urllib.request.urlopen(req, timeout=120) as resp, open(part_path, "wb") as fh:
+            length = resp.headers.get("Content-Length")
             while True:
                 chunk = resp.read(1024 * 1024)
                 if not chunk:
@@ -120,19 +142,98 @@ def main():
                 fh.write(chunk)
                 digest.update(chunk)
                 total += len(chunk)
+            if length is not None and total != int(length):
+                raise TransientFetchError(
+                    f"truncated download: {total} of {length} bytes"
+                )
+    except TransientFetchError:
+        raise
     except Exception as exc:
-        fail(f"APK download failed: {exc}")
-
-    got = digest.hexdigest()
-    print(f"fetch-reborn: downloaded {total} bytes")
-    print(f"fetch-reborn: sha256 {got}")
-    if got != args.sha256.lower():
-        fail(
-            f"sha256 mismatch: got {got}, expected {args.sha256.lower()} "
-            "(audited ZalithReborn-1.4.4.0-TOWO.apk). Refusing to patch "
-            "a different build than the one audited."
+        if is_transient(exc):
+            raise TransientFetchError(str(exc)) from exc
+        raise
+    if expected_bytes and total != expected_bytes:
+        raise TransientFetchError(
+            f"truncated download: {total} bytes, expected {expected_bytes}"
         )
-    print("fetch-reborn: sha256 matches the audited Reborn APK")
+    return total, digest.hexdigest()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--out", required=True, help="where to write the APK")
+    ap.add_argument("--page-url", default=DEFAULT_PAGE)
+    ap.add_argument("--sha256", default=DEFAULT_SHA256)
+    ap.add_argument("--expected-bytes", type=int, default=EXPECTED_BYTES,
+                    help="expected APK size; 0 disables the size check")
+    ap.add_argument("--attempts", type=int, default=5,
+                    help="total attempts on transient failures")
+    ap.add_argument("--retry-delay", type=float, default=10,
+                    help="first backoff delay in seconds, doubled per retry, capped at 60")
+    ap.add_argument(
+        "--page-html-file",
+        help="read the download page from a local file instead of fetching "
+        "(parser test only; the APK itself is still downloaded)",
+    )
+    args = ap.parse_args()
+    if args.attempts < 1:
+        fail("--attempts must be >= 1")
+    if args.retry_delay < 0:
+        fail("--retry-delay must be >= 0")
+
+    part_path = args.out + ".part"
+    for attempt in range(1, args.attempts + 1):
+        try:
+            if args.page_html_file:
+                with open(args.page_html_file, "r", encoding="utf-8", errors="replace") as fh:
+                    page_html = fh.read()
+                page_url = args.page_url
+            else:
+                # Fresh page every attempt: signed link never reused.
+                print(f"fetch-reborn: attempt {attempt}/{args.attempts}: fetching {args.page_url}")
+                body, page_url = fetch_bytes(args.page_url)
+                page_html = body.decode("utf-8", errors="replace")
+
+            apk_url = find_apk_link(page_html, page_url)
+            print(f"fetch-reborn: downloading APK ({args.expected_bytes} bytes expected)")
+            total, got = download_once(apk_url, part_path, args.expected_bytes)
+        except TransientFetchError as exc:
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+            if attempt >= args.attempts:
+                fail(f"Appteka fetch failed after {args.attempts} attempts: {exc}")
+            wait = backoff_seconds(args.retry_delay, attempt)
+            print(
+                f"fetch-reborn: transient failure on attempt {attempt}/{args.attempts}: {exc}; "
+                f"retrying in {wait:g}s with a fresh signed link",
+                file=sys.stderr,
+            )
+            time.sleep(wait)
+            continue
+        except Exception as exc:
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+            fail(f"cannot fetch Reborn APK: {exc}")
+
+        print(f"fetch-reborn: downloaded {total} bytes")
+        print(f"fetch-reborn: sha256 {got}")
+        if got != args.sha256.lower():
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+            fail(
+                f"sha256 mismatch: got {got}, expected {args.sha256.lower()} "
+                "(audited ZalithReborn-1.4.4.0-TOWO.apk). Refusing to patch "
+                "a different build than the one audited."
+            )
+        os.replace(part_path, args.out)
+        print("fetch-reborn: sha256 matches the audited Reborn APK")
+        return
 
 
 if __name__ == "__main__":

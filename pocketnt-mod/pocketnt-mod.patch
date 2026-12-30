@@ -228,18 +228,248 @@ index a039f30..253876d 100755
  (cd "$OUT/dex" && zip -q -X "$OUT/unsigned.apk" classes.dex)
  (cd "$OUT/apk" && zip -q -X -r "$OUT/unsigned.apk" lib assets)
 diff --git a/shell/main.cpp b/shell/main.cpp
-index fc3fb11..51e619f 100644
+index fc3fb11..44374ea 100644
 --- a/shell/main.cpp
 +++ b/shell/main.cpp
-@@ -261,15 +261,55 @@ static LRESULT CALLBACK dragging(HWND list, UINT msg, WPARAM wp, LPARAM lp, UINT
+@@ -252,6 +252,226 @@ static void look_at_icons(HWND list) {
      }
+ }
+ 
++// ---- the desktop's pictures must never vanish (mod) -------------------------------------------
++// On a tablet, and after a display scale change, the desktop was seen with names alone. The first
++// guard only kept a reference to the shell's image list and refused to clear it; on a real device
++// that did not hold, because the pictures can go without the list being cleared: the shell can
++// empty or blank the very list that is kept (a reference then keeps nothing), or hand over a new
++// list whose images are still blank placeholders while it re-extracts them at the new size (a mere
++// count of images then looks healthy). So: a private duplicate is kept in reserve and never given
++// to the list, a list is only taken over once the pictures the desktop items actually use are
++// seen to be drawn, a blank or half-blank list is refused and watched until its pictures arrive,
++// and the guard runs on its own timer as well as on paint, since a scale change is told to the
++// top-level windows only and may never reach this list at all.
++static constexpr UINT_PTR kPictures = 0x504E56;
++static HIMAGELIST g_kept;     // the reserve duplicate; never set into the list, so nothing can blank it
++static bool g_kept_own;       // the reserve is a duplicate to destroy, not the shell's list to release
++static HIMAGELIST g_shown;    // a duplicate of the reserve, the one set into the list when restoring
++static HIMAGELIST g_pending;  // the shell's list while its pictures are missing; watched, then taken over
++static HIMAGELIST g_kept_from;
++static int g_kept_count, g_kept_cx, g_kept_cy, g_kept_items;
++static bool g_kept_partial;   // the reserve was kept half-drawn; it is taken again once whole
++static ULONGLONG g_kept_at;
++static std::vector<std::pair<std::wstring, int>> g_kept_places;  // item name -> its picture, when last seen good
++
++static HIMAGELIST pictures_of(HWND list) {
++    return reinterpret_cast<HIMAGELIST>(DefSubclassProc(list, LVM_GETIMAGELIST, LVSIL_NORMAL, 0));
++}
++
++static int item_picture(HWND list, int i) {
++    LVITEMW item{};
++    item.mask = LVIF_IMAGE;
++    item.iItem = i;
++    return DefSubclassProc(list, LVM_GETITEMW, 0, reinterpret_cast<LPARAM>(&item)) ? item.iImage : -1;
++}
++
++// Whether one picture draws as nothing at all: drawn on magenta, a blank one leaves only magenta.
++static bool picture_blank(HIMAGELIST images, int index) {
++    int cx = 0, cy = 0;
++    if (!ImageList_GetIconSize(images, &cx, &cy) || cx <= 0 || cy <= 0) return false;
++    BITMAPINFO info{};
++    info.bmiHeader.biSize = sizeof info.bmiHeader;
++    info.bmiHeader.biWidth = cx;
++    info.bmiHeader.biHeight = -cy;
++    info.bmiHeader.biPlanes = 1;
++    info.bmiHeader.biBitCount = 32;
++    DWORD *bits = nullptr;
++    HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, reinterpret_cast<void **>(&bits), nullptr, 0);
++    HDC dc = bitmap ? CreateCompatibleDC(nullptr) : nullptr;
++    if (!dc || !bits) {
++        if (dc) DeleteDC(dc);
++        if (bitmap) DeleteObject(bitmap);
++        return false;  // cannot tell; never call a picture blank on a failure of the test itself
++    }
++    for (int i = 0; i < cx * cy; i++) bits[i] = 0xFFFF00FF;
++    HGDIOBJ was = SelectObject(dc, bitmap);
++    const bool drew = ImageList_Draw(images, index, dc, 0, 0, ILD_TRANSPARENT) != FALSE;
++    bool blank = drew;
++    for (int i = 0; blank && i < cx * cy; i++) blank = bits[i] == 0xFFFF00FF;
++    SelectObject(dc, was);
++    DeleteDC(dc);
++    DeleteObject(bitmap);
++    return blank;
++}
++
++struct PicturesSeen {
++    int checked = 0, blank = 0;
++};
++
++// The pictures the desktop items use, sampled; where the items name none (the shell answers for
++// them), the list's own first pictures instead.
++static PicturesSeen pictures_seen(HWND list, HIMAGELIST images) {
++    PicturesSeen seen;
++    if (!images) return seen;
++    const int count = ImageList_GetImageCount(images);
++    if (count <= 0) return seen;
++    const int items = static_cast<int>(DefSubclassProc(list, LVM_GETITEMCOUNT, 0, 0));
++    int done[8], n_done = 0;
++    auto check = [&](int index) {
++        if (index < 0 || index >= count || seen.checked >= 8) return;
++        for (int i = 0; i < n_done; i++)
++            if (done[i] == index) return;
++        done[n_done++] = index;
++        seen.checked++;
++        if (picture_blank(images, index)) seen.blank++;
++    };
++    for (int i = 0; i < items && seen.checked < 8; i++) check(item_picture(list, i));
++    if (!seen.checked)
++        for (int i = 0; i < count && seen.checked < 8; i++) check(i);
++    return seen;
++}
++
++static bool pictures_good(HWND list, HIMAGELIST images) {
++    const PicturesSeen seen = pictures_seen(list, images);
++    return seen.checked > 0 && seen.blank == 0;
++}
++
++static bool pictures_bad(HWND list, HIMAGELIST images) {
++    if (!images || ImageList_GetImageCount(images) <= 0) return true;
++    const PicturesSeen seen = pictures_seen(list, images);
++    return seen.checked > 0 && seen.blank == seen.checked;
++}
++
++static void drop_kept() {
++    if (!g_kept) return;
++    if (g_kept_own) ImageList_Destroy(g_kept);
++    else reinterpret_cast<IUnknown *>(g_kept)->Release();
++    g_kept = nullptr;
++    g_kept_own = false;
++}
++
++static void watch_pending(HIMAGELIST images) {
++    if (g_pending == images) return;
++    if (g_pending) reinterpret_cast<IUnknown *>(g_pending)->Release();
++    g_pending = images;
++    if (g_pending) reinterpret_cast<IUnknown *>(g_pending)->AddRef();
++}
++
++// Takes a duplicate of a list whose pictures were seen drawn, with where each item's picture is.
++static void keep_pictures(HWND list, HIMAGELIST images) {
++    int cx = 0, cy = 0;
++    ImageList_GetIconSize(images, &cx, &cy);
++    const int items = static_cast<int>(DefSubclassProc(list, LVM_GETITEMCOUNT, 0, 0));
++    if (g_kept && !g_kept_partial && images == g_kept_from && cx == g_kept_cx && cy == g_kept_cy &&
++        ((ImageList_GetImageCount(images) == g_kept_count && items == g_kept_items) || GetTickCount64() - g_kept_at < 2000))
++        return;  // already kept, as it is now; while icons still arrive, not copied again and again
++    HIMAGELIST copy = ImageList_Duplicate(images);
++    drop_kept();
++    g_kept = copy ? copy : images;  // no duplicate to be had: a reference is still better than nothing
++    g_kept_own = copy != nullptr;
++    if (!copy) reinterpret_cast<IUnknown *>(g_kept)->AddRef();
++    g_kept_from = images;
++    g_kept_count = ImageList_GetImageCount(images);
++    g_kept_cx = cx;
++    g_kept_cy = cy;
++    g_kept_items = items;
++    g_kept_partial = pictures_seen(list, images).blank > 0;
++    g_kept_at = GetTickCount64();
++    const std::vector<std::wstring> names = icon_names(list);
++    g_kept_places.clear();
++    for (int i = 0; i < items && i < static_cast<int>(names.size()); i++) {
++        const int picture = item_picture(list, i);
++        if (picture >= 0 && picture < g_kept_count) g_kept_places.push_back({names[i], picture});
++    }
++}
++
++// Puts the reserve's duplicate into the list. The reserve itself stays out of the shell's reach,
++// so even if what is shown is blanked where it stands, the next restore has the pictures still.
++static void show_kept(HWND list) {
++    if (!g_kept) return;
++    HIMAGELIST copy = ImageList_Duplicate(g_kept);
++    if (!copy) return;
++    HIMAGELIST was = g_shown;
++    g_shown = copy;
++    DefSubclassProc(list, LVM_SETIMAGELIST, LVSIL_NORMAL, reinterpret_cast<LPARAM>(g_shown));
++    if (was) ImageList_Destroy(was);
++    InvalidateRect(list, nullptr, TRUE);
++}
++
++// An item left naming no picture, or one outside the list, gets back the picture it had.
++static void mend_item_pictures(HWND list, HIMAGELIST images) {
++    if (!images || g_kept_places.empty()) return;
++    const int count = ImageList_GetImageCount(images);
++    const int items = static_cast<int>(DefSubclassProc(list, LVM_GETITEMCOUNT, 0, 0));
++    std::vector<std::wstring> names;
++    for (int i = 0; i < items; i++) {
++        const int picture = item_picture(list, i);
++        if (picture >= 0 && picture < count) continue;
++        if (names.empty()) names = icon_names(list);
++        if (i >= static_cast<int>(names.size())) break;
++        for (const auto &place : g_kept_places) {
++            if (place.first != names[i] || place.second >= count) continue;
++            LVITEMW item{};
++            item.mask = LVIF_IMAGE;
++            item.iItem = i;
++            item.iImage = place.second;
++            DefSubclassProc(list, LVM_SETITEMW, 0, reinterpret_cast<LPARAM>(&item));
++            InvalidateRect(list, nullptr, TRUE);
++            break;
++        }
++    }
++}
++
++// One look at the desktop's pictures, from paint, from the timer, and from a scale change if one
++// reaches the list: keep what is good, restore what is gone, take over a watched list once its
++// pictures have arrived.
++static void guard_pictures(HWND list) {
++    static ULONGLONG last;
++    const ULONGLONG tick = GetTickCount64();
++    if (tick - last < 100) return;  // paint can come often; the timer still looks twice a second
++    last = tick;
++    HIMAGELIST now = pictures_of(list);
++    if (g_pending && g_pending != now && pictures_good(list, g_pending)) {
++        HIMAGELIST arrived = g_pending;
++        keep_pictures(list, arrived);
++        DefSubclassProc(list, LVM_SETIMAGELIST, LVSIL_NORMAL, reinterpret_cast<LPARAM>(arrived));
++        InvalidateRect(list, nullptr, TRUE);
++        watch_pending(nullptr);
++        mend_item_pictures(list, arrived);
++        return;
++    }
++    if (now && now == g_shown) {  // our own restore is showing; only mend items under it
++        if (pictures_bad(list, now) && g_kept && pictures_good(list, g_kept)) show_kept(list);  // blanked where it stood: show the reserve again
++        else mend_item_pictures(list, now);
++        return;
++    }
++    if (pictures_good(list, now)) {
++        keep_pictures(list, now);
++        watch_pending(nullptr);  // what shows is good; a refused list from before is stale
++        mend_item_pictures(list, now);
++        return;
++    }
++    if (!g_kept) {
++        // Nothing kept yet and this is the best there is: keep what pictures it has.
++        if (now && ImageList_GetImageCount(now) > 0 && !pictures_bad(list, now)) keep_pictures(list, now);
++        else watch_pending(now);
++        return;
++    }
++    if (now) watch_pending(now);  // the shell's list, for when its pictures arrive in it
++    show_kept(list);
++    mend_item_pictures(list, g_shown);
++}
++
+ // Icons go where they are dragged, and are there again the next time. The whole drag happens within the message that the button is down. What is dropped on the
+ // desktop itself the shell leaves where it was, so those that are selected are moved here; the list puts them on its grid.
+ static LRESULT CALLBACK dragging(HWND list, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+@@ -259,19 +479,36 @@ static LRESULT CALLBACK dragging(HWND list, UINT msg, WPARAM wp, LPARAM lp, UINT
+         look_at_icons(list);
+         return 0;
+     }
++    if (msg == WM_TIMER && wp == kPictures) {
++        guard_pictures(list);
++        return 0;
++    }
      if (msg == WM_PAINT && GetTickCount64() >= g_loaded_by) SetTimer(list, kLook, 1000, nullptr);
-     // On a tablet the desktop was seen with names alone: the list had lost its pictures. It gets those back that it had.
+-    // On a tablet the desktop was seen with names alone: the list had lost its pictures. It gets those back that it had.
 -    if (msg == WM_PAINT) {
-+    // The loss itself is stopped too: a clear of the normal image list is refused while a list with
-+    // pictures is known, and a list that is already gone is put back before the paint, not after it.
-+    {
-         static IUnknown *pictures;
+-        static IUnknown *pictures;
 -        auto *now = reinterpret_cast<IUnknown *>(DefSubclassProc(list, LVM_GETIMAGELIST, LVSIL_NORMAL, 0));
 -        if (now && now != pictures) {
 -            now->AddRef();
@@ -247,64 +477,69 @@ index fc3fb11..51e619f 100644
 -            pictures = now;
 -        } else if (!now && pictures) {
 -            PostMessageW(list, LVM_SETIMAGELIST, LVSIL_NORMAL, reinterpret_cast<LPARAM>(pictures));
-+        if (msg == LVM_SETIMAGELIST && wp == LVSIL_NORMAL) {
-+            auto *next = reinterpret_cast<IUnknown *>(lp);
-+            const int count = next ? ImageList_GetImageCount(reinterpret_cast<HIMAGELIST>(next)) : 0;
-+            if (count > 0 && next != pictures) {
-+                next->AddRef();
-+                if (pictures) pictures->Release();
-+                pictures = next;
-+            } else if (count == 0) {
-+                // Never let the pictures go: not for a scale change, not for a reload that may
-+                // never finish. Whatever list with pictures is there now is kept, even if it
-+                // was never seen on a paint before.
-+                if (!pictures) {
-+                    auto *now = reinterpret_cast<IUnknown *>(DefSubclassProc(list, LVM_GETIMAGELIST, LVSIL_NORMAL, 0));
-+                    if (now && ImageList_GetImageCount(reinterpret_cast<HIMAGELIST>(now)) > 0) {
-+                        now->AddRef();
-+                        pictures = now;
-+                    }
-+                }
-+                if (pictures) return reinterpret_cast<LRESULT>(pictures);
-+            }
-+        }
-+        // A display scale change makes the shell drop the list to reload the pictures at the new
-+        // size, and that reload may never finish here, leaving names alone. Keep the pictures that
-+        // there are, ask the shell to re-extract its icons, and watch the list while it settles.
-+        if (msg == WM_SETTINGCHANGE || msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED) {
-+            g_loaded_by = GetTickCount64() + 15000;
-+            SetTimer(list, kLook, 400, nullptr);
-+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-+            auto *now = reinterpret_cast<IUnknown *>(DefSubclassProc(list, LVM_GETIMAGELIST, LVSIL_NORMAL, 0));
-+            if ((!now || ImageList_GetImageCount(reinterpret_cast<HIMAGELIST>(now)) == 0) && pictures) {
-+                DefSubclassProc(list, LVM_SETIMAGELIST, LVSIL_NORMAL, reinterpret_cast<LPARAM>(pictures));
-+                InvalidateRect(list, nullptr, TRUE);
-+            }
-+        }
-+        if (msg == WM_PAINT) {
-+            auto *now = reinterpret_cast<IUnknown *>(DefSubclassProc(list, LVM_GETIMAGELIST, LVSIL_NORMAL, 0));
-+            const int count = now ? ImageList_GetImageCount(reinterpret_cast<HIMAGELIST>(now)) : 0;
-+            if (count > 0 && now != pictures) {
-+                now->AddRef();
-+                if (pictures) pictures->Release();
-+                pictures = now;
-+            } else if (count == 0 && pictures) {
-+                DefSubclassProc(list, LVM_SETIMAGELIST, LVSIL_NORMAL, reinterpret_cast<LPARAM>(pictures));
-+                InvalidateRect(list, nullptr, TRUE);
-+            }
++    // The desktop's pictures are guarded on every paint, and a list handed over without its
++    // pictures drawn yet is refused while a kept duplicate can be shown instead. No
++    // SHChangeNotify here: asking the shell to re-extract flushes the very pictures that are
++    // still showing, which is how they went missing in the first place.
++    if (msg == LVM_SETIMAGELIST && wp == LVSIL_NORMAL) {
++        auto *next = reinterpret_cast<HIMAGELIST>(lp);
++        if (next && next != g_shown && pictures_good(list, next)) {
++            keep_pictures(list, next);
++            watch_pending(nullptr);
++        } else if (next != g_shown && g_kept) {
++            watch_pending(next);
++            HIMAGELIST showing = pictures_of(list);
++            if (showing != g_shown && !pictures_good(list, showing)) show_kept(list);
++            return reinterpret_cast<LRESULT>(showing);  // refused: what shows, stays
++        } else if (next) {
++            watch_pending(next);  // nothing kept yet; watched until its pictures arrive
          }
      }
++    if (msg == WM_PAINT || msg == WM_SETTINGCHANGE || msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED) {
++        if (msg != WM_PAINT) {
++            g_loaded_by = GetTickCount64() + 15000;
++            SetTimer(list, kLook, 400, nullptr);
++        }
++        guard_pictures(list);
++    }
      if (msg != WM_LBUTTONDOWN) return DefSubclassProc(list, msg, wp, lp);
-@@ -308,8 +348,8 @@ static void CALLBACK space_icons(HWND progman, UINT, UINT_PTR timer, DWORD) {
-     SetWindowSubclass(list, dragging, 2, 0);
-     g_loaded_by = GetTickCount64() + 15000;
-     SetTimer(list, kLook, 400, nullptr);
+     const POINT from{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+     const int item = icon_at(list, from);
+@@ -304,14 +541,26 @@ static void CALLBACK space_icons(HWND progman, UINT, UINT_PTR timer, DWORD) {
+     HWND view = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
+     HWND list = view ? FindWindowExW(view, nullptr, L"SysListView32", nullptr) : nullptr;
+     if (!list) return;
+-    KillTimer(progman, timer);
+-    SetWindowSubclass(list, dragging, 2, 0);
+-    g_loaded_by = GetTickCount64() + 15000;
+-    SetTimer(list, kLook, 400, nullptr);
 -    if (ui::px(96) == 96) return;
-     SetWindowSubclass(list, spacing, 1, 0);
-+    if (ui::px(96) == 96) return;
-     SendMessageW(list, WM_SETTINGCHANGE, 0, 0);
-     SendMessageW(list, LVM_ARRANGE, LVA_DEFAULT, 0);
+-    SetWindowSubclass(list, spacing, 1, 0);
+-    SendMessageW(list, WM_SETTINGCHANGE, 0, 0);
+-    SendMessageW(list, LVM_ARRANGE, LVA_DEFAULT, 0);
++    // Kept running, once a second: if the shell makes the desktop list again (a scale change
++    // can), the new list gets the same subclasses and timers as the old one had.
++    DWORD_PTR ref = 0;
++    const bool fresh = !GetWindowSubclass(list, dragging, 2, &ref);
++    if (fresh) {
++        SetWindowSubclass(list, dragging, 2, 0);
++        g_loaded_by = GetTickCount64() + 15000;
++        SetTimer(list, kLook, 400, nullptr);
++        SetTimer(list, kPictures, 500, nullptr);
++    }
++    if (!GetWindowSubclass(list, spacing, 1, &ref)) SetWindowSubclass(list, spacing, 1, 0);
++    if (fresh) {
++        static bool first = true;
++        if (first && ui::px(96) != 96) {
++            SendMessageW(list, WM_SETTINGCHANGE, 0, 0);
++            SendMessageW(list, LVM_ARRANGE, LVA_DEFAULT, 0);
++        }
++        first = false;
++    }
++    SetTimer(progman, timer, 1000, space_icons);
  }
+ 
+ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR line, int) {
 diff --git a/shell/programs.cpp b/shell/programs.cpp
 index 04f8dab..6db66b3 100644
 --- a/shell/programs.cpp
@@ -483,7 +718,7 @@ index 4926105..5b54f03 100644
              } else if (int item = item_at(x, y); item >= 0) {
                  launch(item);
 diff --git a/shell/taskbar.cpp b/shell/taskbar.cpp
-index 99972cd..1de8bf4 100644
+index 99972cd..8c2b63e 100644
 --- a/shell/taskbar.cpp
 +++ b/shell/taskbar.cpp
 @@ -26,9 +26,58 @@ namespace taskbar {
@@ -547,7 +782,7 @@ index 99972cd..1de8bf4 100644
  static HWND g_window, g_desktop, g_active, g_tip;
  static std::vector<Button> g_buttons;
  struct PutAway {
-@@ -66,21 +115,53 @@ static void read_align() {
+@@ -66,21 +115,59 @@ static void read_align() {
      g_middle = !RegGetValueW(HKEY_CURRENT_USER, kAdvanced, kAlign, RRF_RT_REG_DWORD, nullptr, &v, &size) && v == 1;
  }
  
@@ -586,10 +821,16 @@ index 99972cd..1de8bf4 100644
      int right = all.right - end - clock - tray - arrow - px(4), first = g_edge;
 -    const int n = static_cast<int>(g_buttons.size()), room = right - first - 3 * button - px(4), each = std::min(px(172), n ? room / n : room);
 +    const int slots = 1 + (g_hide_tasks ? 0 : 1) + (g_hide_menu ? 0 : 1);  // Start, and whichever of its neighbours are shown
-+    const int n = static_cast<int>(g_buttons.size()), room = right - first - slots * button - px(4), each = std::min(px(172), n ? room / n : room);
++    // A pinned program's button is its picture alone, as wide as Start's (mod); a running window
++    // that is not pinned keeps its name beside its picture, as before.
++    const int n = static_cast<int>(g_buttons.size()), room = right - first - slots * button - px(4);
++    int pinned = 0;
++    for (const Button &b : g_buttons) pinned += b.pin >= 0;
++    const int running = n - pinned;
++    const int each = running ? std::min(px(172), std::max(button, (room - pinned * button) / running)) : button;
      if (g_middle) {
 -        const int wide = 3 * button + (n ? px(4) + n * each : 0);
-+        const int wide = slots * button + (n ? px(4) + n * each : 0);
++        const int wide = slots * button + (n ? px(4) + pinned * button + running * each : 0);
          first = std::max(first, std::min<int>((all.right + g_edge - wide) / 2, right - wide));
      }
      switch (p.part) {
@@ -605,16 +846,20 @@ index 99972cd..1de8bf4 100644
          case Part::Desktop: return {all.right - end, 0, all.right, all.bottom};
          case Part::Clock: return {all.right - end - clock, 0, all.right - end, all.bottom};
          case Part::Overflow: return {all.right - end - clock - tray - arrow, 0, all.right - end - clock - tray, all.bottom};
-@@ -89,7 +170,7 @@ static RECT rect_of(Place p) {
+@@ -89,8 +176,10 @@ static RECT rect_of(Place p) {
              return {x, 0, x + icon, all.bottom};
          }
          case Part::Window: {
 -            const int left = first + 3 * button + px(4);
-+            const int left = first + slots * button + px(4);
-             return {left + p.index * each, 0, left + (p.index + 1) * each, all.bottom};
+-            return {left + p.index * each, 0, left + (p.index + 1) * each, all.bottom};
++            if (p.index < 0 || p.index >= n) return {};
++            int x = first + slots * button + px(4);
++            for (int i = 0; i < p.index; i++) x += g_buttons[i].pin >= 0 ? button : each;
++            return {x, 0, x + (g_buttons[p.index].pin >= 0 ? button : each), all.bottom};
          }
          default: return {};
-@@ -180,15 +261,32 @@ static bool hidden_by_others() {
+     }
+@@ -180,15 +269,32 @@ static bool hidden_by_others() {
  
  // Brings the list up to date; windows keep their places and new ones go last.
  static void refresh() {
@@ -650,7 +895,7 @@ index 99972cd..1de8bf4 100644
      for (PutAway &p : g_put_away) p.gone |= IsIconic(p.window) != 0;
      HWND front = GetForegroundWindow();
      // The window in front stays marked under the shell's own popups.
-@@ -210,7 +308,7 @@ static void refresh() {
+@@ -210,7 +316,7 @@ static void refresh() {
  static void tell_reach() {
      static int told = -1;
      int at = 0;
@@ -659,7 +904,7 @@ index 99972cd..1de8bf4 100644
          const RECT r = on_screen({Part::Menu});
          const POINT middle{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
          DWORD process = 0;
-@@ -247,15 +345,18 @@ static void look_again() {
+@@ -247,15 +353,18 @@ static void look_again() {
      std::wstring now = text;
      GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, nullptr, nullptr, text, 128, nullptr);
      now += text;
@@ -681,7 +926,7 @@ index 99972cd..1de8bf4 100644
          now += text;
      }
      for (HICON i : icons) {
-@@ -288,21 +389,24 @@ static void draw(HDC to) {
+@@ -288,21 +397,28 @@ static void draw(HDC to) {
              int x = col ? cx + gap : cx - gap - pane, y = row ? cy + gap : cy - gap - pane;
              c.round({x, y, x + pane, y + pane}, px(1), ui::kAccent);
          }
@@ -696,16 +941,23 @@ index 99972cd..1de8bf4 100644
 -        bool active = b.window == g_active && !IsIconic(b.window), hover = g_hover == Place{Part::Window, i};
 +        bool active = b.window && b.window == g_active && !IsIconic(b.window), hover = g_hover == Place{Part::Window, i};
          if (active || hover || b.alert) back(r, b.alert ? ui::kAlert : active ? ui::kActive : ui::kHover);
-         int side = px(16), x = r.left + px(10);
+-        int side = px(16), x = r.left + px(10);
 -        c.icon(icon_of(b.window), x, (r.bottom - side) / 2, side);
-+        c.icon(b.window ? icon_of(b.window) : g_pins[b.pin].icon, x, (r.bottom - side) / 2, side);
-         wchar_t title[128];
+-        wchar_t title[128];
 -        title_of(b.window, title);
-+        if (b.window) title_of(b.window, title);
-+        else lstrcpynW(title, g_pins[b.pin].name.c_str(), 128);
-         c.text(title, {x + side + px(8), r.top, r.right - px(8), r.bottom - px(1)}, ui::kText, ui::font(12));
+-        c.text(title, {x + side + px(8), r.top, r.right - px(8), r.bottom - px(1)}, ui::kText, ui::font(12));
 -        int len = active ? px(18) : px(6), mid = (r.left + r.right) / 2;
 -        c.round({mid - len / 2, r.bottom - px(6), mid + len / 2, r.bottom - px(3)}, px(1), active ? ui::kAccent : ui::kFaint);
++        if (b.pin >= 0) {  // pinned: the picture alone, centred, no name (mod); the tip still names it
++            const int side = px(24);
++            c.icon(b.window ? icon_of(b.window) : g_pins[b.pin].icon, (r.left + r.right - side) / 2, (r.bottom - side) / 2, side);
++        } else {
++            int side = px(16), x = r.left + px(10);
++            c.icon(icon_of(b.window), x, (r.bottom - side) / 2, side);
++            wchar_t title[128];
++            title_of(b.window, title);
++            c.text(title, {x + side + px(8), r.top, r.right - px(8), r.bottom - px(1)}, ui::kText, ui::font(12));
++        }
 +        if (b.window) {  // the mark under a running program; a pinned one that does not run has none
 +            int len = active ? px(18) : px(6), mid = (r.left + r.right) / 2;
 +            c.round({mid - len / 2, r.bottom - px(6), mid + len / 2, r.bottom - px(3)}, px(1), active ? ui::kAccent : ui::kFaint);
@@ -713,7 +965,7 @@ index 99972cd..1de8bf4 100644
      }
  
      if (tray::count() > tray::on_bar()) {
-@@ -341,7 +445,12 @@ static void show_tip_here() {
+@@ -341,7 +457,12 @@ static void show_tip_here() {
          case Part::Tasks: lstrcpynW(text, ui::word(ui::Word::TaskView), 128); break;
          case Part::Menu: lstrcpynW(text, ui::word(ui::Word::AppMenu), 128); break;
          case Part::Desktop: lstrcpynW(text, ui::word(ui::Word::ShowDesktop), 128); break;
@@ -727,7 +979,7 @@ index 99972cd..1de8bf4 100644
          case Part::Overflow: lstrcpynW(text, ui::word(ui::Word::HiddenIcons), 128); break;
          case Part::Tray: lstrcpynW(text, tray::tip(g_hover.index), 128); break;
          case Part::Clock: GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_LONGDATE, nullptr, nullptr, text, 128, nullptr); break;
-@@ -406,7 +515,7 @@ static void show_desktop() {
+@@ -406,7 +527,7 @@ static void show_desktop() {
      auto asked = [](HWND w) { return std::any_of(g_put_away.begin(), g_put_away.end(), [&](const PutAway &p) { return p.window == w && !p.gone; }); };
      std::vector<PutAway> open;
      for (const Button &b : g_buttons)
@@ -736,7 +988,7 @@ index 99972cd..1de8bf4 100644
      if (!open.empty()) {
          for (const PutAway &p : open) ShowWindowAsync(p.window, SW_SHOWMINNOACTIVE);  // each at its own time: none may bring the next one to the front
          g_put_away = open;
-@@ -509,8 +618,16 @@ static void click(Place p, POINT at) {
+@@ -509,8 +630,16 @@ static void click(Place p, POINT at) {
          }
          case Part::Tray: tray::mouse(p.index, WM_LBUTTONUP, at); break;
          case Part::Window: {
@@ -754,7 +1006,7 @@ index 99972cd..1de8bf4 100644
              if (w == g_active && !IsIconic(w)) {
                  ShowWindowAsync(w, SW_MINIMIZE);
                  g_active = nullptr;
-@@ -524,6 +641,45 @@ static void click(Place p, POINT at) {
+@@ -524,6 +653,45 @@ static void click(Place p, POINT at) {
      changed();
  }
  
@@ -800,7 +1052,7 @@ index 99972cd..1de8bf4 100644
  // ---- messages -----------------------------------------------------------------------------------
  
  // SHAppBarMessage: where the taskbar is. Docking other bars is not possible.
-@@ -644,7 +800,8 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+@@ -644,7 +812,8 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
              Place at = place_at(p.x);
              p = Canvas::on_screen(w, p);
              if (at.part == Part::Tray) tray::mouse(at.index, msg, p);
@@ -810,7 +1062,7 @@ index 99972cd..1de8bf4 100644
              else menu(p);
              return 0;
          }
-@@ -689,6 +846,7 @@ static DWORD WINAPI run(void *) {
+@@ -689,6 +858,7 @@ static DWORD WINAPI run(void *) {
      cls.lpszClassName = L"Shell_TrayWnd";
      RegisterClassExW(&cls);
      read_align();

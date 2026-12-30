@@ -363,10 +363,72 @@ index 28d3151..bd735c8 100644
 +
  }
 diff --git a/shell/start.cpp b/shell/start.cpp
-index 4926105..602d777 100644
+index 4926105..5b54f03 100644
 --- a/shell/start.cpp
 +++ b/shell/start.cpp
-@@ -408,6 +408,12 @@ static void item_menu(int item, POINT at) {
+@@ -1,6 +1,7 @@
+ #include "start.hpp"
+ 
+ #include "programs.hpp"
++#include "switcher.hpp"
+ #include "texts.hpp"
+ #include "taskbar.hpp"
+ 
+@@ -208,6 +209,36 @@ static void paint_list() {
+     g_list_selected = g_selected;
+ }
+ 
++// Mod: a taskbar button beside Start that Ben hid (Task View, the app's menu) lives here for the
++// while, in the footer: its icon and name do what the button did, and its toggle (off, while it is
++// hidden) brings that one button back to the taskbar. Each hides and returns on its own.
++struct BarEntry {
++    taskbar::BarButton which;
++    wchar_t symbol;
++    ui::Word word;
++    RECT r;       // the whole entry
++    RECT toggle;  // its switch, at the entry's right
++};
++
++static std::vector<BarEntry> bar_entries() {
++    std::vector<BarEntry> out;
++    if (taskbar::button_hidden(taskbar::BarButton::Tasks))
++        out.push_back({taskbar::BarButton::Tasks, 0xE7C4, ui::Word::TaskView, {}, {}});
++    if (taskbar::button_hidden(taskbar::BarButton::Menu))
++        out.push_back({taskbar::BarButton::Menu, 0xE700, ui::Word::AppMenu, {}, {}});
++    if (out.empty()) return out;
++    const SIZE s = size();
++    const int gap = px(8), room = power_button().left - px(16) - px(170);
++    const int wide = std::max(px(72), std::min(px(124), (room - gap * (static_cast<int>(out.size()) - 1)) / static_cast<int>(out.size())));
++    int x = power_button().left - px(16) - (wide * static_cast<int>(out.size()) + gap * (static_cast<int>(out.size()) - 1));
++    for (BarEntry &e : out) {
++        e.r = {x, s.cy - px(48), x + wide, s.cy - px(8)};
++        e.toggle = {x + wide - px(40), s.cy - px(38), x + wide - px(4), s.cy - px(18)};
++        x += wide + gap;
++    }
++    return out;
++}
++
+ // What is around the list.
+ static void paint_frame() {
+     const SIZE s = size();
+@@ -232,7 +263,16 @@ static void paint_frame() {
+     RECT foot{px(28), v.bottom, s.cx / 2, s.cy};
+     c.round({foot.left, s.cy - px(42), foot.left + px(28), s.cy - px(14)}, px(14), ui::kActive);
+     c.symbol(0xE77B, {foot.left, s.cy - px(42), foot.left + px(28), s.cy - px(14)}, ui::kText, 14);
++    const std::vector<BarEntry> entries = bar_entries();
++    if (!entries.empty()) foot.right = std::min<LONG>(foot.right, entries.front().r.left - px(8));
+     c.text(user, {foot.left + px(38), foot.top, foot.right, foot.bottom}, ui::kText, ui::font(12));
++    for (const BarEntry &e : entries) {
++        c.symbol(e.symbol, {e.r.left, e.r.top, e.r.left + px(32), e.r.bottom}, ui::kText, 14);
++        c.text(ui::word(e.word), {e.r.left + px(32), e.r.top, e.toggle.left - px(2), e.r.bottom}, ui::kText, ui::font(11));
++        c.round(e.toggle, px(10), ui::kBorder);  // off: not on the taskbar; tap to bring it back
++        const int knob = px(14), mid = (e.toggle.top + e.toggle.bottom) / 2;
++        c.round({e.toggle.left + px(3), mid - knob / 2, e.toggle.left + px(3) + knob, mid + knob / 2}, knob / 2, ui::kText);
++    }
+     c.symbol(0xE7E8, power_button(), ui::kText, 16);
+     c.panel(px(8), ui::kBorder);
+     const int at = std::min<int>(text.left + typed.cx, text.right);
+@@ -408,6 +448,12 @@ static void item_menu(int item, POINT at) {
      auto pinned = std::find_if(g_pins.begin(), g_pins.end(), [&](const std::wstring &p) { return index_of(p) == program; });
      HMENU menu = ui::popup_menu();
      AppendMenuW(menu, MF_STRING, 1, ui::word(pinned == g_pins.end() ? ui::Word::Pin : ui::Word::Unpin));
@@ -379,7 +441,7 @@ index 4926105..602d777 100644
      AppendMenuW(menu, MF_STRING, 2, ui::word(ui::Word::ToDesktop));
      if (programs::can_limit(g_all[program])) AppendMenuW(menu, MF_STRING, 3, text_of(Text::NoAdmin));
      UINT command = TrackPopupMenu(menu, Canvas::menu(TPM_RETURNCMD), at.x, at.y, 0, g_window, nullptr);
-@@ -418,6 +424,12 @@ static void item_menu(int item, POINT at) {
+@@ -418,6 +464,12 @@ static void item_menu(int item, POINT at) {
          return programs::start_limited(p);
      }
      if (command == 2) programs::to_desktop(g_all[program]);
@@ -392,8 +454,36 @@ index 4926105..602d777 100644
      if (command != 1) return;
      if (pinned == g_pins.end()) g_pins.push_back(g_all[program].path);
      else std::erase_if(g_pins, [&](const std::wstring &p) { return index_of(p) == program; });
+@@ -521,7 +573,26 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+             RECT power = power_button(), search = search_box();
+             POINT p{x, y};
+             caret(PtInRect(&search, p));
+-            if (PtInRect(&power, p)) {
++            bool bar_done = false;
++            for (const BarEntry &e : bar_entries()) {
++                if (PtInRect(&e.toggle, p)) {  // its toggle: back to the taskbar, this one only
++                    taskbar::set_button_hidden(e.which, false);
++                    g_frame_old = true;
++                    draw();
++                    bar_done = true;
++                    break;
++                }
++                if (PtInRect(&e.r, p)) {  // the button itself, where it now lives
++                    hide();
++                    if (e.which == taskbar::BarButton::Tasks) switcher::toggle();
++                    else ui::to_android(L"menu", L"");
++                    bar_done = true;
++                    break;
++                }
++            }
++            if (bar_done) {
++                // handled above
++            } else if (PtInRect(&power, p)) {
+                 power_menu(w, Canvas::on_screen(w, {power.right, power.top}));
+             } else if (int item = item_at(x, y); item >= 0) {
+                 launch(item);
 diff --git a/shell/taskbar.cpp b/shell/taskbar.cpp
-index 99972cd..ad185cb 100644
+index 99972cd..1de8bf4 100644
 --- a/shell/taskbar.cpp
 +++ b/shell/taskbar.cpp
 @@ -26,9 +26,58 @@ namespace taskbar {
@@ -457,10 +547,78 @@ index 99972cd..ad185cb 100644
  static HWND g_window, g_desktop, g_active, g_tip;
  static std::vector<Button> g_buttons;
  struct PutAway {
-@@ -180,15 +229,31 @@ static bool hidden_by_others() {
+@@ -66,21 +115,53 @@ static void read_align() {
+     g_middle = !RegGetValueW(HKEY_CURRENT_USER, kAdvanced, kAlign, RRF_RT_REG_DWORD, nullptr, &v, &size) && v == 1;
+ }
+ 
++// Mod: the Task View and app-menu buttons beside Start can each be hidden; the choice is kept in
++// the registry with the shell's other things, and a hidden button is offered in the Start menu.
++static bool g_hide_tasks, g_hide_menu;
++static const wchar_t *hide_value(BarButton which) { return which == BarButton::Tasks ? L"HideTaskViewButton" : L"HideAppMenuButton"; }
++
++static void read_hidden() {
++    for (BarButton which : {BarButton::Tasks, BarButton::Menu}) {
++        DWORD v = 0, size = sizeof v;
++        bool hidden = !RegGetValueW(HKEY_CURRENT_USER, ui::kKey, hide_value(which), RRF_RT_REG_DWORD, nullptr, &v, &size) && v != 0;
++        (which == BarButton::Tasks ? g_hide_tasks : g_hide_menu) = hidden;
++    }
++}
++
++bool button_hidden(BarButton which) {
++    read_hidden();  // the Start menu's toggle writes the registry; the taskbar follows within a second
++    return which == BarButton::Tasks ? g_hide_tasks : g_hide_menu;
++}
++
++static void tell_reach();
++void set_button_hidden(BarButton which, bool hidden) {
++    const DWORD v = hidden ? 1 : 0;
++    RegSetKeyValueW(HKEY_CURRENT_USER, ui::kKey, hide_value(which), REG_DWORD, &v, sizeof v);
++    read_hidden();
++    changed();
++    tell_reach();  // a hidden app-menu button hands its place to the app's edge handle
++}
++
+ static RECT rect_of(Place p) {
+     RECT all = bar();
+     int button = px(46), end = px(10), clock = px(88), icon = px(30), tray = tray::on_bar() * icon;
+     all.right -= g_edge;
+     const int arrow = tray::count() > tray::on_bar() ? icon : 0;
+     int right = all.right - end - clock - tray - arrow - px(4), first = g_edge;
+-    const int n = static_cast<int>(g_buttons.size()), room = right - first - 3 * button - px(4), each = std::min(px(172), n ? room / n : room);
++    const int slots = 1 + (g_hide_tasks ? 0 : 1) + (g_hide_menu ? 0 : 1);  // Start, and whichever of its neighbours are shown
++    const int n = static_cast<int>(g_buttons.size()), room = right - first - slots * button - px(4), each = std::min(px(172), n ? room / n : room);
+     if (g_middle) {
+-        const int wide = 3 * button + (n ? px(4) + n * each : 0);
++        const int wide = slots * button + (n ? px(4) + n * each : 0);
+         first = std::max(first, std::min<int>((all.right + g_edge - wide) / 2, right - wide));
+     }
+     switch (p.part) {
+         case Part::Start: return {first, 0, first + button, all.bottom};
+-        case Part::Tasks: return {first + button, 0, first + 2 * button, all.bottom};
+-        case Part::Menu: return {first + 2 * button, 0, first + 3 * button, all.bottom};
++        case Part::Tasks: return g_hide_tasks ? RECT{} : RECT{first + button, 0, first + 2 * button, all.bottom};
++        case Part::Menu: {
++            if (g_hide_menu) return {};
++            const int at = first + (g_hide_tasks ? 1 : 2) * button;
++            return {at, 0, at + button, all.bottom};
++        }
+         case Part::Desktop: return {all.right - end, 0, all.right, all.bottom};
+         case Part::Clock: return {all.right - end - clock, 0, all.right - end, all.bottom};
+         case Part::Overflow: return {all.right - end - clock - tray - arrow, 0, all.right - end - clock - tray, all.bottom};
+@@ -89,7 +170,7 @@ static RECT rect_of(Place p) {
+             return {x, 0, x + icon, all.bottom};
+         }
+         case Part::Window: {
+-            const int left = first + 3 * button + px(4);
++            const int left = first + slots * button + px(4);
+             return {left + p.index * each, 0, left + (p.index + 1) * each, all.bottom};
+         }
+         default: return {};
+@@ -180,15 +261,32 @@ static bool hidden_by_others() {
  
  // Brings the list up to date; windows keep their places and new ones go last.
  static void refresh() {
++    read_hidden();
 +    load_pins();
      std::vector<HWND> now;
      EnumWindows([](HWND w, LPARAM p) -> BOOL {
@@ -492,8 +650,21 @@ index 99972cd..ad185cb 100644
      for (PutAway &p : g_put_away) p.gone |= IsIconic(p.window) != 0;
      HWND front = GetForegroundWindow();
      // The window in front stays marked under the shell's own popups.
-@@ -249,13 +314,14 @@ static void look_again() {
+@@ -210,7 +308,7 @@ static void refresh() {
+ static void tell_reach() {
+     static int told = -1;
+     int at = 0;
+-    if (IsWindowVisible(g_window)) {
++    if (IsWindowVisible(g_window) && !g_hide_menu) {
+         const RECT r = on_screen({Part::Menu});
+         const POINT middle{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+         DWORD process = 0;
+@@ -247,15 +345,18 @@ static void look_again() {
+     std::wstring now = text;
+     GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, nullptr, nullptr, text, 128, nullptr);
      now += text;
++    wsprintfW(text, L"\t%d %d", g_hide_tasks, g_hide_menu);
++    now += text;
      if (count++ % 5 == 0) {  // asks the programs
          icons.clear();
 -        for (const Button &b : g_buttons) icons.push_back(icon_of(b.window));
@@ -510,7 +681,15 @@ index 99972cd..ad185cb 100644
          now += text;
      }
      for (HICON i : icons) {
-@@ -294,15 +360,18 @@ static void draw(HDC to) {
+@@ -288,21 +389,24 @@ static void draw(HDC to) {
+             int x = col ? cx + gap : cx - gap - pane, y = row ? cy + gap : cy - gap - pane;
+             c.round({x, y, x + pane, y + pane}, px(1), ui::kAccent);
+         }
+-    c.symbol(0xE7C4, rect_of({Part::Tasks}), ui::kText, 16);
+-    c.symbol(0xE700, rect_of({Part::Menu}), ui::kText, 16);
++    if (!g_hide_tasks) c.symbol(0xE7C4, rect_of({Part::Tasks}), ui::kText, 16);
++    if (!g_hide_menu) c.symbol(0xE700, rect_of({Part::Menu}), ui::kText, 16);
+ 
      for (int i = 0; i < static_cast<int>(g_buttons.size()); i++) {
          const Button &b = g_buttons[i];
          RECT r = rect_of({Part::Window, i});
@@ -534,7 +713,7 @@ index 99972cd..ad185cb 100644
      }
  
      if (tray::count() > tray::on_bar()) {
-@@ -341,7 +410,12 @@ static void show_tip_here() {
+@@ -341,7 +445,12 @@ static void show_tip_here() {
          case Part::Tasks: lstrcpynW(text, ui::word(ui::Word::TaskView), 128); break;
          case Part::Menu: lstrcpynW(text, ui::word(ui::Word::AppMenu), 128); break;
          case Part::Desktop: lstrcpynW(text, ui::word(ui::Word::ShowDesktop), 128); break;
@@ -548,7 +727,7 @@ index 99972cd..ad185cb 100644
          case Part::Overflow: lstrcpynW(text, ui::word(ui::Word::HiddenIcons), 128); break;
          case Part::Tray: lstrcpynW(text, tray::tip(g_hover.index), 128); break;
          case Part::Clock: GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_LONGDATE, nullptr, nullptr, text, 128, nullptr); break;
-@@ -406,7 +480,7 @@ static void show_desktop() {
+@@ -406,7 +515,7 @@ static void show_desktop() {
      auto asked = [](HWND w) { return std::any_of(g_put_away.begin(), g_put_away.end(), [&](const PutAway &p) { return p.window == w && !p.gone; }); };
      std::vector<PutAway> open;
      for (const Button &b : g_buttons)
@@ -557,7 +736,7 @@ index 99972cd..ad185cb 100644
      if (!open.empty()) {
          for (const PutAway &p : open) ShowWindowAsync(p.window, SW_SHOWMINNOACTIVE);  // each at its own time: none may bring the next one to the front
          g_put_away = open;
-@@ -509,8 +583,16 @@ static void click(Place p, POINT at) {
+@@ -509,8 +618,16 @@ static void click(Place p, POINT at) {
          }
          case Part::Tray: tray::mouse(p.index, WM_LBUTTONUP, at); break;
          case Part::Window: {
@@ -575,7 +754,7 @@ index 99972cd..ad185cb 100644
              if (w == g_active && !IsIconic(w)) {
                  ShowWindowAsync(w, SW_MINIMIZE);
                  g_active = nullptr;
-@@ -524,6 +606,34 @@ static void click(Place p, POINT at) {
+@@ -524,6 +641,45 @@ static void click(Place p, POINT at) {
      changed();
  }
  
@@ -607,15 +786,51 @@ index 99972cd..ad185cb 100644
 +    }
 +}
 +
++// Mod: right-clicking the Task View or app-menu button hides that one button; it moves to the
++// Start menu, whose toggle brings it back.
++static void neighbour_menu(Part part, POINT at) {
++    HMENU m = ui::popup_menu();
++    AppendMenuW(m, MF_STRING, 1, L"Hide this button");
++    SetForegroundWindow(g_window);
++    UINT command = TrackPopupMenu(m, Canvas::menu(TPM_RETURNCMD | TPM_BOTTOMALIGN), at.x, at.y, 0, g_window, nullptr);
++    DestroyMenu(m);
++    if (command == 1) set_button_hidden(part == Part::Tasks ? BarButton::Tasks : BarButton::Menu, true);
++}
++
  // ---- messages -----------------------------------------------------------------------------------
  
  // SHAppBarMessage: where the taskbar is. Docking other bars is not possible.
-@@ -644,7 +754,7 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+@@ -644,7 +800,8 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
              Place at = place_at(p.x);
              p = Canvas::on_screen(w, p);
              if (at.part == Part::Tray) tray::mouse(at.index, msg, p);
 -            else if (at.part == Part::Window) PostMessageW(g_buttons[at.index].window, 0x313, 0, MAKELPARAM(p.x, p.y));  // its own menu
 +            else if (at.part == Part::Window) button_menu(at.index, p);
++            else if (at.part == Part::Tasks || at.part == Part::Menu) neighbour_menu(at.part, p);
              else menu(p);
              return 0;
          }
+@@ -689,6 +846,7 @@ static DWORD WINAPI run(void *) {
+     cls.lpszClassName = L"Shell_TrayWnd";
+     RegisterClassExW(&cls);
+     read_align();
++    read_hidden();
+     g_window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, cls.lpszClassName, L"", WS_POPUP | WS_CLIPCHILDREN, 0,
+                                0, 0, 0, nullptr, nullptr, cls.hInstance, nullptr);
+     if (g_window) {
+diff --git a/shell/taskbar.hpp b/shell/taskbar.hpp
+index 1b26f89..873ad73 100644
+--- a/shell/taskbar.hpp
++++ b/shell/taskbar.hpp
+@@ -15,6 +15,11 @@ bool on_taskbar(HWND w);  // whether it has a button
+ HICON icon_of(HWND w);
+ void bring(HWND w);       // to the front, from the taskbar too
+ bool in_the_middle();     // where the icons are
++// The two buttons beside Start (Task View, the app's menu), each hideable on its own (mod); a hidden
++// one lives in the Start menu until its toggle there brings it back.
++enum class BarButton { Tasks, Menu };
++bool button_hidden(BarButton which);
++void set_button_hidden(BarButton which, bool hidden);
+ void changed();           // draws it again
+ RECT tray_rect(int i);    // where an icon of the notification area is, on the screen; the arrow, for one behind it
+ void show_tip(const wchar_t *text, int middle, int bottom);

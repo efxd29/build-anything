@@ -448,6 +448,48 @@ fn internal_asset_index(internal: &Path) -> Option<PathBuf> {
 /// `--resources`. Never fails the boot: with nothing usable it returns the
 /// internal resources path anyway and lets the engine show its own
 /// no-resources screen, after logging exactly what is missing.
+
+/// Downloads the pinned game files from Mojang's official CDN into
+/// internal storage (same hosts the official launcher uses), so Play
+/// opens the game like ZaRust instead of a no-resources screen.
+/// No account page: files land in internal/minecraft, then assemble.
+fn download_game_files(folders:&Folders)->Result<(),String>{
+ let mc=folders.internal.join("minecraft");
+ let jar=internal_client_jar(&folders.internal);
+ let idx_dir=mc.join("assets/indexes"); let obj_dir=mc.join("assets/objects");
+ let get=|url:&str|->Result<Vec<u8>,String>{let mut r=ureq::get(url).header("User-Agent","ZalithReborn-Horizon/26.4.1").call().map_err(|e|e.to_string())?;r.body_mut().read_to_vec().map_err(|e|e.to_string())};
+ let save=|url:&str,dest:&Path,size:u64|->Result<(),String>{
+   if dest.is_file()&&fs::metadata(dest).map(|m|m.len()).unwrap_or(0)==size{return Ok(())}
+   if let Some(parent)=dest.parent(){fs::create_dir_all(parent).map_err(|e|e.to_string())?}
+   let data=get(url)?; if data.len() as u64!=size{return Err(format!("size {} != {size} for {url}",data.len()))}
+   let tmp=dest.with_extension("part"); fs::write(&tmp,&data).map_err(|e|e.to_string())?; fs::rename(&tmp,dest).map_err(|e|e.to_string())
+ };
+ log_line("downloading game files 26.4.1 from Mojang CDN (first Play only)");
+ let manifest:serde_json::Value=serde_json::from_slice(&get("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")?).map_err(|e|e.to_string())?;
+ let ver=manifest["versions"].as_array().and_then(|a|a.iter().find(|v|v["id"]==MINECRAFT_VERSION)).ok_or("26.4.1 not in manifest")?;
+ let vurl=ver["url"].as_str().ok_or("no version url")?;
+ let vjson_bytes=get(vurl)?;
+ let vjson:serde_json::Value=serde_json::from_slice(&vjson_bytes).map_err(|e|e.to_string())?;
+ let client=&vjson["downloads"]["client"];
+ save(client["url"].as_str().ok_or("no client url")?,&jar,client["size"].as_u64().ok_or("no client size")?)?;
+ let ai=&vjson["assetIndex"];
+ let idx=idx_dir.join(ASSET_INDEX_NAME);
+ save(ai["url"].as_str().ok_or("no index url")?,&idx,ai["size"].as_u64().ok_or("no index size")?)?;
+ let index:serde_json::Value=serde_json::from_slice(&fs::read(&idx).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+ let objects=index["objects"].as_object().ok_or("no objects")?;
+ let mut jobs:Vec<(String,PathBuf,u64)>=Vec::new(); let mut seen=std::collections::HashSet::new();
+ for o in objects.values(){let h=o["hash"].as_str().unwrap_or(""); if h.len()<2||!seen.insert(h.to_string()){continue}
+   jobs.push((format!("https://resources.download.minecraft.net/{}/{h}",&h[..2]),obj_dir.join(&h[..2]).join(h),o["size"].as_u64().unwrap_or(0)));}
+ log_line(&format!("downloading {} asset objects",jobs.len()));
+ let jobs=std::sync::Arc::new(jobs); let next=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+ let err=std::sync::Arc::new(Mutex::new(None::<String>));
+ std::thread::scope(|sc|{for _ in 0..8{let jobs=jobs.clone();let next=next.clone();let err=err.clone();
+   sc.spawn(move||loop{let i=next.fetch_add(1,std::sync::atomic::Ordering::Relaxed); if i>=jobs.len(){break}
+     let (u,d,z)=&jobs[i]; if let Err(e)=save(u,d,*z){let mut slot=err.lock().unwrap(); if slot.is_none(){*slot=Some(e)}}});}});
+ if let Some(e)=err.lock().unwrap().take(){return Err(e)}
+ log_line("game files downloaded"); Ok(())
+}
+
 fn prepare_resources(folders: &Folders) -> PathBuf {
     // A) Pre-assembled folder dropped in by hand / from the assemble job.
     let dropped = folders.input.join("resources");
@@ -501,13 +543,14 @@ fn prepare_resources(folders: &Folders) -> PathBuf {
         );
     }
     if !missing.is_empty() {
-        log_line(&format!(
-            "resources are not prepared yet; missing: {}. \
-             See {} and the on-screen message. The game will show its \
-             no-resources screen instead of the title screen.",
-            missing.join(", "),
-            folders.input.join("READ-ME.txt").display()
-        ));
+        if std::env::var_os("ZALITH_REBORN_DOWNLOADED").is_none() {
+            unsafe { std::env::set_var("ZALITH_REBORN_DOWNLOADED", "1") };
+            match download_game_files(folders) {
+                Ok(()) => return prepare_resources(folders),
+                Err(e) => log_line(&format!("game file download failed: {e}")),
+            }
+        }
+        log_line(&format!("resources missing: {}", missing.join(", ")));
         return folders.resources.clone();
     }
     let asset_index = asset_index.expect("checked above");

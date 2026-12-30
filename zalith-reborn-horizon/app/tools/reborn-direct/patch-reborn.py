@@ -78,6 +78,19 @@ What it does, in order:
    belong to the deleted Java runtime and Play no longer reaches
    them; pure-Java helpers like parseJavaArguments keep working).
 
+5c. Horizon version registration (Ben phone test 2026-12-30: menu
+   opened but Version Management was empty, "mana horizonnya?").
+   VersionsManager.handleRefreshOperation lists every directory in
+   ProfilePathHome.getVersionsHome() and marks it valid when
+   <name>/<name>.json exists; getCurrentVersion() falls back to the
+   first valid version, and selecting a version saves it through the
+   original path. So before that listing, ensure
+   versionsHome/"Horizon 26.4.1"/"Horizon 26.4.1.json" exists
+   (minimal vanilla-shaped version json, id 26.4.1). The original
+   list then shows Horizon 26.4.1 as an installed, selectable
+   version, and Play (Tier 1) runs the embedded engine. Written
+   only when missing; failures are swallowed so refresh never dies.
+
 6. Plant the engine: lib/arm64-v8a/libminecraft.so (verified ELF64
    little-endian AArch64) and assets/horizon-facts-26.4.1.zip (the
    shell reads its facts archive from the host APK's assets).
@@ -505,6 +518,72 @@ def patch_boot_native_loads(decoded):
               f"{', '.join(libs)}")
 
 
+# ------------------------------------------------- Horizon version entry
+HORIZON_VERSION_NAME = "Horizon 26.4.1"
+HORIZON_VERSION_JSON = (
+    '{"id":"26.4.1","type":"release",'
+    '"mainClass":"net.minecraft.client.main.Main",'
+    '"assetIndex":{"id":"26.4.1"},"libraries":[],'
+    '"arguments":{"game":[],"jvm":[]}}'
+)
+
+
+def patch_horizon_version(decoded):
+    path = find_smali(
+        decoded,
+        "com/movtery/zalithlauncher/feature/version/VersionsManager.smali")
+    text = open(path, encoding="utf-8").read()
+    if "reborn-direct horizon-version" in text:
+        print("patch-reborn: Horizon version registration already patched")
+        return
+    anchor = (
+        "    invoke-virtual {v1}, Ljava/util/concurrent/"
+        "CopyOnWriteArrayList;->clear()V\n\n    .line 89\n"
+        "    sget-object v1, Lcom/movtery/zalithlauncher/feature/"
+        "customprofilepath/ProfilePathHome;->Companion:Lcom/movtery/"
+        "zalithlauncher/feature/customprofilepath/"
+        "ProfilePathHome$Companion;\n\n"
+        "    invoke-virtual {v1}, Lcom/movtery/zalithlauncher/feature/"
+        "customprofilepath/ProfilePathHome$Companion;->getVersionsHome()"
+        "Ljava/lang/String;\n\n    move-result-object v1\n")
+    if text.count(anchor) != 1:
+        fail(f"VersionsManager: getVersionsHome anchor found "
+             f"{text.count(anchor)} times, expected exactly 1 in "
+             "handleRefreshOperation")
+    # Registers at the anchor: v0=0, v1=versionsHome, p1=force flag.
+    # v3..v6 are free here (reused by the listing loop afterwards).
+    inject = anchor + f"""
+    # reborn-direct horizon-version: register the embedded Horizon
+    # nightly as an installed version before the original listing.
+    :reborn_direct_horizon_try_start
+    new-instance v3, Ljava/io/File;
+    const-string v4, "{HORIZON_VERSION_NAME}"
+    invoke-direct {{v3, v1, v4}}, Ljava/io/File;-><init>(Ljava/lang/String;Ljava/lang/String;)V
+    invoke-virtual {{v3}}, Ljava/io/File;->mkdirs()Z
+    new-instance v4, Ljava/io/File;
+    const-string v5, "{HORIZON_VERSION_NAME}.json"
+    invoke-direct {{v4, v3, v5}}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    invoke-virtual {{v4}}, Ljava/io/File;->exists()Z
+    move-result v5
+    if-nez v5, :reborn_direct_horizon_done
+    new-instance v5, Ljava/io/FileWriter;
+    invoke-direct {{v5, v4}}, Ljava/io/FileWriter;-><init>(Ljava/io/File;)V
+    const-string v6, '{HORIZON_VERSION_JSON}'
+    invoke-virtual {{v5, v6}}, Ljava/io/FileWriter;->write(Ljava/lang/String;)V
+    invoke-virtual {{v5}}, Ljava/io/FileWriter;->close()V
+    :reborn_direct_horizon_try_end
+    .catch Ljava/lang/Exception; {{:reborn_direct_horizon_try_start .. :reborn_direct_horizon_try_end}} :reborn_direct_horizon_catch
+    goto :reborn_direct_horizon_done
+    :reborn_direct_horizon_catch
+    move-exception v3
+    :reborn_direct_horizon_done
+"""
+    open(path, "w", encoding="utf-8").write(text.replace(anchor, inject, 1))
+    print(f"patch-reborn: Horizon version registration patched "
+          f"({HORIZON_VERSION_NAME})")
+    count("horizon_version_registration")
+
+
 # ---------------------------------------------------------------- strip/plant
 def strip_and_plant(decoded, lib_path, facts_path):
     removed_bytes = 0
@@ -600,6 +679,7 @@ def main():
     patch_tier1(args.decoded)
     patch_splash(args.decoded)
     patch_boot_native_loads(args.decoded)
+    patch_horizon_version(args.decoded)
     strip_and_plant(args.decoded, args.lib, args.facts)
 
     if report["warnings"]:

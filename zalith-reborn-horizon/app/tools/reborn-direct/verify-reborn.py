@@ -59,6 +59,16 @@ def main():
             fail(f"required entry missing: {required}")
     print("verify-reborn: engine .so + facts asset + menu dex present")
 
+    # Horizon 26.4.1 must be registered as an installed version in the
+    # menu dex (VersionsManager refresh creates its version folder).
+    with zipfile.ZipFile(args.apk) as zf:
+        dex = b"".join(zf.read(e) for e in entries
+                       if re.fullmatch(r"classes\d*\.dex", e))
+    if b"Horizon 26.4.1" not in dex or b"Horizon 26.4.1.json" not in dex:
+        fail("Horizon 26.4.1 version registration missing from menu dex; "
+             "Version Management would be empty")
+    print("verify-reborn: Horizon 26.4.1 version registration in dex")
+
     components = [e for e in entries if e.startswith("assets/components/")]
     if components:
         fail(f"assets/components/ still present ({len(components)} entries, "

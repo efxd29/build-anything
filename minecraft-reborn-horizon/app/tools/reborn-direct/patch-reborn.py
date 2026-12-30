@@ -417,51 +417,109 @@ def patch_tier1(decoded):
 
 
 def patch_splash(decoded):
+    # Audited shape (run 52659146375 failure): items is a final List
+    # field filled via List.add in initItems (never iput-assigned), and
+    # initItems ends by constructing InstallableAdapter(items, lambda)
+    # into the installableAdapter field. onCreate then requires that
+    # adapter, and the Agree button calls adapter.startAllTasks(),
+    # whose empty-list path never fires onAllTasksCompleted -- so an
+    # empty list alone would stick on the splash. Keep the adapter
+    # construction, drop only the Components/Jre filling loops, and
+    # make startAllTasks complete immediately when empty.
     path = find_smali(
         decoded, "com/movtery/zalithlauncher/ui/activity/SplashActivity.smali")
 
     def body(annotations, original):
-        # Discover the list field(s) the original assigned; assign an
-        # empty list of a compatible type to exactly those fields.
-        fields = []
-        for m in re.finditer(
-                r"iput-object\s+\w+,\s*p0,\s*"
-                r"(Lcom/movtery/zalithlauncher/ui/activity/SplashActivity;"
-                r"->[\w$]+:(Ljava/util/(?:List|ArrayList|Collection);))",
-                original):
-            if m.group(1) not in fields:
-                fields.append(m.group(1))
-        if not fields:
-            fail("splash initItems: no iput-object List field assignment found "
-                 "in the original body; cannot empty the install list safely")
-        out = ["    .locals 1\n", *annotations,
-               "    # reborn-direct: empty install list (no JRE/LWJGL assets).\n"]
-        for field in fields:
-            if field.endswith(":Ljava/util/ArrayList;"):
-                out += [
-                    "    new-instance v0, Ljava/util/ArrayList;\n",
-                    "    invoke-direct {v0}, Ljava/util/ArrayList;-><init>()V\n",
-                ]
-            else:
-                out += [
-                    "    invoke-static {}, "
-                    "Ljava/util/Collections;->emptyList()Ljava/util/List;\n",
-                    "    move-result-object v0\n",
-                ]
-            out.append(f"    iput-object v0, p0, {field}\n")
-        out.append("    return-void\n")
-        print(f"patch-reborn: splash install-list field(s): {fields}")
-        return out
+        items = re.search(
+            r"iget-object\s+\w+,\s*p0,\s*"
+            r"(Lcom/movtery/zalithlauncher/ui/activity/SplashActivity;"
+            r"->[\w$]+:Ljava/util/List;)", original)
+        adapter = re.search(
+            r"iput-object\s+\w+,\s*p0,\s*"
+            r"(Lcom/movtery/zalithlauncher/ui/activity/SplashActivity;"
+            r"->[\w$]+:Lcom/movtery/zalithlauncher/ui/activity/"
+            r"InstallableAdapter;)", original)
+        lam = re.search(
+            r"new-instance\s+\w+,\s*"
+            r"(Lcom/movtery/zalithlauncher/ui/activity/"
+            r"SplashActivity\$\$ExternalSyntheticLambda\d+;)", original)
+        if not (items and adapter and lam):
+            fail("splash initItems: audited items/adapter/lambda shape "
+                 f"not found (items={bool(items)} adapter={bool(adapter)} "
+                 f"lambda={bool(lam)}); refusing to patch a different build")
+        print(f"patch-reborn: splash items={items.group(1)} "
+              f"adapter={adapter.group(1)} lambda={lam.group(1)}")
+        return [
+            "    .locals 3\n", *annotations,
+            "    # reborn-direct: empty install list (no JRE/LWJGL assets),\n",
+            "    # adapter still constructed exactly as the original tail.\n",
+            f"    iget-object v0, p0, {items.group(1)}\n",
+            "    invoke-interface {v0}, Ljava/util/List;->clear()V\n",
+            "    new-instance v0, Lcom/movtery/zalithlauncher/ui/activity/"
+            "InstallableAdapter;\n",
+            f"    iget-object v1, p0, {items.group(1)}\n",
+            f"    new-instance v2, {lam.group(1)}\n",
+            f"    invoke-direct {{v2, p0}}, {lam.group(1)}"
+            "-><init>(Lcom/movtery/zalithlauncher/ui/activity/"
+            "SplashActivity;)V\n",
+            "    invoke-direct {v0, v1, v2}, "
+            "Lcom/movtery/zalithlauncher/ui/activity/InstallableAdapter;"
+            "-><init>(Ljava/util/List;Lcom/movtery/zalithlauncher/ui/"
+            "activity/InstallableAdapter$TaskCompletionListener;)V\n",
+            f"    iput-object v0, p0, {adapter.group(1)}\n",
+            "    return-void\n",
+        ]
 
     replace_method(
         path,
         r"\.method .* initItems\(\)V$",
-        # Audited: the list is built from Components/Jre enum entries.
         ["Components;", "Jre;", "UnpackComponentsTask", "UnpackJreTask"],
         body,
         "splash SplashActivity.initItems",
     )
 
+    # Empty adapter must complete: prepend an isEmpty check to
+    # startAllTasks that fires the listener (toMain) and returns.
+    apath = find_smali(
+        decoded,
+        "com/movtery/zalithlauncher/ui/activity/InstallableAdapter.smali")
+    text = open(apath, encoding="utf-8").read()
+    if "reborn-direct empty-complete" in text:
+        print("patch-reborn: adapter startAllTasks already patched")
+        return
+    lines = text.splitlines(keepends=True)
+    for start, end, header, mbody in split_methods(text):
+        if re.match(r"\.method .* startAllTasks\(\)V$", header):
+            body_text = "".join(mbody)
+            if "InstallableItem;->isFinished" not in body_text:
+                fail("adapter startAllTasks: audited marker missing")
+            insert_at = start + 1
+            while insert_at < end and ".locals" not in lines[insert_at]:
+                insert_at += 1
+            guard = [
+                "    # reborn-direct empty-complete: no install tasks,\n",
+                "    # fire completion so splash advances to the menu.\n",
+                "    iget-object v0, p0, Lcom/movtery/zalithlauncher/ui/"
+                "activity/InstallableAdapter;->items:Ljava/util/List;\n",
+                "    invoke-interface {v0}, Ljava/util/List;->isEmpty()Z\n",
+                "    move-result v0\n",
+                "    if-eqz v0, :reborn_direct_not_empty\n",
+                "    iget-object v0, p0, Lcom/movtery/zalithlauncher/ui/"
+                "activity/InstallableAdapter;->listener:Lcom/movtery/"
+                "zalithlauncher/ui/activity/"
+                "InstallableAdapter$TaskCompletionListener;\n",
+                "    invoke-interface {v0}, Lcom/movtery/zalithlauncher/"
+                "ui/activity/InstallableAdapter$TaskCompletionListener;"
+                "->onAllTasksCompleted()V\n",
+                "    return-void\n",
+                "    :reborn_direct_not_empty\n",
+            ]
+            lines[insert_at + 1:insert_at + 1] = guard
+            open(apath, "w", encoding="utf-8").write("".join(lines))
+            print("patch-reborn: adapter startAllTasks empty-complete patched")
+            count("adapter_startAllTasks")
+            return
+    fail("adapter startAllTasks: method not found")
 
 def patch_smali_strings(decoded):
     branding = authority = 0

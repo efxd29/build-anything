@@ -1,8 +1,8 @@
 diff --git a/crates/horizon-guest-stack/src/lib.rs b/crates/horizon-guest-stack/src/lib.rs
-index f34311feaf..7cf7029af7 100644
+index f196114630..1aeca8c72c 100644
 --- a/crates/horizon-guest-stack/src/lib.rs
 +++ b/crates/horizon-guest-stack/src/lib.rs
-@@ -316,7 +316,8 @@ const REQUIRED: usize = GUEST_STACK_BYTES + HOST_HEADROOM;
+@@ -370,7 +370,8 @@ const REQUIRED: usize = GUEST_STACK_BYTES + HOST_HEADROOM;
      target_os = "linux",
      target_os = "freebsd",
      target_vendor = "apple",
@@ -10,9 +10,26 @@ index f34311feaf..7cf7029af7 100644
 +    windows,
 +    target_os = "android"
  ))]
- fn refuse(why: String) -> Result<(), &'static str> {
-     Err(Box::leak(
-@@ -334,7 +335,8 @@ fn unmeasured(why: &str) -> Result<(), &'static str> {
+ fn refuse(why: String) -> Measured {
+     Err((
+@@ -384,6 +385,7 @@ fn refuse(why: String) -> Measured {
+ #[cfg(any(
+     target_os = "freebsd",
+     target_vendor = "apple",
++    target_os = "android",
+     all(test, target_arch = "x86_64", target_os = "linux")
+ ))]
+ fn below(frame: usize, room: usize, refusal: Measured) -> Measured {
+@@ -391,7 +393,7 @@ fn below(frame: usize, room: usize, refusal: Measured) -> Measured {
+ }
+ 
+ /// A refusal where nothing could be measured: the reason, and the requirement.
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ fn unmeasured(why: &str) -> Measured {
+     refuse(format!("{why}; needs {} KiB", REQUIRED / 1024))
+ }
+@@ -400,7 +402,8 @@ fn unmeasured(why: &str) -> Measured {
      target_os = "linux",
      target_os = "freebsd",
      target_vendor = "apple",
@@ -20,9 +37,18 @@ index f34311feaf..7cf7029af7 100644
 +    windows,
 +    target_os = "android"
  ))]
- fn too_small(size: usize, measured_by: &str) -> Result<(), &'static str> {
+ fn too_small(size: usize, measured_by: &str) -> Measured {
      refuse(format!(
-@@ -517,22 +519,81 @@ fn inspect_current() -> Result<(), &'static str> {
+@@ -416,7 +419,7 @@ fn inspect(frame: usize) -> Measured {
+     let _ = frame;
+     // The frames it is enough for: all, unless the room below this one was counted.
+     #[cfg_attr(
+-        not(any(target_os = "freebsd", target_vendor = "apple")),
++        not(any(target_os = "freebsd", target_vendor = "apple", target_os = "android")),
+         expect(unused_mut, reason = "counted on these two only")
+     )]
+     let mut enough_from = 0;
+@@ -588,11 +591,40 @@ fn inspect(frame: usize) -> Measured {
              return too_small(high - low, "GetCurrentThreadStackLimits");
          }
      }
@@ -33,22 +59,23 @@ index f34311feaf..7cf7029af7 100644
 +        // what a guest call can still use. The Android shell runs the game
 +        // on a stack it maps at the required size; the android_main
 +        // thread's own stack measures far below it and is refused here.
-+        let anchor = 0u8;
-+        let anchor = std::hint::black_box(&raw const anchor).addr();
-+        match android_stack_room(anchor) {
-+            Ok(room) if room >= REQUIRED => {}
++        match android_stack_room(frame) {
++            Ok(room) if room >= REQUIRED => enough_from = frame - room + REQUIRED,
 +            Ok(room) => {
-+                return refuse(format!(
-+                    "the calling thread has {} KiB of stack below this frame, needs {} KiB \
-+                     (/proc/self/maps)",
-+                    room / 1024,
-+                    REQUIRED / 1024
-+                ));
++                return below(
++                    frame,
++                    room,
++                    refuse(format!(
++                        "the calling thread has {} KiB of stack below this frame, needs {} KiB \
++                         (/proc/self/maps)",
++                        room / 1024,
++                        REQUIRED / 1024
++                    )),
++                );
 +            }
 +            Err(why) => {
-+                return refuse(format!(
-+                    "cannot measure the calling thread's stack: {why}; needs {} KiB",
-+                    REQUIRED / 1024
++                return unmeasured(&format!(
++                    "cannot measure the calling thread's stack: {why}"
 +                ));
 +            }
 +        }
@@ -61,8 +88,9 @@ index f34311feaf..7cf7029af7 100644
 +        windows,
 +        target_os = "android"
      )))]
-     return Err("GuestStackUnavailable: stack inspection is unsupported on this platform");
-     #[cfg(any(
+     return Err((
+         usize::MAX,
+@@ -602,11 +634,41 @@ fn inspect(frame: usize) -> Measured {
          target_os = "linux",
          target_os = "freebsd",
          target_vendor = "apple",
@@ -70,7 +98,7 @@ index f34311feaf..7cf7029af7 100644
 +        windows,
 +        target_os = "android"
      ))]
-     Ok(())
+     Ok(enough_from)
  }
  
 +/// Bytes of stack mapping below `anchor` on Android, from /proc/self/maps:
@@ -101,7 +129,6 @@ index f34311feaf..7cf7029af7 100644
 +    }
 +    Err(format!("no mapping in /proc/self/maps holds {anchor:#x}"))
 +}
-+
 +
  /// Whether the caller is the main thread (its thread id is the process id); `None` when the
  /// thread-id query failed (a negative result, as under a seccomp filter that refuses it).

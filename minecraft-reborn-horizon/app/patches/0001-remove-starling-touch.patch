@@ -1219,7 +1219,7 @@ index fe35f5f20a..0000000000
 -    }
 -}
 diff --git a/crates/horizon-client-render/src/lib.rs b/crates/horizon-client-render/src/lib.rs
-index 119751ad91..b2b639ab17 100644
+index 5a6f3441e1..71942af202 100644
 --- a/crates/horizon-client-render/src/lib.rs
 +++ b/crates/horizon-client-render/src/lib.rs
 @@ -1,8 +1,6 @@
@@ -1236,10 +1236,10 @@ index 119751ad91..b2b639ab17 100644
  mod jei_sprites;
  pub mod jigsaw_block;
 -pub mod keypad;
+ pub(crate) mod pvp_ui;
  pub mod terrain_model;
  pub mod terrain_tiers;
- pub use horizon_world::json_folder;
-@@ -170,7 +167,6 @@ pub mod test_instance_block;
+@@ -171,7 +168,6 @@ pub mod test_instance_block;
  pub mod testgen;
  pub mod tfr;
  pub mod title_edition;
@@ -4440,10 +4440,10 @@ index 799fe68cab..0000000000
 -    );
 -}
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index ba9a2a6c92..22c88706a2 100644
+index cadb9fd9df..949c058230 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
-@@ -1504,7 +1504,8 @@ struct Game<'a> {
+@@ -1543,7 +1543,8 @@ struct Game<'a> {
      last_input: Instant,
      /// Controllers (Horizon's own).
      pad: pad::Pads,
@@ -4451,9 +4451,9 @@ index ba9a2a6c92..22c88706a2 100644
 +    /// Play-touch owner counts (no touch layout in this build; see
 +    /// `game/interface/android_touch.rs`).
      touch_play: android_touch::PlayTouch,
-     /// The registered input source, this player's own (`None`: the pad modules answer).
-     input_source: Option<Box<dyn horizon_client::input_source::InputSource>>,
-@@ -1856,8 +1857,6 @@ struct Game<'a> {
+     /// Menu touch gesture state (Android touch input, parts 9a/11b).
+     touch_menu: android_menu::MenuTouch,
+@@ -1900,8 +1901,6 @@ struct Game<'a> {
      use_clicks: horizon_client::input_queue::ClickQueue,
      hand_strength: horizon_client::attack_strength::AttackStrength,
      settings: Settings,
@@ -4462,7 +4462,7 @@ index ba9a2a6c92..22c88706a2 100644
      tutorial: tutorial::Tutorial,
      tutorial_toasts: Vec<tutorial::HintToast>,
      /// The `SystemToastId.NARRATOR_TOGGLE` toast, wherever the player is.
-@@ -12633,11 +12632,6 @@ impl<'a> Game<'a> {
+@@ -12773,11 +12772,6 @@ impl<'a> Game<'a> {
              use_clicks: hand::USE_CLICKS,
              hand_strength: Default::default(),
              settings,
@@ -4475,10 +4475,10 @@ index ba9a2a6c92..22c88706a2 100644
              tutorial_toasts: Vec::new(),
              narrator_toast: None,
 diff --git a/crates/horizon-client/src/game/interface/android_touch.rs b/crates/horizon-client/src/game/interface/android_touch.rs
-index 40e9e05751..85b5ea6b0d 100644
+index ffcd615421..3df9fc4a71 100644
 --- a/crates/horizon-client/src/game/interface/android_touch.rs
 +++ b/crates/horizon-client/src/game/interface/android_touch.rs
-@@ -1,251 +1,67 @@
+@@ -1,106 +1,62 @@
 -//! Play touch (Android touch input, part 11a): the landed `TouchControls`
 -//! state machine wired into play. The joystick and D-pad axes join the
 -//! `PadState` the pad path already merges; the built-in buttons fire
@@ -4500,20 +4500,26 @@ index 40e9e05751..85b5ea6b0d 100644
 +//! already landed upstream — so there are no on-screen controls to draw
 +//! or poll yet: touch controls for this port are the Minecraft touch
 +//! buttons, built from scratch in a later stage, and until then a finger
-+//! acts as the mouse (see `touch_as_mouse` in the window handler).
++//! acts as the mouse (see `touch_as_mouse` in the window handler, which
++//! also shadows upstream's own menu-touch virtual mouse in
++//! `android_menu.rs` inside `Game`; that module has no Starling
++//! dependency and is kept as-is).
  //!
 -//! Out of this slice, named gaps: world tap
 -//! and hold schemes (the crosshair scheme is forced, tap schemes wait),
 -//! the layout editor (6a/6b/11c), aux keys and touch keyboard (9b), and
 -//! gyro aim (12).
 -use super::{Game, Screen};
--use horizon_client::actions::Action;
--use horizon_client::gamepad::{Button, PadState};
 +//! What stays is the owner counting for mapped keys and mouse buttons
 +//! fired with `Source::Touch`: a press fires on its first owner and a
 +//! release on its last, so the pad routes that can still produce touch
-+//! actions (and their parity tests) keep their exact behaviour.
++//! actions (and their parity tests) keep their exact behaviour. That
++//! includes the short-Jump-tap latch (`jump_pending`): a touch Jump
++//! press is remembered until the next movement tick consumes it, even
++//! if the finger lifted first.
 +use super::Game;
+ use horizon_client::actions::Action;
+-use horizon_client::gamepad::{Button, PadState};
 +use horizon_client::gamepad::PadState;
  use horizon_client::held::Source;
 -use horizon_client_render::touch::{TouchControls, projectile_crosshair};
@@ -4541,6 +4547,8 @@ index 40e9e05751..85b5ea6b0d 100644
 -    active: bool,
 -    /// The built-in buttons dispatched at the last poll, for their edges.
 -    buttons: PadState,
+-    /// A touch press can be followed by a release poll before movement ticks.
+-    jump_pending: bool,
 -    /// Touch owners per dispatched action: a built-in button and a custom
 -    /// button can hold the same action, and it releases only when the last
 -    /// of them lets go.
@@ -4550,8 +4558,8 @@ index 40e9e05751..85b5ea6b0d 100644
 -    /// this one finger's release would remove another's hold.
      keys: HashMap<KeyCode, usize>,
      mouse: [usize; 2],
- }
- 
+-}
+-
 -/// The labeled action each built-in touch button fires, whatever the
 -/// controller bindings say: a player who moves controller Jump off South
 -/// still jumps with the on-screen Jump. Pause has no action; it is Escape.
@@ -4571,8 +4579,11 @@ index 40e9e05751..85b5ea6b0d 100644
 -        Button::RightTrigger => state.triggers[1] > 0.0,
 -        _ => state.held(button),
 -    }
--}
--
++    /// A touch Jump press can be followed by a release poll before the
++    /// movement tick that should jump.
++    jump_pending: bool,
+ }
+ 
  impl Game<'_> {
 -    /// Whether play touch controls draw and act right now.
 +    /// No touch controls exist in this build yet, so touch is never the
@@ -4605,10 +4616,25 @@ index 40e9e05751..85b5ea6b0d 100644
 -    /// Held fingers are released by the next poll's clear, or by the
 -    /// reactivating touch if one lands first, draining their key releases
 -    /// either way.
--    pub(super) fn touch_yield(&mut self) {
++    /// Another device acted. Nothing to put away, but a latched Jump
++    /// tap does not survive the takeover.
+     pub(super) fn touch_yield(&mut self) {
 -        self.touch_play.active = false;
--    }
--
+         self.touch_cancel_jump();
+     }
+ 
+@@ -108,157 +64,28 @@ impl Game<'_> {
+         self.touch_play.jump_pending = false;
+     }
+ 
+-    /// Consume the press even when Jump is still held or a screen took the tick.
++    /// Consume the press even when Jump is still held or a screen took
++    /// the tick.
+     pub(super) fn jump_for_tick(&mut self, playing: bool) -> bool {
+         let tapped = std::mem::take(&mut self.touch_play.jump_pending);
+         playing && (tapped || self.keys.held(Action::Jump))
+     }
+ 
 -    /// Refresh the controls from the merged settings feed: player buttons
 -    /// first, then mods', deduplicated by key token, capped, never
 -    /// persisted. Recomputed on each use so rebinds and newly registered
@@ -4629,10 +4655,8 @@ index 40e9e05751..85b5ea6b0d 100644
 -            .as_ref()
 -            .map_or([1280, 720], |r| [r.config.width, r.config.height])
 -    }
-+    /// Another device acted. Nothing to put away.
-+    pub(super) fn touch_yield(&mut self) {}
- 
--    /// A touch event while playing (menus are part 9a/11b and do nothing yet).
+-
+-    /// A touch event while playing (menus are parts 9a/11b, `menu_touch`).
 +    /// A touch event while playing. The window handler's
 +    /// touch-as-mouse translation owns fingers until the Minecraft
 +    /// touch buttons exist.
@@ -4721,14 +4745,14 @@ index 40e9e05751..85b5ea6b0d 100644
 -            right: state.right,
 -            ..PadState::default()
 -        }
-+        PadState::default()
-     }
- 
+-    }
+-
 -    /// Whether a touch button, built-in or custom, holds `action` now.
 -    pub(super) fn touch_holds_action(&self, action: &str) -> bool {
 -        self.touch_play.actions.contains_key(action)
--    }
--
++        PadState::default()
+     }
+ 
 -    /// One touch owner pressing or letting go of `action`: the action
 -    /// itself fires on the first press and the last release, so a
 -    /// built-in button and a custom button holding the same action do
@@ -4769,7 +4793,7 @@ index 40e9e05751..85b5ea6b0d 100644
      }
  
      /// Whether a touch owner holds this mouse button now.
-@@ -320,7 +136,7 @@ impl Game<'_> {
+@@ -335,7 +162,7 @@ impl Game<'_> {
          if !fire {
              return Ok(());
          }
@@ -4778,7 +4802,7 @@ index 40e9e05751..85b5ea6b0d 100644
          if extras
              && playing
              && matches!(button, MouseButton::Left | MouseButton::Right)
-@@ -334,182 +150,12 @@ impl Game<'_> {
+@@ -349,183 +176,12 @@ impl Game<'_> {
          Ok(())
      }
  
@@ -4815,6 +4839,7 @@ index 40e9e05751..85b5ea6b0d 100644
 -        self.touch_play.controls.clear();
 -        self.touch_drain();
 -        self.touch_dispatch_buttons(&PadState::default());
+-        self.touch_cancel_jump();
 -    }
 -
 -    /// The live facts the controls draw and hit-test by.
@@ -4993,7 +5018,7 @@ index 040330b08b..5478cdfd81 100644
              && let Some(window) = &self.window
          {
 diff --git a/crates/horizon-client/src/game/interface/options.rs b/crates/horizon-client/src/game/interface/options.rs
-index 6d4114ccd6..cb146802ac 100644
+index b4a7fa8987..eb99d5b229 100644
 --- a/crates/horizon-client/src/game/interface/options.rs
 +++ b/crates/horizon-client/src/game/interface/options.rs
 @@ -256,10 +256,6 @@ impl Game<'_> {
@@ -5008,10 +5033,10 @@ index 6d4114ccd6..cb146802ac 100644
      pub(super) fn game_dir() -> std::path::PathBuf {
          std::env::current_dir().unwrap_or_default()
 diff --git a/crates/horizon-client/src/game/interface/pad/mod.rs b/crates/horizon-client/src/game/interface/pad/mod.rs
-index c2bbe5e840..5204f94678 100644
+index a68d58c6bd..5d8909bc3e 100644
 --- a/crates/horizon-client/src/game/interface/pad/mod.rs
 +++ b/crates/horizon-client/src/game/interface/pad/mod.rs
-@@ -750,11 +750,6 @@ impl Game<'_> {
+@@ -772,11 +772,6 @@ impl Game<'_> {
          // A short tap may already be up in Edges but still await its simulation tick.
          for button in Button::ALL {
              for action in std::mem::take(&mut self.pad.actions[button as usize]) {
@@ -5023,7 +5048,7 @@ index c2bbe5e840..5204f94678 100644
                  if let Err(e) = self.pad_action(action, false) {
                      log::warn!("Horizon: releasing controller action {action}: {e}");
                  }
-@@ -857,11 +852,6 @@ impl Game<'_> {
+@@ -887,11 +882,6 @@ impl Game<'_> {
              std::mem::take(&mut self.pad.actions[button as usize])
          };
          for action in actions {
@@ -5035,7 +5060,7 @@ index c2bbe5e840..5204f94678 100644
              self.pad_action(action, down)?;
          }
          Ok(())
-@@ -1067,11 +1057,6 @@ impl Game<'_> {
+@@ -1097,11 +1087,6 @@ impl Game<'_> {
          {
              return None;
          }
@@ -5048,10 +5073,10 @@ index c2bbe5e840..5204f94678 100644
          // they read here even with controllers off.
          if !self.settings.controller.enabled && !self.touch_play_active() {
 diff --git a/crates/horizon-client/src/game/interface/play_input.rs b/crates/horizon-client/src/game/interface/play_input.rs
-index f2f3ce315e..6ed20277e8 100644
+index 0a0241f76c..be4a556a7f 100644
 --- a/crates/horizon-client/src/game/interface/play_input.rs
 +++ b/crates/horizon-client/src/game/interface/play_input.rs
-@@ -844,21 +844,12 @@ impl Game<'_> {
+@@ -851,21 +851,12 @@ impl Game<'_> {
              // Touch buttons hold their labeled actions beside the pad's,
              // including the held toolbar activators a custom button
              // presses, which reach no mapping of their own.
@@ -5074,10 +5099,10 @@ index f2f3ce315e..6ed20277e8 100644
          if self.input_source_muted() {
              return;
 diff --git a/crates/horizon-client/src/game/interface/pointer_capture.rs b/crates/horizon-client/src/game/interface/pointer_capture.rs
-index d750d2a87d..64af38df94 100644
+index 1b8832fd6e..ebccbd8235 100644
 --- a/crates/horizon-client/src/game/interface/pointer_capture.rs
 +++ b/crates/horizon-client/src/game/interface/pointer_capture.rs
-@@ -627,8 +627,6 @@ impl Game<'_> {
+@@ -643,8 +643,6 @@ impl Game<'_> {
      pub(super) fn apply_cursor_icon(&mut self) {
          use horizon_client::widgets::Cursor;
          let wanted = horizon_client::widgets::take_cursor();
@@ -6630,10 +6655,10 @@ index ade36ce6d1..8b3c63e46e 100644
          guest.game.apply_settings();
          let joined = match via {
 diff --git a/crates/horizon-client/src/game/runtime/window_handler.rs b/crates/horizon-client/src/game/runtime/window_handler.rs
-index 39217759e1..575f677116 100644
+index 2756bf8616..5b1b7cf478 100644
 --- a/crates/horizon-client/src/game/runtime/window_handler.rs
 +++ b/crates/horizon-client/src/game/runtime/window_handler.rs
-@@ -516,8 +516,8 @@ impl Game<'_> {
+@@ -536,8 +536,8 @@ impl Game<'_> {
          }
      }
  
@@ -6644,7 +6669,7 @@ index 39217759e1..575f677116 100644
      /// saves it; another machine's server keeps its own. iOS gives an app about five seconds
      /// here: a save that needs longer goes on for as long as the app is let run.
      #[cfg(target_os = "ios")]
-@@ -837,21 +837,6 @@ impl ApplicationHandler for Game<'_> {
+@@ -872,21 +872,6 @@ impl ApplicationHandler for Game<'_> {
      }
  
      fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {

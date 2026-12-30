@@ -2,12 +2,14 @@
 
 Semua perubahan ke upstream resmi `horizon-rust/horizon` dilakukan lewat
 patch terdaftar di folder ini, diterapkan berurutan ke pin bersih
-`32847fd831fbc510add5a2596e3350a8df2d0790` (Nightly 2026-12-27, tag
-`nightly-source/2026-12-27-32847fd`, Minecraft 26.4.1, protocol 779)
-oleh `app/tools/apply-patches.sh`. Pin sebelumnya
-`050b30414bdb49c022cc73e0bcdee6af25f6ea6a` (Minecraft-12, compile
-Actions run #12 sukses, tes HP title-screen masih owed) tetap jadi
-titik rollback: satu entri versi 26.4.1, isinya yang diganti. Script itu menolak jalan kalau
+`fbf1ec3bd1fa6b7749fb4e9c66f58f94a2e6c5b6` (Nightly 2026-12-29, tag
+`nightly-source/2026-12-29-fbf1ec3`, Minecraft 26.4.1, protocol 779)
+oleh `app/tools/apply-patches.sh`. Patch 0001/0003 diregenerasi untuk
+pin ini 2026-12-30 (0002/0004 apply bersih apa adanya; lihat
+`minecraft-reborn-direct/REBASE-fbf1ec3.md` di workspace Ben, tidak
+ikut ter-push). Pin sebelumnya `32847fd831fbc510add5a2596e3350a8df2d0790` (nightly
+2026-12-27, Minecraft-13) tetap jadi titik rollback: satu entri versi
+26.4.1, isinya yang diganti; patch versi pin lama ada di riwayat repo. Script itu menolak jalan kalau
 HEAD upstream bukan pin persis atau tree tidak bersih. Tidak ada edit
 diam-diam ke upstream.
 

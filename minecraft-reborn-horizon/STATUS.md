@@ -1,7 +1,14 @@
 # STATUS — Minecraft
 
-Terakhir diperbarui: 2026-12-28 pagi (rebase patch ke nightly resmi
-baru `32847fd`, lihat seksi terakhir; belum dipush/dicompile).
+Terakhir diperbarui: 2026-12-30 (pin naik ke nightly resmi
+`fbf1ec3bd1fa6b7749fb4e9c66f58f94a2e6c5b6`, nightly-source/2026-12-29,
+Minecraft 26.4.1 protocol 779; patch 0001/0003 diregenerasi untuk pin
+ini. Job baru `reborn-direct`: engine yang sama ditanam ke APK Zalith
+Reborn 1.4.4.0-TOWO, menu dipertahankan, Play masuk NativeActivity,
+artifact `Minecraft-Reborn-<nomor>.apk` saja, tidak dipublish. Lihat
+`app/tools/reborn-direct/README.md`. Compile + tes HP pin baru dan
+reborn-direct belum ada; seksi-seksi lama di bawah adalah riwayat
+pin 32847fd dan sebelumnya.)
 
 ## Tahap
 - **Tahap 1 (riset + rencana port): selesai** — `PORT-PLAN.md`.

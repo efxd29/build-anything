@@ -1,0 +1,196 @@
+diff --git a/app/src/com/pocketnt/app/Kernel.java b/app/src/com/pocketnt/app/Kernel.java
+index 4ee4961..5e0e3e3 100644
+--- a/app/src/com/pocketnt/app/Kernel.java
++++ b/app/src/com/pocketnt/app/Kernel.java
+@@ -232,7 +232,9 @@ final class Kernel {
+         }
+         cmd.add("--log");
+         cmd.add(log().getAbsolutePath());
+-        cmd.add("-v");
++        // Mod: no "-v". Verbose logging writes detail lines to a file on the phone and
++        // records every system call in a ring (an atomic increment per call), which is
++        // felt on every program start. Errors are still logged.
+         cmd.add("--no-console");
+         cmd.add("--session");
+         cmd.add(socket);
+diff --git a/app/src/com/pocketnt/app/Services.java b/app/src/com/pocketnt/app/Services.java
+index e0c506d..85477f7 100644
+--- a/app/src/com/pocketnt/app/Services.java
++++ b/app/src/com/pocketnt/app/Services.java
+@@ -29,7 +29,7 @@ final class Services {
+         new Feature("install", R.string.feature_install, R.string.feature_install_about, true, "msiserver", "VSS", "swprv"),
+         new Feature("packages", R.string.feature_packages, R.string.feature_packages_about, true, "AppXSvc", "ClipSVC", "InstallService", "LicenseManager"),
+         new Feature("look", R.string.feature_look, R.string.feature_look_about, true, "Themes"),
+-        new Feature("health", R.string.feature_health, R.string.feature_health_about, true, "Winmgmt", "EventLog"),
++        new Feature("health", R.string.feature_health, R.string.feature_health_about, false, "Winmgmt", "EventLog"),  // mod: off by default, WMI is heavy
+         new Feature("devices", R.string.feature_devices, R.string.feature_devices_about, false, "fdPHost", "SSDPSRV"),
+         new Feature("reports", R.string.feature_reports, R.string.feature_reports_about, false, "WerSvc"),
+         new Feature("place", R.string.feature_place, R.string.feature_place_about, false, "lfsvc", "PhoneSvc"),
+diff --git a/kernel/src/fs.cpp b/kernel/src/fs.cpp
+index d27158a..68496ec 100644
+--- a/kernel/src/fs.cpp
++++ b/kernel/src/fs.cpp
+@@ -393,6 +393,13 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct
+         else if (ec_view() && starts_with_i(comps[2], u"pnt")) redirect(cur.substr(0, cur.rfind('.')) + "64.dll");  // if there is one
+     }
+     if (sxs && !windows_own) redirect(cur.substr(0, cur.rfind('/') + 1) + (ec_view() && ieq(comps[1], u"System32") ? "pntsxs64.dll" : "pntsxs.dll"));
++    // Package registration ends in Windows' licensing for Store programs (C0020036), whose service
++    // (ClipSVC) does not run here. Windows leaves that step out by itself where clipc.dll is missing,
++    // so it is missing here: deployment can then finish registering a package without the licence
++    // check. This does not make the Store itself supported; its app platform and XAML are still absent.
++    if (drive == u'C' && comps.size() == 3 && ieq(comps[2], u"clipc.dll") &&
++        (ieq(comps[1], u"System32") || ieq(comps[1], u"SysWOW64")))
++        out.exists = false;
+     // The Windows Update Agent ends the program that asks it if its other files are missing, as in a root made before 0.2.6:
+     // there, there is no such agent, which programs take for an answer.
+     struct stat agent;
+diff --git a/kernel/src/win32k/host.cpp b/kernel/src/win32k/host.cpp
+index 2235b94..bb98c82 100644
+--- a/kernel/src/win32k/host.cpp
++++ b/kernel/src/win32k/host.cpp
+@@ -1123,8 +1123,10 @@ i64 now_us() {
+         } else if (display().theme == 2 && (loader < 0 || kill(loader, 0) != 0)) {
+             display().theme = 3;
+         }
+-        // At most about 120 frames a second. What composing took is part of the time, but programs always get a moment to draw.
+-        if (!dirty.empty()) ::usleep(static_cast<useconds_t>(std::clamp<i64>(8000 - (now_us() - began), 1000, 8000)));
++        // At most about 60 frames a second (mod: was about 120; the Note 20 panel shows 60,
++        // so composing faster only burned CPU and battery on frames nobody sees).
++        // What composing took is part of the time, but programs always get a moment to draw.
++        if (!dirty.empty()) ::usleep(static_cast<useconds_t>(std::clamp<i64>(16000 - (now_us() - began), 1000, 16000)));
+         else if (held) ::usleep(1000);  // not at once again for each thing that a program draws
+         const u64 most = display().theme == 2 || display().services == 2 || logon > 0 || scheduler > 0 || manager > 0 || present > 0 ? 10 : unwritten && path ? 50 : asleep ? 1000 : 250;
+         ev->wait(seen, blank ? std::min(blank, most) : most);
+diff --git a/kernel/src/win32k/sysparams.cpp b/kernel/src/win32k/sysparams.cpp
+index f3a66a9..da38d42 100644
+--- a/kernel/src/win32k/sysparams.cpp
++++ b/kernel/src/win32k/sysparams.cpp
+@@ -227,8 +227,8 @@ static u64 parameters(Call& c, u32 dpi) {
+     case 0x0e:  // SPI_GETKEYBOARDSPEED
+         if (pv) *gp<u32>(pv) = 31;
+         return 1;
+-    case 0x16:  // SPI_GETKEYBOARDDELAY
+-        if (pv) *gp<u32>(pv) = 1;
++    case 0x16:  // SPI_GETKEYBOARDDELAY: shortest repeat delay (mod: was 1)
++        if (pv) *gp<u32>(pv) = 0;
+         return 1;
+     case 0x68:  // SPI_GETWHEELSCROLLLINES
+     case 0x6c:  // SPI_GETWHEELSCROLLCHARS
+@@ -263,8 +263,8 @@ static u64 parameters(Call& c, u32 dpi) {
+     case 0x2012:  // SPI_GETFONTSMOOTHINGTYPE
+         if (pv) *gp<u32>(pv) = 2;
+         return 1;
+-    case 0x2000:  // SPI_GETFOREGROUNDLOCKTIMEOUT
+-        if (pv) *gp<u32>(pv) = 200000;
++    case 0x2000:  // SPI_GETFOREGROUNDLOCKTIMEOUT: a new window comes to the front at once (mod: was 200000 ms)
++        if (pv) *gp<u32>(pv) = 0;
+         return 1;
+     case 0x2002:  // SPI_GETACTIVEWNDTRKTIMEOUT
+     case 0x2004:  // SPI_GETFOREGROUNDFLASHCOUNT
+@@ -274,11 +274,11 @@ static u64 parameters(Call& c, u32 dpi) {
+     case 0x66: case 0x64:  // SPI_GETMOUSEHOVERWIDTH / HEIGHT
+         if (pv) *gp<u32>(pv) = 4;
+         return 1;
+-    case 0x6a:  // SPI_GETMOUSEHOVERTIME
+-        if (pv) *gp<u32>(pv) = 400;
++    case 0x6a:  // SPI_GETMOUSEHOVERTIME (mod: snappy, was 400 ms)
++        if (pv) *gp<u32>(pv) = 100;
+         return 1;
+-    case 0x6e:  // SPI_GETMENUSHOWDELAY
+-        if (pv) *gp<u32>(pv) = 400;
++    case 0x6e:  // SPI_GETMENUSHOWDELAY: menus open at once (mod: snappy, was 400 ms)
++        if (pv) *gp<u32>(pv) = 0;
+         return 1;
+     case 0x1b:  // SPI_GETMENUDROPALIGNMENT
+     case 0x5f:  // SPI_GETSCREENREADER? (0x46)
+diff --git a/scripts/build_apk.sh b/scripts/build_apk.sh
+index a039f30..253876d 100755
+--- a/scripts/build_apk.sh
++++ b/scripts/build_apk.sh
+@@ -55,7 +55,7 @@ done
+ # Without what only a debugger needs; the files in build/android keep it.
+ NDK="${ANDROID_NDK_HOME:-$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1)}"
+ STRIP="$(ls "$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip 2>/dev/null | head -1 || true)"
+-[[ -n "$STRIP" ]] && "$STRIP" --strip-debug "$OUT"/apk/lib/arm64-v8a/*.so
++[[ -n "$STRIP" ]] && "$STRIP" --strip-all "$OUT"/apk/lib/arm64-v8a/*.so  # mod: was --strip-debug
+ cp "$OUT/base.apk" "$OUT/unsigned.apk"
+ (cd "$OUT/dex" && zip -q -X "$OUT/unsigned.apk" classes.dex)
+ (cd "$OUT/apk" && zip -q -X -r "$OUT/unsigned.apk" lib assets)
+diff --git a/shell/main.cpp b/shell/main.cpp
+index fc3fb11..51e619f 100644
+--- a/shell/main.cpp
++++ b/shell/main.cpp
+@@ -261,15 +261,55 @@ static LRESULT CALLBACK dragging(HWND list, UINT msg, WPARAM wp, LPARAM lp, UINT
+     }
+     if (msg == WM_PAINT && GetTickCount64() >= g_loaded_by) SetTimer(list, kLook, 1000, nullptr);
+     // On a tablet the desktop was seen with names alone: the list had lost its pictures. It gets those back that it had.
+-    if (msg == WM_PAINT) {
++    // The loss itself is stopped too: a clear of the normal image list is refused while a list with
++    // pictures is known, and a list that is already gone is put back before the paint, not after it.
++    {
+         static IUnknown *pictures;
+-        auto *now = reinterpret_cast<IUnknown *>(DefSubclassProc(list, LVM_GETIMAGELIST, LVSIL_NORMAL, 0));
+-        if (now && now != pictures) {
+-            now->AddRef();
+-            if (pictures) pictures->Release();
+-            pictures = now;
+-        } else if (!now && pictures) {
+-            PostMessageW(list, LVM_SETIMAGELIST, LVSIL_NORMAL, reinterpret_cast<LPARAM>(pictures));
++        if (msg == LVM_SETIMAGELIST && wp == LVSIL_NORMAL) {
++            auto *next = reinterpret_cast<IUnknown *>(lp);
++            const int count = next ? ImageList_GetImageCount(reinterpret_cast<HIMAGELIST>(next)) : 0;
++            if (count > 0 && next != pictures) {
++                next->AddRef();
++                if (pictures) pictures->Release();
++                pictures = next;
++            } else if (count == 0) {
++                // Never let the pictures go: not for a scale change, not for a reload that may
++                // never finish. Whatever list with pictures is there now is kept, even if it
++                // was never seen on a paint before.
++                if (!pictures) {
++                    auto *now = reinterpret_cast<IUnknown *>(DefSubclassProc(list, LVM_GETIMAGELIST, LVSIL_NORMAL, 0));
++                    if (now && ImageList_GetImageCount(reinterpret_cast<HIMAGELIST>(now)) > 0) {
++                        now->AddRef();
++                        pictures = now;
++                    }
++                }
++                if (pictures) return reinterpret_cast<LRESULT>(pictures);
++            }
++        }
++        // A display scale change makes the shell drop the list to reload the pictures at the new
++        // size, and that reload may never finish here, leaving names alone. Keep the pictures that
++        // there are, ask the shell to re-extract its icons, and watch the list while it settles.
++        if (msg == WM_SETTINGCHANGE || msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED) {
++            g_loaded_by = GetTickCount64() + 15000;
++            SetTimer(list, kLook, 400, nullptr);
++            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
++            auto *now = reinterpret_cast<IUnknown *>(DefSubclassProc(list, LVM_GETIMAGELIST, LVSIL_NORMAL, 0));
++            if ((!now || ImageList_GetImageCount(reinterpret_cast<HIMAGELIST>(now)) == 0) && pictures) {
++                DefSubclassProc(list, LVM_SETIMAGELIST, LVSIL_NORMAL, reinterpret_cast<LPARAM>(pictures));
++                InvalidateRect(list, nullptr, TRUE);
++            }
++        }
++        if (msg == WM_PAINT) {
++            auto *now = reinterpret_cast<IUnknown *>(DefSubclassProc(list, LVM_GETIMAGELIST, LVSIL_NORMAL, 0));
++            const int count = now ? ImageList_GetImageCount(reinterpret_cast<HIMAGELIST>(now)) : 0;
++            if (count > 0 && now != pictures) {
++                now->AddRef();
++                if (pictures) pictures->Release();
++                pictures = now;
++            } else if (count == 0 && pictures) {
++                DefSubclassProc(list, LVM_SETIMAGELIST, LVSIL_NORMAL, reinterpret_cast<LPARAM>(pictures));
++                InvalidateRect(list, nullptr, TRUE);
++            }
+         }
+     }
+     if (msg != WM_LBUTTONDOWN) return DefSubclassProc(list, msg, wp, lp);
+@@ -308,8 +348,8 @@ static void CALLBACK space_icons(HWND progman, UINT, UINT_PTR timer, DWORD) {
+     SetWindowSubclass(list, dragging, 2, 0);
+     g_loaded_by = GetTickCount64() + 15000;
+     SetTimer(list, kLook, 400, nullptr);
+-    if (ui::px(96) == 96) return;
+     SetWindowSubclass(list, spacing, 1, 0);
++    if (ui::px(96) == 96) return;
+     SendMessageW(list, WM_SETTINGCHANGE, 0, 0);
+     SendMessageW(list, LVM_ARRANGE, LVA_DEFAULT, 0);
+ }

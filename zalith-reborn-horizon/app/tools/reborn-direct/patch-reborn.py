@@ -311,6 +311,48 @@ def find_smali(decoded, relpath):
     return hits[0]
 
 
+def glue_smali_root(decoded):
+    """Dex root for NEW glue classes: the sparsest one.
+
+    Run #13 Plant failed 'Unsigned short value out of range: 65563':
+    the primary dex already holds 65531 method refs (limit 65535),
+    so HorizonHelper beside AbstractPlatformHelper overflowed it.
+    classes2 is nearly as full (65407); classes3 holds only 2760.
+    New classes therefore go to the root with fewest smali files,
+    never beside their anchor class.
+    """
+    roots = []
+    for entry in sorted(os.listdir(decoded)):
+        path = os.path.join(decoded, entry)
+        if entry.startswith("smali") and os.path.isdir(path):
+            n = sum(1 for _, _, files in os.walk(path)
+                    for f in files if f.endswith(".smali"))
+            roots.append((n, entry))
+    if not roots:
+        fail("no smali root in decoded tree")
+    roots.sort()
+    print(f"patch-reborn: glue dex root {roots[0][1]} "
+          f"({roots[0][0]} classes; all roots {roots})")
+    return os.path.join(decoded, roots[0][1])
+
+
+def write_glue_class(decoded, relpath, content):
+    """Write a new glue class into the sparsest dex root, removing
+    any stale copy another root may hold from an earlier patch run
+    (duplicate class definitions fail the rebuild)."""
+    dest = os.path.join(glue_smali_root(decoded), relpath)
+    for entry in sorted(os.listdir(decoded)):
+        if entry.startswith("smali"):
+            stale = os.path.join(decoded, entry, relpath)
+            if stale != dest and os.path.isfile(stale):
+                os.remove(stale)
+                print(f"patch-reborn: removed stale glue copy {stale}")
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with open(dest, "w", encoding="utf-8") as fh:
+        fh.write(content.strip() + "\n")
+    return dest
+
+
 def split_methods(text):
     """Yield (start, end, header_line, body_lines) for each .method block."""
     lines = text.splitlines(keepends=True)
@@ -1525,19 +1567,14 @@ def patch_horizon_platform(decoded):
         print("patch-reborn: Horizon badge icon patched")
         count("horizon_platform_icon")
 
-    # 4. Glue classes beside AbstractPlatformHelper's smali root.
-    helper_anchor = find_smali(
-        decoded,
-        "com/movtery/zalithlauncher/feature/download/platform/"
-        "AbstractPlatformHelper.smali")
-    horizon_dir = os.path.join(os.path.dirname(helper_anchor), "horizon")
-    os.makedirs(horizon_dir, exist_ok=True)
-    with open(os.path.join(horizon_dir, "HorizonHelper.smali"),
-              "w", encoding="utf-8") as fh:
-        fh.write(HORIZON_HELPER_SMALI.strip() + "\n")
-    with open(os.path.join(horizon_dir, "HorizonHelper$DownloadRunnable.smali"),
-              "w", encoding="utf-8") as fh:
-        fh.write(HORIZON_DOWNLOAD_RUNNABLE_SMALI.strip() + "\n")
+    # 4. Glue classes in the sparsest dex root (primary dex is at
+    #    65531/65535 method refs; beside the anchor overflowed it).
+    base = ("com/movtery/zalithlauncher/feature/download/platform/"
+            "horizon/")
+    write_glue_class(decoded, base + "HorizonHelper.smali",
+                     HORIZON_HELPER_SMALI)
+    write_glue_class(decoded, base + "HorizonHelper$DownloadRunnable.smali",
+                     HORIZON_DOWNLOAD_RUNNABLE_SMALI)
     print("patch-reborn: HorizonHelper glue written")
     count("horizon_helper_glue")
 
@@ -1962,10 +1999,11 @@ def patch_grab_visibility(decoded):
 
 
 def write_horizon_activity(decoded):
-    main = find_smali(decoded, "net/kdt/pojavlaunch/MainActivity.smali")
-    dest = os.path.join(os.path.dirname(main), "HorizonActivity.smali")
-    with open(dest, "w", encoding="utf-8") as fh:
-        fh.write(HORIZON_ACTIVITY_SMALI.strip() + "\n")
+    # Sparsest dex root, not beside MainActivity (classes2 is at
+    # 65407/65535 method refs; the activity glue would risk it).
+    dest = write_glue_class(decoded,
+                            "net/kdt/pojavlaunch/HorizonActivity.smali",
+                            HORIZON_ACTIVITY_SMALI)
     print(f"patch-reborn: HorizonActivity glue written: {dest}")
     count("horizon_activity_glue")
 

@@ -5,7 +5,8 @@ ap=argparse.ArgumentParser(); ap.add_argument("--apk",required=True); a=ap.parse
 z=zipfile.ZipFile(a.apk); names=z.namelist()
 bad=[n for n in names if OLD.decode() in n]
 if bad: sys.exit(f"verify: FAIL old version in entry names {bad}")
-if not any(n.endswith(".so") for n in names): sys.exit("verify: FAIL no engine .so")
+if not any(n.endswith("libminecraft.so") for n in names): sys.exit("verify: FAIL nightly engine libminecraft.so missing")
+if any("libhorizon_android.so" in n for n in names): sys.exit("verify: FAIL old engine libhorizon_android.so remains")
 if not any("horizon-facts-26.4.1.zip" in n for n in names): sys.exit("verify: FAIL facts 26.4.1 missing")
 dexbad=[]
 for n in names:

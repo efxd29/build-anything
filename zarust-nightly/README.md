@@ -19,9 +19,16 @@ tanpa portingan orang lain.
 - Workflow sendiri `.github/workflows/zarust-nightly.yml`,
   artifact saja `ZaRust-nightly-<nomor>.apk`, TIDAK publish,
   server tidak disentuh, workflow ZaRust lama tidak diubah.
-- Signing: keystore ZaRust repo + secret
-  `ZARUST_KEYSTORE_PASSWORD` kalau ada; tanpa itu artifact
-  unsigned test saja, tidak bisa install menimpa ZaRust.
+- Signing: WAJIB pakai key ZaRust asli yang sudah ada
+  (`scrcpy-remote-mod/zarust/zarust.jks.b64` di branch `zarust`,
+  alias `zarust`, cert SHA-256 `BE:D0:9B:5F…7B:60:A8`), diambil
+  sparse-checkout dari branch itu karena workflow ini jalan di
+  `main`. Key TIDAK pernah diregenerasi. Password dari secret
+  `ZARUST_KEYSTORE_PASSWORD` kalau ada; kalau tidak, diekstrak
+  runtime dari patch build ZaRust yang sudah ada di branch
+  `zarust` ke file temp privat (tidak dicetak, tidak ditulis di
+  project ini). Tidak ada unsigned fallback: signing gagal =
+  build gagal, artifact tidak terbit.
 - Jujur belum terbukti: tombol overlay in-game (kontrol sentuh
   ZaRust lama ada di engine lama, engine nightly original punya
   touch upstream sendiri yang di patch 0001 dibuat inert demi

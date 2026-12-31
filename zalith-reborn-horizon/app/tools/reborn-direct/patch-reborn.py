@@ -1926,9 +1926,23 @@ HORIZON_ACTIVITY_SMALI = r"""
     invoke-virtual {v1, v2}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->setBackgroundColor(I)V
     :cond_add
     const/4 v1, -0x1
-    new-instance v2, Landroid/view/ViewGroup$LayoutParams;
-    invoke-direct {v2, v1, v1}, Landroid/view/ViewGroup$LayoutParams;-><init>(II)V
-    invoke-virtual {p0, v0, v2}, Lnet/kdt/pojavlaunch/HorizonActivity;->addContentView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
+    new-instance v2, Landroid/widget/FrameLayout$LayoutParams;
+    invoke-direct {v2, v1, v1}, Landroid/widget/FrameLayout$LayoutParams;-><init>(II)V
+    # ZaRust/original structure: controls are the topmost layer over
+    # the game surface (original activity_game.xml: ControlLayout
+    # over MinecraftGLSurface, Touchpad translationZ=2dp). Attach
+    # to the decor view itself (not the content parent under the
+    # NativeActivity SurfaceView) and lift with translationZ +
+    # elevation so the surface can never cover the buttons.
+    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getWindow()Landroid/view/Window;
+    move-result-object v1
+    invoke-virtual {v1}, Landroid/view/Window;->getDecorView()Landroid/view/View;
+    move-result-object v1
+    check-cast v1, Landroid/view/ViewGroup;
+    invoke-virtual {v1, v0, v2}, Landroid/view/ViewGroup;->addView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
+    const v1, 0x42c80000
+    invoke-virtual {v0, v1}, Landroid/widget/FrameLayout;->setTranslationZ(F)V
+    invoke-virtual {v0, v1}, Landroid/widget/FrameLayout;->setElevation(F)V
     :cond_front
     invoke-virtual {v0}, Landroid/widget/FrameLayout;->bringToFront()V
     invoke-virtual {v0}, Landroid/widget/FrameLayout;->requestLayout()V
@@ -2144,7 +2158,7 @@ HORIZON_ACTIVITY_SMALI = r"""
     const/16 v1, 0x8
     invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setVisibility(I)V
     invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->showControls()V
-    return-void
+    goto :goto_0
     :cond_0
     iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->progressBox:Landroid/widget/LinearLayout;
     const/4 v3, 0x0
@@ -2165,6 +2179,7 @@ HORIZON_ACTIVITY_SMALI = r"""
     move-exception v0
     :goto_0
     :cond_2
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->showControls()V
     iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->handler:Landroid/os/Handler;
     const-wide/16 v1, 0xc8
     invoke-virtual {v0, p0, v1, v2}, Landroid/os/Handler;->postDelayed(Ljava/lang/Runnable;J)Z

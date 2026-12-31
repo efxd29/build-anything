@@ -362,12 +362,25 @@ with zipfile.ZipFile(a.out, "w") as zout:
         zi.external_attr = 0o644 << 16
         zout.writestr(zi, data)
 
-# hard audit: no old version anywhere, 26.4.1 parts present
+# hard audit: no old version in the LAUNCHER, 26.4.1 parts present+whole.
+# The nightly engine/facts are original 26.4.1 parts: never modified and
+# never content-scanned for the old version (run #3 flagged libminecraft.so
+# itself -- its own binary legitimately contains those bytes). Entry NAMES
+# are still checked for every entry, launcher contents fully checked.
+NEW_PARTS = {"lib/arm64-v8a/libminecraft.so", f"assets/horizon-facts-{NEW}.zip"}
 z = zipfile.ZipFile(a.out)
 for n in z.namelist():
+    if OLD in n:
+        fail(f"old version remains in entry name {n}")
+    if n in NEW_PARTS:
+        continue
     data = z.read(n)
-    if OLD.encode() in data or OLD.encode("utf-16-le") in data or OLD in n:
-        fail(f"old version remains in {n}")
+    if OLD.encode() in data or OLD.encode("utf-16-le") in data:
+        fail(f"old version remains in launcher entry {n}")
+if z.read("lib/arm64-v8a/libminecraft.so") != lib_bytes:
+    fail("engine 26.4.1 not byte-identical after plant")
+if z.read(f"assets/horizon-facts-{NEW}.zip") != facts_bytes:
+    fail("facts 26.4.1 not byte-identical after plant")
 for need in ("lib/arm64-v8a/libminecraft.so", f"assets/horizon-facts-{NEW}.zip",
              "resources.arsc", "AndroidManifest.xml"):
     if need not in z.namelist():
@@ -377,4 +390,4 @@ for s in (NATIVE, LIB_META, VM):
     if s.encode("utf-16-le") not in man:
         fail(f"manifest missing {s}")
 print(f"plant: OK kept {kept} entries untouched-by-rebuild, removed {removed}, "
-      f"engine+facts {NEW} planted, old version clean total")
+      f"engine+facts {NEW} planted byte-identical, launcher old-version clean")

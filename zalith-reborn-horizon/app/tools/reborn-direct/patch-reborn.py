@@ -648,6 +648,8 @@ HORIZON_HELPER_SMALI = r'''
 # (horizon-mods registry index, same as the official Horizon
 # launcher) behind Reborn's original Download menus. No menu is
 # added or changed; kinds land in their original tabs.
+# Register note: .locals is sized to the v-registers actually
+# used so p-registers stay <= v15 for invoke-* (non-range).
 
 .field private static cachedIndex:Lorg/json/JSONObject;
 
@@ -876,7 +878,7 @@ HORIZON_HELPER_SMALI = r'''
 .end method
 
 .method private static buildInfo(Lorg/json/JSONObject;Lcom/movtery/zalithlauncher/feature/download/enums/Classify;)Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;
-    .locals 16
+    .locals 13
     new-instance v0, Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;
     move-object v1, p1
     sget-object v2, Lcom/movtery/zalithlauncher/feature/download/enums/Platform;->CURSEFORGE:Lcom/movtery/zalithlauncher/feature/download/enums/Platform;
@@ -945,7 +947,7 @@ HORIZON_HELPER_SMALI = r'''
 .end method
 
 .method private searchClassify(Lcom/movtery/zalithlauncher/feature/download/enums/Classify;Lcom/movtery/zalithlauncher/feature/download/Filters;Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;)Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;
-    .locals 14
+    .locals 11
     invoke-static {}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->projects()Lorg/json/JSONArray;
     move-result-object v0
     invoke-virtual {p2}, Lcom/movtery/zalithlauncher/feature/download/Filters;->getName()Ljava/lang/String;
@@ -1111,7 +1113,7 @@ HORIZON_HELPER_SMALI = r'''
 .end method
 
 .method private static buildVersion(Lorg/json/JSONObject;Lorg/json/JSONObject;)Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;
-    .locals 14
+    .locals 12
     new-instance v0, Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;
     const-string v1, "id"
     invoke-virtual {p0, v1}, Lorg/json/JSONObject;->optString(Ljava/lang/String;)Ljava/lang/String;

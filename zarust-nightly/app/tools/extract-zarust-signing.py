@@ -9,7 +9,11 @@ key living in the public build repo on 2026-12-09; the key must
 never be regenerated (a new key forces uninstall).
 
 This tool only reads that existing patch at CI runtime and writes
-the password to a private temp file for apksigner (--ks-pass file:).
+the password to a private temp file for apksigner. The workflow
+points both --ks-pass file: and --key-pass file: at that same
+file, and apksigner reads one line per password, so the file
+carries the (identical) store/key password on two lines; a
+one-line file hits EOF on the key password.
 The password is never printed, never written into this project,
 and never committed anywhere new. If the secret
 ZARUST_KEYSTORE_PASSWORD is set, the workflow uses that instead
@@ -67,8 +71,12 @@ if key_alias != "zarust":
 
 fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 try:
-    os.write(fd, (store_password + "\n").encode())
+    # Two lines: line 1 = keystore password, line 2 = key password.
+    # apksigner consumes one line per file: password from the same
+    # file; one line only = EOF on the key password.
+    os.write(fd, (store_password + "\n" + key_password + "\n").encode())
 finally:
     os.close(fd)
 print("extract-zarust-signing: OK existing ZaRust signing password "
-      "written to private temp file (alias zarust, value not printed)")
+      "written to private temp file, two lines for ks/key "
+      "(alias zarust, value not printed)")

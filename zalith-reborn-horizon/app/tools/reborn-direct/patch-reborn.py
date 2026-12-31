@@ -1786,11 +1786,91 @@ HORIZON_ACTIVITY_SMALI = r"""
     return-void
 .end method
 
+# Mirror of original Tools.getDisplayMetrics(BaseActivity) +
+# Tools.updateWindowSize, which BaseActivity.onCreate/
+# onConfigurationChanged run in the original game activity.
+# HorizonActivity is a NativeActivity in process :game, so that
+# init never runs here and Tools.currentDisplayMetrics stays null;
+# ControlLayout.loadLayout -> Gson -> ControlData.<clinit> ->
+# Tools.dpToPx then NPEs (Ben crash 2026-12-31, ZalithReborn-14).
+# Must run before any control class is touched.
+.method private initDisplayMetrics()V
+    .locals 4
+    new-instance v0, Landroid/util/DisplayMetrics;
+    invoke-direct {v0}, Landroid/util/DisplayMetrics;-><init>()V
+    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->isInMultiWindowMode()Z
+    move-result v1
+    if-nez v1, :cond_res
+    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->isInPictureInPictureMode()Z
+    move-result v1
+    if-nez v1, :cond_res
+    sget v1, Landroid/os/Build$VERSION;->SDK_INT:I
+    const/16 v2, 0x1e
+    if-lt v1, v2, :cond_old
+    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getDisplay()Landroid/view/Display;
+    move-result-object v1
+    if-eqz v1, :cond_res
+    invoke-virtual {v1, v0}, Landroid/view/Display;->getRealMetrics(Landroid/util/DisplayMetrics;)V
+    goto :goto_notch
+    :cond_old
+    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getWindowManager()Landroid/view/WindowManager;
+    move-result-object v1
+    invoke-interface {v1}, Landroid/view/WindowManager;->getDefaultDisplay()Landroid/view/Display;
+    move-result-object v1
+    invoke-virtual {v1, v0}, Landroid/view/Display;->getRealMetrics(Landroid/util/DisplayMetrics;)V
+    :goto_notch
+    invoke-static {}, Lcom/movtery/zalithlauncher/setting/AllSettings;->getIgnoreNotchLauncher()Lcom/movtery/zalithlauncher/setting/unit/BooleanSettingUnit;
+    move-result-object v1
+    invoke-virtual {v1}, Lcom/movtery/zalithlauncher/setting/unit/BooleanSettingUnit;->getValue()Ljava/lang/Boolean;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/Boolean;->booleanValue()Z
+    move-result v1
+    if-nez v1, :cond_store
+    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getResources()Landroid/content/res/Resources;
+    move-result-object v1
+    invoke-virtual {v1}, Landroid/content/res/Resources;->getConfiguration()Landroid/content/res/Configuration;
+    move-result-object v1
+    iget v1, v1, Landroid/content/res/Configuration;->orientation:I
+    const/4 v2, 0x1
+    if-ne v1, v2, :cond_width
+    iget v1, v0, Landroid/util/DisplayMetrics;->heightPixels:I
+    sget v2, Lcom/movtery/zalithlauncher/setting/AllStaticSettings;->notchSize:I
+    sub-int/2addr v1, v2
+    iput v1, v0, Landroid/util/DisplayMetrics;->heightPixels:I
+    goto :cond_store
+    :cond_width
+    iget v1, v0, Landroid/util/DisplayMetrics;->widthPixels:I
+    sget v2, Lcom/movtery/zalithlauncher/setting/AllStaticSettings;->notchSize:I
+    sub-int/2addr v1, v2
+    iput v1, v0, Landroid/util/DisplayMetrics;->widthPixels:I
+    goto :cond_store
+    :cond_res
+    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getResources()Landroid/content/res/Resources;
+    move-result-object v0
+    invoke-virtual {v0}, Landroid/content/res/Resources;->getDisplayMetrics()Landroid/util/DisplayMetrics;
+    move-result-object v0
+    :cond_store
+    sput-object v0, Lnet/kdt/pojavlaunch/Tools;->currentDisplayMetrics:Landroid/util/DisplayMetrics;
+    iget v1, v0, Landroid/util/DisplayMetrics;->widthPixels:I
+    sput v1, Lorg/lwjgl/glfw/CallbackBridge;->physicalWidth:I
+    iget v1, v0, Landroid/util/DisplayMetrics;->heightPixels:I
+    sput v1, Lorg/lwjgl/glfw/CallbackBridge;->physicalHeight:I
+    return-void
+.end method
+
+.method public onConfigurationChanged(Landroid/content/res/Configuration;)V
+    .locals 0
+    invoke-super {p0, p1}, Landroid/app/NativeActivity;->onConfigurationChanged(Landroid/content/res/Configuration;)V
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->initDisplayMetrics()V
+    return-void
+.end method
+
 .method protected onCreate(Landroid/os/Bundle;)V
     .locals 8
     invoke-super {p0, p1}, Landroid/app/NativeActivity;->onCreate(Landroid/os/Bundle;)V
     invoke-static {p0}, Lnet/kdt/pojavlaunch/Tools;->setFullscreen(Landroid/app/Activity;)V
     invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->applyNotch()V
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->initDisplayMetrics()V
     invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getWindow()Landroid/view/Window;
     move-result-object v0
     const/16 v1, 0x80

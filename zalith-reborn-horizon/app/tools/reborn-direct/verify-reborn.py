@@ -85,6 +85,15 @@ def main():
         fail("official Horizon registry URL missing from menu dex")
     print("verify-reborn: Horizon download platform in dex")
 
+    # HorizonActivity must init Tools.currentDisplayMetrics itself
+    # (NativeActivity in :game never runs BaseActivity's init);
+    # without it ControlLayout.loadLayout crashes in
+    # ControlData.<clinit> -> Tools.dpToPx NPE (Ben 2026-12-31).
+    if b"initDisplayMetrics" not in dex:
+        fail("HorizonActivity.initDisplayMetrics missing from dex; "
+             "controls would crash on null currentDisplayMetrics")
+    print("verify-reborn: HorizonActivity display-metrics init in dex")
+
     # Old shell total-removed (Ben 2026-12-31): its menu/account/
     # download strings must not exist in the engine .so. Play boots
     # Horizon directly, no intermediate page.

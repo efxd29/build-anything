@@ -1904,7 +1904,7 @@ HORIZON_ACTIVITY_SMALI = r"""
 # fall through (FLAG_NOT_TOUCH_MODAL + HorizonControlLayout
 # returning false) to the game window's native input queue.
 .method private addOverlay()V
-    .locals 6
+    .locals 7
     iget-boolean v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayAdded:Z
     if-nez v0, :cond_done
     iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayRoot:Landroid/widget/FrameLayout;
@@ -1912,10 +1912,11 @@ HORIZON_ACTIVITY_SMALI = r"""
     :try_start_0
     new-instance v1, Landroid/view/WindowManager$LayoutParams;
     const/4 v2, -0x1
-    const/16 v3, 0x3eb
-    const/16 v4, 0x328
-    const/4 v5, -0x3
-    invoke-direct {v1, v2, v2, v3, v4, v5}, Landroid/view/WindowManager$LayoutParams;-><init>(IIIII)V
+    const/4 v3, -0x1
+    const/16 v4, 0x3eb
+    const/16 v5, 0x328
+    const/4 v6, -0x3
+    invoke-direct/range {v1 .. v6}, Landroid/view/WindowManager$LayoutParams;-><init>(IIIII)V
     const/16 v2, 0x33
     iput v2, v1, Landroid/view/WindowManager$LayoutParams;->gravity:I
     const/4 v2, 0x1

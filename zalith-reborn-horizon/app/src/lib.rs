@@ -1437,6 +1437,30 @@ fn android_main(app: AndroidApp) {
     let options_path = folders.game_dir.join("options.txt");
     if !options_path.is_file() {
         let _ = fs::write(&options_path, "renderDistance:8\nsimulationDistance:8\n");
+    } else if !folders.game_dir.join(".phone-defaults-v2").is_file() {
+        // One-time migration: phones that first ran ZalithReborn-10
+        // already have an options.txt with the desktop 12/12 chunk
+        // distances, so the seed above never applied and entering a
+        // world dies at Loading terrain. Clamp only values above 8
+        // once; after the marker exists the player's own settings
+        // in the original menu are respected untouched.
+        if let Ok(text) = fs::read_to_string(&options_path) {
+            let clamped: Vec<String> = text
+                .lines()
+                .map(|line| {
+                    for key in ["renderDistance:", "simulationDistance:"] {
+                        if let Some(value) = line.strip_prefix(key)
+                            && value.trim().parse::<i64>().unwrap_or(0) > 8
+                        {
+                            return format!("{key}8");
+                        }
+                    }
+                    line.to_string()
+                })
+                .collect();
+            let _ = fs::write(&options_path, clamped.join("\n") + "\n");
+        }
+        let _ = fs::write(folders.game_dir.join(".phone-defaults-v2"), "8/8\n");
     }
     write_input_readme(&folders);
     log_line(&format!(

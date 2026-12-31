@@ -115,11 +115,10 @@ What it does, in order:
    items no longer appear).
 
 5f. Version grass-block icon (Ben 2026-12-31): res/drawable/
-   ic_minecraft is replaced with Ben's own image file byte-for-byte
-   (version-icon.jpg beside this script; the supplied file is JPEG
-   data despite its .png name, so only the extension changes to
-   .jpg -- zero resize/re-encode/modification, SHA-256 pinned and
-   verified before and after the copy).
+   ic_minecraft is Ben's own grass-block image with the white
+   background made transparent (he complained the white was still
+   there 2026-12-31 14:02; grass pixels unchanged, version-icon.png
+   beside this script, SHA-256 pinned before and after the copy).
 
 6. Plant the engine: lib/arm64-v8a/libminecraft.so (verified ELF64
    little-endian AArch64) and assets/horizon-facts-26.4.1.zip (the
@@ -1617,13 +1616,14 @@ def patch_java_remnants_gone(decoded):
 
 
 
-# Ben's own version grass-block image, byte-for-byte (2026-12-31:
-# "jgn lu ubah ubah sama sekali lagi gambarnya ... gk ada modifikasi
-# sdikit pun"). The supplied file is JPEG data (1280x1280) despite
-# its .png name, so it is planted as ic_minecraft.jpg: renaming the
-# extension only, bytes identical, hash pinned.
+# Ben's own version grass-block image. Planted byte-for-byte until
+# 2026-12-31 14:02, when Ben complained the white background was
+# still there ("itu knp masih ada putihnya grassblock"). The white
+# background is now transparent: only the near-white background
+# connected to the edges became alpha, grass pixels unchanged.
+# version-icon.png beside this script, hash pinned.
 BEN_VERSION_ICON_SHA256 = (
-    "c0ae1cc19efa58e7cd678f748f3989e4b571d57910d46edc58fe1dc628932f3e"
+    "74f2af825a49bb1cbe4c1d80795f20ca69857f351347bcc6f72cfcee00a964fc"
 )
 
 
@@ -1637,7 +1637,7 @@ def _sha256_file(path):
 
 def patch_version_icon(decoded):
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "version-icon.jpg")
+                       "version-icon.png")
     if not os.path.isfile(src):
         fail(f"Ben version icon missing beside patch script: {src}")
     src_hash = _sha256_file(src)
@@ -1646,21 +1646,20 @@ def patch_version_icon(decoded):
              f"{BEN_VERSION_ICON_SHA256}; refusing to plant a "
              "modified image")
     drawable = os.path.join(decoded, "res", "drawable")
-    old_png = os.path.join(drawable, "ic_minecraft.png")
-    dest = os.path.join(drawable, "ic_minecraft.jpg")
-    if not os.path.isfile(old_png) and not os.path.isfile(dest):
+    dest = os.path.join(drawable, "ic_minecraft.png")
+    old_jpg = os.path.join(drawable, "ic_minecraft.jpg")
+    if not os.path.isfile(dest) and not os.path.isfile(old_jpg):
         fail("res/drawable/ic_minecraft.png missing; audited version "
              "icon not found, refusing to guess")
-    # copyfile is a byte copy: no resize, no re-encode, no rebuild.
     shutil.copyfile(src, dest)
-    if os.path.isfile(old_png):
-        os.remove(old_png)
+    if os.path.isfile(old_jpg):
+        os.remove(old_jpg)
     dest_hash = _sha256_file(dest)
     if dest_hash != BEN_VERSION_ICON_SHA256:
         fail(f"planted version icon hash {dest_hash} != Ben's "
              f"{BEN_VERSION_ICON_SHA256}")
-    print("patch-reborn: version icon replaced with Ben's image "
-          f"byte-for-byte (sha256 {dest_hash})")
+    print("patch-reborn: version icon replaced with Ben's image, "
+          f"white background transparent (sha256 {dest_hash})")
     count("version_icon_ben_exact")
 
 
@@ -1743,6 +1742,31 @@ def strip_and_plant(decoded, lib_path, facts_path):
     report["stripped_uncompressed_bytes"] = removed_bytes
 
 
+HORIZON_CONTROL_LAYOUT_SMALI = r"""
+.class public Lnet/kdt/pojavlaunch/HorizonControlLayout;
+.super Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;
+.source "HorizonControlLayout.java"
+
+.method public constructor <init>(Landroid/content/Context;)V
+    .locals 0
+    invoke-direct {p0, p1}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;-><init>(Landroid/content/Context;)V
+    return-void
+.end method
+
+# Original ControlLayout.onTouchEvent consumes every touch. In the
+# overlay window that would swallow title/menu taps before they can
+# fall through (FLAG_NOT_TOUCH_MODAL) to the game window behind.
+# Buttons are children and still consume their own touches first;
+# only touches that hit no button reach here, and those belong to
+# the game (touch-as-mouse in the native input queue).
+.method public onTouchEvent(Landroid/view/MotionEvent;)Z
+    .locals 1
+    const/4 v0, 0x0
+    return v0
+.end method
+"""
+
+
 HORIZON_ACTIVITY_SMALI = r"""
 .class public Lnet/kdt/pojavlaunch/HorizonActivity;
 .super Landroid/app/NativeActivity;
@@ -1754,6 +1778,10 @@ HORIZON_ACTIVITY_SMALI = r"""
 .field private progressBox:Landroid/widget/LinearLayout;
 .field private progressText:Landroid/widget/TextView;
 .field private progressBar:Landroid/widget/ProgressBar;
+.field private controlLayout:Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;
+.field private overlayRoot:Landroid/widget/FrameLayout;
+.field private overlayAdded:Z
+.field private progressDone:Z
 
 .method public constructor <init>()V
     .locals 0
@@ -1865,6 +1893,102 @@ HORIZON_ACTIVITY_SMALI = r"""
     return-void
 .end method
 
+# The original Zalith overlay cannot live in the NativeActivity
+# window: NativeActivity takes over that window's input queue for
+# the native engine (Window.takeInputQueue), so Java views added
+# there never receive touches, and the game surface covers them
+# (Ben, ZalithReborn-15: no overlay buttons at all). The overlay
+# therefore goes in its own attached window above the game, like
+# banners over NativeActivity games: original ControlLayout and
+# buttons, drawn and touchable, while touches that hit no button
+# fall through (FLAG_NOT_TOUCH_MODAL + HorizonControlLayout
+# returning false) to the game window's native input queue.
+.method private addOverlay()V
+    .locals 6
+    iget-boolean v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayAdded:Z
+    if-nez v0, :cond_done
+    iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayRoot:Landroid/widget/FrameLayout;
+    if-eqz v0, :cond_done
+    :try_start_0
+    new-instance v1, Landroid/view/WindowManager$LayoutParams;
+    const/4 v2, -0x1
+    const/16 v3, 0x3eb
+    const/16 v4, 0x328
+    const/4 v5, -0x3
+    invoke-direct {v1, v2, v2, v3, v4, v5}, Landroid/view/WindowManager$LayoutParams;-><init>(IIIII)V
+    const/16 v2, 0x33
+    iput v2, v1, Landroid/view/WindowManager$LayoutParams;->gravity:I
+    const/4 v2, 0x1
+    iput v2, v1, Landroid/view/WindowManager$LayoutParams;->layoutInDisplayCutoutMode:I
+    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getWindow()Landroid/view/Window;
+    move-result-object v2
+    invoke-virtual {v2}, Landroid/view/Window;->getDecorView()Landroid/view/View;
+    move-result-object v2
+    invoke-virtual {v2}, Landroid/view/View;->getWindowToken()Landroid/os/IBinder;
+    move-result-object v2
+    iput-object v2, v1, Landroid/view/WindowManager$LayoutParams;->token:Landroid/os/IBinder;
+    const/16 v2, 0x1706
+    invoke-virtual {v0, v2}, Landroid/widget/FrameLayout;->setSystemUiVisibility(I)V
+    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getWindowManager()Landroid/view/WindowManager;
+    move-result-object v2
+    invoke-interface {v2, v0, v1}, Landroid/view/WindowManager;->addView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
+    const/4 v0, 0x1
+    iput-boolean v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayAdded:Z
+    :try_end_0
+    .catch Ljava/lang/Throwable; {:try_start_0 .. :try_end_0} :catch_0
+    goto :cond_done
+    :catch_0
+    move-exception v0
+    :try_start_1
+    iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayRoot:Landroid/widget/FrameLayout;
+    invoke-virtual {v0}, Landroid/widget/FrameLayout;->getParent()Landroid/view/ViewParent;
+    move-result-object v1
+    if-nez v1, :cond_done
+    const/4 v1, -0x1
+    new-instance v2, Landroid/view/ViewGroup$LayoutParams;
+    invoke-direct {v2, v1, v1}, Landroid/view/ViewGroup$LayoutParams;-><init>(II)V
+    invoke-virtual {p0, v0, v2}, Lnet/kdt/pojavlaunch/HorizonActivity;->addContentView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
+    :try_end_1
+    .catch Ljava/lang/Throwable; {:try_start_1 .. :try_end_1} :catch_1
+    goto :cond_done
+    :catch_1
+    move-exception v0
+    :cond_done
+    return-void
+.end method
+
+.method private removeOverlay()V
+    .locals 2
+    iget-boolean v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayAdded:Z
+    if-eqz v0, :cond_done
+    const/4 v0, 0x0
+    iput-boolean v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayAdded:Z
+    :try_start_0
+    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getWindowManager()Landroid/view/WindowManager;
+    move-result-object v0
+    iget-object v1, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayRoot:Landroid/widget/FrameLayout;
+    invoke-interface {v0, v1}, Landroid/view/WindowManager;->removeView(Landroid/view/View;)V
+    :try_end_0
+    .catch Ljava/lang/Throwable; {:try_start_0 .. :try_end_0} :catch_0
+    goto :cond_done
+    :catch_0
+    move-exception v0
+    :cond_done
+    return-void
+.end method
+
+.method private showControls()V
+    .locals 2
+    const/4 v0, 0x1
+    invoke-static {v0}, Lorg/lwjgl/glfw/CallbackBridge;->onGrabStateChanged(Z)V
+    iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->controlLayout:Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;
+    if-eqz v0, :cond_done
+    const/4 v1, 0x1
+    invoke-virtual {v0, v1}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->setControlVisible(Z)V
+    :cond_done
+    return-void
+.end method
+
 .method protected onCreate(Landroid/os/Bundle;)V
     .locals 8
     invoke-super {p0, p1}, Landroid/app/NativeActivity;->onCreate(Landroid/os/Bundle;)V
@@ -1875,60 +1999,60 @@ HORIZON_ACTIVITY_SMALI = r"""
     move-result-object v0
     const/16 v1, 0x80
     invoke-virtual {v0, v1}, Landroid/view/Window;->addFlags(I)V
+    const/4 v3, -0x1
+    new-instance v4, Landroid/view/ViewGroup$LayoutParams;
+    invoke-direct {v4, v3, v3}, Landroid/view/ViewGroup$LayoutParams;-><init>(II)V
     # Original Zalith controls, exactly as MainActivity loads them:
     # ControlLayout + loadLayout(null) = the player's default control
     # file (or bundled default.json), toggleControlVisible once.
-    new-instance v0, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;
-    invoke-direct {v0, p0}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;-><init>(Landroid/content/Context;)V
+    # Any failure loading the player's file falls back to the
+    # bundled original default.json so buttons always appear.
+    new-instance v0, Lnet/kdt/pojavlaunch/HorizonControlLayout;
+    invoke-direct {v0, p0}, Lnet/kdt/pojavlaunch/HorizonControlLayout;-><init>(Landroid/content/Context;)V
+    iput-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->controlLayout:Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;
     :try_start_0
     const/4 v1, 0x0
     invoke-virtual {v0, v1}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->loadLayout(Ljava/lang/String;)V
     :try_end_0
-    .catch Ljava/lang/Exception; {:try_start_0 .. :try_end_0} :catch_0
+    .catch Ljava/lang/Throwable; {:try_start_0 .. :try_end_0} :catch_0
     goto :goto_0
     :catch_0
+    move-exception v1
+    :try_start_1
+    const-string v1, "default.json"
+    invoke-static {p0, v1}, Lnet/kdt/pojavlaunch/customcontrols/LayoutConverter;->loadFromAssets(Landroid/content/Context;Ljava/lang/String;)Lnet/kdt/pojavlaunch/customcontrols/CustomControls;
+    move-result-object v1
+    invoke-virtual {v0, v1}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->loadLayout(Lnet/kdt/pojavlaunch/customcontrols/CustomControls;)V
+    :try_end_1
+    .catch Ljava/lang/Throwable; {:try_start_1 .. :try_end_1} :catch_1
+    goto :goto_0
+    :catch_1
     move-exception v1
     :goto_0
     invoke-virtual {v0}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->toggleControlVisible()V
     invoke-virtual {v0, p0}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->setMenuListener(Lnet/kdt/pojavlaunch/customcontrols/ControlButtonMenuListener;)V
-    # Original Touchpad (mouse look), hidden until grab like activity_game.
+    # Original Touchpad (menu mouse), hidden until switched on.
     new-instance v1, Lnet/kdt/pojavlaunch/customcontrols/mouse/Touchpad;
     invoke-direct {v1, p0}, Lnet/kdt/pojavlaunch/customcontrols/mouse/Touchpad;-><init>(Landroid/content/Context;)V
     const/16 v2, 0x8
     invoke-virtual {v1, v2}, Lnet/kdt/pojavlaunch/customcontrols/mouse/Touchpad;->setVisibility(I)V
     invoke-static {v1}, Lorg/lwjgl/glfw/CallbackBridge;->addGrabListener(Lnet/kdt/pojavlaunch/GrabListener;)V
-    # Move the engine SurfaceView inside ControlLayout, mirroring the
-    # original activity_game layout (render view inside control layout),
-    # so touches not on a button reach the game surface.
-    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getWindow()Landroid/view/Window;
-    move-result-object v2
-    invoke-virtual {v2}, Landroid/view/Window;->getDecorView()Landroid/view/View;
-    move-result-object v2
-    const v3, 0x1020002
-    invoke-virtual {v2, v3}, Landroid/view/View;->findViewById(I)Landroid/view/View;
-    move-result-object v2
-    check-cast v2, Landroid/view/ViewGroup;
-    const/4 v3, -0x1
-    new-instance v4, Landroid/view/ViewGroup$LayoutParams;
-    invoke-direct {v4, v3, v3}, Landroid/view/ViewGroup$LayoutParams;-><init>(II)V
-    if-eqz v2, :cond_1
-    invoke-virtual {v2}, Landroid/view/ViewGroup;->getChildCount()I
-    move-result v5
-    if-lez v5, :cond_1
-    const/4 v5, 0x0
-    invoke-virtual {v2, v5}, Landroid/view/ViewGroup;->getChildAt(I)Landroid/view/View;
-    move-result-object v5
-    invoke-virtual {v2, v5}, Landroid/view/ViewGroup;->removeView(Landroid/view/View;)V
-    const/4 v6, 0x0
-    invoke-virtual {v0, v5, v6, v4}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->addView(Landroid/view/View;ILandroid/view/ViewGroup$LayoutParams;)V
-    :cond_1
     invoke-virtual {v0, v1, v4}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->addView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
-    invoke-virtual {p0, v0, v4}, Lnet/kdt/pojavlaunch/HorizonActivity;->addContentView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
+    # Overlay root for its own window (see addOverlay). The engine
+    # SurfaceView stays untouched in the activity window.
+    new-instance v5, Landroid/widget/FrameLayout;
+    invoke-direct {v5, p0}, Landroid/widget/FrameLayout;-><init>(Landroid/content/Context;)V
+    iput-object v5, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayRoot:Landroid/widget/FrameLayout;
+    invoke-virtual {v5, v0, v4}, Landroid/widget/FrameLayout;->addView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
     # Visible download progress (glue): polls files/progress.txt that
-    # lib.rs writes; DONE hides it before the game starts.
+    # lib.rs writes; DONE hides it before the game starts. Starts
+    # GONE so it can never cover the game or the buttons when the
+    # resources are already downloaded.
     new-instance v0, Landroid/widget/LinearLayout;
     invoke-direct {v0, p0}, Landroid/widget/LinearLayout;-><init>(Landroid/content/Context;)V
     iput-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->progressBox:Landroid/widget/LinearLayout;
+    const/16 v1, 0x8
+    invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setVisibility(I)V
     const/4 v1, 0x1
     invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setOrientation(I)V
     const/16 v1, 0x11
@@ -1951,13 +2075,13 @@ HORIZON_ACTIVITY_SMALI = r"""
     invoke-virtual {v0, v1, v4}, Landroid/widget/LinearLayout;->addView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
     new-instance v1, Landroid/widget/ProgressBar;
     const/4 v2, 0x0
-    const v5, 0x1010078
-    invoke-direct {v1, p0, v2, v5}, Landroid/widget/ProgressBar;-><init>(Landroid/content/Context;Landroid/util/AttributeSet;I)V
+    const v6, 0x1010078
+    invoke-direct {v1, p0, v2, v6}, Landroid/widget/ProgressBar;-><init>(Landroid/content/Context;Landroid/util/AttributeSet;I)V
     iput-object v1, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->progressBar:Landroid/widget/ProgressBar;
     const/16 v2, 0x64
     invoke-virtual {v1, v2}, Landroid/widget/ProgressBar;->setMax(I)V
     invoke-virtual {v0, v1, v4}, Landroid/widget/LinearLayout;->addView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
-    invoke-virtual {p0, v0, v4}, Lnet/kdt/pojavlaunch/HorizonActivity;->addContentView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
+    invoke-virtual {v5, v0, v4}, Landroid/widget/FrameLayout;->addView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
     new-instance v0, Landroid/os/Handler;
     invoke-static {}, Landroid/os/Looper;->getMainLooper()Landroid/os/Looper;
     move-result-object v1
@@ -1968,12 +2092,41 @@ HORIZON_ACTIVITY_SMALI = r"""
     return-void
 .end method
 
-.method public onWindowFocusChanged(Z)V
+.method protected onResume()V
+    .locals 1
+    invoke-super {p0}, Landroid/app/NativeActivity;->onResume()V
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->addOverlay()V
+    iget-boolean v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->progressDone:Z
+    if-eqz v0, :cond_done
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->showControls()V
+    :cond_done
+    return-void
+.end method
+
+.method protected onPause()V
     .locals 0
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->removeOverlay()V
+    invoke-super {p0}, Landroid/app/NativeActivity;->onPause()V
+    return-void
+.end method
+
+.method protected onDestroy()V
+    .locals 0
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->removeOverlay()V
+    invoke-super {p0}, Landroid/app/NativeActivity;->onDestroy()V
+    return-void
+.end method
+
+.method public onWindowFocusChanged(Z)V
+    .locals 1
     invoke-super {p0, p1}, Landroid/app/NativeActivity;->onWindowFocusChanged(Z)V
     if-eqz p1, :cond_0
     invoke-static {p0}, Lnet/kdt/pojavlaunch/Tools;->setFullscreen(Landroid/app/Activity;)V
     invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->applyNotch()V
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->addOverlay()V
+    iget-boolean v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->progressDone:Z
+    if-eqz v0, :cond_0
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->showControls()V
     :cond_0
     return-void
 .end method
@@ -2029,11 +2182,13 @@ HORIZON_ACTIVITY_SMALI = r"""
     invoke-virtual {v0, v1}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
     move-result v0
     if-eqz v0, :cond_0
+    const/4 v0, 0x1
+    iput-boolean v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->progressDone:Z
     iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->progressBox:Landroid/widget/LinearLayout;
     const/16 v1, 0x8
     invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setVisibility(I)V
-    const/4 v0, 0x1
-    invoke-static {v0}, Lorg/lwjgl/glfw/CallbackBridge;->onGrabStateChanged(Z)V
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->addOverlay()V
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->showControls()V
     return-void
     :cond_0
     iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->progressBox:Landroid/widget/LinearLayout;
@@ -2085,6 +2240,10 @@ def write_horizon_activity(decoded):
                             "net/kdt/pojavlaunch/HorizonActivity.smali",
                             HORIZON_ACTIVITY_SMALI)
     print(f"patch-reborn: HorizonActivity glue written: {dest}")
+    dest = write_glue_class(decoded,
+                            "net/kdt/pojavlaunch/HorizonControlLayout.smali",
+                            HORIZON_CONTROL_LAYOUT_SMALI)
+    print(f"patch-reborn: HorizonControlLayout glue written: {dest}")
     count("horizon_activity_glue")
 
 

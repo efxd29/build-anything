@@ -94,6 +94,17 @@ def main():
              "controls would crash on null currentDisplayMetrics")
     print("verify-reborn: HorizonActivity display-metrics init in dex")
 
+    # Overlay must live in its own attached window: NativeActivity
+    # takes over its window input queue, so controls added there
+    # never draw over / receive touches (Ben ZalithReborn-15: no
+    # overlay buttons). Fail hard if the overlay-window glue or the
+    # touch-fallthrough ControlLayout subclass is missing.
+    for marker in (b"HorizonControlLayout", b"addOverlay", b"showControls"):
+        if marker not in dex:
+            fail(f"{marker.decode()} missing from dex; Zalith overlay "
+                 "window glue not planted")
+    print("verify-reborn: Zalith overlay window glue in dex")
+
     # Old shell total-removed (Ben 2026-12-31): its menu/account/
     # download strings must not exist in the engine .so. Play boots
     # Horizon directly, no intermediate page.
@@ -107,20 +118,20 @@ def main():
     print("verify-reborn: no old shell strings in libminecraft.so")
 
 
-    # Ben's version grass-block image must survive apktool/aapt2
-    # byte-for-byte (2026-12-31: zero modification). Fail hard if
-    # the resource compiler re-encoded/resized it.
+    # Ben's grass-block image with white background transparent
+    # (2026-12-31 14:02 white complaint) must survive apktool/aapt2
+    # byte-for-byte. Fail hard if re-encoded/resized.
     icon_entries = [e for e in entries
                     if re.fullmatch(r"res/drawable[^/]*/ic_minecraft\.(jpg|jpeg|png)", e)]
     if len(icon_entries) != 1:
         fail(f"version icon entries {icon_entries}, expected exactly one")
     with zipfile.ZipFile(args.apk) as zf:
         icon_hash = hashlib.sha256(zf.read(icon_entries[0])).hexdigest()
-    if icon_hash != "c0ae1cc19efa58e7cd678f748f3989e4b571d57910d46edc58fe1dc628932f3e":
+    if icon_hash != "74f2af825a49bb1cbe4c1d80795f20ca69857f351347bcc6f72cfcee00a964fc":
         fail(f"version icon {icon_entries[0]} sha256 {icon_hash} != "
-             "Ben's exact image c0ae1cc1...; image was modified")
+             "transparent grass icon 74f2af82...; image was modified")
     print(f"verify-reborn: version icon {icon_entries[0]} is Ben's "
-          "image byte-for-byte")
+          "grass block, white background transparent")
 
     components = [e for e in entries if e.startswith("assets/components/")]
     if components:

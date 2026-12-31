@@ -1501,9 +1501,9 @@ fn android_main(app: AndroidApp) {
                             }
                         },
                     );
-                    let _ = app.input_events(|mut iter| {
+                    if let Ok(mut iter) = app.input_events_iter() {
                         while iter.next(|_event| InputStatus::Handled) {}
-                    });
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     break folders.resources.clone();

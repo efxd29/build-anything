@@ -6,6 +6,8 @@ Checks (fail hard on any):
     assets/horizon-facts-26.4.1.zip present, menu dex present
     (classes.dex), NO assets/components/**, NO jre/lwjgl/pojavexec/
     renderer/AWT/SDL native libs, NO non-arm64 lib ABI dirs;
+  - version grass-block icon entry bytes hash to Ben's exact image
+    (zero modification; aapt2 must not re-encode it);
   - aapt2 badging: package com.movtery.zalithlauncher (original), label Zalith Reborn;
   - aapt2 xmltree: net.kdt.pojavlaunch.HorizonActivity declared with
     android.app.lib_name="minecraft", SplashActivity still declared,
@@ -94,6 +96,22 @@ def main():
             fail(f"old shell string {banned!r} still in libminecraft.so; "
                  "shell not removed total")
     print("verify-reborn: no old shell strings in libminecraft.so")
+
+
+    # Ben's version grass-block image must survive apktool/aapt2
+    # byte-for-byte (2026-12-31: zero modification). Fail hard if
+    # the resource compiler re-encoded/resized it.
+    icon_entries = [e for e in entries
+                    if re.fullmatch(r"res/drawable[^/]*/ic_minecraft\.(jpg|jpeg|png)", e)]
+    if len(icon_entries) != 1:
+        fail(f"version icon entries {icon_entries}, expected exactly one")
+    with zipfile.ZipFile(args.apk) as zf:
+        icon_hash = hashlib.sha256(zf.read(icon_entries[0])).hexdigest()
+    if icon_hash != "c0ae1cc19efa58e7cd678f748f3989e4b571d57910d46edc58fe1dc628932f3e":
+        fail(f"version icon {icon_entries[0]} sha256 {icon_hash} != "
+             "Ben's exact image c0ae1cc1...; image was modified")
+    print(f"verify-reborn: version icon {icon_entries[0]} is Ben's "
+          "image byte-for-byte")
 
     components = [e for e in entries if e.startswith("assets/components/")]
     if components:

@@ -114,6 +114,13 @@ What it does, in order:
    their original layouts (binding fields stay, so no crash; the
    items no longer appear).
 
+5f. Version grass-block icon (Ben 2026-12-31): res/drawable/
+   ic_minecraft is replaced with Ben's own image file byte-for-byte
+   (version-icon.jpg beside this script; the supplied file is JPEG
+   data despite its .png name, so only the extension changes to
+   .jpg -- zero resize/re-encode/modification, SHA-256 pinned and
+   verified before and after the copy).
+
 6. Plant the engine: lib/arm64-v8a/libminecraft.so (verified ELF64
    little-endian AArch64) and assets/horizon-facts-26.4.1.zip (the
    engine reads its facts archive from the host APK's assets).
@@ -125,6 +132,7 @@ The Reborn menu's own home folder (ZalithReborn under app storage) is
 NOT moved by this patch; menu and engine do not share a folder yet.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -1569,6 +1577,54 @@ def patch_java_remnants_gone(decoded):
         count("java_remnant_gone")
 
 
+
+# Ben's own version grass-block image, byte-for-byte (2026-12-31:
+# "jgn lu ubah ubah sama sekali lagi gambarnya ... gk ada modifikasi
+# sdikit pun"). The supplied file is JPEG data (1280x1280) despite
+# its .png name, so it is planted as ic_minecraft.jpg: renaming the
+# extension only, bytes identical, hash pinned.
+BEN_VERSION_ICON_SHA256 = (
+    "c0ae1cc19efa58e7cd678f748f3989e4b571d57910d46edc58fe1dc628932f3e"
+)
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def patch_version_icon(decoded):
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "version-icon.jpg")
+    if not os.path.isfile(src):
+        fail(f"Ben version icon missing beside patch script: {src}")
+    src_hash = _sha256_file(src)
+    if src_hash != BEN_VERSION_ICON_SHA256:
+        fail(f"Ben version icon hash {src_hash} != pinned "
+             f"{BEN_VERSION_ICON_SHA256}; refusing to plant a "
+             "modified image")
+    drawable = os.path.join(decoded, "res", "drawable")
+    old_png = os.path.join(drawable, "ic_minecraft.png")
+    dest = os.path.join(drawable, "ic_minecraft.jpg")
+    if not os.path.isfile(old_png) and not os.path.isfile(dest):
+        fail("res/drawable/ic_minecraft.png missing; audited version "
+             "icon not found, refusing to guess")
+    # copyfile is a byte copy: no resize, no re-encode, no rebuild.
+    shutil.copyfile(src, dest)
+    if os.path.isfile(old_png):
+        os.remove(old_png)
+    dest_hash = _sha256_file(dest)
+    if dest_hash != BEN_VERSION_ICON_SHA256:
+        fail(f"planted version icon hash {dest_hash} != Ben's "
+             f"{BEN_VERSION_ICON_SHA256}")
+    print("patch-reborn: version icon replaced with Ben's image "
+          f"byte-for-byte (sha256 {dest_hash})")
+    count("version_icon_ben_exact")
+
+
 # ---------------------------------------------------------------- strip/plant
 def strip_and_plant(decoded, lib_path, facts_path):
     removed_bytes = 0
@@ -1931,6 +1987,7 @@ def main():
     patch_horizon_version(args.decoded)
     patch_horizon_platform(args.decoded)
     patch_java_remnants_gone(args.decoded)
+    patch_version_icon(args.decoded)
     write_horizon_activity(args.decoded)
     patch_grab_visibility(args.decoded)
     strip_and_plant(args.decoded, args.lib, args.facts)

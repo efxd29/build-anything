@@ -1753,12 +1753,13 @@ HORIZON_CONTROL_LAYOUT_SMALI = r"""
     return-void
 .end method
 
-# Original ControlLayout.onTouchEvent consumes every touch. In the
-# overlay window that would swallow title/menu taps before they can
-# fall through (FLAG_NOT_TOUCH_MODAL) to the game window behind.
-# Buttons are children and still consume their own touches first;
-# only touches that hit no button reach here, and those belong to
-# the game (touch-as-mouse in the native input queue).
+# Original ControlLayout.onTouchEvent consumes every touch. Same
+# activity/window as the engine, like ZaRust and original
+# MainActivity (ControlLayout over the game surface): buttons are
+# children and consume their own touches first; a touch hitting no
+# button must not be consumed here, so it falls through to the
+# engine SurfaceView sibling below and reaches the game as
+# touch-as-mouse in the native input queue.
 .method public onTouchEvent(Landroid/view/MotionEvent;)Z
     .locals 1
     const/4 v0, 0x0
@@ -1780,7 +1781,6 @@ HORIZON_ACTIVITY_SMALI = r"""
 .field private progressBar:Landroid/widget/ProgressBar;
 .field private controlLayout:Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;
 .field private overlayRoot:Landroid/widget/FrameLayout;
-.field private overlayAdded:Z
 .field private progressDone:Z
 
 .method public constructor <init>()V
@@ -1893,99 +1893,63 @@ HORIZON_ACTIVITY_SMALI = r"""
     return-void
 .end method
 
-# The original Zalith overlay cannot live in the NativeActivity
-# window: NativeActivity takes over that window's input queue for
-# the native engine (Window.takeInputQueue), so Java views added
-# there never receive touches, and the game surface covers them
-# (Ben, ZalithReborn-15: no overlay buttons at all). The overlay
-# therefore goes in its own attached window above the game, like
-# banners over NativeActivity games: original ControlLayout and
-# buttons, drawn and touchable, while touches that hit no button
-# fall through (FLAG_NOT_TOUCH_MODAL + HorizonControlLayout
-# returning false) to the game window's native input queue.
-.method private addOverlay()V
-    .locals 7
-    iget-boolean v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayAdded:Z
-    if-nez v0, :cond_done
+# Overlay and engine in ONE activity/window, like ZaRust (and like
+# original MainActivity: ControlLayout over the game surface).
+# ZalithReborn-16..18 put the overlay in its own attached
+# WindowManager window: addView ran in onResume before the decor
+# view had a window token, threw, the catch fallback addContentView
+# parented overlayRoot into the activity window, and every later
+# retry then threw already-has-parent and did nothing -- overlay
+# stuck, buttons never drawn over the game (Ben -18: black screen,
+# no buttons), and a full-screen separate window captures every
+# touch anyway (FLAG_NOT_TOUCH_MODAL only passes touches OUTSIDE
+# the window bounds), so non-button touches could never reach the
+# game. Same window fixes both: addContentView puts overlayRoot
+# above the NativeActivity SurfaceView sibling, buttons draw over
+# the game and consume their touches, non-button touches fall
+# through (HorizonControlLayout.onTouchEvent=false) to the
+# SurfaceView/native input queue. Transparent backgrounds so the
+# game stays visible behind the buttons; never removed on pause
+# (detach drops the buttons' grab listeners for good).
+.method private attachOverlay()V
+    .locals 3
     iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayRoot:Landroid/widget/FrameLayout;
     if-eqz v0, :cond_done
-    :try_start_0
-    new-instance v1, Landroid/view/WindowManager$LayoutParams;
-    const/4 v2, -0x1
-    const/4 v3, -0x1
-    const/16 v4, 0x3eb
-    const/16 v5, 0x328
-    const/4 v6, -0x3
-    invoke-direct/range {v1 .. v6}, Landroid/view/WindowManager$LayoutParams;-><init>(IIIII)V
-    const/16 v2, 0x33
-    iput v2, v1, Landroid/view/WindowManager$LayoutParams;->gravity:I
-    const/4 v2, 0x1
-    iput v2, v1, Landroid/view/WindowManager$LayoutParams;->layoutInDisplayCutoutMode:I
-    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getWindow()Landroid/view/Window;
-    move-result-object v2
-    invoke-virtual {v2}, Landroid/view/Window;->getDecorView()Landroid/view/View;
-    move-result-object v2
-    invoke-virtual {v2}, Landroid/view/View;->getWindowToken()Landroid/os/IBinder;
-    move-result-object v2
-    iput-object v2, v1, Landroid/view/WindowManager$LayoutParams;->token:Landroid/os/IBinder;
-    const/16 v2, 0x1706
-    invoke-virtual {v0, v2}, Landroid/widget/FrameLayout;->setSystemUiVisibility(I)V
-    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getWindowManager()Landroid/view/WindowManager;
-    move-result-object v2
-    invoke-interface {v2, v0, v1}, Landroid/view/WindowManager;->addView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
-    const/4 v0, 0x1
-    iput-boolean v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayAdded:Z
-    :try_end_0
-    .catch Ljava/lang/Throwable; {:try_start_0 .. :try_end_0} :catch_0
-    goto :cond_done
-    :catch_0
-    move-exception v0
-    :try_start_1
-    iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayRoot:Landroid/widget/FrameLayout;
     invoke-virtual {v0}, Landroid/widget/FrameLayout;->getParent()Landroid/view/ViewParent;
     move-result-object v1
-    if-nez v1, :cond_done
+    if-nez v1, :cond_front
+    const/4 v1, 0x0
+    invoke-virtual {v0, v1}, Landroid/widget/FrameLayout;->setBackgroundColor(I)V
+    iget-object v1, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->controlLayout:Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;
+    if-eqz v1, :cond_add
+    const/4 v2, 0x0
+    invoke-virtual {v1, v2}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->setBackgroundColor(I)V
+    :cond_add
     const/4 v1, -0x1
     new-instance v2, Landroid/view/ViewGroup$LayoutParams;
     invoke-direct {v2, v1, v1}, Landroid/view/ViewGroup$LayoutParams;-><init>(II)V
     invoke-virtual {p0, v0, v2}, Lnet/kdt/pojavlaunch/HorizonActivity;->addContentView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
-    :try_end_1
-    .catch Ljava/lang/Throwable; {:try_start_1 .. :try_end_1} :catch_1
-    goto :cond_done
-    :catch_1
-    move-exception v0
-    :cond_done
-    return-void
-.end method
-
-.method private removeOverlay()V
-    .locals 2
-    iget-boolean v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayAdded:Z
-    if-eqz v0, :cond_done
-    const/4 v0, 0x0
-    iput-boolean v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayAdded:Z
-    :try_start_0
-    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getWindowManager()Landroid/view/WindowManager;
-    move-result-object v0
-    iget-object v1, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayRoot:Landroid/widget/FrameLayout;
-    invoke-interface {v0, v1}, Landroid/view/WindowManager;->removeView(Landroid/view/View;)V
-    :try_end_0
-    .catch Ljava/lang/Throwable; {:try_start_0 .. :try_end_0} :catch_0
-    goto :cond_done
-    :catch_0
-    move-exception v0
+    :cond_front
+    invoke-virtual {v0}, Landroid/widget/FrameLayout;->bringToFront()V
+    invoke-virtual {v0}, Landroid/widget/FrameLayout;->requestLayout()V
+    invoke-virtual {v0}, Landroid/widget/FrameLayout;->invalidate()V
     :cond_done
     return-void
 .end method
 
 .method private showControls()V
     .locals 2
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->attachOverlay()V
     const/4 v0, 0x1
     invoke-static {v0}, Lorg/lwjgl/glfw/CallbackBridge;->onGrabStateChanged(Z)V
     iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->controlLayout:Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;
     if-eqz v0, :cond_done
+    const/4 v1, 0x0
+    invoke-virtual {v0, v1}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->setModifiable(Z)V
     const/4 v1, 0x1
     invoke-virtual {v0, v1}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->setControlVisible(Z)V
+    invoke-virtual {v0}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->refreshControlButtonPositions()V
+    invoke-virtual {v0}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->invalidate()V
     :cond_done
     return-void
 .end method
@@ -1993,9 +1957,12 @@ HORIZON_ACTIVITY_SMALI = r"""
 .method protected onCreate(Landroid/os/Bundle;)V
     .locals 8
     invoke-super {p0, p1}, Landroid/app/NativeActivity;->onCreate(Landroid/os/Bundle;)V
+    # FIRST, before any original control/Tools class is touched:
+    # latestcrash_33 (2026-12-31 11:56, -14) is ControlData.<clinit>
+    # -> Tools.dpToPx NPE on null Tools.currentDisplayMetrics.
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->initDisplayMetrics()V
     invoke-static {p0}, Lnet/kdt/pojavlaunch/Tools;->setFullscreen(Landroid/app/Activity;)V
     invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->applyNotch()V
-    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->initDisplayMetrics()V
     invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getWindow()Landroid/view/Window;
     move-result-object v0
     const/16 v1, 0x80
@@ -2039,8 +2006,8 @@ HORIZON_ACTIVITY_SMALI = r"""
     invoke-virtual {v1, v2}, Lnet/kdt/pojavlaunch/customcontrols/mouse/Touchpad;->setVisibility(I)V
     invoke-static {v1}, Lorg/lwjgl/glfw/CallbackBridge;->addGrabListener(Lnet/kdt/pojavlaunch/GrabListener;)V
     invoke-virtual {v0, v1, v4}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->addView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
-    # Overlay root for its own window (see addOverlay). The engine
-    # SurfaceView stays untouched in the activity window.
+    # Overlay root in this same activity window (see attachOverlay),
+    # above the engine SurfaceView, like ZaRust.
     new-instance v5, Landroid/widget/FrameLayout;
     invoke-direct {v5, p0}, Landroid/widget/FrameLayout;-><init>(Landroid/content/Context;)V
     iput-object v5, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayRoot:Landroid/widget/FrameLayout;
@@ -2083,6 +2050,8 @@ HORIZON_ACTIVITY_SMALI = r"""
     invoke-virtual {v1, v2}, Landroid/widget/ProgressBar;->setMax(I)V
     invoke-virtual {v0, v1, v4}, Landroid/widget/LinearLayout;->addView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
     invoke-virtual {v5, v0, v4}, Landroid/widget/FrameLayout;->addView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->attachOverlay()V
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->showControls()V
     new-instance v0, Landroid/os/Handler;
     invoke-static {}, Landroid/os/Looper;->getMainLooper()Landroid/os/Looper;
     move-result-object v1
@@ -2094,39 +2063,25 @@ HORIZON_ACTIVITY_SMALI = r"""
 .end method
 
 .method protected onResume()V
-    .locals 1
+    .locals 0
     invoke-super {p0}, Landroid/app/NativeActivity;->onResume()V
-    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->addOverlay()V
-    iget-boolean v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->progressDone:Z
-    if-eqz v0, :cond_done
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->initDisplayMetrics()V
     invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->showControls()V
-    :cond_done
     return-void
 .end method
 
-.method protected onPause()V
-    .locals 0
-    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->removeOverlay()V
-    invoke-super {p0}, Landroid/app/NativeActivity;->onPause()V
-    return-void
-.end method
-
-.method protected onDestroy()V
-    .locals 0
-    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->removeOverlay()V
-    invoke-super {p0}, Landroid/app/NativeActivity;->onDestroy()V
-    return-void
-.end method
+# No onPause/onDestroy overlay removal: same-window overlay stays
+# attached for the activity's life, like ZaRust; detaching drops
+# every button's grab listener permanently (attach-state listener
+# unregisters itself on detach).
 
 .method public onWindowFocusChanged(Z)V
-    .locals 1
+    .locals 0
     invoke-super {p0, p1}, Landroid/app/NativeActivity;->onWindowFocusChanged(Z)V
     if-eqz p1, :cond_0
     invoke-static {p0}, Lnet/kdt/pojavlaunch/Tools;->setFullscreen(Landroid/app/Activity;)V
     invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->applyNotch()V
-    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->addOverlay()V
-    iget-boolean v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->progressDone:Z
-    if-eqz v0, :cond_0
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->initDisplayMetrics()V
     invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->showControls()V
     :cond_0
     return-void
@@ -2188,7 +2143,6 @@ HORIZON_ACTIVITY_SMALI = r"""
     iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->progressBox:Landroid/widget/LinearLayout;
     const/16 v1, 0x8
     invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setVisibility(I)V
-    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->addOverlay()V
     invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->showControls()V
     return-void
     :cond_0

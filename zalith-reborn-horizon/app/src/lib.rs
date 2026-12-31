@@ -1101,11 +1101,12 @@ fn inject_launch_environment(
         std::env::set_var("HOME", &folders.external);
         std::env::set_var("XDG_DATA_HOME", folders.internal.join(".local/share"));
         // Phone-sized worker pool: each upstream worker carries a
-        // guest-sized stack, and 6 workers + integrated server +
-        // desktop render/simulation distance 12 is the prime suspect
-        // for the Loading-terrain kill on ZalithReborn-10.
+        // guest-sized stack. 6 -> 3 (ZalithReborn-11) -> 2: Ben
+        // still dies entering a world on -18 (CPH2235, 3-4 GB
+        // class phone) at 8/8 + 3 workers, so worldgen peak is cut
+        // again together with the 6/5 distance migration below.
         if std::env::var_os("HORIZON_WORKER_THREADS").is_none() {
-            std::env::set_var("HORIZON_WORKER_THREADS", "3");
+            std::env::set_var("HORIZON_WORKER_THREADS", "2");
         }
     }
     // The game folder is also the working directory, as the desktop
@@ -1433,26 +1434,35 @@ fn android_main(app: AndroidApp) {
     }
     // First-run phone defaults only (never overwrite the player's
     // own options): desktop 12/12 chunk distances are heavy for a
-    // phone at worldgen; 8/8 stays changeable in the original menu.
+    // phone at worldgen. Seed is Horizon upstream's own
+    // FullPerformance first-launch preset distances (render 6,
+    // simulation 5, graphics_preset.rs at the pin); still
+    // changeable in the original menu afterwards.
     let options_path = folders.game_dir.join("options.txt");
     if !options_path.is_file() {
-        let _ = fs::write(&options_path, "renderDistance:8\nsimulationDistance:8\n");
-    } else if !folders.game_dir.join(".phone-defaults-v2").is_file() {
-        // One-time migration: phones that first ran ZalithReborn-10
-        // already have an options.txt with the desktop 12/12 chunk
-        // distances, so the seed above never applied and entering a
-        // world dies at Loading terrain. Clamp only values above 8
-        // once; after the marker exists the player's own settings
-        // in the original menu are respected untouched.
+        let _ = fs::write(&options_path, "renderDistance:6\nsimulationDistance:5\n");
+        let _ = fs::write(folders.game_dir.join(".phone-defaults-v3"), "6/5\n");
+    } else if !folders.game_dir.join(".phone-defaults-v3").is_file() {
+        // One-time migration v3: Ben still crashes entering a world
+        // on ZalithReborn-18, which already clamped to 8/8 (v2
+        // marker) with 3 workers on his CPH2235. Clamp only values
+        // above 6/5 once; after the marker exists the player's own
+        // settings in the original menu are respected untouched.
+        // NOTE: latestcrash_33 he sent is NOT this crash -- it is
+        // the 2026-12-31 11:56 -14 display-metrics crash, fixed in
+        // -15; no horizon.log/signal file for the world crash has
+        // been supplied, so this is a load cut, not a proven root
+        // cause. Signal/panic files in crash-reports/ distinguish
+        // native crash vs LMK kill on the next test.
         if let Ok(text) = fs::read_to_string(&options_path) {
             let clamped: Vec<String> = text
                 .lines()
                 .map(|line| {
-                    for key in ["renderDistance:", "simulationDistance:"] {
+                    for (key, max) in [("renderDistance:", 6), ("simulationDistance:", 5)] {
                         if let Some(value) = line.strip_prefix(key)
-                            && value.trim().parse::<i64>().unwrap_or(0) > 8
+                            && value.trim().parse::<i64>().unwrap_or(0) > max
                         {
-                            return format!("{key}8");
+                            return format!("{key}{max}");
                         }
                     }
                     line.to_string()
@@ -1460,7 +1470,7 @@ fn android_main(app: AndroidApp) {
                 .collect();
             let _ = fs::write(&options_path, clamped.join("\n") + "\n");
         }
-        let _ = fs::write(folders.game_dir.join(".phone-defaults-v2"), "8/8\n");
+        let _ = fs::write(folders.game_dir.join(".phone-defaults-v3"), "6/5\n");
     }
     write_input_readme(&folders);
     log_line(&format!(

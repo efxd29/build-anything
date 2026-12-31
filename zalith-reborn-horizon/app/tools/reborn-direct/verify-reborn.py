@@ -120,7 +120,9 @@ def main():
 
     # Ben's grass-block image with white background transparent
     # (2026-12-31 14:02 white complaint) must survive apktool/aapt2
-    # byte-for-byte. Fail hard if re-encoded/resized.
+    # byte-for-byte. Fail hard if re-encoded/resized. The workflow
+    # rebuilds with apktool --no-crunch for exactly this (run #17:
+    # crunch turned 74f2af82... into b08a9712...).
     icon_entries = [e for e in entries
                     if re.fullmatch(r"res/drawable[^/]*/ic_minecraft\.(jpg|jpeg|png)", e)]
     if len(icon_entries) != 1:

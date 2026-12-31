@@ -15,7 +15,9 @@ What it does, in order:
    (com.movtery.zalithlauncher / "Zalith Reborn"), so this APK
    replaces installed Zalith Reborn and never updates the separate
    com.mojang Minecraft app. SplashActivity stays MAIN/LAUNCHER, menu
-   untouched. A new android.app.NativeActivity is added in process
+   untouched. A new HorizonActivity (NativeActivity subclass, porting glue:
+   original ControlLayout/Touchpad overlay, original fullscreen/
+   notch behaviour, visible download progress) is added in process
    :game, launchMode singleTask, sensorLandscape, configChanges
    keyboard|keyboardHidden|navigation|orientation|screenLayout|
    screenSize|smallestScreenSize (= 0xdf0, copied from original
@@ -31,7 +33,7 @@ What it does, in order:
 
 3. Smali Tier 1 (audit section 3, recommended seam): the body of
    LauncherActivity.event(LaunchGameEvent) is replaced with a direct
-   startActivity(new Intent(this, NativeActivity.class)). This cuts
+   startActivity(new Intent(this, HorizonActivity.class)). This cuts
    every Java gate in one method (empty account -> login, unselected
    version, renderer plugin, Java Minecraft download, mod check, JRE)
    while the Play button and menu stay byte-identical. Original method
@@ -81,11 +83,36 @@ What it does, in order:
    <name>/<name>.json exists; getCurrentVersion() falls back to the
    first valid version, and selecting a version saves it through the
    original path. So before that listing, ensure
-   versionsHome/"Horizon 26.4.1"/"Horizon 26.4.1.json" exists
-   (minimal vanilla-shaped version json, id 26.4.1). The original
-   list then shows Horizon 26.4.1 as an installed, selectable
-   version, and Play (Tier 1) runs the embedded engine. Written
-   only when missing; failures are swallowed so refresh never dies.
+   versionsHome/"26.4.1"/"26.4.1.json" exists (minimal
+   vanilla-shaped version json, id 26.4.1; Ben 2026-12-31: no
+   "Horizon" in the name, and the version text beside it shows the
+   installed nightly, nightly-2026-12-29-fbf1ec3, patched at the
+   two display sites only so MC-version filters keep 26.4.1). An
+   old "Horizon 26.4.1" folder from earlier builds is renamed to
+   "26.4.1" (contents kept) or, if both exist, its marker json is
+   deleted so it leaves the list. Play (Tier 1) runs the embedded
+   engine. Written only when missing; failures are swallowed so
+   refresh never dies.
+
+5d. Download platform (Ben 2026-12-31): Search Platform keeps
+   Modrinth, CurseForge is removed and replaced by Horizon (the
+   official horizon-mods registry index, same catalogue as the
+   official Horizon launcher), Horizon is the default, and no menu
+   is added or changed: mods/native-mods land in Download Mod,
+   modpacks in Download Modpack, resource packs in Download
+   Resource Pack, shader/shader packs in Download Shader Pack,
+   datapacks in Download World (the registry has no world kind).
+   Installs download the reviewed file (SHA-256 checked) into the
+   engine user folders hmods/resourcepacks/shaderpacks/
+   world-downloads. The Platform enum constant keeps its internal
+   CURSEFORGE name (dex references stay valid); its display name
+   and helper become Horizon/HorizonHelper (porting glue).
+
+5e. Java remnants Ben ordered gone (2026-12-31): the Install new
+   version entry (RELEASE/SNAPSHOT/BETA/ALPHA Java version list)
+   and the Execute .jar file menu item are set visibility=gone in
+   their original layouts (binding fields stay, so no crash; the
+   items no longer appear).
 
 6. Plant the engine: lib/arm64-v8a/libminecraft.so (verified ELF64
    little-endian AArch64) and assets/horizon-facts-26.4.1.zip (the
@@ -221,16 +248,16 @@ def patch_manifest(decoded, version_code, version_name):
     if "net.kdt.pojavlaunch.LauncherActivity" not in activities:
         fail("LauncherActivity (menu host) not declared")
 
-    native = activities.get("android.app.NativeActivity", [])
+    native = activities.get("net.kdt.pojavlaunch.HorizonActivity", [])
     if len(native) > 1:
-        fail(f"{len(native)} NativeActivity declarations; expected at most one")
+        fail(f"{len(native)} HorizonActivity declarations; expected at most one")
     if native:
         act = native[0]
-        print("patch-reborn: NativeActivity already declared (idempotent re-run)")
+        print("patch-reborn: HorizonActivity already declared (idempotent re-run)")
     else:
         act = ET.SubElement(app, "activity")
         count("native_activity_added")
-    act.set(a("name"), "android.app.NativeActivity")
+    act.set(a("name"), "net.kdt.pojavlaunch.HorizonActivity")
     act.set(a("label"), "Zalith Reborn")
     act.set(a("process"), ":game")
     act.set(a("exported"), "false")
@@ -238,7 +265,7 @@ def patch_manifest(decoded, version_code, version_name):
     act.set(a("screenOrientation"), "sensorLandscape")
     act.set(a("configChanges"), CONFIG_CHANGES_0XDF0)
     act.set(a("windowSoftInputMode"), "adjustResize")
-    act.set(a("theme"), "@android:style/Theme.Black.NoTitleBar.Fullscreen")
+    act.set(a("theme"), "@style/AppTheme")
     meta = None
     for child in act.findall("meta-data"):
         if child.get(a("name")) == "android.app.lib_name":
@@ -350,7 +377,7 @@ def patch_tier1(decoded):
             "    # reborn-direct Tier 1: Play -> NativeActivity directly,\n",
             "    # all Java gates (account/version/renderer/download/JRE) cut.\n",
             "    new-instance v0, Landroid/content/Intent;\n",
-            "    const-class v1, Landroid/app/NativeActivity;\n",
+            "    const-class v1, Lnet/kdt/pojavlaunch/HorizonActivity;\n",
             "    invoke-direct {v0, p0, v1}, "
             "Landroid/content/Intent;-><init>(Landroid/content/Context;Ljava/lang/Class;)V\n",
             "    invoke-virtual {p0, v0}, "
@@ -445,7 +472,13 @@ def patch_boot_native_loads(decoded):
 
 
 # ------------------------------------------------- Horizon version entry
-HORIZON_VERSION_NAME = "Horizon 26.4.1"
+# Ben 2026-12-31: name is just "26.4.1" (no "Horizon"), and the
+# version text beside it is the installed nightly. The json id stays
+# 26.4.1 so Download MC-version filters keep working; the nightly
+# text is patched only at the two display sites below.
+HORIZON_VERSION_NAME = "26.4.1"
+OLD_HORIZON_VERSION_NAME = "Horizon 26.4.1"  # migration only
+NIGHTLY_DISPLAY = "nightly-2026-12-29-fbf1ec3"
 HORIZON_VERSION_JSON = (
     '{"id":"26.4.1","type":"release",'
     '"mainClass":"net.minecraft.client.main.Main",'
@@ -477,18 +510,40 @@ def patch_horizon_version(decoded):
              f"{text.count(anchor)} times, expected exactly 1 in "
              "handleRefreshOperation")
     # Registers at the anchor: v0=0, v1=versionsHome, p1=force flag.
-    # v3..v6 are free here (reused by the listing loop afterwards).
+    # v3..v7 are free here (reused by the listing loop afterwards).
     # Smali const-string needs a double-quoted literal; json.dumps
     # produces exactly that, with the JSON's own quotes backslash-escaped.
     horizon_version_json_literal = json.dumps(HORIZON_VERSION_JSON)
     inject = anchor + f"""
     # reborn-direct horizon-version: register the embedded Horizon
-    # nightly as an installed version before the original listing.
+    # nightly as installed version "26.4.1" before the original
+    # listing; migrate the old "Horizon 26.4.1" folder if present.
     :reborn_direct_horizon_try_start
     new-instance v3, Ljava/io/File;
     const-string v4, "{HORIZON_VERSION_NAME}"
     invoke-direct {{v3, v1, v4}}, Ljava/io/File;-><init>(Ljava/lang/String;Ljava/lang/String;)V
+    new-instance v4, Ljava/io/File;
+    const-string v5, "{OLD_HORIZON_VERSION_NAME}"
+    invoke-direct {{v4, v1, v5}}, Ljava/io/File;-><init>(Ljava/lang/String;Ljava/lang/String;)V
+    invoke-virtual {{v4}}, Ljava/io/File;->exists()Z
+    move-result v5
+    if-eqz v5, :reborn_direct_horizon_mkdir
+    invoke-virtual {{v3}}, Ljava/io/File;->exists()Z
+    move-result v5
+    if-nez v5, :reborn_direct_horizon_old_marker
+    invoke-virtual {{v4, v3}}, Ljava/io/File;->renameTo(Ljava/io/File;)Z
+    goto :reborn_direct_horizon_mkdir
+    :reborn_direct_horizon_old_marker
+    new-instance v5, Ljava/io/File;
+    const-string v6, "{OLD_HORIZON_VERSION_NAME}.json"
+    invoke-direct {{v5, v4, v6}}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    invoke-virtual {{v5}}, Ljava/io/File;->delete()Z
+    :reborn_direct_horizon_mkdir
     invoke-virtual {{v3}}, Ljava/io/File;->mkdirs()Z
+    new-instance v5, Ljava/io/File;
+    const-string v6, "{OLD_HORIZON_VERSION_NAME}.json"
+    invoke-direct {{v5, v3, v6}}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    invoke-virtual {{v5}}, Ljava/io/File;->delete()Z
     new-instance v4, Ljava/io/File;
     const-string v5, "{HORIZON_VERSION_NAME}.json"
     invoke-direct {{v4, v3, v5}}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
@@ -509,8 +564,1009 @@ def patch_horizon_version(decoded):
 """
     open(path, "w", encoding="utf-8").write(text.replace(anchor, inject, 1))
     print(f"patch-reborn: Horizon version registration patched "
-          f"({HORIZON_VERSION_NAME})")
+          f"({HORIZON_VERSION_NAME}, nightly display {NIGHTLY_DISPLAY})")
     count("horizon_version_registration")
+
+    # Nightly text beside the name: Version Management row
+    # (VersionAdapter$ViewHolder, minecraftVersion info chip) and
+    # home panel second line (MainMenuFragment, getInfoString).
+    # Display only; the stored minecraftVersion stays 26.4.1.
+    adapter = find_smali(
+        decoded,
+        "com/movtery/zalithlauncher/ui/subassembly/version/"
+        "VersionAdapter$ViewHolder.smali")
+    atext = open(adapter, encoding="utf-8").read()
+    if "reborn-direct nightly-display" not in atext:
+        a_anchor = (
+            "    invoke-virtual {v3}, Lcom/movtery/zalithlauncher/feature/"
+            "version/VersionInfo;->getMinecraftVersion()Ljava/lang/String;\n\n"
+            "    move-result-object v8\n")
+        if atext.count(a_anchor) != 1:
+            fail(f"VersionAdapter$ViewHolder: getMinecraftVersion anchor "
+                 f"found {atext.count(a_anchor)} times, expected 1")
+        a_inject = a_anchor + f"""
+    # reborn-direct nightly-display: show the installed nightly
+    const-string v9, "26.4.1"
+    invoke-virtual {{v9, v8}}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v9
+    if-eqz v9, :reborn_direct_nightly_done
+    const-string v8, "{NIGHTLY_DISPLAY}"
+    :reborn_direct_nightly_done
+"""
+        open(adapter, "w", encoding="utf-8").write(
+            atext.replace(a_anchor, a_inject, 1))
+        print("patch-reborn: Version Management nightly display patched")
+        count("nightly_display_adapter")
+
+    menu = find_smali(
+        decoded, "net/kdt/pojavlaunch/fragments/MainMenuFragment.smali")
+    mtext = open(menu, encoding="utf-8").read()
+    if "reborn-direct nightly-display" not in mtext:
+        m_anchor = (
+            "    invoke-virtual {v2}, Lcom/movtery/zalithlauncher/feature/"
+            "version/VersionInfo;->getInfoString()Ljava/lang/String;\n\n"
+            "    move-result-object v2\n")
+        if mtext.count(m_anchor) != 1:
+            fail(f"MainMenuFragment: getInfoString anchor found "
+                 f"{mtext.count(m_anchor)} times, expected 1")
+        m_inject = m_anchor + f"""
+    # reborn-direct nightly-display: show the installed nightly
+    const-string v3, "26.4.1"
+    invoke-virtual {{v3, v2}}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v3
+    if-eqz v3, :reborn_direct_nightly_done
+    const-string v2, "{NIGHTLY_DISPLAY}"
+    :reborn_direct_nightly_done
+    const/4 v3, 0x0
+"""
+        open(menu, "w", encoding="utf-8").write(
+            mtext.replace(m_anchor, m_inject, 1))
+        print("patch-reborn: home panel nightly display patched")
+        count("nightly_display_menu")
+
+
+
+# ------------------------------------------------- Horizon download platform
+# Ben 2026-12-31: Modrinth stays, CurseForge removed, Horizon (the
+# official horizon-mods registry, same catalogue as the official
+# Horizon launcher) is the default Search Platform. No menu added
+# or changed: each kind lands in its original Download tab.
+HORIZON_HELPER_SMALI = r'''
+.class public Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;
+.super Lcom/movtery/zalithlauncher/feature/download/platform/AbstractPlatformHelper;
+.source "HorizonHelper.java"
+
+# Porting glue (Ben 2026-12-31): the official Horizon catalogue
+# (horizon-mods registry index, same as the official Horizon
+# launcher) behind Reborn's original Download menus. No menu is
+# added or changed; kinds land in their original tabs.
+
+.field private static cachedIndex:Lorg/json/JSONObject;
+
+.method public constructor <init>()V
+    .locals 2
+    new-instance v0, Lnet/kdt/pojavlaunch/modloaders/modpacks/api/ApiHandler;
+    const-string v1, "https://horizon-rust.github.io/horizon-mods/"
+    invoke-direct {v0, v1}, Lnet/kdt/pojavlaunch/modloaders/modpacks/api/ApiHandler;-><init>(Ljava/lang/String;)V
+    invoke-direct {p0, v0}, Lcom/movtery/zalithlauncher/feature/download/platform/AbstractPlatformHelper;-><init>(Lnet/kdt/pojavlaunch/modloaders/modpacks/api/ApiHandler;)V
+    return-void
+.end method
+
+.method public copy()Lcom/movtery/zalithlauncher/feature/download/platform/AbstractPlatformHelper;
+    .locals 1
+    new-instance v0, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;
+    invoke-direct {v0}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;-><init>()V
+    return-object v0
+.end method
+
+.method public getWebUrl(Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;)Ljava/lang/String;
+    .locals 2
+    new-instance v0, Ljava/lang/StringBuilder;
+    invoke-direct {v0}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v1, "https://playhorizon.dev/mods/"
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    invoke-virtual {p1}, Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;->getSlug()Ljava/lang/String;
+    move-result-object v1
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method private static fetchIndex()Lorg/json/JSONObject;
+    .locals 6
+    sget-object v0, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->cachedIndex:Lorg/json/JSONObject;
+    if-eqz v0, :cond_fetch
+    return-object v0
+    :cond_fetch
+    :try_start
+    new-instance v0, Ljava/net/URL;
+    const-string v1, "https://horizon-rust.github.io/horizon-mods/index.json"
+    invoke-direct {v0, v1}, Ljava/net/URL;-><init>(Ljava/lang/String;)V
+    invoke-virtual {v0}, Ljava/net/URL;->openConnection()Ljava/net/URLConnection;
+    move-result-object v0
+    check-cast v0, Ljava/net/HttpURLConnection;
+    const/16 v1, 0x3a98
+    invoke-virtual {v0, v1}, Ljava/net/HttpURLConnection;->setConnectTimeout(I)V
+    const v1, 0x7530
+    invoke-virtual {v0, v1}, Ljava/net/HttpURLConnection;->setReadTimeout(I)V
+    invoke-virtual {v0}, Ljava/net/HttpURLConnection;->getInputStream()Ljava/io/InputStream;
+    move-result-object v0
+    new-instance v1, Ljava/io/ByteArrayOutputStream;
+    invoke-direct {v1}, Ljava/io/ByteArrayOutputStream;-><init>()V
+    const/16 v2, 0x2000
+    new-array v2, v2, [B
+    :goto_read
+    invoke-virtual {v0, v2}, Ljava/io/InputStream;->read([B)I
+    move-result v3
+    if-lez v3, :cond_done
+    const/4 v4, 0x0
+    invoke-virtual {v1, v2, v4, v3}, Ljava/io/ByteArrayOutputStream;->write([BII)V
+    goto :goto_read
+    :cond_done
+    invoke-virtual {v0}, Ljava/io/InputStream;->close()V
+    const-string v0, "UTF-8"
+    invoke-virtual {v1, v0}, Ljava/io/ByteArrayOutputStream;->toString(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v0
+    new-instance v1, Lorg/json/JSONObject;
+    invoke-direct {v1, v0}, Lorg/json/JSONObject;-><init>(Ljava/lang/String;)V
+    sput-object v1, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->cachedIndex:Lorg/json/JSONObject;
+    return-object v1
+    :try_end
+    .catch Ljava/lang/Exception; {:try_start .. :try_end} :catch_all
+    :catch_all
+    move-exception v0
+    const/4 v0, 0x0
+    return-object v0
+.end method
+
+.method private static projects()Lorg/json/JSONArray;
+    .locals 2
+    invoke-static {}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->fetchIndex()Lorg/json/JSONObject;
+    move-result-object v0
+    if-eqz v0, :cond_empty
+    const-string v1, "projects"
+    invoke-virtual {v0, v1}, Lorg/json/JSONObject;->optJSONArray(Ljava/lang/String;)Lorg/json/JSONArray;
+    move-result-object v0
+    if-eqz v0, :cond_empty
+    return-object v0
+    :cond_empty
+    new-instance v0, Lorg/json/JSONArray;
+    invoke-direct {v0}, Lorg/json/JSONArray;-><init>()V
+    return-object v0
+.end method
+
+.method private static findProject(Ljava/lang/String;)Lorg/json/JSONObject;
+    .locals 4
+    invoke-static {}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->projects()Lorg/json/JSONArray;
+    move-result-object v0
+    const/4 v1, 0x0
+    :goto_loop
+    invoke-virtual {v0}, Lorg/json/JSONArray;->length()I
+    move-result v2
+    if-ge v1, v2, :cond_none
+    invoke-virtual {v0, v1}, Lorg/json/JSONArray;->optJSONObject(I)Lorg/json/JSONObject;
+    move-result-object v2
+    if-eqz v2, :cond_next
+    const-string v3, "id"
+    invoke-virtual {v2, v3}, Lorg/json/JSONObject;->optString(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v3
+    invoke-virtual {v3, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v3
+    if-eqz v3, :cond_next
+    return-object v2
+    :cond_next
+    add-int/lit8 v1, v1, 0x1
+    goto :goto_loop
+    :cond_none
+    const/4 v0, 0x0
+    return-object v0
+.end method
+
+.method private static parseDate(Ljava/lang/String;)Ljava/util/Date;
+    .locals 3
+    if-eqz p0, :cond_zero
+    invoke-virtual {p0}, Ljava/lang/String;->isEmpty()Z
+    move-result v0
+    if-eqz v0, :cond_parse
+    :cond_zero
+    new-instance v0, Ljava/util/Date;
+    const-wide/16 v1, 0x0
+    invoke-direct {v0, v1, v2}, Ljava/util/Date;-><init>(J)V
+    return-object v0
+    :cond_parse
+    :try_start
+    new-instance v0, Ljava/text/SimpleDateFormat;
+    const-string v1, "yyyy-MM-dd"
+    invoke-direct {v0, v1}, Ljava/text/SimpleDateFormat;-><init>(Ljava/lang/String;)V
+    invoke-virtual {v0, p0}, Ljava/text/SimpleDateFormat;->parse(Ljava/lang/String;)Ljava/util/Date;
+    move-result-object v0
+    return-object v0
+    :try_end
+    .catch Ljava/lang/Exception; {:try_start .. :try_end} :catch_all
+    :catch_all
+    move-exception v0
+    new-instance v0, Ljava/util/Date;
+    const-wide/16 v1, 0x0
+    invoke-direct {v0, v1, v2}, Ljava/util/Date;-><init>(J)V
+    return-object v0
+.end method
+
+.method private static kindMatches(Ljava/lang/String;Lcom/movtery/zalithlauncher/feature/download/enums/Classify;)Z
+    .locals 3
+    invoke-virtual {p1}, Lcom/movtery/zalithlauncher/feature/download/enums/Classify;->name()Ljava/lang/String;
+    move-result-object v0
+    const-string v1, "ALL"
+    invoke-virtual {v1, v0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v1
+    if-eqz v1, :cond_mod
+    const/4 v0, 0x1
+    return v0
+    :cond_mod
+    const-string v1, "MOD"
+    invoke-virtual {v1, v0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v1
+    if-eqz v1, :cond_modpack
+    const-string v1, "mod"
+    invoke-virtual {v1, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v1
+    if-nez v1, :cond_yes
+    const-string v1, "native-mod"
+    invoke-virtual {v1, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v1
+    return v1
+    :cond_modpack
+    const-string v1, "MODPACK"
+    invoke-virtual {v1, v0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v1
+    if-eqz v1, :cond_resource
+    const-string v1, "modpack"
+    invoke-virtual {v1, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v1
+    return v1
+    :cond_resource
+    const-string v1, "RESOURCE_PACK"
+    invoke-virtual {v1, v0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v1
+    if-eqz v1, :cond_shader
+    const-string v1, "resourcepack"
+    invoke-virtual {v1, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v1
+    return v1
+    :cond_shader
+    const-string v1, "SHADER_PACK"
+    invoke-virtual {v1, v0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v1
+    if-eqz v1, :cond_world
+    const-string v1, "shader"
+    invoke-virtual {v1, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v1
+    if-nez v1, :cond_yes
+    const-string v1, "shaderpack"
+    invoke-virtual {v1, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v1
+    return v1
+    :cond_world
+    const-string v1, "WORLD"
+    invoke-virtual {v1, v0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v1
+    if-eqz v1, :cond_no
+    const-string v1, "datapack"
+    invoke-virtual {v1, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v1
+    if-nez v1, :cond_yes
+    const-string v1, "world"
+    invoke-virtual {v1, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v1
+    return v1
+    :cond_yes
+    const/4 v0, 0x1
+    return v0
+    :cond_no
+    const/4 v0, 0x0
+    return v0
+.end method
+
+.method private static buildInfo(Lorg/json/JSONObject;Lcom/movtery/zalithlauncher/feature/download/enums/Classify;)Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;
+    .locals 16
+    new-instance v0, Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;
+    move-object v1, p1
+    sget-object v2, Lcom/movtery/zalithlauncher/feature/download/enums/Platform;->CURSEFORGE:Lcom/movtery/zalithlauncher/feature/download/enums/Platform;
+    const-string v3, "id"
+    invoke-virtual {p0, v3}, Lorg/json/JSONObject;->optString(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v3
+    move-object v4, v3
+    const-string v5, "authors"
+    invoke-virtual {p0, v5}, Lorg/json/JSONObject;->optJSONArray(Ljava/lang/String;)Lorg/json/JSONArray;
+    move-result-object v5
+    if-nez v5, :cond_authors
+    const/4 v5, 0x0
+    new-array v5, v5, [Ljava/lang/String;
+    goto :goto_authors_done
+    :cond_authors
+    invoke-virtual {v5}, Lorg/json/JSONArray;->length()I
+    move-result v6
+    new-array v6, v6, [Ljava/lang/String;
+    const/4 v7, 0x0
+    :goto_author_loop
+    invoke-virtual {v5}, Lorg/json/JSONArray;->length()I
+    move-result v8
+    if-ge v7, v8, :cond_authors_done
+    invoke-virtual {v5, v7}, Lorg/json/JSONArray;->optString(I)Ljava/lang/String;
+    move-result-object v8
+    aput-object v8, v6, v7
+    add-int/lit8 v7, v7, 0x1
+    goto :goto_author_loop
+    :cond_authors_done
+    move-object v5, v6
+    :goto_authors_done
+    const-string v6, "name"
+    invoke-virtual {p0, v6, v3}, Lorg/json/JSONObject;->optString(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v6
+    const-string v7, "summary"
+    invoke-virtual {p0, v7}, Lorg/json/JSONObject;->optString(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v7
+    const-string v8, "downloads"
+    invoke-virtual {p0, v8}, Lorg/json/JSONObject;->optLong(Ljava/lang/String;)J
+    move-result-wide v8
+    const-string v10, "versions"
+    invoke-virtual {p0, v10}, Lorg/json/JSONObject;->optJSONArray(Ljava/lang/String;)Lorg/json/JSONArray;
+    move-result-object v10
+    const-string v11, ""
+    if-eqz v10, :cond_date
+    invoke-virtual {v10}, Lorg/json/JSONArray;->length()I
+    move-result v12
+    if-lez v12, :cond_date
+    const/4 v12, 0x0
+    invoke-virtual {v10, v12}, Lorg/json/JSONArray;->optJSONObject(I)Lorg/json/JSONObject;
+    move-result-object v10
+    if-eqz v10, :cond_date
+    const-string v11, "published"
+    invoke-virtual {v10, v11}, Lorg/json/JSONObject;->optString(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v11
+    :cond_date
+    invoke-static {v11}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->parseDate(Ljava/lang/String;)Ljava/util/Date;
+    move-result-object v10
+    const-string v11, "icon"
+    invoke-virtual {p0, v11}, Lorg/json/JSONObject;->optString(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v11
+    new-instance v12, Ljava/util/ArrayList;
+    invoke-direct {v12}, Ljava/util/ArrayList;-><init>()V
+    invoke-direct/range {v0 .. v12}, Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;-><init>(Lcom/movtery/zalithlauncher/feature/download/enums/Classify;Lcom/movtery/zalithlauncher/feature/download/enums/Platform;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JLjava/util/Date;Ljava/lang/String;Ljava/util/List;)V
+    return-object v0
+.end method
+
+.method private searchClassify(Lcom/movtery/zalithlauncher/feature/download/enums/Classify;Lcom/movtery/zalithlauncher/feature/download/Filters;Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;)Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;
+    .locals 14
+    invoke-static {}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->projects()Lorg/json/JSONArray;
+    move-result-object v0
+    invoke-virtual {p2}, Lcom/movtery/zalithlauncher/feature/download/Filters;->getName()Ljava/lang/String;
+    move-result-object v1
+    if-nez v1, :cond_name
+    const-string v1, ""
+    :cond_name
+    invoke-virtual {v1}, Ljava/lang/String;->toLowerCase()Ljava/lang/String;
+    move-result-object v1
+    invoke-virtual {p2}, Lcom/movtery/zalithlauncher/feature/download/Filters;->getMcVersion()Ljava/lang/String;
+    move-result-object v2
+    invoke-virtual {p3}, Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;->getInfoItems()Ljava/util/List;
+    move-result-object v3
+    const/4 v4, 0x0
+    :goto_loop
+    invoke-virtual {v0}, Lorg/json/JSONArray;->length()I
+    move-result v5
+    if-ge v4, v5, :cond_sort
+    invoke-virtual {v0, v4}, Lorg/json/JSONArray;->optJSONObject(I)Lorg/json/JSONObject;
+    move-result-object v5
+    if-eqz v5, :cond_next
+    const-string v6, "kind"
+    invoke-virtual {v5, v6}, Lorg/json/JSONObject;->optString(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v6
+    invoke-static {v6, p1}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->kindMatches(Ljava/lang/String;Lcom/movtery/zalithlauncher/feature/download/enums/Classify;)Z
+    move-result v6
+    if-eqz v6, :cond_next
+    invoke-virtual {v1}, Ljava/lang/String;->isEmpty()Z
+    move-result v6
+    if-nez v6, :cond_mc
+    const-string v6, "name"
+    invoke-virtual {v5, v6}, Lorg/json/JSONObject;->optString(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v6
+    invoke-virtual {v6}, Ljava/lang/String;->toLowerCase()Ljava/lang/String;
+    move-result-object v6
+    invoke-virtual {v6, v1}, Ljava/lang/String;->contains(Ljava/lang/CharSequence;)Z
+    move-result v6
+    if-nez v6, :cond_mc
+    const-string v6, "id"
+    invoke-virtual {v5, v6}, Lorg/json/JSONObject;->optString(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v6
+    invoke-virtual {v6}, Ljava/lang/String;->toLowerCase()Ljava/lang/String;
+    move-result-object v6
+    invoke-virtual {v6, v1}, Ljava/lang/String;->contains(Ljava/lang/CharSequence;)Z
+    move-result v6
+    if-eqz v6, :cond_next
+    :cond_mc
+    if-eqz v2, :cond_add
+    invoke-virtual {v2}, Ljava/lang/String;->isEmpty()Z
+    move-result v6
+    if-nez v6, :cond_add
+    const-string v6, "versions"
+    invoke-virtual {v5, v6}, Lorg/json/JSONObject;->optJSONArray(Ljava/lang/String;)Lorg/json/JSONArray;
+    move-result-object v6
+    if-eqz v6, :cond_next
+    const/4 v7, 0x0
+    const/4 v8, 0x0
+    :goto_ver_loop
+    invoke-virtual {v6}, Lorg/json/JSONArray;->length()I
+    move-result v9
+    if-ge v7, v9, :cond_ver_done
+    invoke-virtual {v6, v7}, Lorg/json/JSONArray;->optJSONObject(I)Lorg/json/JSONObject;
+    move-result-object v9
+    if-eqz v9, :cond_ver_next
+    const-string v10, "game"
+    invoke-virtual {v9, v10}, Lorg/json/JSONObject;->optString(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v10
+    invoke-virtual {v10, v2}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v10
+    if-eqz v10, :cond_ver_next
+    const/4 v8, 0x1
+    :cond_ver_next
+    add-int/lit8 v7, v7, 0x1
+    goto :goto_ver_loop
+    :cond_ver_done
+    if-eqz v8, :cond_next
+    :cond_add
+    invoke-static {v5, p1}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->buildInfo(Lorg/json/JSONObject;Lcom/movtery/zalithlauncher/feature/download/enums/Classify;)Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;
+    move-result-object v5
+    invoke-interface {v3, v5}, Ljava/util/List;->add(Ljava/lang/Object;)Z
+    :cond_next
+    add-int/lit8 v4, v4, 0x1
+    goto :goto_loop
+    :cond_sort
+    invoke-interface {v3}, Ljava/util/List;->size()I
+    move-result v0
+    const/4 v1, 0x0
+    :goto_sort_outer
+    if-ge v1, v0, :cond_done
+    add-int/lit8 v2, v1, 0x1
+    :goto_sort_inner
+    if-ge v2, v0, :cond_sort_next
+    invoke-interface {v3, v1}, Ljava/util/List;->get(I)Ljava/lang/Object;
+    move-result-object v4
+    check-cast v4, Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;
+    invoke-virtual {v4}, Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;->getDownloadCount()J
+    move-result-wide v4
+    invoke-interface {v3, v2}, Ljava/util/List;->get(I)Ljava/lang/Object;
+    move-result-object v6
+    check-cast v6, Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;
+    invoke-virtual {v6}, Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;->getDownloadCount()J
+    move-result-wide v6
+    cmp-long v8, v6, v4
+    if-lez v8, :cond_sort_inner_next
+    invoke-interface {v3, v1}, Ljava/util/List;->get(I)Ljava/lang/Object;
+    move-result-object v4
+    invoke-interface {v3, v2}, Ljava/util/List;->get(I)Ljava/lang/Object;
+    move-result-object v6
+    invoke-interface {v3, v1, v6}, Ljava/util/List;->set(ILjava/lang/Object;)Ljava/lang/Object;
+    invoke-interface {v3, v2, v4}, Ljava/util/List;->set(ILjava/lang/Object;)Ljava/lang/Object;
+    :cond_sort_inner_next
+    add-int/lit8 v2, v2, 0x1
+    goto :goto_sort_inner
+    :cond_sort_next
+    add-int/lit8 v1, v1, 0x1
+    goto :goto_sort_outer
+    :cond_done
+    invoke-virtual {p3, v0}, Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;->setTotalResultCount(I)V
+    invoke-virtual {p3, v0}, Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;->setPreviousCount(I)V
+    const/4 v0, 0x1
+    invoke-virtual {p3, v0}, Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;->setLastPage(Z)V
+    return-object p3
+.end method
+
+.method public searchMod(Lcom/movtery/zalithlauncher/feature/download/Filters;Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;)Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;
+    .locals 1
+    sget-object v0, Lcom/movtery/zalithlauncher/feature/download/enums/Classify;->MOD:Lcom/movtery/zalithlauncher/feature/download/enums/Classify;
+    invoke-direct {p0, v0, p1, p2}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->searchClassify(Lcom/movtery/zalithlauncher/feature/download/enums/Classify;Lcom/movtery/zalithlauncher/feature/download/Filters;Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;)Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public searchModPack(Lcom/movtery/zalithlauncher/feature/download/Filters;Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;)Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;
+    .locals 1
+    sget-object v0, Lcom/movtery/zalithlauncher/feature/download/enums/Classify;->MODPACK:Lcom/movtery/zalithlauncher/feature/download/enums/Classify;
+    invoke-direct {p0, v0, p1, p2}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->searchClassify(Lcom/movtery/zalithlauncher/feature/download/enums/Classify;Lcom/movtery/zalithlauncher/feature/download/Filters;Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;)Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public searchResourcePack(Lcom/movtery/zalithlauncher/feature/download/Filters;Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;)Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;
+    .locals 1
+    sget-object v0, Lcom/movtery/zalithlauncher/feature/download/enums/Classify;->RESOURCE_PACK:Lcom/movtery/zalithlauncher/feature/download/enums/Classify;
+    invoke-direct {p0, v0, p1, p2}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->searchClassify(Lcom/movtery/zalithlauncher/feature/download/enums/Classify;Lcom/movtery/zalithlauncher/feature/download/Filters;Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;)Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public searchShaderPack(Lcom/movtery/zalithlauncher/feature/download/Filters;Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;)Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;
+    .locals 1
+    sget-object v0, Lcom/movtery/zalithlauncher/feature/download/enums/Classify;->SHADER_PACK:Lcom/movtery/zalithlauncher/feature/download/enums/Classify;
+    invoke-direct {p0, v0, p1, p2}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->searchClassify(Lcom/movtery/zalithlauncher/feature/download/enums/Classify;Lcom/movtery/zalithlauncher/feature/download/Filters;Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;)Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public searchWorld(Lcom/movtery/zalithlauncher/feature/download/Filters;Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;)Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;
+    .locals 1
+    sget-object v0, Lcom/movtery/zalithlauncher/feature/download/enums/Classify;->WORLD:Lcom/movtery/zalithlauncher/feature/download/enums/Classify;
+    invoke-direct {p0, v0, p1, p2}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->searchClassify(Lcom/movtery/zalithlauncher/feature/download/enums/Classify;Lcom/movtery/zalithlauncher/feature/download/Filters;Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;)Lcom/movtery/zalithlauncher/feature/download/item/SearchResult;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method private static buildVersion(Lorg/json/JSONObject;Lorg/json/JSONObject;)Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;
+    .locals 14
+    new-instance v0, Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;
+    const-string v1, "id"
+    invoke-virtual {p0, v1}, Lorg/json/JSONObject;->optString(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v1
+    const-string v2, "version"
+    invoke-virtual {p1, v2}, Lorg/json/JSONObject;->optString(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v2
+    const-string v3, "downloads"
+    invoke-virtual {p0, v3}, Lorg/json/JSONObject;->optLong(Ljava/lang/String;)J
+    move-result-wide v3
+    const-string v5, "published"
+    invoke-virtual {p1, v5}, Lorg/json/JSONObject;->optString(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v5
+    invoke-static {v5}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->parseDate(Ljava/lang/String;)Ljava/util/Date;
+    move-result-object v5
+    new-instance v6, Ljava/util/ArrayList;
+    invoke-direct {v6}, Ljava/util/ArrayList;-><init>()V
+    const-string v7, "game"
+    invoke-virtual {p1, v7}, Lorg/json/JSONObject;->optString(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v7
+    invoke-interface {v6, v7}, Ljava/util/List;->add(Ljava/lang/Object;)Z
+    sget-object v7, Lcom/movtery/zalithlauncher/feature/download/enums/VersionType;->RELEASE:Lcom/movtery/zalithlauncher/feature/download/enums/VersionType;
+    const-string v8, "file"
+    invoke-virtual {p1, v8}, Lorg/json/JSONObject;->optJSONObject(Ljava/lang/String;)Lorg/json/JSONObject;
+    move-result-object v8
+    const-string v9, ""
+    const-string v10, ""
+    const-string v11, ""
+    if-eqz v8, :cond_file_done
+    const-string v9, "name"
+    invoke-virtual {v8, v9}, Lorg/json/JSONObject;->optString(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v9
+    const-string v10, "sha256"
+    invoke-virtual {v8, v10}, Lorg/json/JSONObject;->optString(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v10
+    const-string v11, "url"
+    invoke-virtual {v8, v11}, Lorg/json/JSONObject;->optString(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v11
+    :cond_file_done
+    move-object v8, v9
+    move-object v9, v10
+    move-object v10, v11
+    invoke-direct/range {v0 .. v10}, Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;-><init>(Ljava/lang/String;Ljava/lang/String;JLjava/util/Date;Ljava/util/List;Lcom/movtery/zalithlauncher/feature/download/enums/VersionType;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+    return-object v0
+.end method
+
+.method private versionsFor(Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;)Ljava/util/List;
+    .locals 5
+    new-instance v0, Ljava/util/ArrayList;
+    invoke-direct {v0}, Ljava/util/ArrayList;-><init>()V
+    invoke-virtual {p1}, Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;->getProjectId()Ljava/lang/String;
+    move-result-object v1
+    invoke-static {v1}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->findProject(Ljava/lang/String;)Lorg/json/JSONObject;
+    move-result-object v1
+    if-eqz v1, :cond_done
+    const-string v2, "versions"
+    invoke-virtual {v1, v2}, Lorg/json/JSONObject;->optJSONArray(Ljava/lang/String;)Lorg/json/JSONArray;
+    move-result-object v2
+    if-eqz v2, :cond_done
+    const/4 v3, 0x0
+    :goto_loop
+    invoke-virtual {v2}, Lorg/json/JSONArray;->length()I
+    move-result v4
+    if-ge v3, v4, :cond_done
+    invoke-virtual {v2, v3}, Lorg/json/JSONArray;->optJSONObject(I)Lorg/json/JSONObject;
+    move-result-object v4
+    if-eqz v4, :cond_next
+    invoke-static {v1, v4}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->buildVersion(Lorg/json/JSONObject;Lorg/json/JSONObject;)Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;
+    move-result-object v4
+    invoke-interface {v0, v4}, Ljava/util/List;->add(Ljava/lang/Object;)Z
+    :cond_next
+    add-int/lit8 v3, v3, 0x1
+    goto :goto_loop
+    :cond_done
+    return-object v0
+.end method
+
+.method public getModVersions(Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;Z)Ljava/util/List;
+    .locals 1
+    invoke-direct {p0, p1}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->versionsFor(Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;)Ljava/util/List;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public getModPackVersions(Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;Z)Ljava/util/List;
+    .locals 1
+    invoke-direct {p0, p1}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->versionsFor(Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;)Ljava/util/List;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public getResourcePackVersions(Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;Z)Ljava/util/List;
+    .locals 1
+    invoke-direct {p0, p1}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->versionsFor(Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;)Ljava/util/List;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public getShaderPackVersions(Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;Z)Ljava/util/List;
+    .locals 1
+    invoke-direct {p0, p1}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->versionsFor(Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;)Ljava/util/List;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public getWorldVersions(Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;Z)Ljava/util/List;
+    .locals 1
+    invoke-direct {p0, p1}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->versionsFor(Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;)Ljava/util/List;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public getScreenshots(Ljava/lang/String;)Ljava/util/List;
+    .locals 6
+    new-instance v0, Ljava/util/ArrayList;
+    invoke-direct {v0}, Ljava/util/ArrayList;-><init>()V
+    invoke-static {p1}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->findProject(Ljava/lang/String;)Lorg/json/JSONObject;
+    move-result-object v1
+    if-eqz v1, :cond_done
+    const-string v2, "screenshots"
+    invoke-virtual {v1, v2}, Lorg/json/JSONObject;->optJSONArray(Ljava/lang/String;)Lorg/json/JSONArray;
+    move-result-object v2
+    if-eqz v2, :cond_done
+    const/4 v3, 0x0
+    :goto_loop
+    invoke-virtual {v2}, Lorg/json/JSONArray;->length()I
+    move-result v4
+    if-ge v3, v4, :cond_done
+    invoke-virtual {v2, v3}, Lorg/json/JSONArray;->optString(I)Ljava/lang/String;
+    move-result-object v4
+    new-instance v5, Lcom/movtery/zalithlauncher/feature/download/item/ScreenshotItem;
+    const-string v1, ""
+    invoke-direct {v5, v4, v1, v1}, Lcom/movtery/zalithlauncher/feature/download/item/ScreenshotItem;-><init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+    invoke-interface {v0, v5}, Ljava/util/List;->add(Ljava/lang/Object;)Z
+    add-int/lit8 v3, v3, 0x1
+    goto :goto_loop
+    :cond_done
+    return-object v0
+.end method
+
+.method private static engineDir(Ljava/lang/String;Ljava/io/File;)Ljava/io/File;
+    .locals 3
+    new-instance v0, Ljava/io/File;
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v2, "/storage/emulated/0/games/com.movtery.zalithlauncher/"
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    invoke-virtual {v1, p0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    invoke-direct {v0, v1}, Ljava/io/File;-><init>(Ljava/lang/String;)V
+    invoke-virtual {v0}, Ljava/io/File;->mkdirs()Z
+    invoke-virtual {v0}, Ljava/io/File;->canWrite()Z
+    move-result v1
+    if-nez v1, :cond_ok
+    if-eqz p1, :cond_ok
+    invoke-virtual {p1}, Ljava/io/File;->mkdirs()Z
+    return-object p1
+    :cond_ok
+    return-object v0
+.end method
+
+.method private static downloadTo(Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;Ljava/lang/String;Ljava/io/File;Ljava/lang/String;)V
+    .locals 5
+    invoke-static {p1, p2}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->engineDir(Ljava/lang/String;Ljava/io/File;)Ljava/io/File;
+    move-result-object v0
+    if-nez p3, :cond_name
+    invoke-virtual {p0}, Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;->getFileName()Ljava/lang/String;
+    move-result-object p3
+    :cond_name
+    new-instance v1, Ljava/io/File;
+    invoke-direct {v1, v0, p3}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    new-instance v2, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper$DownloadRunnable;
+    invoke-virtual {p0}, Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;->getFileUrl()Ljava/lang/String;
+    move-result-object v3
+    invoke-virtual {p0}, Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;->getFileHash()Ljava/lang/String;
+    move-result-object v4
+    invoke-direct {v2, v3, v1, v4}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper$DownloadRunnable;-><init>(Ljava/lang/String;Ljava/io/File;Ljava/lang/String;)V
+    new-instance v0, Ljava/lang/Thread;
+    invoke-direct {v0, v2}, Ljava/lang/Thread;-><init>(Ljava/lang/Runnable;)V
+    invoke-virtual {v0}, Ljava/lang/Thread;->start()V
+    return-void
+.end method
+
+.method public installMod(Landroid/content/Context;Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;Ljava/io/File;Ljava/lang/String;)V
+    .locals 1
+    const-string v0, "hmods"
+    invoke-static {p3, v0, p4, p5}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->downloadTo(Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;Ljava/lang/String;Ljava/io/File;Ljava/lang/String;)V
+    return-void
+.end method
+
+.method public installResourcePack(Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;Ljava/io/File;Ljava/lang/String;)V
+    .locals 1
+    const-string v0, "resourcepacks"
+    invoke-static {p2, v0, p3, p4}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->downloadTo(Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;Ljava/lang/String;Ljava/io/File;Ljava/lang/String;)V
+    return-void
+.end method
+
+.method public installShaderPack(Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;Ljava/io/File;Ljava/lang/String;)V
+    .locals 1
+    const-string v0, "shaderpacks"
+    invoke-static {p2, v0, p3, p4}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->downloadTo(Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;Ljava/lang/String;Ljava/io/File;Ljava/lang/String;)V
+    return-void
+.end method
+
+.method public installWorld(Lcom/movtery/zalithlauncher/feature/download/item/InfoItem;Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;Ljava/io/File;Ljava/lang/String;)V
+    .locals 1
+    const-string v0, "world-downloads"
+    invoke-static {p2, v0, p3, p4}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->downloadTo(Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;Ljava/lang/String;Ljava/io/File;Ljava/lang/String;)V
+    return-void
+.end method
+
+.method public installModPack(Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;Ljava/lang/String;)Lcom/movtery/zalithlauncher/feature/download/item/ModLoaderWrapper;
+    .locals 2
+    const-string v0, "hmods"
+    const/4 v1, 0x0
+    invoke-static {p1, v0, v1, v1}, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper;->downloadTo(Lcom/movtery/zalithlauncher/feature/download/item/VersionItem;Ljava/lang/String;Ljava/io/File;Ljava/lang/String;)V
+    const/4 v0, 0x0
+    return-object v0
+.end method
+'''
+
+HORIZON_DOWNLOAD_RUNNABLE_SMALI = r'''
+.class public Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper$DownloadRunnable;
+.super Ljava/lang/Object;
+.implements Ljava/lang/Runnable;
+.source "HorizonHelper.java"
+
+.field private final url:Ljava/lang/String;
+.field private final file:Ljava/io/File;
+.field private final sha256:Ljava/lang/String;
+
+.method public constructor <init>(Ljava/lang/String;Ljava/io/File;Ljava/lang/String;)V
+    .locals 0
+    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+    iput-object p1, p0, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper$DownloadRunnable;->url:Ljava/lang/String;
+    iput-object p2, p0, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper$DownloadRunnable;->file:Ljava/io/File;
+    iput-object p3, p0, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper$DownloadRunnable;->sha256:Ljava/lang/String;
+    return-void
+.end method
+
+.method public run()V
+    .locals 10
+    :try_start
+    new-instance v0, Ljava/net/URL;
+    iget-object v1, p0, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper$DownloadRunnable;->url:Ljava/lang/String;
+    invoke-direct {v0, v1}, Ljava/net/URL;-><init>(Ljava/lang/String;)V
+    invoke-virtual {v0}, Ljava/net/URL;->openConnection()Ljava/net/URLConnection;
+    move-result-object v0
+    check-cast v0, Ljava/net/HttpURLConnection;
+    const v1, 0x7530
+    invoke-virtual {v0, v1}, Ljava/net/HttpURLConnection;->setConnectTimeout(I)V
+    invoke-virtual {v0, v1}, Ljava/net/HttpURLConnection;->setReadTimeout(I)V
+    invoke-virtual {v0}, Ljava/net/HttpURLConnection;->getInputStream()Ljava/io/InputStream;
+    move-result-object v0
+    iget-object v1, p0, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper$DownloadRunnable;->file:Ljava/io/File;
+    invoke-virtual {v1}, Ljava/io/File;->getParentFile()Ljava/io/File;
+    move-result-object v2
+    if-eqz v2, :cond_parent_done
+    invoke-virtual {v2}, Ljava/io/File;->mkdirs()Z
+    :cond_parent_done
+    new-instance v2, Ljava/io/FileOutputStream;
+    invoke-direct {v2, v1}, Ljava/io/FileOutputStream;-><init>(Ljava/io/File;)V
+    const-string v3, "SHA-256"
+    invoke-static {v3}, Ljava/security/MessageDigest;->getInstance(Ljava/lang/String;)Ljava/security/MessageDigest;
+    move-result-object v3
+    const/16 v4, 0x2000
+    new-array v4, v4, [B
+    :goto_read
+    invoke-virtual {v0, v4}, Ljava/io/InputStream;->read([B)I
+    move-result v5
+    if-lez v5, :cond_done
+    const/4 v6, 0x0
+    invoke-virtual {v2, v4, v6, v5}, Ljava/io/FileOutputStream;->write([BII)V
+    invoke-virtual {v3, v4, v6, v5}, Ljava/security/MessageDigest;->update([BII)V
+    goto :goto_read
+    :cond_done
+    invoke-virtual {v2}, Ljava/io/FileOutputStream;->close()V
+    invoke-virtual {v0}, Ljava/io/InputStream;->close()V
+    iget-object v0, p0, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper$DownloadRunnable;->sha256:Ljava/lang/String;
+    if-eqz v0, :cond_ok
+    invoke-virtual {v0}, Ljava/lang/String;->isEmpty()Z
+    move-result v1
+    if-nez v1, :cond_ok
+    invoke-virtual {v3}, Ljava/security/MessageDigest;->digest()[B
+    move-result-object v3
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v2, "0123456789abcdef"
+    const/4 v4, 0x0
+    :goto_hex
+    array-length v5, v3
+    if-ge v4, v5, :cond_hex_done
+    aget-byte v5, v3, v4
+    ushr-int/lit8 v6, v5, 0x4
+    and-int/lit8 v6, v6, 0xf
+    invoke-virtual {v2, v6}, Ljava/lang/String;->charAt(I)C
+    move-result v6
+    invoke-virtual {v1, v6}, Ljava/lang/StringBuilder;->append(C)Ljava/lang/StringBuilder;
+    and-int/lit8 v5, v5, 0xf
+    invoke-virtual {v2, v5}, Ljava/lang/String;->charAt(I)C
+    move-result v5
+    invoke-virtual {v1, v5}, Ljava/lang/StringBuilder;->append(C)Ljava/lang/StringBuilder;
+    add-int/lit8 v4, v4, 0x1
+    goto :goto_hex
+    :cond_hex_done
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    invoke-virtual {v1, v0}, Ljava/lang/String;->equalsIgnoreCase(Ljava/lang/String;)Z
+    move-result v0
+    if-nez v0, :cond_ok
+    iget-object v0, p0, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper$DownloadRunnable;->file:Ljava/io/File;
+    invoke-virtual {v0}, Ljava/io/File;->delete()Z
+    :cond_ok
+    return-void
+    :try_end
+    .catch Ljava/lang/Exception; {:try_start .. :try_end} :catch_all
+    :catch_all
+    move-exception v0
+    iget-object v0, p0, Lcom/movtery/zalithlauncher/feature/download/platform/horizon/HorizonHelper$DownloadRunnable;->file:Ljava/io/File;
+    invoke-virtual {v0}, Ljava/io/File;->delete()Z
+    return-void
+.end method
+'''
+
+
+def patch_horizon_platform(decoded):
+    # 1. Platform enum: second entry becomes Horizon (display name +
+    # helper). Internal constant name stays CURSEFORGE so every dex
+    # reference/WhenMapping stays valid; users never see it.
+    platform = find_smali(
+        decoded,
+        "com/movtery/zalithlauncher/feature/download/enums/Platform.smali")
+    text = open(platform, encoding="utf-8").read()
+    if "reborn-direct horizon-platform" not in text:
+        anchor = (
+            "    new-instance v2, Lcom/movtery/zalithlauncher/feature/"
+            "download/platform/curseforge/CurseForgeHelper;\n\n"
+            "    invoke-direct {v2}, Lcom/movtery/zalithlauncher/feature/"
+            "download/platform/curseforge/CurseForgeHelper;-><init>()V\n")
+        if text.count(anchor) != 1:
+            fail(f"Platform: CurseForgeHelper anchor found "
+                 f"{text.count(anchor)} times, expected 1")
+        replacement = (
+            "    # reborn-direct horizon-platform: CurseForge removed,\n"
+            "    # Horizon registry helper + display name instead\n"
+            "    const-string v1, \"Horizon\"\n\n"
+            "    new-instance v2, Lcom/movtery/zalithlauncher/feature/"
+            "download/platform/horizon/HorizonHelper;\n\n"
+            "    invoke-direct {v2}, Lcom/movtery/zalithlauncher/feature/"
+            "download/platform/horizon/HorizonHelper;-><init>()V\n")
+        open(platform, "w", encoding="utf-8").write(
+            text.replace(anchor, replacement, 1))
+        print("patch-reborn: Platform CurseForge -> Horizon")
+        count("horizon_platform_enum")
+
+    # 2. Default platform = Horizon in every Download tab (original
+    # constructor defaulted to Modrinth / recommendedPlatform).
+    frag = find_smali(
+        decoded,
+        "com/movtery/zalithlauncher/ui/fragment/download/resource/"
+        "AbstractResourceDownloadFragment.smali")
+    ftext = open(frag, encoding="utf-8").read()
+    if "reborn-direct horizon-default" not in ftext:
+        anchor = (
+            "    iput-object p5, p0, Lcom/movtery/zalithlauncher/ui/"
+            "fragment/download/resource/AbstractResourceDownloadFragment;"
+            "->recommendedPlatform:Lcom/movtery/zalithlauncher/feature/"
+            "download/enums/Platform;\n\n    .line 62\n"
+            "    sget-object p2, Lcom/movtery/zalithlauncher/feature/"
+            "download/enums/Platform;->MODRINTH:Lcom/movtery/"
+            "zalithlauncher/feature/download/enums/Platform;\n")
+        if ftext.count(anchor) != 1:
+            fail(f"AbstractResourceDownloadFragment: default platform "
+                 f"anchor found {ftext.count(anchor)} times, expected 1")
+        replacement = (
+            "    # reborn-direct horizon-default: Horizon is default,\n"
+            "    # Modrinth stays selectable in the same spinner\n"
+            "    sget-object p5, Lcom/movtery/zalithlauncher/feature/"
+            "download/enums/Platform;->CURSEFORGE:Lcom/movtery/"
+            "zalithlauncher/feature/download/enums/Platform;\n\n"
+            "    iput-object p5, p0, Lcom/movtery/zalithlauncher/ui/"
+            "fragment/download/resource/AbstractResourceDownloadFragment;"
+            "->recommendedPlatform:Lcom/movtery/zalithlauncher/feature/"
+            "download/enums/Platform;\n\n    .line 62\n"
+            "    sget-object p2, Lcom/movtery/zalithlauncher/feature/"
+            "download/enums/Platform;->CURSEFORGE:Lcom/movtery/"
+            "zalithlauncher/feature/download/enums/Platform;\n")
+        open(frag, "w", encoding="utf-8").write(
+            ftext.replace(anchor, replacement, 1))
+        print("patch-reborn: Download default platform = Horizon")
+        count("horizon_platform_default")
+
+    # 3. Platform badge icon: CurseForge icon -> Minecraft icon for
+    # Horizon items (badge text already comes from pName="Horizon").
+    adapter = find_smali(
+        decoded,
+        "com/movtery/zalithlauncher/feature/download/"
+        "InfoAdapter$ViewHolder.smali")
+    atext = open(adapter, encoding="utf-8").read()
+    if "reborn-direct horizon-icon" not in atext:
+        if atext.count("const v0, 0x7f0800bb") != 1:
+            fail("InfoAdapter$ViewHolder: CurseForge icon const found "
+                 f"{atext.count('const v0, 0x7f0800bb')} times, expected 1")
+        atext = atext.replace(
+            "const v0, 0x7f0800bb",
+            "# reborn-direct horizon-icon\n    const v0, 0x7f0800d5", 1)
+        open(adapter, "w", encoding="utf-8").write(atext)
+        print("patch-reborn: Horizon badge icon patched")
+        count("horizon_platform_icon")
+
+    # 4. Glue classes beside AbstractPlatformHelper's smali root.
+    helper_anchor = find_smali(
+        decoded,
+        "com/movtery/zalithlauncher/feature/download/platform/"
+        "AbstractPlatformHelper.smali")
+    horizon_dir = os.path.join(os.path.dirname(helper_anchor), "horizon")
+    os.makedirs(horizon_dir, exist_ok=True)
+    with open(os.path.join(horizon_dir, "HorizonHelper.smali"),
+              "w", encoding="utf-8") as fh:
+        fh.write(HORIZON_HELPER_SMALI.strip() + "\n")
+    with open(os.path.join(horizon_dir, "HorizonHelper$DownloadRunnable.smali"),
+              "w", encoding="utf-8") as fh:
+        fh.write(HORIZON_DOWNLOAD_RUNNABLE_SMALI.strip() + "\n")
+    print("patch-reborn: HorizonHelper glue written")
+    count("horizon_helper_glue")
+
+
+def patch_java_remnants_gone(decoded):
+    # Ben 2026-12-31: Java version list (Install new version ->
+    # RELEASE/SNAPSHOT/BETA/ALPHA) and Execute .jar file are gone.
+    # visibility=gone in the original layouts: items no longer
+    # appear, ViewBinding fields stay valid (no crash), no menu
+    # structure is added or rearranged.
+    for layout, view_id, what in (
+        ("fragment_versions_list.xml", "@id/install_new",
+         "Install new version entry"),
+        ("fragment_launcher.xml", "@id/install_jar_button",
+         "Execute .jar file menu item"),
+    ):
+        path = os.path.join(decoded, "res", "layout", layout)
+        if not os.path.isfile(path):
+            fail(f"layout missing: {path}")
+        text = open(path, encoding="utf-8").read()
+        marker = f'android:id="{view_id}"'
+        if text.count(marker) != 1:
+            fail(f"{layout}: {marker} found {text.count(marker)} times, "
+                 "expected 1")
+        start = text.index(marker)
+        tag_start = text.rfind("<", 0, start)
+        tag_end = text.index(">", start)
+        tag = text[tag_start:tag_end]
+        if 'android:visibility="gone"' in tag:
+            print(f"patch-reborn: {what} already gone")
+            continue
+        if "android:visibility=" in tag:
+            fail(f"{layout}: {view_id} already has a visibility; "
+                 "refusing to guess")
+        text = (text[:tag_end] + ' android:visibility="gone"'
+                + text[tag_end:])
+        open(path, "w", encoding="utf-8").write(text)
+        print(f"patch-reborn: {what} removed (visibility=gone)")
+        count("java_remnant_gone")
 
 
 # ---------------------------------------------------------------- strip/plant
@@ -592,6 +1648,270 @@ def strip_and_plant(decoded, lib_path, facts_path):
     report["stripped_uncompressed_bytes"] = removed_bytes
 
 
+HORIZON_ACTIVITY_SMALI = r"""
+.class public Lnet/kdt/pojavlaunch/HorizonActivity;
+.super Landroid/app/NativeActivity;
+.implements Ljava/lang/Runnable;
+.implements Lnet/kdt/pojavlaunch/customcontrols/ControlButtonMenuListener;
+.source "HorizonActivity.java"
+
+.field private handler:Landroid/os/Handler;
+.field private progressBox:Landroid/widget/LinearLayout;
+.field private progressText:Landroid/widget/TextView;
+.field private progressBar:Landroid/widget/ProgressBar;
+
+.method public constructor <init>()V
+    .locals 0
+    invoke-direct {p0}, Landroid/app/NativeActivity;-><init>()V
+    return-void
+.end method
+
+.method private applyNotch()V
+    .locals 3
+    invoke-static {}, Lcom/movtery/zalithlauncher/setting/AllSettings;->getIgnoreNotch()Lcom/movtery/zalithlauncher/setting/unit/BooleanSettingUnit;
+    move-result-object v0
+    invoke-virtual {v0}, Lcom/movtery/zalithlauncher/setting/unit/BooleanSettingUnit;->getValue()Ljava/lang/Boolean;
+    move-result-object v0
+    invoke-virtual {v0}, Ljava/lang/Boolean;->booleanValue()Z
+    move-result v0
+    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getWindow()Landroid/view/Window;
+    move-result-object v1
+    invoke-virtual {v1}, Landroid/view/Window;->getAttributes()Landroid/view/WindowManager$LayoutParams;
+    move-result-object v2
+    if-eqz v0, :cond_0
+    const/4 v0, 0x1
+    goto :goto_0
+    :cond_0
+    const/4 v0, 0x2
+    :goto_0
+    iput v0, v2, Landroid/view/WindowManager$LayoutParams;->layoutInDisplayCutoutMode:I
+    invoke-virtual {v1, v2}, Landroid/view/Window;->setAttributes(Landroid/view/WindowManager$LayoutParams;)V
+    const/16 v0, 0x100
+    invoke-virtual {v1, v0, v0}, Landroid/view/Window;->setFlags(II)V
+    return-void
+.end method
+
+.method protected onCreate(Landroid/os/Bundle;)V
+    .locals 8
+    invoke-super {p0, p1}, Landroid/app/NativeActivity;->onCreate(Landroid/os/Bundle;)V
+    invoke-static {p0}, Lnet/kdt/pojavlaunch/Tools;->setFullscreen(Landroid/app/Activity;)V
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->applyNotch()V
+    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getWindow()Landroid/view/Window;
+    move-result-object v0
+    const/16 v1, 0x80
+    invoke-virtual {v0, v1}, Landroid/view/Window;->addFlags(I)V
+    # Original Zalith controls, exactly as MainActivity loads them:
+    # ControlLayout + loadLayout(null) = the player's default control
+    # file (or bundled default.json), toggleControlVisible once.
+    new-instance v0, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;
+    invoke-direct {v0, p0}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;-><init>(Landroid/content/Context;)V
+    :try_start_0
+    const/4 v1, 0x0
+    invoke-virtual {v0, v1}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->loadLayout(Ljava/lang/String;)V
+    :try_end_0
+    .catch Ljava/lang/Exception; {:try_start_0 .. :try_end_0} :catch_0
+    goto :goto_0
+    :catch_0
+    move-exception v1
+    :goto_0
+    invoke-virtual {v0}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->toggleControlVisible()V
+    invoke-virtual {v0, p0}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->setMenuListener(Lnet/kdt/pojavlaunch/customcontrols/ControlButtonMenuListener;)V
+    # Original Touchpad (mouse look), hidden until grab like activity_game.
+    new-instance v1, Lnet/kdt/pojavlaunch/customcontrols/mouse/Touchpad;
+    invoke-direct {v1, p0}, Lnet/kdt/pojavlaunch/customcontrols/mouse/Touchpad;-><init>(Landroid/content/Context;)V
+    const/16 v2, 0x8
+    invoke-virtual {v1, v2}, Lnet/kdt/pojavlaunch/customcontrols/mouse/Touchpad;->setVisibility(I)V
+    invoke-static {v1}, Lorg/lwjgl/glfw/CallbackBridge;->addGrabListener(Lnet/kdt/pojavlaunch/GrabListener;)V
+    # Move the engine SurfaceView inside ControlLayout, mirroring the
+    # original activity_game layout (render view inside control layout),
+    # so touches not on a button reach the game surface.
+    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getWindow()Landroid/view/Window;
+    move-result-object v2
+    invoke-virtual {v2}, Landroid/view/Window;->getDecorView()Landroid/view/View;
+    move-result-object v2
+    const v3, 0x1020002
+    invoke-virtual {v2, v3}, Landroid/view/View;->findViewById(I)Landroid/view/View;
+    move-result-object v2
+    check-cast v2, Landroid/view/ViewGroup;
+    const/4 v3, -0x1
+    new-instance v4, Landroid/view/ViewGroup$LayoutParams;
+    invoke-direct {v4, v3, v3}, Landroid/view/ViewGroup$LayoutParams;-><init>(II)V
+    if-eqz v2, :cond_1
+    invoke-virtual {v2}, Landroid/view/ViewGroup;->getChildCount()I
+    move-result v5
+    if-lez v5, :cond_1
+    const/4 v5, 0x0
+    invoke-virtual {v2, v5}, Landroid/view/ViewGroup;->getChildAt(I)Landroid/view/View;
+    move-result-object v5
+    invoke-virtual {v2, v5}, Landroid/view/ViewGroup;->removeView(Landroid/view/View;)V
+    const/4 v6, 0x0
+    invoke-virtual {v0, v5, v6, v4}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->addView(Landroid/view/View;ILandroid/view/ViewGroup$LayoutParams;)V
+    :cond_1
+    invoke-virtual {v0, v1, v4}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->addView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
+    invoke-virtual {p0, v0, v4}, Lnet/kdt/pojavlaunch/HorizonActivity;->addContentView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
+    # Visible download progress (glue): polls files/progress.txt that
+    # lib.rs writes; DONE hides it before the game starts.
+    new-instance v0, Landroid/widget/LinearLayout;
+    invoke-direct {v0, p0}, Landroid/widget/LinearLayout;-><init>(Landroid/content/Context;)V
+    iput-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->progressBox:Landroid/widget/LinearLayout;
+    const/4 v1, 0x1
+    invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setOrientation(I)V
+    const/16 v1, 0x11
+    invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setGravity(I)V
+    const v1, -0xf0e1dc
+    invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setBackgroundColor(I)V
+    const/16 v1, 0x30
+    invoke-virtual {v0, v1, v1, v1, v1}, Landroid/widget/LinearLayout;->setPadding(IIII)V
+    new-instance v1, Landroid/widget/TextView;
+    invoke-direct {v1, p0}, Landroid/widget/TextView;-><init>(Landroid/content/Context;)V
+    iput-object v1, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->progressText:Landroid/widget/TextView;
+    const-string v2, "DOWNLOADING 26.4.1"
+    invoke-virtual {v1, v2}, Landroid/widget/TextView;->setText(Ljava/lang/CharSequence;)V
+    const v2, -0x1
+    invoke-virtual {v1, v2}, Landroid/widget/TextView;->setTextColor(I)V
+    const/high16 v2, 0x41900000
+    invoke-virtual {v1, v2}, Landroid/widget/TextView;->setTextSize(F)V
+    const/16 v2, 0x11
+    invoke-virtual {v1, v2}, Landroid/widget/TextView;->setGravity(I)V
+    invoke-virtual {v0, v1, v4}, Landroid/widget/LinearLayout;->addView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
+    new-instance v1, Landroid/widget/ProgressBar;
+    const/4 v2, 0x0
+    const v5, 0x1010078
+    invoke-direct {v1, p0, v2, v5}, Landroid/widget/ProgressBar;-><init>(Landroid/content/Context;Landroid/util/AttributeSet;I)V
+    iput-object v1, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->progressBar:Landroid/widget/ProgressBar;
+    const/16 v2, 0x64
+    invoke-virtual {v1, v2}, Landroid/widget/ProgressBar;->setMax(I)V
+    invoke-virtual {v0, v1, v4}, Landroid/widget/LinearLayout;->addView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
+    invoke-virtual {p0, v0, v4}, Lnet/kdt/pojavlaunch/HorizonActivity;->addContentView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
+    new-instance v0, Landroid/os/Handler;
+    invoke-static {}, Landroid/os/Looper;->getMainLooper()Landroid/os/Looper;
+    move-result-object v1
+    invoke-direct {v0, v1}, Landroid/os/Handler;-><init>(Landroid/os/Looper;)V
+    iput-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->handler:Landroid/os/Handler;
+    const-wide/16 v1, 0xc8
+    invoke-virtual {v0, p0, v1, v2}, Landroid/os/Handler;->postDelayed(Ljava/lang/Runnable;J)Z
+    return-void
+.end method
+
+.method public onWindowFocusChanged(Z)V
+    .locals 0
+    invoke-super {p0, p1}, Landroid/app/NativeActivity;->onWindowFocusChanged(Z)V
+    if-eqz p1, :cond_0
+    invoke-static {p0}, Lnet/kdt/pojavlaunch/Tools;->setFullscreen(Landroid/app/Activity;)V
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->applyNotch()V
+    :cond_0
+    return-void
+.end method
+
+.method public onClickedMenu()V
+    .locals 0
+    return-void
+.end method
+
+.method public dispatchKeyEvent(Landroid/view/KeyEvent;)Z
+    .locals 2
+    invoke-virtual {p1}, Landroid/view/KeyEvent;->getKeyCode()I
+    move-result v0
+    const/4 v1, 0x4
+    if-ne v0, v1, :cond_0
+    invoke-virtual {p1}, Landroid/view/KeyEvent;->getAction()I
+    move-result v0
+    const/4 v1, 0x1
+    if-ne v0, v1, :cond_1
+    const/16 v0, 0x100
+    invoke-static {v0}, Lorg/lwjgl/glfw/CallbackBridge;->sendKeyPress(I)V
+    :cond_1
+    const/4 v0, 0x1
+    return v0
+    :cond_0
+    invoke-super {p0, p1}, Landroid/app/NativeActivity;->dispatchKeyEvent(Landroid/view/KeyEvent;)Z
+    move-result v0
+    return v0
+.end method
+
+.method public run()V
+    .locals 6
+    :try_start_0
+    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getFilesDir()Ljava/io/File;
+    move-result-object v0
+    new-instance v1, Ljava/io/File;
+    const-string v2, "progress.txt"
+    invoke-direct {v1, v0, v2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    invoke-virtual {v1}, Ljava/io/File;->exists()Z
+    move-result v0
+    if-eqz v0, :cond_2
+    new-instance v0, Ljava/io/BufferedReader;
+    new-instance v2, Ljava/io/FileReader;
+    invoke-direct {v2, v1}, Ljava/io/FileReader;-><init>(Ljava/io/File;)V
+    invoke-direct {v0, v2}, Ljava/io/BufferedReader;-><init>(Ljava/io/Reader;)V
+    invoke-virtual {v0}, Ljava/io/BufferedReader;->readLine()Ljava/lang/String;
+    move-result-object v1
+    invoke-virtual {v0}, Ljava/io/BufferedReader;->readLine()Ljava/lang/String;
+    move-result-object v2
+    invoke-virtual {v0}, Ljava/io/BufferedReader;->close()V
+    if-eqz v1, :cond_2
+    const-string v0, "DONE"
+    invoke-virtual {v0, v1}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v0
+    if-eqz v0, :cond_0
+    iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->progressBox:Landroid/widget/LinearLayout;
+    const/16 v1, 0x8
+    invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setVisibility(I)V
+    const/4 v0, 0x1
+    invoke-static {v0}, Lorg/lwjgl/glfw/CallbackBridge;->onGrabStateChanged(Z)V
+    return-void
+    :cond_0
+    iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->progressBox:Landroid/widget/LinearLayout;
+    const/4 v3, 0x0
+    invoke-virtual {v0, v3}, Landroid/widget/LinearLayout;->setVisibility(I)V
+    iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->progressText:Landroid/widget/TextView;
+    invoke-virtual {v0, v1}, Landroid/widget/TextView;->setText(Ljava/lang/CharSequence;)V
+    if-eqz v2, :cond_2
+    invoke-virtual {v2}, Ljava/lang/String;->trim()Ljava/lang/String;
+    move-result-object v2
+    invoke-static {v2}, Ljava/lang/Integer;->parseInt(Ljava/lang/String;)I
+    move-result v2
+    iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->progressBar:Landroid/widget/ProgressBar;
+    invoke-virtual {v0, v2}, Landroid/widget/ProgressBar;->setProgress(I)V
+    :try_end_0
+    .catch Ljava/lang/Exception; {:try_start_0 .. :try_end_0} :catch_0
+    goto :goto_0
+    :catch_0
+    move-exception v0
+    :goto_0
+    :cond_2
+    iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->handler:Landroid/os/Handler;
+    const-wide/16 v1, 0xc8
+    invoke-virtual {v0, p0, v1, v2}, Landroid/os/Handler;->postDelayed(Ljava/lang/Runnable;J)Z
+    return-void
+.end method
+"""
+
+
+def patch_grab_visibility(decoded):
+    path = find_smali(decoded, "org/lwjgl/glfw/CallbackBridge.smali")
+    text = open(path, encoding="utf-8").read()
+    old = ".method private static onGrabStateChanged(Z)V"
+    new = ".method public static onGrabStateChanged(Z)V"
+    if new in text:
+        print("patch-reborn: onGrabStateChanged already public")
+        return
+    if text.count(old) != 1:
+        fail(f"CallbackBridge onGrabStateChanged found {text.count(old)} times")
+    open(path, "w", encoding="utf-8").write(text.replace(old, new, 1))
+    print("patch-reborn: CallbackBridge.onGrabStateChanged public (glue)")
+    count("grab_visibility")
+
+
+def write_horizon_activity(decoded):
+    main = find_smali(decoded, "net/kdt/pojavlaunch/MainActivity.smali")
+    dest = os.path.join(os.path.dirname(main), "HorizonActivity.smali")
+    with open(dest, "w", encoding="utf-8") as fh:
+        fh.write(HORIZON_ACTIVITY_SMALI.strip() + "\n")
+    print(f"patch-reborn: HorizonActivity glue written: {dest}")
+    count("horizon_activity_glue")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--decoded", required=True, help="apktool-decoded Reborn tree")
@@ -609,6 +1929,10 @@ def main():
     patch_splash(args.decoded)
     patch_boot_native_loads(args.decoded)
     patch_horizon_version(args.decoded)
+    patch_horizon_platform(args.decoded)
+    patch_java_remnants_gone(args.decoded)
+    write_horizon_activity(args.decoded)
+    patch_grab_visibility(args.decoded)
     strip_and_plant(args.decoded, args.lib, args.facts)
 
     if report["warnings"]:

@@ -36,3 +36,16 @@ di-bypass langsung ke menu Reborn. Resources yang sudah ada di HP
 dipakai lagi; tanpa resources di HP, Horizon menampilkan layar
 no-resources-nya sendiri. Menu dan engine belum berbagi folder;
 Play->game belum terbukti sampai tes HP Ben.
+
+## 2026-12-31 Ben orders (this payload)
+
+- Version name is just `26.4.1` (old `Horizon 26.4.1` folder migrates);
+  side/home text shows the installed nightly `nightly-2026-12-29-fbf1ec3`.
+- Download tabs unchanged (Mod/Modpack/ResourcePack/World/ShaderPack):
+  Search Platform default is Horizon (official horizon-mods registry,
+  same catalogue as the official Horizon launcher), Modrinth stays,
+  CurseForge removed. Kinds land in their original tabs; installs go
+  to the engine folders (`hmods/`, `resourcepacks/`, `shaderpacks/`,
+  `world-downloads/`) with SHA-256 verified.
+- Java version list entry (Install new version) and Execute .jar file
+  menu item removed (visibility=gone, original layouts/menus kept).

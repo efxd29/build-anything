@@ -7,7 +7,7 @@ Checks (fail hard on any):
     (classes.dex), NO assets/components/**, NO jre/lwjgl/pojavexec/
     renderer/AWT/SDL native libs, NO non-arm64 lib ABI dirs;
   - aapt2 badging: package com.movtery.zalithlauncher (original), label Zalith Reborn;
-  - aapt2 xmltree: android.app.NativeActivity declared with
+  - aapt2 xmltree: net.kdt.pojavlaunch.HorizonActivity declared with
     android.app.lib_name="minecraft", SplashActivity still declared,
     no hasCode=false (menu dex must stay loadable).
 Prints size + SHA-256. Signing itself is verified by apksigner in the
@@ -59,15 +59,29 @@ def main():
             fail(f"required entry missing: {required}")
     print("verify-reborn: engine .so + facts asset + menu dex present")
 
-    # Horizon 26.4.1 must be registered as an installed version in the
-    # menu dex (VersionsManager refresh creates its version folder).
+    # 26.4.1 must be registered as an installed version in the menu
+    # dex (VersionsManager refresh creates its version folder; Ben
+    # 2026-12-31: name is just "26.4.1", side text is the nightly).
     with zipfile.ZipFile(args.apk) as zf:
         dex = b"".join(zf.read(e) for e in entries
                        if re.fullmatch(r"classes\d*\.dex", e))
-    if b"Horizon 26.4.1" not in dex or b"Horizon 26.4.1.json" not in dex:
-        fail("Horizon 26.4.1 version registration missing from menu dex; "
+    if b"26.4.1.json" not in dex:
+        fail("26.4.1 version registration missing from menu dex; "
              "Version Management would be empty")
-    print("verify-reborn: Horizon 26.4.1 version registration in dex")
+    # Note: the old folder name string remains in dex only for the
+    # one-time folder migration; the registered name is "26.4.1".
+    if b"nightly-2026-12-29-fbf1ec3" not in dex:
+        fail("nightly display string missing from menu dex")
+    print("verify-reborn: 26.4.1 registration + nightly display in dex")
+
+    # Download platform (Ben 2026-12-31): Horizon registry helper is
+    # the default, Modrinth stays, CurseForge helper is not wired.
+    if b"HorizonHelper" not in dex:
+        fail("HorizonHelper missing from menu dex; Download Horizon "
+             "platform not planted")
+    if b"horizon-rust.github.io/horizon-mods" not in dex:
+        fail("official Horizon registry URL missing from menu dex")
+    print("verify-reborn: Horizon download platform in dex")
 
     # Old shell total-removed (Ben 2026-12-31): its menu/account/
     # download strings must not exist in the engine .so. Play boots
@@ -117,8 +131,8 @@ def main():
     print(f"verify-reborn: badging package=com.movtery.zalithlauncher label=Zalith Reborn versionCode={vc.group(1)}")
 
     xmltree = open(args.xmltree, encoding="utf-8", errors="replace").read()
-    if "android.app.NativeActivity" not in xmltree:
-        fail("NativeActivity not declared in manifest xmltree")
+    if "net.kdt.pojavlaunch.HorizonActivity" not in xmltree:
+        fail("HorizonActivity not declared in manifest xmltree")
     if "android.app.lib_name" not in xmltree:
         fail("android.app.lib_name meta-data missing in manifest xmltree")
     if not re.search(r'android\.app\.lib_name.{0,200}"minecraft"', xmltree, re.S):
@@ -129,7 +143,7 @@ def main():
         fail("hasCode=false present; menu dex would not load")
     if re.search(r"authorities.*com\.mojang", xmltree):
         fail("provider authority uses com.mojang; original Reborn authorities must stay")
-    print("verify-reborn: NativeActivity + lib_name=minecraft declared, "
+    print("verify-reborn: HorizonActivity + lib_name=minecraft declared, "
           "SplashActivity kept, hasCode not false")
 
     size = os.path.getsize(args.apk)

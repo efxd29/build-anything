@@ -391,7 +391,20 @@ fn ensure_bundled_facts(app: &AndroidApp, folders: &Folders) -> bool {
 }
 
 fn has_manifest(dir: &Path) -> bool {
-    dir.join("horizon-resources.json").is_file()
+    // A finished preparation only: manifest naming this Minecraft
+    // version plus the horizon-prepare stamp. A half-assembled folder
+    // from an interrupted first Play must re-assemble, not boot into
+    // a worldgen crash at Loading terrain.
+    if !dir.join("horizon-prepare.json").is_file() {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(dir.join("horizon-resources.json")) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v.get("minecraft").and_then(|m| m.as_str()).map(str::to_owned))
+        .is_some_and(|m| m == MINECRAFT_VERSION)
 }
 
 /// Finds the asset index: the documented name first, else the only JSON in
@@ -465,16 +478,37 @@ static PROGRESS_DONE: AtomicU64 = AtomicU64::new(0);
 static PROGRESS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static PROGRESS_PHASE: Mutex<String> = Mutex::new(String::new());
 
+static PROGRESS_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+static PROGRESS_WRITTEN: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn write_progress_file() {
+    let done = PROGRESS_DONE.load(Ordering::Relaxed);
+    let total = PROGRESS_TOTAL.load(Ordering::Relaxed);
+    let percent = if total > 0 { done.saturating_mul(100) / total } else { 0 };
+    if PROGRESS_WRITTEN.swap(percent, Ordering::Relaxed) == percent {
+        return;
+    }
+    let phase = PROGRESS_PHASE.lock().map(|slot| slot.clone()).unwrap_or_default();
+    if let Ok(slot) = PROGRESS_FILE.lock()
+        && let Some(path) = slot.as_ref()
+    {
+        let _ = fs::write(path, format!("{phase} {percent}%\n{percent}\n"));
+    }
+}
+
 fn set_progress(phase: &str, done: u64, total: u64) {
     if let Ok(mut slot) = PROGRESS_PHASE.lock() {
         *slot = phase.to_string();
     }
     PROGRESS_DONE.store(done, Ordering::Relaxed);
     PROGRESS_TOTAL.store(total, Ordering::Relaxed);
+    PROGRESS_WRITTEN.store(u64::MAX, Ordering::Relaxed);
+    write_progress_file();
 }
 
 fn add_progress(bytes: u64) {
     PROGRESS_DONE.fetch_add(bytes, Ordering::Relaxed);
+    write_progress_file();
 }
 
 fn sub_progress(bytes: u64) {
@@ -1066,9 +1100,12 @@ fn inject_launch_environment(
         std::env::set_var("HORIZON_HOME", &folders.home);
         std::env::set_var("HOME", &folders.external);
         std::env::set_var("XDG_DATA_HOME", folders.internal.join(".local/share"));
-        // Keep the worker pool phone-sized (6 of 8 cores).
+        // Phone-sized worker pool: each upstream worker carries a
+        // guest-sized stack, and 6 workers + integrated server +
+        // desktop render/simulation distance 12 is the prime suspect
+        // for the Loading-terrain kill on ZalithReborn-10.
         if std::env::var_os("HORIZON_WORKER_THREADS").is_none() {
-            std::env::set_var("HORIZON_WORKER_THREADS", "6");
+            std::env::set_var("HORIZON_WORKER_THREADS", "3");
         }
     }
     // The game folder is also the working directory, as the desktop
@@ -1172,6 +1209,210 @@ unsafe fn run_on_guest_stack(body: impl FnOnce()) {
     body();
 }
 
+
+// ------------------------------------------------- original controls input
+// The original Zalith ControlLayout/Touchpad overlay (HorizonActivity
+// glue) sends input through CallbackBridge's native methods, exactly
+// as it did to the Java runtime. Those symbols live here now and feed
+// the engine input queue (patch 0002/0004); nothing about the
+// controls' appearance, layout or defaults changes.
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSendKey(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    key: i32,
+    _scancode: i32,
+    pressed: i32,
+    _mods: i32,
+) {
+    horizon_client::entry::push_android_input(
+        horizon_client::entry::AndroidInput::Key { glfw: key, pressed: pressed != 0 },
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSendMouseButton(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    button: i32,
+    pressed: i32,
+    _mods: i32,
+) {
+    horizon_client::entry::push_android_input(
+        horizon_client::entry::AndroidInput::MouseButton { button, pressed: pressed != 0 },
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSendCursorPos(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    x: f32,
+    y: f32,
+) {
+    horizon_client::entry::push_android_input(
+        horizon_client::entry::AndroidInput::Cursor { x: f64::from(x), y: f64::from(y) },
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSendScroll(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    x: f64,
+    y: f64,
+) {
+    horizon_client::entry::push_android_input(
+        horizon_client::entry::AndroidInput::Scroll { x, y },
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSendChar(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    _ch: u16,
+) -> u8 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSendCharMods(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    _ch: u16,
+    _mods: i32,
+) -> u8 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSendScreenSize(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    _width: i32,
+    _height: i32,
+) {
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSetWindowAttrib(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    _attrib: i32,
+    _value: i32,
+) {
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSetCursorShape(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    _shape: i32,
+) {
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSetUseInputStackQueue(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    _use_queue: u8,
+) {
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_org_lwjgl_glfw_CallbackBridge_nativeCreateGamepadAxisBuffer(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> *mut std::ffi::c_void {
+    std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_org_lwjgl_glfw_CallbackBridge_nativeCreateGamepadButtonBuffer(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> *mut std::ffi::c_void {
+    std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_org_lwjgl_glfw_CallbackBridge_getCurrentFps(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) -> i32 {
+    0
+}
+
+// ---------------------------------------------------------- crash signal
+// A native crash (SIGSEGV/SIGABRT/SIGBUS) leaves no panic file; write
+// the signal number to crash-reports/ before dying so the next phone
+// test distinguishes a native crash from an LMK/OOM kill (which
+// leaves neither panic nor signal file).
+static SIGNAL_CRASH_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+extern "C" fn on_crash_signal(signal: i32) {
+    if let Ok(slot) = SIGNAL_CRASH_PATH.try_lock()
+        && let Some(path) = slot.as_ref()
+        && let Ok(c_path) = CString::new(path.as_os_str().as_encoded_bytes())
+    {
+        unsafe {
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                0o644,
+            );
+            if fd >= 0 {
+                let text = format!("native crash signal {signal}\n");
+                libc::write(fd, text.as_ptr().cast(), text.len());
+                libc::close(fd);
+            }
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
+        }
+    }
+    unsafe { libc::_exit(128 + signal) }
+}
+
+fn install_signal_handler(folders: &Folders) {
+    if let Ok(mut slot) = SIGNAL_CRASH_PATH.lock() {
+        *slot = Some(
+            folders
+                .external
+                .join("crash-reports")
+                .join(format!("signal-{}.txt", unix_seconds())),
+        );
+    }
+    unsafe {
+        libc::signal(libc::SIGSEGV, on_crash_signal as usize);
+        libc::signal(libc::SIGABRT, on_crash_signal as usize);
+        libc::signal(libc::SIGBUS, on_crash_signal as usize);
+    }
+}
+
+fn recreate_activity(app: &AndroidApp) {
+    // Activity.recreate() via JNI (jni crate, porting glue only).
+    let vm = match unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) } {
+        Ok(vm) => vm,
+        Err(e) => {
+            log_line(&format!("recreate: no JavaVM: {e}"));
+            return;
+        }
+    };
+    let mut env = match vm.attach_current_thread() {
+        Ok(env) => env,
+        Err(e) => {
+            log_line(&format!("recreate: attach failed: {e}"));
+            return;
+        }
+    };
+    let activity = unsafe { jni::objects::JObject::from_raw(app.activity_as_ptr().cast()) };
+    if let Err(e) = env.call_method(&activity, "recreate", "()V", &[]) {
+        log_line(&format!("recreate call failed: {e}"));
+        let _ = env.exception_clear();
+    }
+}
+
 /// NativeActivity entry point. The `android_main` symbol and signature are
 /// the android-activity glue contract winit 0.30 re-exports
 /// (`winit::platform::android::activity::AndroidApp`); the manifest names
@@ -1186,6 +1427,17 @@ fn android_main(app: AndroidApp) {
         }
     };
     install_log_and_panic_hook(&folders);
+    install_signal_handler(&folders);
+    if let Ok(mut slot) = PROGRESS_FILE.lock() {
+        *slot = Some(folders.internal.join("progress.txt"));
+    }
+    // First-run phone defaults only (never overwrite the player's
+    // own options): desktop 12/12 chunk distances are heavy for a
+    // phone at worldgen; 8/8 stays changeable in the original menu.
+    let options_path = folders.game_dir.join("options.txt");
+    if !options_path.is_file() {
+        let _ = fs::write(&options_path, "renderDistance:8\nsimulationDistance:8\n");
+    }
     write_input_readme(&folders);
     log_line(&format!(
         "starting Zalith Reborn Horizon: Horizon {MINECRAFT_VERSION} nightly {HORIZON_PIN}, \
@@ -1206,15 +1458,82 @@ fn android_main(app: AndroidApp) {
     // later starts reuse assembled resources and boot straight in.
     let resources_ready = has_manifest(&folders.input.join("resources"))
         || has_manifest(&folders.resources);
-    let progress_screen = if resources_ready {
+    static RECREATED_AFTER_DOWNLOAD: AtomicBool = AtomicBool::new(false);
+    let mut progress_screen = if resources_ready {
         None
     } else {
         set_progress(&format!("DOWNLOADING {MINECRAFT_VERSION}"), 0, 0);
         Some(spawn_progress_screen(app.clone()))
     };
-    let resources = prepare_resources(&folders);
+    // The Java main thread blocks in onStart/onNativeWindowCreated
+    // until android_main polls events; without polling, the overlay
+    // progress never draws and the screen stays black during the
+    // first download. Poll while a worker prepares resources, then
+    // recreate the activity once so winit receives fresh
+    // Resume/InitWindow events it can consume itself.
+    let resources = if !resources_ready
+        && !RECREATED_AFTER_DOWNLOAD.swap(true, Ordering::Relaxed)
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_folders = Folders {
+            internal: folders.internal.clone(),
+            external: folders.external.clone(),
+            external_shared: folders.external_shared,
+            external_note: folders.external_note.clone(),
+            game_dir: folders.game_dir.clone(),
+            home: folders.home.clone(),
+            input: folders.input.clone(),
+            resources: folders.resources.clone(),
+        };
+        std::thread::spawn(move || {
+            let _ = tx.send(prepare_resources(&worker_folders));
+        });
+        use winit::platform::android::activity::{InputStatus, PollEvent};
+        let prepared = loop {
+            match rx.try_recv() {
+                Ok(resources) => break resources,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    app.poll_events(
+                        Some(std::time::Duration::from_millis(50)),
+                        |event| {
+                            if let PollEvent::Main(main_event) = event {
+                                log_line(&format!("download poll main event: {main_event:?}"));
+                            }
+                        },
+                    );
+                    let _ = app.input_events(|mut iter| {
+                        while iter.next(|_event| InputStatus::Handled) {}
+                    });
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    break folders.resources.clone();
+                }
+            }
+        };
+        if let Some(handle) = progress_screen.take() {
+            stop_progress_screen(handle);
+        }
+        if let Ok(slot) = PROGRESS_FILE.lock()
+            && let Some(path) = slot.as_ref()
+        {
+            let _ = fs::write(path, "DONE\n100\n");
+        }
+        if has_manifest(&prepared) {
+            log_line("download finished; recreating activity for a fresh game window");
+            recreate_activity(&app);
+            return;
+        }
+        prepared
+    } else {
+        prepare_resources(&folders)
+    };
     if let Some(handle) = progress_screen {
         stop_progress_screen(handle);
+    }
+    if let Ok(slot) = PROGRESS_FILE.lock()
+        && let Some(path) = slot.as_ref()
+    {
+        let _ = fs::write(path, "DONE\n100\n");
     }
     if let Err(e) = inject_launch_environment(&folders, &resources) {
         log_line(&format!("cannot inject launch arguments: {e}"));

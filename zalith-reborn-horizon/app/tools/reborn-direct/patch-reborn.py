@@ -1782,6 +1782,8 @@ HORIZON_ACTIVITY_SMALI = r"""
 .field private controlLayout:Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;
 .field private overlayRoot:Landroid/widget/FrameLayout;
 .field private progressDone:Z
+.field private tickCount:I
+.field private loadError:Ljava/lang/String;
 
 .method public constructor <init>()V
     .locals 0
@@ -1915,39 +1917,137 @@ HORIZON_ACTIVITY_SMALI = r"""
     .locals 3
     iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->overlayRoot:Landroid/widget/FrameLayout;
     if-eqz v0, :cond_done
+    const/4 v1, 0x0
+    invoke-virtual {v0, v1}, Landroid/widget/FrameLayout;->setBackgroundColor(I)V
+    invoke-virtual {v0, v1}, Landroid/widget/FrameLayout;->setVisibility(I)V
+    iget-object v1, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->controlLayout:Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;
+    if-eqz v1, :cond_parent
+    const/4 v2, 0x0
+    invoke-virtual {v1, v2}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->setBackgroundColor(I)V
+    invoke-virtual {v1, v2}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->setVisibility(I)V
+    :cond_parent
     invoke-virtual {v0}, Landroid/widget/FrameLayout;->getParent()Landroid/view/ViewParent;
     move-result-object v1
     if-nez v1, :cond_front
-    const/4 v1, 0x0
-    invoke-virtual {v0, v1}, Landroid/widget/FrameLayout;->setBackgroundColor(I)V
-    iget-object v1, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->controlLayout:Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;
-    if-eqz v1, :cond_add
-    const/4 v2, 0x0
-    invoke-virtual {v1, v2}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->setBackgroundColor(I)V
-    :cond_add
-    const/4 v1, -0x1
-    new-instance v2, Landroid/widget/FrameLayout$LayoutParams;
-    invoke-direct {v2, v1, v1}, Landroid/widget/FrameLayout$LayoutParams;-><init>(II)V
-    # ZaRust/original structure: controls are the topmost layer over
-    # the game surface (original activity_game.xml: ControlLayout
-    # over MinecraftGLSurface, Touchpad translationZ=2dp). Attach
-    # to the decor view itself (not the content parent under the
-    # NativeActivity SurfaceView) and lift with translationZ +
-    # elevation so the surface can never cover the buttons.
-    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getWindow()Landroid/view/Window;
-    move-result-object v1
-    invoke-virtual {v1}, Landroid/view/Window;->getDecorView()Landroid/view/View;
-    move-result-object v1
-    check-cast v1, Landroid/view/ViewGroup;
-    invoke-virtual {v1, v0, v2}, Landroid/view/ViewGroup;->addView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
-    const v1, 0x42c80000
-    invoke-virtual {v0, v1}, Landroid/widget/FrameLayout;->setTranslationZ(F)V
-    invoke-virtual {v0, v1}, Landroid/widget/FrameLayout;->setElevation(F)V
+    # Original MainActivity structure exactly (activity_game.xml):
+    # setContentView(root), ControlLayout CONTAINS game surface as
+    # first child, buttons after it. -14..-21 floated overlayRoot
+    # on decor/content beside NativeActivity SurfaceView; buttons
+    # never drew (Ben video 2026-12-31 21:12, -21 zero buttons).
+    invoke-virtual {p0, v0}, Lnet/kdt/pojavlaunch/HorizonActivity;->setContentView(Landroid/view/View;)V
     :cond_front
     invoke-virtual {v0}, Landroid/widget/FrameLayout;->bringToFront()V
     invoke-virtual {v0}, Landroid/widget/FrameLayout;->requestLayout()V
     invoke-virtual {v0}, Landroid/widget/FrameLayout;->invalidate()V
     :cond_done
+    return-void
+.end method
+
+# Move NativeActivity SurfaceView into ControlLayout child 0, where
+# MinecraftGLSurface sits in original activity_game.xml. Runs in
+# onCreate before first attach/layout; holder callbacks still fire.
+.method private adoptSurface()V
+    .locals 5
+    :try_start_0
+    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getWindow()Landroid/view/Window;
+    move-result-object v0
+    invoke-virtual {v0}, Landroid/view/Window;->getDecorView()Landroid/view/View;
+    move-result-object v0
+    const v1, 0x1020002
+    invoke-virtual {v0, v1}, Landroid/view/View;->findViewById(I)Landroid/view/View;
+    move-result-object v0
+    check-cast v0, Landroid/view/ViewGroup;
+    if-eqz v0, :cond_done
+    invoke-virtual {v0}, Landroid/view/ViewGroup;->getChildCount()I
+    move-result v1
+    if-eqz v1, :cond_done
+    const/4 v1, 0x0
+    invoke-virtual {v0, v1}, Landroid/view/ViewGroup;->getChildAt(I)Landroid/view/View;
+    move-result-object v1
+    instance-of v2, v1, Landroid/view/SurfaceView;
+    if-eqz v2, :cond_done
+    check-cast v1, Landroid/view/SurfaceView;
+    invoke-virtual {v0, v1}, Landroid/view/ViewGroup;->removeView(Landroid/view/View;)V
+    invoke-virtual {v1}, Landroid/view/SurfaceView;->getHolder()Landroid/view/SurfaceHolder;
+    move-result-object v2
+    const/4 v3, 0x0
+    invoke-interface {v2, v3}, Landroid/view/SurfaceHolder;->setZOrderOnTop(Z)V
+    iget-object v2, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->controlLayout:Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;
+    if-eqz v2, :cond_done
+    const/4 v3, -0x1
+    new-instance v4, Landroid/view/ViewGroup$LayoutParams;
+    invoke-direct {v4, v3, v3}, Landroid/view/ViewGroup$LayoutParams;-><init>(II)V
+    const/4 v3, 0x0
+    invoke-virtual {v2, v1, v3, v4}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->addView(Landroid/view/View;ILandroid/view/ViewGroup$LayoutParams;)V
+    :try_end_0
+    .catch Ljava/lang/Throwable; {:try_start_0 .. :try_end_0} :catch_0
+    goto :cond_done
+    :catch_0
+    move-exception v0
+    invoke-virtual {v0}, Ljava/lang/Throwable;->toString()Ljava/lang/String;
+    move-result-object v0
+    iput-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->loadError:Ljava/lang/String;
+    :cond_done
+    return-void
+.end method
+
+.method private logOverlay()V
+    .locals 6
+    :try_start_0
+    new-instance v0, Ljava/lang/StringBuilder;
+    invoke-direct {v0}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v1, "loadError="
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    iget-object v1, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->loadError:Ljava/lang/String;
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    iget-object v1, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->controlLayout:Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;
+    if-eqz v1, :cond_write
+    const-string v2, " controlChildren="
+    invoke-virtual {v0, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    invoke-virtual {v1}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->getChildCount()I
+    move-result v2
+    invoke-virtual {v0, v2}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;
+    const-string v2, " buttons="
+    invoke-virtual {v0, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    invoke-virtual {v1}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->getButtonChildren()Ljava/util/List;
+    move-result-object v2
+    invoke-interface {v2}, Ljava/util/List;->size()I
+    move-result v2
+    invoke-virtual {v0, v2}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;
+    const-string v2, " controlWH="
+    invoke-virtual {v0, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    invoke-virtual {v1}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->getWidth()I
+    move-result v2
+    invoke-virtual {v0, v2}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;
+    const-string v2, "x"
+    invoke-virtual {v0, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    invoke-virtual {v1}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->getHeight()I
+    move-result v2
+    invoke-virtual {v0, v2}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;
+    const-string v2, " vis="
+    invoke-virtual {v0, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    invoke-virtual {v1}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->getVisibility()I
+    move-result v2
+    invoke-virtual {v0, v2}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;
+    :cond_write
+    const-string v1, "\n"
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    invoke-virtual {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->getFilesDir()Ljava/io/File;
+    move-result-object v1
+    new-instance v2, Ljava/io/File;
+    const-string v3, "overlay.log"
+    invoke-direct {v2, v1, v3}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    new-instance v1, Ljava/io/FileWriter;
+    invoke-direct {v1, v2}, Ljava/io/FileWriter;-><init>(Ljava/io/File;)V
+    invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v0
+    invoke-virtual {v1, v0}, Ljava/io/FileWriter;->write(Ljava/lang/String;)V
+    invoke-virtual {v1}, Ljava/io/FileWriter;->close()V
+    :try_end_0
+    .catch Ljava/lang/Throwable; {:try_start_0 .. :try_end_0} :catch_0
+    return-void
+    :catch_0
+    move-exception v0
     return-void
 .end method
 
@@ -1992,6 +2092,7 @@ HORIZON_ACTIVITY_SMALI = r"""
     new-instance v0, Lnet/kdt/pojavlaunch/HorizonControlLayout;
     invoke-direct {v0, p0}, Lnet/kdt/pojavlaunch/HorizonControlLayout;-><init>(Landroid/content/Context;)V
     iput-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->controlLayout:Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->adoptSurface()V
     :try_start_0
     const/4 v1, 0x0
     invoke-virtual {v0, v1}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->loadLayout(Ljava/lang/String;)V
@@ -2000,6 +2101,9 @@ HORIZON_ACTIVITY_SMALI = r"""
     goto :goto_0
     :catch_0
     move-exception v1
+    invoke-virtual {v1}, Ljava/lang/Throwable;->toString()Ljava/lang/String;
+    move-result-object v1
+    iput-object v1, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->loadError:Ljava/lang/String;
     :try_start_1
     const-string v1, "default.json"
     invoke-static {p0, v1}, Lnet/kdt/pojavlaunch/customcontrols/LayoutConverter;->loadFromAssets(Landroid/content/Context;Ljava/lang/String;)Lnet/kdt/pojavlaunch/customcontrols/CustomControls;
@@ -2010,6 +2114,9 @@ HORIZON_ACTIVITY_SMALI = r"""
     goto :goto_0
     :catch_1
     move-exception v1
+    invoke-virtual {v1}, Ljava/lang/Throwable;->toString()Ljava/lang/String;
+    move-result-object v1
+    iput-object v1, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->loadError:Ljava/lang/String;
     :goto_0
     invoke-virtual {v0}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->toggleControlVisible()V
     invoke-virtual {v0, p0}, Lnet/kdt/pojavlaunch/customcontrols/ControlLayout;->setMenuListener(Lnet/kdt/pojavlaunch/customcontrols/ControlButtonMenuListener;)V
@@ -2180,6 +2287,14 @@ HORIZON_ACTIVITY_SMALI = r"""
     :goto_0
     :cond_2
     invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->showControls()V
+    iget v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->tickCount:I
+    add-int/lit8 v0, v0, 0x1
+    iput v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->tickCount:I
+    const/16 v1, 0x19
+    rem-int/2addr v0, v1
+    if-nez v0, :cond_nolog
+    invoke-direct {p0}, Lnet/kdt/pojavlaunch/HorizonActivity;->logOverlay()V
+    :cond_nolog
     iget-object v0, p0, Lnet/kdt/pojavlaunch/HorizonActivity;->handler:Landroid/os/Handler;
     const-wide/16 v1, 0xc8
     invoke-virtual {v0, p0, v1, v2}, Landroid/os/Handler;->postDelayed(Ljava/lang/Runnable;J)Z

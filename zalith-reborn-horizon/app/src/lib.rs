@@ -1106,7 +1106,7 @@ fn inject_launch_environment(
         // class phone) at 8/8 + 3 workers, so worldgen peak is cut
         // again together with the 6/5 distance migration below.
         if std::env::var_os("HORIZON_WORKER_THREADS").is_none() {
-            std::env::set_var("HORIZON_WORKER_THREADS", "2");
+            std::env::set_var("HORIZON_WORKER_THREADS", "1");
         }
     }
     // The game folder is also the working directory, as the desktop
@@ -1440,9 +1440,9 @@ fn android_main(app: AndroidApp) {
     // changeable in the original menu afterwards.
     let options_path = folders.game_dir.join("options.txt");
     if !options_path.is_file() {
-        let _ = fs::write(&options_path, "renderDistance:6\nsimulationDistance:5\n");
-        let _ = fs::write(folders.game_dir.join(".phone-defaults-v3"), "6/5\n");
-    } else if !folders.game_dir.join(".phone-defaults-v3").is_file() {
+        let _ = fs::write(&options_path, "renderDistance:4\nsimulationDistance:4\n");
+        let _ = fs::write(folders.game_dir.join(".phone-defaults-v4"), "4/4\n");
+    } else if !folders.game_dir.join(".phone-defaults-v4").is_file() {
         // One-time migration v3: Ben still crashes entering a world
         // on ZalithReborn-18, which already clamped to 8/8 (v2
         // marker) with 3 workers on his CPH2235. Clamp only values
@@ -1458,7 +1458,7 @@ fn android_main(app: AndroidApp) {
             let clamped: Vec<String> = text
                 .lines()
                 .map(|line| {
-                    for (key, max) in [("renderDistance:", 6), ("simulationDistance:", 5)] {
+                    for (key, max) in [("renderDistance:", 4), ("simulationDistance:", 4)] {
                         if let Some(value) = line.strip_prefix(key)
                             && value.trim().parse::<i64>().unwrap_or(0) > max
                         {
@@ -1470,7 +1470,7 @@ fn android_main(app: AndroidApp) {
                 .collect();
             let _ = fs::write(&options_path, clamped.join("\n") + "\n");
         }
-        let _ = fs::write(folders.game_dir.join(".phone-defaults-v3"), "6/5\n");
+        let _ = fs::write(folders.game_dir.join(".phone-defaults-v4"), "4/4\n");
     }
     write_input_readme(&folders);
     log_line(&format!(

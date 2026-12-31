@@ -94,16 +94,21 @@ def main():
              "controls would crash on null currentDisplayMetrics")
     print("verify-reborn: HorizonActivity display-metrics init in dex")
 
-    # Overlay must live in its own attached window: NativeActivity
-    # takes over its window input queue, so controls added there
-    # never draw over / receive touches (Ben ZalithReborn-15: no
-    # overlay buttons). Fail hard if the overlay-window glue or the
+    # Overlay and engine live in ONE activity/window, like ZaRust:
+    # attachOverlay addContentViews the original ControlLayout above
+    # the NativeActivity SurfaceView in the same window. The old
+    # separate attached-window glue (addOverlay, ZalithReborn-16..18)
+    # left the buttons undrawn over a black screen, so it must not
+    # come back. Fail hard if the same-window glue or the
     # touch-fallthrough ControlLayout subclass is missing.
-    for marker in (b"HorizonControlLayout", b"addOverlay", b"showControls"):
+    for marker in (b"HorizonControlLayout", b"attachOverlay", b"showControls"):
         if marker not in dex:
-            fail(f"{marker.decode()} missing from dex; Zalith overlay "
-                 "window glue not planted")
-    print("verify-reborn: Zalith overlay window glue in dex")
+            fail(f"{marker.decode()} missing from dex; Zalith same-window "
+                 "overlay glue not planted")
+    if b"addOverlay" in dex:
+        fail("addOverlay still in dex; old separate overlay-window glue "
+             "must stay removed")
+    print("verify-reborn: Zalith same-window overlay glue in dex")
 
     # Old shell total-removed (Ben 2026-12-31): its menu/account/
     # download strings must not exist in the engine .so. Play boots

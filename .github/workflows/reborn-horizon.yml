@@ -364,9 +364,42 @@ jobs:
           set -euo pipefail
           mkdir -p reborn-horizon/dist
           host="reborn-horizon/dist/host-reborn.apk"
+          page="reborn-horizon/dist/appteka-download.html"
+          ua="Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
+          # $HOST_URL adalah halaman interstitial HTML Appteka, BUKAN
+          # file APK. Link APK bertanda tangan ada di dalam halaman
+          # itu (…/download/285417/com.movtery.zalithlauncher_
+          # 1.4.4.0-TOWO_142420.apk?e=…&s=…). Mengunduh $HOST_URL
+          # langsung menghasilkan HTML dan pasti gagal sha256.
           curl -fL --retry 5 --retry-all-errors --retry-delay 10 \
-            --connect-timeout 30 -o "$host" "$HOST_URL"
+            --connect-timeout 30 -A "$ua" -o "$page" "$HOST_URL"
+          apk_url="$(python3 - "$page" <<'PY'
+          import html, re, sys
+          text = open(sys.argv[1], encoding="utf-8", errors="ignore").read()
+          pat = (r"https://appteka\.store/download/\d+/"
+                 r"com\.movtery\.zalithlauncher_1\.4\.4\.0-TOWO_142420\.apk"
+                 r"\?[^\"'<> ]+")
+          found = sorted({html.unescape(u).replace("\\u0026", "&").rstrip("\\")
+                          for u in re.findall(pat, text)})
+          if len(found) != 1:
+              sys.exit(f"expected exactly 1 signed Reborn APK link, got {len(found)}")
+          print(found[0])
+          PY
+          )"
+          echo "signed host APK link extracted from Appteka page"
+          curl -fL --retry 5 --retry-all-errors --retry-delay 10 \
+            --connect-timeout 30 -A "$ua" -o "$host" "$apk_url"
           ls -lh "$host"
+          # APK adalah zip: magic PK\x03\x04. HTML interstitial yang
+          # lolos sampai sini gagal keras sebelum cek hash.
+          python3 - "$host" <<'PY'
+          import sys
+          with open(sys.argv[1], "rb") as fh:
+              magic = fh.read(4)
+          if magic != b"PK\x03\x04":
+              sys.exit(f"host download is not an APK (magic {magic!r}); "
+                       "refusing to plant into an unverified host")
+          PY
           # Host harus persis build yang pernah terverifikasi
           # (314.77MB, com.movtery.zalithlauncher, versionCode 142420).
           # Beda satu byte saja = gagal keras, tidak lanjut plant.

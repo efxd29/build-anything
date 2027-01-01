@@ -8,10 +8,15 @@ Bukan kelanjutan, bukan campuran, bukan salinan source lama.
 - Host: **Zalith Reborn original 1.4.4.0-TOWO**, package
   `com.movtery.zalithlauncher`, versionCode stok `142420`, diambil di CI
   dari `https://appteka.store/apps/d4cr285417/download` (314.77 MB).
-  SHA-256 host yang pernah terverifikasi:
-  `29d9a74e65a98363aeeac7f0321841644b0cf051153e6f6148a299a229c48f8e`.
-  CI memverifikasi hash ini setiap build dan **gagal keras kalau beda** —
-  tidak plant ke host yang belum terverifikasi.
+  URL itu halaman interstitial HTML, bukan file APK; CI mengekstrak
+  link APK bertanda tangan di dalam halaman
+  (`…/download/285417/com.movtery.zalithlauncher_1.4.4.0-TOWO_142420.apk?e=…&s=…`)
+  lalu mengunduh file itu. SHA-256 host yang terverifikasi:
+  `29d9a74e65a98363aeeac7f0321841644b0cf051153e6f6148a299a229c48f8e`
+  (330.065.344 byte, dibuktikan unduh langsung 2027-01-01).
+  CI memverifikasi magic zip APK + hash ini setiap build dan
+  **gagal keras kalau beda** — tidak plant ke host yang belum
+  terverifikasi.
 - Engine: **porting sendiri** Horizon desktop nightly, pin
   `fbf1ec3bd1fa6b7749fb4e9c66f58f94a2e6c5b6`, Minecraft **26.4.1**.
   Bagian original Horizon di pin itu tidak dibuang; yang ditambah hanya

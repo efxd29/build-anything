@@ -14,8 +14,21 @@ tanpa portingan orang lain.
   versi lama, menulis ulang string versi lama ke 26.4.1 di
   smali/res, dan GAGAL keras kalau sisa versi lama masih ada di
   nama file, teks tree, nama entry APK, atau string dex.
-- Play download data resmi Mojang 26.4.1 pertama kali (streaming,
-  progress), folder `/storage/emulated/0/ZaRust/`.
+- Play pertama download data resmi Mojang 26.4.1 (streaming,
+  resumable: file lengkap + `.part` parsial dari download yang
+  terputus dipakai lagi, tidak ulang dari nol), folder
+  `/storage/emulated/0/ZaRust/`. UI download karangan DILARANG
+  (Ben 2027-01-01, layar download font pixel sisa project lain
+  dibuang total): selama download yang tampil tema game original
+  ZaRust (background loading Mojang, fullscreen immersive, notch
+  kepakai), sesudahnya loading screen Mojang original engine.
+  GAP jujur: tidak ada mekanisme original ZaRust/Horizon untuk
+  progress bar/logo selama download data engine yang diganti, jadi
+  tidak dikarang pengganti; progress cuma tercatat di log.
+- Campuran project lain dibuang total dan dijaga guard: workflow
+  audit + verify APK gagal keras kalau string/UI campuran
+  (nama project lain, layar download karangan, file progress,
+  log shell) muncul lagi di payload atau APK.
 - Workflow sendiri `.github/workflows/zarust-nightly.yml`,
   artifact saja `ZaRust-nightly-<nomor>.apk`, TIDAK publish,
   server tidak disentuh, workflow ZaRust lama tidak diubah.

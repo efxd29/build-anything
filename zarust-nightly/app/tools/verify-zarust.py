@@ -23,6 +23,18 @@ if any("libhorizon_android.so" in n for n in names):
     sys.exit("verify: FAIL old engine libhorizon_android.so remains")
 if "assets/engine-data.zip" in names:
     sys.exit("verify: FAIL old facts assets/engine-data.zip remains")
+# Anti-mixing guard (Ben 2027-01-01: never again). Any string from
+# the deleted mixed projects / invented download UI, in ANY entry
+# including the engine .so, fails the build hard.
+FORBIDDEN=[b"Zalith Reborn",b"ZALITH_REBORN",b"DOWNLOADING",
+           b"progress.txt",b"Agree and Install",b"shell.log",
+           b"Minecraft shell",b"horizon.log",b"ASSEMBLING",
+           b"games/com.movtery",b"world-downloads"]
+for n in names:
+    data=z.read(n)
+    for pat in FORBIDDEN:
+        if pat in data or pat.decode() in n:
+            sys.exit(f"verify: FAIL mixed-project string {pat!r} in {n}")
 man=z.read("AndroidManifest.xml")
 for s in ("android.app.NativeActivity","android.app.lib_name",
           "com.movtery.zalithlauncher.ui.activities.VMActivity"):

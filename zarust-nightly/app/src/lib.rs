@@ -1,22 +1,26 @@
-//! Zalith Reborn Horizon — engine entry planted into original Zalith Reborn.
+//! ZaRust Nightly — Horizon desktop nightly engine planted into ZaRust.
 //!
-//! Play in the original Reborn menu starts this NativeActivity, and
+//! Play in the original ZaRust menu starts this NativeActivity, and
 //! `android_main` boots the pinned official Horizon desktop nightly
-//! (26.4.1, commit `fbf1ec3bd1fa6b7749fb4e9c66f58f94a2e6c5b6`) directly:
-//! no intermediate menu, account, or download page in this library.
+//! (26.4.1, commit `fbf1ec3bd1fa6b7749fb4e9c66f58f94a2e6c5b6`) directly.
+//! No invented UI in this library: while first-Play game data
+//! downloads, the original ZaRust game theme shows (Mojang loading
+//! background, fullscreen); after that the engine's own original
+//! Mojang loading screen takes over. There is no original ZaRust or
+//! Horizon download-progress UI for a swapped engine, so none is
+//! invented here -- that gap is recorded in the project README.
 //!
 //! Boot order:
 //! 1. Resolve folders: big data in internal app storage; user folder
-//!    `/storage/emulated/0/ZaRust`, falling
-//!    back to the app-specific external folder when Android refuses it.
-//! 2. Open the engine log + panic hook.
+//!    `/storage/emulated/0/ZaRust`, falling back to the app-specific
+//!    external folder when Android refuses it.
+//! 2. Open the engine log + panic hook, apply the original game
+//!    fullscreen behaviour (immersive system bars, cutout).
 //! 3. Extract the bundled Horizon facts archive from APK assets.
-//! 4. Prepare resources like ZaRust: already-assembled resources are
-//!    reused; otherwise the pinned game files download first from
-//!    Mojang's official CDN (streamed, with a visible progress screen
-//!    drawn on the NativeActivity window), then assemble Java-free
-//!    and boot straight into the game. Imported `input/` files are
-//!    still honoured when present.
+//! 4. Prepare resources: already-assembled resources are reused;
+//!    otherwise the pinned game files download first from Mojang's
+//!    official CDN (streamed, resumable), then assemble Java-free
+//!    and boot straight into the game.
 //! 5. Inject launch arguments (`--game-dir`, `--home`, `--resources`,
 //!    `--fullscreen`) via the environment patch 0002 reads, register
 //!    the AndroidApp (patch 0002), run `horizon_game::main()` on a
@@ -28,7 +32,7 @@ use std::ffi::{CString, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -39,11 +43,8 @@ use winit::platform::android::activity::AndroidApp;
 /// `HORIZON_PIN` and STATUS.md; the facts archive name derives from it.
 const HORIZON_PIN: &str = "fbf1ec3bd1fa6b7749fb4e9c66f58f94a2e6c5b6";
 const MINECRAFT_VERSION: &str = "26.4.1";
-/// Asset index id for 26.4.1: the version JSON names assets "36"
-/// (sha1 pinned in research-lock.json), so the file is
-/// `assets/indexes/36.json` -- not the 26.json example name in upstream
-/// docs/prepare-without-java.md. If the player's index has another name,
-/// the engine entry also accepts any single `*.json` in `input/assets/indexes/`.
+/// Asset index id for 26.4.1: the version JSON names assets "36",
+/// so the file is `assets/indexes/36.json`.
 const ASSET_INDEX_NAME: &str = "36.json";
 
 /// Guest stack the engine requires: 128 MiB guest + 8 MiB host headroom
@@ -58,14 +59,14 @@ const STACK_BYTES: usize = GUEST_STACK_BYTES + HOST_HEADROOM + 16 * 1024 * 1024;
 /// Environment variable patch 0002 reads: one launch argument per line.
 /// Paths therefore must not contain a newline; app-specific Android paths
 /// never do, and the engine entry checks before injecting.
-const ARGS_ENV: &str = "ZALITH_REBORN_HORIZON_ARGS";
+const ARGS_ENV: &str = "ZARUST_NIGHTLY_ARGS";
 
 static ENGINE_LOG: Mutex<Option<File>> = Mutex::new(None);
 static CRASH_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 fn log_line(message: &str) {
     // stderr goes to logcat on Android; the file is what Ben can send back.
-    eprintln!("Zalith Reborn Horizon: {message}");
+    eprintln!("ZaRust Nightly: {message}");
     if let Ok(mut slot) = ENGINE_LOG.lock()
         && let Some(file) = slot.as_mut()
     {
@@ -82,7 +83,7 @@ fn unix_seconds() -> u64 {
 }
 
 /// Shared external folder Ben asked for (2026-12-27): logs, resource
-/// packs, `.hmod` files and input live here where a file manager reaches
+/// packs and `.hmod` files live here where a file manager reaches
 /// them, while the big downloaded/assembled data stays in internal app
 /// storage (small external folder, big internal data).
 const SHARED_EXTERNAL: &str = "/storage/emulated/0/ZaRust";
@@ -90,24 +91,10 @@ const SHARED_EXTERNAL: &str = "/storage/emulated/0/ZaRust";
 /// The folders this engine entry owns.
 ///
 /// - `external` (`/storage/emulated/0/ZaRust` when Android
-///   allows it): `logs/`, `crash-reports/`, `resourcepacks/`, `hmods/`,
-///   `input/`. This is also the engine `--home`, so its own
-///   `logs/latest.log` and `crash-reports/` land in the same place.
-/// - `game_dir` and `resources` stay in internal app storage: saves and
-///   the tens of thousands of assembled resource files are the big data,
-///   and internal storage is fast and always writable.
-/// - `game_dir/resourcepacks` and `game_dir/mods` are symlinks to the
-///   external `resourcepacks/` and `hmods/` when the filesystem allows
-///   it, so the engine reads user packs/mods from the external folder.
-///
-/// Android 13 scoped storage: a NativeActivity with `hasCode="false"`
-/// cannot ask for a runtime permission or open the all-files-access
-/// settings screen by itself, so writing the shared path may be refused
-/// until Ben grants all-files access in system Settings. That refusal is
-/// never a crash: the engine entry falls back to the app-specific external
-/// folder (`Android/data/<package ZaRust>/files/ZaRust`, same
-/// subfolders, no permission needed) and records why in the log and in
-/// `input/READ-ME.txt`.
+///   allows it): `logs/`, `crash-reports/`, `resourcepacks/`,
+///   `hmods/`, `config/`. This is also the engine `--home`, so its
+///   own `logs/latest.log` and `crash-reports/` land in the same
+///   place.
 struct Folders {
     internal: PathBuf,
     /// User-facing root: shared `ZaRust` or the fallback.
@@ -118,7 +105,6 @@ struct Folders {
     external_note: String,
     game_dir: PathBuf,
     home: PathBuf,
-    input: PathBuf,
     resources: PathBuf,
 }
 
@@ -131,13 +117,7 @@ fn prepare_external(root: &Path) -> Result<(), String> {
         "crash-reports",
         "resourcepacks",
         "hmods",
-        "input",
         "config",
-        "controls",
-        "backgrounds",
-        "mouse",
-        "shaderpacks",
-        "world-downloads",
     ] {
         let dir = root.join(sub);
         fs::create_dir_all(&dir)
@@ -174,7 +154,7 @@ impl Folders {
                     )
                 })?;
                 let note = format!(
-                    "shared folder {SHARED_EXTERNAL} is not writable yet                      ({shared_err}); using {} instead. Grant Zalith Reborn all-files access in Android Settings > Apps > Zalith Reborn > Permissions to use the shared folder.",
+                    "shared folder {SHARED_EXTERNAL} is not writable yet                      ({shared_err}); using {} instead. Grant ZaRust all-files access in Android Settings > Apps > ZaRust > Permissions to use the shared folder.",
                     fallback.display()
                 );
                 (fallback, false, note)
@@ -183,7 +163,6 @@ impl Folders {
         let folders = Self {
             game_dir: internal.join("game"),
             home: external.clone(),
-            input: external.join("input"),
             resources: internal.join("resources").join(MINECRAFT_VERSION),
             internal,
             external,
@@ -218,12 +197,12 @@ impl Folders {
             #[cfg(unix)]
             match std::os::unix::fs::symlink(&target, &link) {
                 Ok(()) => eprintln!(
-                    "Zalith Reborn Horizon: {} -> {}",
+                    "ZaRust Nightly: {} -> {}",
                     link.display(),
                     target.display()
                 ),
                 Err(e) => eprintln!(
-                    "Zalith Reborn Horizon: cannot link {} -> {}: {e};                      the engine will use its internal {link_name} folder",
+                    "ZaRust Nightly: cannot link {} -> {}: {e};                      the engine will use its internal {link_name} folder",
                     link.display(),
                     target.display()
                 ),
@@ -233,14 +212,14 @@ impl Folders {
 }
 
 fn install_log_and_panic_hook(folders: &Folders) {
-    let log_path = folders.external.join("logs").join("horizon.log");
+    let log_path = folders.external.join("logs").join("zarust-nightly.log");
     match OpenOptions::new().create(true).append(true).open(&log_path) {
         Ok(file) => {
             if let Ok(mut slot) = ENGINE_LOG.lock() {
                 *slot = Some(file);
             }
         }
-        Err(e) => eprintln!("Zalith Reborn Horizon: cannot open {}: {e}", log_path.display()),
+        Err(e) => eprintln!("ZaRust Nightly: cannot open {}: {e}", log_path.display()),
     }
     if let Ok(mut slot) = CRASH_DIR.lock() {
         *slot = Some(folders.external.join("crash-reports"));
@@ -253,7 +232,7 @@ fn install_log_and_panic_hook(folders: &Folders) {
     std::panic::set_hook(Box::new(move |info| {
         let backtrace = std::backtrace::Backtrace::force_capture();
         let text = format!(
-            "Zalith Reborn Horizon {MINECRAFT_VERSION} nightly {HORIZON_PIN}\n{info}\n{backtrace}\n"
+            "ZaRust Nightly {MINECRAFT_VERSION} nightly {HORIZON_PIN}\n{info}\n{backtrace}\n"
         );
         log_line(&text);
         if let Ok(slot) = CRASH_DIR.lock()
@@ -266,43 +245,6 @@ fn install_log_and_panic_hook(folders: &Folders) {
     }));
 }
 
-fn write_input_readme(folders: &Folders) {
-    let shared_note = if folders.external_shared {
-        "Shared user folder is in use.".to_string()
-    } else if folders.external_note.is_empty() {
-        "App-specific external folder is in use.".to_string()
-    } else {
-        folders.external_note.clone()
-    };
-    let text = format!(
-        "Zalith Reborn Horizon {MINECRAFT_VERSION} nightly {HORIZON_PIN}\n\
-         {shared_note}\
-         \n\
-         User folder (logs, resourcepacks, hmods, input):\n\
-         \x20  {external}\
-         \x20  logs/           horizon.log + latest.log\n\
-         \x20  crash-reports/  crash files to send back\n\
-         \x20  resourcepacks/  put resource pack .zip files here\n\
-         \x20  hmods/          put .hmod files here\n\
-         \x20  input/          import folder, see below\n\
-         \n\
-         Play in the Reborn menu starts Horizon directly. Resources\n\
-         already assembled on this phone are reused as-is.\n\
-         \n\
-         If resources are not on the phone yet, put ONE of these in\n\
-         input/, then press Play again:\n\
-         \n\
-         A) A pre-assembled resources folder:\n\
-         \x20  input/resources/horizon-resources.json  (+ the rest)\n\
-         \n\
-         B) Assemble inputs from your own Minecraft Java Edition:\n\
-         \x20  input/{MINECRAFT_VERSION}.jar\n\
-         \x20  input/assets/indexes/{ASSET_INDEX_NAME}\n\
-         \x20  input/assets/objects/...\n",
-        external = folders.external.display(),
-    );
-    let _ = fs::write(folders.input.join("READ-ME.txt"), text);
-}
 
 /// Where the bundled facts archive lands in internal storage.
 fn bundled_facts_path(folders: &Folders) -> PathBuf {
@@ -312,22 +254,15 @@ fn bundled_facts_path(folders: &Folders) -> PathBuf {
         .join(format!("horizon-facts-{MINECRAFT_VERSION}.zip"))
 }
 
-/// The facts archive assemble will use: the APK-bundled copy extracted to
-/// internal storage wins; `input/` is only the manual test fallback.
+/// The facts archive assemble uses: the APK-bundled copy extracted
+/// to internal storage. No manual import route.
 fn facts_path(folders: &Folders) -> PathBuf {
-    let bundled = bundled_facts_path(folders);
-    if bundled.is_file() {
-        bundled
-    } else {
-        folders
-            .input
-            .join(format!("horizon-facts-{MINECRAFT_VERSION}.zip"))
-    }
+    bundled_facts_path(folders)
 }
 
 /// Extracts `assets/horizon-facts-<version>.zip` from the APK into
-/// internal storage (once; later starts reuse it). Returns true when a
-/// facts archive (bundled or manual fallback) is present afterwards.
+/// internal storage (once; later starts reuse it). Returns true when
+/// the bundled facts archive is present afterwards.
 fn ensure_bundled_facts(app: &AndroidApp, folders: &Folders) -> bool {
     let dest = bundled_facts_path(folders);
     if dest.is_file() && fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) > 0 {
@@ -339,7 +274,7 @@ fn ensure_bundled_facts(app: &AndroidApp, folders: &Folders) -> bool {
     };
     let Some(mut asset) = app.asset_manager().open(&c_name) else {
         log_line(&format!(
-            "no bundled facts asset {asset_name} in this APK build;              falling back to input/ (manual test route only)"
+            "no bundled facts asset {asset_name} in this APK build"
         ));
         return facts_path(folders).is_file();
     };
@@ -378,7 +313,7 @@ fn ensure_bundled_facts(app: &AndroidApp, folders: &Folders) -> bool {
             }
         },
         Ok(_) => {
-            log_line("bundled facts asset was empty; falling back to input/");
+            log_line("bundled facts asset was empty");
             let _ = fs::remove_file(&tmp);
             facts_path(folders).is_file()
         }
@@ -407,26 +342,6 @@ fn has_manifest(dir: &Path) -> bool {
         .is_some_and(|m| m == MINECRAFT_VERSION)
 }
 
-/// Finds the asset index: the documented name first, else the only JSON in
-/// `input/assets/indexes/`.
-fn find_asset_index(input: &Path) -> Option<PathBuf> {
-    let indexes = input.join("assets").join("indexes");
-    let named = indexes.join(ASSET_INDEX_NAME);
-    if named.is_file() {
-        return Some(named);
-    }
-    let mut jsons: Vec<PathBuf> = fs::read_dir(&indexes)
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "json"))
-        .collect();
-    jsons.sort();
-    match jsons.len() {
-        1 => jsons.pop(),
-        _ => None,
-    }
-}
 
 /// Client jar already present in internal storage from an earlier
 /// install (standard versions/<version>/<version>.jar layout).
@@ -464,289 +379,44 @@ fn internal_asset_index(internal: &Path) -> Option<PathBuf> {
 /// no-resources screen, after logging exactly what is missing.
 
 
-// ---------------------------------------------------------- progress screen
-// ZaRust downloads its data first with visible progress; Play here does
-// the same. The download/assemble runs on the android_main thread (plus
-// its worker threads) while a drawer thread paints phase + percent +
-// bar directly on the NativeActivity window buffer. It only *queries*
-// `app.native_window()` -- it never calls poll_events, so no lifecycle
-// event is consumed before winit builds its event loop. Drawing stops
-// and the thread joins before the game starts, so winit owns the
-// surface alone from then on.
-static PROGRESS_ACTIVE: AtomicBool = AtomicBool::new(false);
-static PROGRESS_DONE: AtomicU64 = AtomicU64::new(0);
-static PROGRESS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static PROGRESS_PHASE: Mutex<String> = Mutex::new(String::new());
+// Download accounting for the log only. No progress UI is drawn:
+// the original ZaRust game theme (Mojang loading background,
+// fullscreen) is what shows during first-Play download, then the
+// engine's own original Mojang loading screen. Inventing a
+// download screen is forbidden (Ben, 2027-01-01).
+static DOWNLOADED_BYTES: AtomicU64 = AtomicU64::new(0);
+static DOWNLOAD_TOTAL: AtomicU64 = AtomicU64::new(0);
+static DOWNLOAD_LOGGED_PERCENT: AtomicU64 = AtomicU64::new(u64::MAX);
 
-static PROGRESS_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
-static PROGRESS_WRITTEN: AtomicU64 = AtomicU64::new(u64::MAX);
+fn set_download_total(total: u64) {
+    DOWNLOAD_TOTAL.store(total, Ordering::Relaxed);
+    DOWNLOADED_BYTES.store(0, Ordering::Relaxed);
+    DOWNLOAD_LOGGED_PERCENT.store(u64::MAX, Ordering::Relaxed);
+}
 
-fn write_progress_file() {
-    let done = PROGRESS_DONE.load(Ordering::Relaxed);
-    let total = PROGRESS_TOTAL.load(Ordering::Relaxed);
-    let percent = if total > 0 { done.saturating_mul(100) / total } else { 0 };
-    if PROGRESS_WRITTEN.swap(percent, Ordering::Relaxed) == percent {
-        return;
-    }
-    let phase = PROGRESS_PHASE.lock().map(|slot| slot.clone()).unwrap_or_default();
-    if let Ok(slot) = PROGRESS_FILE.lock()
-        && let Some(path) = slot.as_ref()
-    {
-        let _ = fs::write(path, format!("{phase} {percent}%\n{percent}\n"));
+fn add_downloaded(bytes: u64) {
+    let done = DOWNLOADED_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    let total = DOWNLOAD_TOTAL.load(Ordering::Relaxed);
+    if total > 0 {
+        let percent = done.saturating_mul(100) / total;
+        let logged = DOWNLOAD_LOGGED_PERCENT.load(Ordering::Relaxed);
+        if percent >= logged.saturating_add(5) || logged == u64::MAX {
+            DOWNLOAD_LOGGED_PERCENT.store(percent, Ordering::Relaxed);
+            log_line(&format!("game data download {percent}% ({done}/{total} bytes)"));
+        }
     }
 }
 
-fn set_progress(phase: &str, done: u64, total: u64) {
-    if let Ok(mut slot) = PROGRESS_PHASE.lock() {
-        *slot = phase.to_string();
-    }
-    PROGRESS_DONE.store(done, Ordering::Relaxed);
-    PROGRESS_TOTAL.store(total, Ordering::Relaxed);
-    PROGRESS_WRITTEN.store(u64::MAX, Ordering::Relaxed);
-    write_progress_file();
+fn sub_downloaded(bytes: u64) {
+    DOWNLOADED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
 }
 
-fn add_progress(bytes: u64) {
-    PROGRESS_DONE.fetch_add(bytes, Ordering::Relaxed);
-    write_progress_file();
-}
-
-fn sub_progress(bytes: u64) {
-    PROGRESS_DONE.fetch_sub(bytes, Ordering::Relaxed);
-}
-
-#[repr(C)]
-struct WindowBuffer {
-    width: i32,
-    height: i32,
-    stride: i32,
-    format: i32,
-    bits: *mut u8,
-    reserved: [u32; 6],
-}
-
-struct WindowFns {
-    lock: unsafe extern "C" fn(*mut std::ffi::c_void, *mut WindowBuffer, *mut std::ffi::c_void) -> i32,
-    unlock_and_post: unsafe extern "C" fn(*mut std::ffi::c_void) -> i32,
-    set_geometry: unsafe extern "C" fn(*mut std::ffi::c_void, i32, i32, i32) -> i32,
-}
-
-fn window_fns() -> Option<&'static WindowFns> {
-    static FNS: std::sync::OnceLock<Option<WindowFns>> = std::sync::OnceLock::new();
-    FNS.get_or_init(|| unsafe {
-        let lib_name = CString::new("libandroid.so").ok()?;
-        let handle = libc::dlopen(lib_name.as_ptr(), libc::RTLD_NOW);
-        if handle.is_null() {
-            return None;
-        }
-        let sym = |name: &str| -> Option<*mut std::ffi::c_void> {
-            let c_name = CString::new(name).ok()?;
-            let ptr = libc::dlsym(handle, c_name.as_ptr());
-            if ptr.is_null() { None } else { Some(ptr) }
-        };
-        Some(WindowFns {
-            lock: std::mem::transmute(sym("ANativeWindow_lock")?),
-            unlock_and_post: std::mem::transmute(sym("ANativeWindow_unlockAndPost")?),
-            set_geometry: std::mem::transmute(sym("ANativeWindow_setBuffersGeometry")?),
-        })
-    })
-    .as_ref()
-}
-
-/// 3x5 bitmap glyphs for the progress text (phase, percent, MB).
-fn glyph(ch: char) -> [&'static str; 5] {
-    match ch {
-        'A' => ["010", "101", "111", "101", "101"],
-        'B' => ["110", "101", "110", "101", "110"],
-        'C' => ["011", "100", "100", "100", "011"],
-        'D' => ["110", "101", "101", "101", "110"],
-        'E' => ["111", "100", "110", "100", "111"],
-        'F' => ["111", "100", "110", "100", "100"],
-        'G' => ["011", "100", "101", "101", "011"],
-        'I' => ["111", "010", "010", "010", "111"],
-        'L' => ["100", "100", "100", "100", "111"],
-        'M' => ["101", "111", "111", "101", "101"],
-        'N' => ["101", "111", "111", "111", "101"],
-        'O' => ["010", "101", "101", "101", "010"],
-        'P' => ["110", "101", "110", "100", "100"],
-        'R' => ["110", "101", "110", "101", "101"],
-        'S' => ["011", "100", "010", "001", "110"],
-        'T' => ["111", "010", "010", "010", "010"],
-        'W' => ["101", "101", "111", "111", "101"],
-        '0' => ["111", "101", "101", "101", "111"],
-        '1' => ["010", "110", "010", "010", "111"],
-        '2' => ["110", "001", "010", "100", "111"],
-        '3' => ["110", "001", "010", "001", "110"],
-        '4' => ["101", "101", "111", "001", "001"],
-        '5' => ["111", "100", "110", "001", "110"],
-        '6' => ["011", "100", "110", "101", "010"],
-        '7' => ["111", "001", "010", "010", "010"],
-        '8' => ["010", "101", "010", "101", "010"],
-        '9' => ["010", "101", "011", "001", "110"],
-        '%' => ["101", "001", "010", "100", "101"],
-        '.' => ["000", "000", "000", "000", "010"],
-        '/' => ["001", "001", "010", "100", "100"],
-        '-' => ["000", "000", "111", "000", "000"],
-        _ => ["000", "000", "000", "000", "000"],
-    }
-}
-
-fn draw_progress(window: *mut std::ffi::c_void, geometry_for: &mut usize) {
-    let Some(fns) = window_fns() else { return };
-    unsafe {
-        if *geometry_for != window as usize {
-            // 0x0 keeps the window's own size; format 1 = RGBA_8888.
-            (fns.set_geometry)(window, 0, 0, 1);
-            *geometry_for = window as usize;
-        }
-        let mut buffer = WindowBuffer {
-            width: 0,
-            height: 0,
-            stride: 0,
-            format: 0,
-            bits: std::ptr::null_mut(),
-            reserved: [0; 6],
-        };
-        if (fns.lock)(window, &mut buffer, std::ptr::null_mut()) != 0
-            || buffer.bits.is_null()
-            || buffer.width <= 0
-            || buffer.height <= 0
-            || buffer.stride < buffer.width
-        {
-            return;
-        }
-        let (w, h, stride) = (
-            buffer.width as usize,
-            buffer.height as usize,
-            buffer.stride as usize,
-        );
-        let pixels = buffer.bits.cast::<u32>();
-        let pack = |r: u32, g: u32, b: u32| 0xFF00_0000 | (b << 16) | (g << 8) | r;
-        let bg = pack(16, 20, 24);
-        let fg = pack(240, 240, 240);
-        let dim = pack(90, 100, 110);
-        let fill = pack(61, 220, 132);
-        for y in 0..h {
-            for x in 0..w {
-                pixels.add(y * stride + x).write_unaligned(bg);
-            }
-        }
-        let done = PROGRESS_DONE.load(Ordering::Relaxed);
-        let total = PROGRESS_TOTAL.load(Ordering::Relaxed);
-        let fraction = if total > 0 {
-            (done as f64 / total as f64).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let phase = PROGRESS_PHASE
-            .lock()
-            .map(|slot| slot.clone())
-            .unwrap_or_default();
-        let percent = (fraction * 100.0) as u64;
-        let title = if phase.is_empty() {
-            format!("DOWNLOADING {MINECRAFT_VERSION}")
-        } else {
-            phase
-        };
-        let detail = if total > 1000 {
-            format!(
-                "{} / {} MB",
-                done / 1_000_000,
-                total / 1_000_000
-            )
-        } else {
-            String::new()
-        };
-        let scale = (w / 360).clamp(3, 8);
-        let draw_text = |text: &str, cy: usize, color: u32| {
-            let text_w = text.chars().count() * 4 * scale;
-            let mut cx = w.saturating_sub(text_w) / 2;
-            for ch in text.chars() {
-                let rows = glyph(ch.to_ascii_uppercase());
-                for (row, bits) in rows.iter().enumerate() {
-                    for (col, bit) in bits.bytes().enumerate() {
-                        if bit != b'1' {
-                            continue;
-                        }
-                        for dy in 0..scale {
-                            for dx in 0..scale {
-                                let x = cx + col * scale + dx;
-                                let y = cy + row * scale + dy;
-                                if x < w && y < h {
-                                    pixels.add(y * stride + x).write_unaligned(color);
-                                }
-                            }
-                        }
-                    }
-                }
-                cx += 4 * scale;
-            }
-        };
-        let bar_w = w * 70 / 100;
-        let bar_x = (w - bar_w) / 2;
-        let bar_h = (h / 40).clamp(16, 36);
-        let bar_y = h / 2;
-        draw_text(
-            &format!("{title} {percent}%"),
-            bar_y.saturating_sub(5 * scale + 24),
-            fg,
-        );
-        for y in bar_y..(bar_y + bar_h).min(h) {
-            for x in bar_x..(bar_x + bar_w).min(w) {
-                let edge = y == bar_y || y == bar_y + bar_h - 1 || x == bar_x || x == bar_x + bar_w - 1;
-                let filled = (x - bar_x) as f64 <= bar_w as f64 * fraction;
-                let color = if edge {
-                    fg
-                } else if filled {
-                    fill
-                } else {
-                    dim
-                };
-                pixels.add(y * stride + x).write_unaligned(color);
-            }
-        }
-        if !detail.is_empty() {
-            draw_text(&detail, bar_y + bar_h + 24, fg);
-        }
-        (fns.unlock_and_post)(window);
-    }
-}
-
-fn spawn_progress_screen(app: AndroidApp) -> std::thread::JoinHandle<()> {
-    PROGRESS_ACTIVE.store(true, Ordering::Relaxed);
-    std::thread::spawn(move || {
-        let mut geometry_for = 0usize;
-        let mut last_logged_percent = u64::MAX;
-        while PROGRESS_ACTIVE.load(Ordering::Relaxed) {
-            if let Some(window) = app.native_window() {
-                draw_progress(window.ptr().as_ptr().cast(), &mut geometry_for);
-            }
-            let done = PROGRESS_DONE.load(Ordering::Relaxed);
-            let total = PROGRESS_TOTAL.load(Ordering::Relaxed);
-            if total > 1000 {
-                let percent = done.saturating_mul(100) / total;
-                if percent >= last_logged_percent.saturating_add(5) || last_logged_percent == u64::MAX {
-                    last_logged_percent = percent;
-                    log_line(&format!(
-                        "download progress {percent}% ({done}/{total} bytes)"
-                    ));
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(120));
-        }
-    })
-}
-
-fn stop_progress_screen(handle: std::thread::JoinHandle<()>) {
-    PROGRESS_ACTIVE.store(false, Ordering::Relaxed);
-    let _ = handle.join();
-}
-
-
-/// Streams one file to `dest` (never into memory whole), verifying the
-/// exact size Mojang's JSON names, retrying transient failures.
-/// Already-complete files are kept, so a later Play resumes where a
-/// failed download stopped instead of starting over.
+/// Streams one file to `dest` (never into memory whole), verifying
+/// the exact size Mojang's JSON names, retrying transient failures.
+/// Already-complete files are kept and partial `.part` files resume
+/// with an HTTP Range request, so an interrupted first-Play
+/// download (Ben stopped at 13/528 MB on nightly-8) continues where
+/// it stopped instead of starting over.
 fn save_streamed(
     agent: &ureq::Agent,
     url: &str,
@@ -754,31 +424,52 @@ fn save_streamed(
     size: u64,
 ) -> Result<(), String> {
     if dest.is_file() && fs::metadata(dest).map(|m| m.len()).unwrap_or(0) == size {
-        add_progress(size);
+        add_downloaded(size);
         return Ok(());
     }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let tmp = dest.with_extension("part");
+    let mut counted: u64 = 0;
     let mut last_err = String::new();
     for attempt in 0..3 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(600 * attempt));
         }
+        let resume_from = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        let resume_from = if resume_from < size { resume_from } else { 0 };
+        if counted < resume_from {
+            add_downloaded(resume_from - counted);
+            counted = resume_from;
+        }
         let attempt_bytes = AtomicU64::new(0);
         let result = (|| -> Result<(), String> {
-            let mut response = agent
+            let mut request = agent
                 .get(url)
-                .header("User-Agent", "ZaRust-Nightly/26.4.1")
-                .call()
-                .map_err(|e| e.to_string())?;
-            // as_reader() is unlimited. read_to_vec() caps at 10 MiB --
-            // that cap is exactly why build lama never downloaded:
-            // the 42.6 MB client jar died on it, the error went to the
-            // log only, and Play fell through to the no-resources screen.
+                .header("User-Agent", "ZaRust-Nightly/26.4.1");
+            if resume_from > 0 {
+                request = request.header("Range", &format!("bytes={resume_from}-"));
+            }
+            let mut response = request.call().map_err(|e| e.to_string())?;
+            let status = response.status().as_u16();
+            let appending = resume_from > 0 && status == 206;
+            if resume_from > 0 && !appending {
+                // Server ignored the Range request: restart this file.
+                sub_downloaded(counted);
+                counted = 0;
+            }
+            // as_reader() is unlimited; read_to_vec() caps at 10 MiB
+            // and the 42.6 MB client jar would die on that cap.
             let mut reader = response.body_mut().as_reader();
-            let mut out = File::create(&tmp).map_err(|e| e.to_string())?;
+            let mut out = if appending {
+                OpenOptions::new()
+                    .append(true)
+                    .open(&tmp)
+                    .map_err(|e| e.to_string())?
+            } else {
+                File::create(&tmp).map_err(|e| e.to_string())?
+            };
             let mut buf = [0u8; 64 * 1024];
             loop {
                 let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
@@ -787,10 +478,10 @@ fn save_streamed(
                 }
                 out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
                 attempt_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                add_progress(n as u64);
+                add_downloaded(n as u64);
             }
             out.flush().map_err(|e| e.to_string())?;
-            let written = attempt_bytes.load(Ordering::Relaxed);
+            let written = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
             if written != size {
                 return Err(format!("size {written} != {size} for {url}"));
             }
@@ -799,8 +490,10 @@ fn save_streamed(
         match result {
             Ok(()) => return Ok(()),
             Err(e) => {
-                sub_progress(attempt_bytes.load(Ordering::Relaxed));
-                let _ = fs::remove_file(&tmp);
+                // Keep the .part file: the next attempt (or the next
+                // Play) resumes from its length. Downloaded-byte
+                // accounting already includes those bytes.
+                counted += attempt_bytes.load(Ordering::Relaxed);
                 last_err = e;
             }
         }
@@ -825,9 +518,9 @@ fn fetch_json(agent: &ureq::Agent, url: &str) -> Result<(Vec<u8>, serde_json::Va
 }
 
 /// Downloads the pinned game files from Mojang's official CDN into
-/// internal storage (same hosts the official launcher uses), so Play
-/// downloads its data first like ZaRust, then assembles and opens the
-/// game. No account page, no shell: files land in internal/minecraft.
+/// internal storage (same hosts the official launcher uses), so
+/// first Play downloads its data, then assembles and opens the
+/// game. Files land in internal/minecraft.
 fn download_game_files(folders: &Folders) -> Result<(), String> {
     let mc = folders.internal.join("minecraft");
     let jar = internal_client_jar(&folders.internal);
@@ -836,7 +529,6 @@ fn download_game_files(folders: &Folders) -> Result<(), String> {
     // One agent: cloning shares the connection pool across the object
     // workers instead of a fresh TLS handshake per file.
     let agent = ureq::Agent::new_with_defaults();
-    set_progress(&format!("DOWNLOADING {MINECRAFT_VERSION}"), 0, 0);
     log_line("downloading game files 26.4.1 from Mojang CDN (first Play only)");
     let (_, manifest) = fetch_json(
         &agent,
@@ -860,11 +552,7 @@ fn download_game_files(folders: &Folders) -> Result<(), String> {
     let asset_index = &version_json["assetIndex"];
     let index_size = asset_index["size"].as_u64().ok_or("no index size")?;
     let assets_total = asset_index["totalSize"].as_u64().unwrap_or(0);
-    set_progress(
-        &format!("DOWNLOADING {MINECRAFT_VERSION}"),
-        0,
-        client_size + index_size + assets_total,
-    );
+    set_download_total(client_size + index_size + assets_total);
     save_streamed(
         &agent,
         client["url"].as_str().ok_or("no client url")?,
@@ -936,16 +624,7 @@ fn download_game_files(folders: &Folders) -> Result<(), String> {
 }
 
 fn prepare_resources(folders: &Folders) -> PathBuf {
-    // A) Pre-assembled folder dropped in by hand / from the assemble job.
-    let dropped = folders.input.join("resources");
-    if has_manifest(&dropped) {
-        log_line(&format!(
-            "using pre-assembled resources at {}",
-            dropped.display()
-        ));
-        return dropped;
-    }
-    // Already assembled on a previous start.
+    // Already assembled on a previous start: reuse as-is.
     if has_manifest(&folders.resources) {
         log_line(&format!(
             "using assembled resources at {}",
@@ -953,22 +632,19 @@ fn prepare_resources(folders: &Folders) -> PathBuf {
         ));
         return folders.resources.clone();
     }
-    // B) Assemble here, without Java, from files already on the phone:
-    // imported through input/, or a client jar + asset index already
-    // present in internal storage from an earlier install. Imported
-    // files win when both exist.
+    // First Play: download the pinned game files from Mojang's
+    // official CDN (resumable; complete files and partial .part
+    // files from an interrupted download are kept), then assemble
+    // Java-free from internal storage. No manual import route.
     let facts = facts_path(folders);
-    let imported_jar = folders.input.join(format!("{MINECRAFT_VERSION}.jar"));
-    let (client_jar, asset_index) = if imported_jar.is_file() {
-        (imported_jar, find_asset_index(&folders.input))
-    } else if internal_client_jar(&folders.internal).is_file() {
-        (
-            internal_client_jar(&folders.internal),
-            internal_asset_index(&folders.internal),
-        )
-    } else {
-        (imported_jar, find_asset_index(&folders.input))
-    };
+    let client_jar = internal_client_jar(&folders.internal);
+    let mut asset_index = internal_asset_index(&folders.internal);
+    if !client_jar.is_file() || asset_index.is_none() {
+        match download_game_files(folders) {
+            Ok(()) => asset_index = internal_asset_index(&folders.internal),
+            Err(e) => log_line(&format!("game file download failed: {e}")),
+        }
+    }
     let mut missing: Vec<String> = Vec::new();
     if !facts.is_file() {
         missing.push(facts.display().to_string());
@@ -979,22 +655,14 @@ fn prepare_resources(folders: &Folders) -> PathBuf {
     if asset_index.is_none() {
         missing.push(
             folders
-                .input
-                .join("assets")
-                .join("indexes")
+                .internal
+                .join("minecraft/assets/indexes")
                 .join(ASSET_INDEX_NAME)
                 .display()
                 .to_string(),
         );
     }
     if !missing.is_empty() {
-        if std::env::var_os("ZALITH_REBORN_DOWNLOADED").is_none() {
-            unsafe { std::env::set_var("ZALITH_REBORN_DOWNLOADED", "1") };
-            match download_game_files(folders) {
-                Ok(()) => return prepare_resources(folders),
-                Err(e) => log_line(&format!("game file download failed: {e}")),
-            }
-        }
         log_line(&format!("resources missing: {}", missing.join(", ")));
         return folders.resources.clone();
     }
@@ -1020,9 +688,7 @@ fn prepare_resources(folders: &Folders) -> PathBuf {
         assets_dir: None,
     };
     let log = |line: &str| log_line(line);
-    set_progress("ASSEMBLING", 0, 1000);
     let progress = |fraction: f32| {
-        set_progress("ASSEMBLING", (fraction * 1000.0) as u64, 1000);
         if (fraction * 10.0).fract() < 0.01 {
             log_line(&format!("assemble {:.0}%", fraction * 100.0));
         }
@@ -1054,8 +720,8 @@ fn prepare_resources(folders: &Folders) -> PathBuf {
         }
         Err(e) => {
             log_line(&format!(
-                "assemble failed: {e}. Fix the input files (see READ-ME.txt) \
-                 and reopen the app; the game will show its no-resources screen."
+                "assemble failed: {e}. Press Play again to retry; \
+                 the game will show its no-resources screen."
             ));
             let _ = fs::remove_dir_all(&staging);
             folders.resources.clone()
@@ -1101,10 +767,8 @@ fn inject_launch_environment(
         std::env::set_var("HOME", &folders.external);
         std::env::set_var("XDG_DATA_HOME", folders.internal.join(".local/share"));
         // Phone-sized worker pool: each upstream worker carries a
-        // guest-sized stack. 6 -> 3 (build lama) -> 2: Ben
-        // still dies entering a world on -18 (CPH2235, 3-4 GB
-        // class phone) at 8/8 + 3 workers, so worldgen peak is cut
-        // again together with the 6/5 distance migration below.
+        // guest-sized stack, so the desktop default is cut for
+        // phone memory at worldgen.
         if std::env::var_os("HORIZON_WORKER_THREADS").is_none() {
             std::env::set_var("HORIZON_WORKER_THREADS", "2");
         }
@@ -1212,11 +876,11 @@ unsafe fn run_on_guest_stack(body: impl FnOnce()) {
 
 
 // ------------------------------------------------- original controls input
-// The original Zalith ControlLayout/Touchpad overlay (HorizonActivity
-// glue) sends input through CallbackBridge's native methods, exactly
-// as it did to the Java runtime. Those symbols live here now and feed
-// the engine input queue (patch 0002/0004); nothing about the
-// controls' appearance, layout or defaults changes.
+// ZaRust's original touch controls send input through
+// CallbackBridge's native methods (present in the ZaRust host dex).
+// Those symbols live here and feed the engine input queue (patch
+// 0002/0004); nothing about the controls' appearance, layout or
+// defaults changes.
 #[unsafe(no_mangle)]
 pub extern "C" fn Java_org_lwjgl_glfw_CallbackBridge_nativeSendKey(
     _env: *mut std::ffi::c_void,
@@ -1391,25 +1055,78 @@ fn install_signal_handler(folders: &Folders) {
     }
 }
 
-fn recreate_activity(app: &AndroidApp) {
-    // Activity.recreate() via JNI (jni crate, porting glue only).
+/// Original ZaRust game fullscreen, applied to this NativeActivity
+/// window: the host VMActivity entry carries the game theme
+/// (windowFullscreen + Mojang loading background) and its Java code
+/// hides the system bars immersively. The alias to NativeActivity
+/// keeps the theme but bypasses that Java code, so the same window
+/// calls are made here via JNI: decor fits system windows off,
+/// status+navigation bars hidden with transient-swipe behaviour,
+/// layout into the display cutout, keep screen on. No invented UI.
+fn apply_game_fullscreen(app: &AndroidApp) {
     let vm = match unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) } {
         Ok(vm) => vm,
         Err(e) => {
-            log_line(&format!("recreate: no JavaVM: {e}"));
+            log_line(&format!("fullscreen: no JavaVM: {e}"));
             return;
         }
     };
     let mut env = match vm.attach_current_thread() {
         Ok(env) => env,
         Err(e) => {
-            log_line(&format!("recreate: attach failed: {e}"));
+            log_line(&format!("fullscreen: attach failed: {e}"));
             return;
         }
     };
     let activity = unsafe { jni::objects::JObject::from_raw(app.activity_as_ptr().cast()) };
-    if let Err(e) = env.call_method(&activity, "recreate", "()V", &[]) {
-        log_line(&format!("recreate call failed: {e}"));
+    let result = (|| -> Result<(), jni::errors::Error> {
+        let window = env
+            .call_method(&activity, "getWindow", "()Landroid/view/Window;", &[])?
+            .l()?;
+        // WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON = 128,
+        // FLAG_FULLSCREEN = 1024.
+        env.call_method(&window, "addFlags", "(I)V", &[(128 | 1024).into()])?;
+        env.call_method(&window, "setDecorFitsSystemWindows", "(Z)V", &[false.into()])?;
+        // Layout into the notch: LayoutParams.layoutInDisplayCutoutMode
+        // = LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS (3).
+        let attrs = env
+            .call_method(
+                &window,
+                "getAttributes",
+                "()Landroid/view/WindowManager$LayoutParams;",
+                &[],
+            )?
+            .l()?;
+        env.set_field(&attrs, "layoutInDisplayCutoutMode", "I", 3.into())?;
+        env.call_method(
+            &window,
+            "setAttributes",
+            "(Landroid/view/WindowManager$LayoutParams;)V",
+            &[(&attrs).into()],
+        )?;
+        let controller = env
+            .call_method(
+                &window,
+                "getInsetsController",
+                "()Landroid/view/WindowInsetsController;",
+                &[],
+            )?
+            .l()?;
+        if !controller.is_null() {
+            // BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE = 2;
+            // WindowInsets.Type.systemBars() mask = 7.
+            env.call_method(
+                &controller,
+                "setSystemBarsBehavior",
+                "(I)V",
+                &[2.into()],
+            )?;
+            env.call_method(&controller, "hide", "(I)V", &[7.into()])?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        log_line(&format!("fullscreen apply failed: {e}"));
         let _ = env.exception_clear();
     }
 }
@@ -1423,15 +1140,13 @@ fn android_main(app: AndroidApp) {
     let folders = match Folders::resolve(&app) {
         Ok(folders) => folders,
         Err(e) => {
-            eprintln!("Zalith Reborn Horizon: {e}");
+            eprintln!("ZaRust Nightly: {e}");
             std::process::exit(1);
         }
     };
     install_log_and_panic_hook(&folders);
     install_signal_handler(&folders);
-    if let Ok(mut slot) = PROGRESS_FILE.lock() {
-        *slot = Some(folders.internal.join("progress.txt"));
-    }
+    apply_game_fullscreen(&app);
     // First-run phone defaults only (never overwrite the player's
     // own options): desktop 12/12 chunk distances are heavy for a
     // phone at worldgen. Seed is Horizon upstream's own
@@ -1443,17 +1158,9 @@ fn android_main(app: AndroidApp) {
         let _ = fs::write(&options_path, "renderDistance:6\nsimulationDistance:5\n");
         let _ = fs::write(folders.game_dir.join(".phone-defaults-v3"), "6/5\n");
     } else if !folders.game_dir.join(".phone-defaults-v3").is_file() {
-        // One-time migration v3: Ben still crashes entering a world
-        // on build lama, which already clamped to 8/8 (v2
-        // marker) with 3 workers on his CPH2235. Clamp only values
-        // above 6/5 once; after the marker exists the player's own
-        // settings in the original menu are respected untouched.
-        // NOTE: latestcrash_33 he sent is NOT this crash -- it is
-        // the 2026-12-31 11:56 -14 display-metrics crash, fixed in
-        // -15; no horizon.log/signal file for the world crash has
-        // been supplied, so this is a load cut, not a proven root
-        // cause. Signal/panic files in crash-reports/ distinguish
-        // native crash vs LMK kill on the next test.
+        // One-time migration: clamp only values above 6/5 once;
+        // after the marker exists the player's own settings in the
+        // original menu are respected untouched.
         if let Ok(text) = fs::read_to_string(&options_path) {
             let clamped: Vec<String> = text
                 .lines()
@@ -1472,9 +1179,8 @@ fn android_main(app: AndroidApp) {
         }
         let _ = fs::write(folders.game_dir.join(".phone-defaults-v3"), "6/5\n");
     }
-    write_input_readme(&folders);
     log_line(&format!(
-        "starting Zalith Reborn Horizon: Horizon {MINECRAFT_VERSION} nightly {HORIZON_PIN}, \
+        "starting ZaRust Nightly: Horizon {MINECRAFT_VERSION} nightly {HORIZON_PIN}, \
          internal={}, external={} (shared={}), game={}, home={}",
         folders.internal.display(),
         folders.external.display(),
@@ -1486,89 +1192,11 @@ fn android_main(app: AndroidApp) {
         log_line(&folders.external_note);
     }
     // Play goes straight to Horizon: extract bundled facts, prepare
-    // resources from files already on the phone, boot the game.
+    // resources (first Play downloads the official game data while
+    // the original ZaRust game theme shows), boot the game.
     let _facts_present = ensure_bundled_facts(&app, &folders);
-    // First Play downloads its data with visible progress, like ZaRust;
-    // later starts reuse assembled resources and boot straight in.
-    let resources_ready = has_manifest(&folders.input.join("resources"))
-        || has_manifest(&folders.resources);
-    static RECREATED_AFTER_DOWNLOAD: AtomicBool = AtomicBool::new(false);
-    let mut progress_screen = if resources_ready {
-        None
-    } else {
-        set_progress(&format!("DOWNLOADING {MINECRAFT_VERSION}"), 0, 0);
-        Some(spawn_progress_screen(app.clone()))
-    };
-    // The Java main thread blocks in onStart/onNativeWindowCreated
-    // until android_main polls events; without polling, the overlay
-    // progress never draws and the screen stays black during the
-    // first download. Poll while a worker prepares resources, then
-    // recreate the activity once so winit receives fresh
-    // Resume/InitWindow events it can consume itself.
-    let resources = if !resources_ready
-        && !RECREATED_AFTER_DOWNLOAD.swap(true, Ordering::Relaxed)
-    {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let worker_folders = Folders {
-            internal: folders.internal.clone(),
-            external: folders.external.clone(),
-            external_shared: folders.external_shared,
-            external_note: folders.external_note.clone(),
-            game_dir: folders.game_dir.clone(),
-            home: folders.home.clone(),
-            input: folders.input.clone(),
-            resources: folders.resources.clone(),
-        };
-        std::thread::spawn(move || {
-            let _ = tx.send(prepare_resources(&worker_folders));
-        });
-        use winit::platform::android::activity::{InputStatus, PollEvent};
-        let prepared = loop {
-            match rx.try_recv() {
-                Ok(resources) => break resources,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    app.poll_events(
-                        Some(std::time::Duration::from_millis(50)),
-                        |event| {
-                            if let PollEvent::Main(main_event) = event {
-                                log_line(&format!("download poll main event: {main_event:?}"));
-                            }
-                        },
-                    );
-                    if let Ok(mut iter) = app.input_events_iter() {
-                        while iter.next(|_event| InputStatus::Handled) {}
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    break folders.resources.clone();
-                }
-            }
-        };
-        if let Some(handle) = progress_screen.take() {
-            stop_progress_screen(handle);
-        }
-        if let Ok(slot) = PROGRESS_FILE.lock()
-            && let Some(path) = slot.as_ref()
-        {
-            let _ = fs::write(path, "DONE\n100\n");
-        }
-        if has_manifest(&prepared) {
-            log_line("download finished; recreating activity for a fresh game window");
-            recreate_activity(&app);
-            return;
-        }
-        prepared
-    } else {
-        prepare_resources(&folders)
-    };
-    if let Some(handle) = progress_screen {
-        stop_progress_screen(handle);
-    }
-    if let Ok(slot) = PROGRESS_FILE.lock()
-        && let Some(path) = slot.as_ref()
-    {
-        let _ = fs::write(path, "DONE\n100\n");
-    }
+    let resources = prepare_resources(&folders);
+    apply_game_fullscreen(&app);
     if let Err(e) = inject_launch_environment(&folders, &resources) {
         log_line(&format!("cannot inject launch arguments: {e}"));
         std::process::exit(1);
@@ -1576,11 +1204,11 @@ fn android_main(app: AndroidApp) {
     // Patch 0002: every EventLoop the engine builds takes this app.
     horizon_client::entry::set_android_app(app);
 
-    // The panic payload is carried OUT of the guest stack in a slot and
-    // resumed only after the stack switch has returned normally:
-    // resume_unwind inside would unwind across the asm block and the
-    // extern "C" enter shim, which is undefined behaviour (audit
-    // 2026-12-27, COMPILE-AUDIT.md).
+    // The panic payload is carried OUT of the guest stack in a slot
+    // and resumed only after the stack switch has returned
+    // normally: resume_unwind inside would unwind across the asm
+    // block and the extern "C" enter shim, which is undefined
+    // behaviour.
     let mut panic_payload: Option<Box<dyn std::any::Any + Send>> = None;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: see run_on_guest_stack. The closure catches its own

@@ -38,9 +38,10 @@ def fail(msg):
     sys.exit("plant: FAIL " + msg)
 
 def replace_old_bytes(data: bytes) -> bytes:
-    return (data.replace((OLD + "-rust").encode(), NEW.encode())
-                .replace((OLD + "-Rust").encode(), NEW.encode())
-                .replace(OLD.encode(), NEW.encode()))
+    # Pattern-preserving: "26.3-rust" -> "26.4.1-rust", "26.3" -> "26.4.1".
+    # Stripping the -rust suffix (nightly-7) made three dex strings
+    # collapse to the identical "26.4.1" and broke dex string order.
+    return data.replace(OLD.encode(), NEW.encode())
 
 # ---------- binary AXML ----------
 def parse_pool(d, off):
@@ -248,40 +249,155 @@ def write_uleb(v):
         else:
             out.append(b); return bytes(out)
 
+def mutf8_units(raw: bytes):
+    """Decode MUTF-8 to UTF-16 code units (dex string sort key)."""
+    units, i = [], 0
+    while i < len(raw):
+        b = raw[i]
+        if b < 0x80:
+            units.append(b); i += 1
+        elif b & 0xe0 == 0xc0:
+            units.append(((b & 0x1f) << 6) | (raw[i + 1] & 0x3f)); i += 2
+        elif b & 0xf0 == 0xe0:
+            units.append(((b & 0x0f) << 12) | ((raw[i + 1] & 0x3f) << 6)
+                         | (raw[i + 2] & 0x3f)); i += 3
+        else:
+            fail("dex: invalid MUTF-8 in string_data")
+    return units
+
 def patch_dex(d: bytes) -> bytes:
+    # Nightly-7 crash-on-open root cause (proven with dexdump):
+    # the old patch appended replacement string_data at EOF and zeroed
+    # the old items. ART's dex verifier requires string_data items
+    # packed contiguously in string_id order, strings sorted+unique;
+    # it rejected the whole dex ("String longer than indicated size
+    # 0" / "No data map entry found ... expected 2002"), so the
+    # Application class never loaded and the launcher died on tap.
+    # Fix: rebuild the string_data region packed in place (same ids,
+    # same order, pattern-preserving replacements), shift the tail
+    # after it, and update every offset that points into that tail.
     if d[:4] != b"dex\n":
         fail("dex: bad magic")
-    d = bytearray(d)
     sids_size, sids_off = struct.unpack_from("<II", d, 56)
-    changed = 0
+    items = []  # (offset, utf16_len, raw_bytes)
     for i in range(sids_size):
         off = struct.unpack_from("<I", d, sids_off + 4 * i)[0]
-        _ln, pos = read_uleb(d, off)
+        ln, pos = read_uleb(d, off)
         end = d.index(0, pos)
-        raw = bytes(d[pos:end])
-        if OLD.encode() not in raw:
-            continue
-        new = replace_old_bytes(raw)
-        # append replacement string_data at EOF (4-aligned)
-        while len(d) % 4:
-            d.append(0)
-        new_off = len(d)
-        utf16_len = len(new.decode("utf-8", "surrogatepass")
-                        .encode("utf-16-le", "surrogatepass")) // 2
-        d += write_uleb(utf16_len) + new + b"\x00"
-        struct.pack_into("<I", d, sids_off + 4 * i, new_off)
-        for j in range(off, end + 1):  # erase old bytes total
-            d[j] = 0
-        changed += 1
-    if OLD.encode() in bytes(d):
+        items.append((off, ln, bytes(d[pos:end])))
+    # string_data must be one contiguous packed region in id order;
+    # refuse to guess otherwise (a broken dex crashes on open).
+    region_start = items[0][0]
+    cursor = region_start
+    for off, ln, raw in items:
+        if off != cursor:
+            fail("dex: string_data not contiguous packed; refusing patch")
+        cursor += len(write_uleb(ln)) + len(raw) + 1
+    region_end = cursor
+    new_raws = [replace_old_bytes(raw) for _off, _ln, raw in items]
+    changed = sum(1 for a, b in zip(items, new_raws) if a[2] != b)
+    # Sorted + unique is a verifier requirement, not a nicety.
+    keys = [mutf8_units(r) for r in new_raws]
+    for i in range(len(keys) - 1):
+        if keys[i] >= keys[i + 1]:
+            fail(f"dex: replacement strings break sort order at {i}")
+    region = bytearray()
+    new_offsets = []
+    for raw in new_raws:
+        new_offsets.append(region_start + len(region))
+        region += write_uleb(len(mutf8_units(raw))) + raw + b"\x00"
+    delta = len(region) - (region_end - region_start)
+    pad = (-delta) % 4  # keep following 4-aligned sections aligned
+    shift = delta + pad
+    out = bytearray(d[:region_start] + bytes(region) + b"\x00" * pad
+                    + d[region_end:])
+    if OLD.encode() in bytes(out):
         fail("dex: old version bytes remain after patch")
-    struct.pack_into("<I", d, 32, len(d))                    # file_size
-    data_off = struct.unpack_from("<I", d, 108)[0]
-    struct.pack_into("<I", d, 104, len(d) - data_off)        # data_size
-    d[12:32] = hashlib.sha1(bytes(d[32:])).digest()          # signature
-    struct.pack_into("<I", d, 8, zlib.adler32(bytes(d[12:])))  # checksum
-    print(f"plant: dex strings patched {changed}")
-    return bytes(d)
+
+    def bump(pos):
+        """Add shift to the u32 offset stored at pos if it points
+        into the shifted tail (at/after the old string_data end)."""
+        v = struct.unpack_from("<I", out, pos)[0]
+        if v >= region_end:
+            struct.pack_into("<I", out, pos, v + shift)
+        return v
+
+    for i, off in enumerate(new_offsets):
+        struct.pack_into("<I", out, sids_off + 4 * i, off)
+    # header: map_off + data_size (file_size/checksums fixed below)
+    bump(52)
+    struct.pack_into("<I", out, 104,
+                     struct.unpack_from("<I", out, 104)[0] + shift)
+    # class_defs offset fields (interfaces/annotations/class_data/static)
+    cdefs_size, cdefs_off = struct.unpack_from("<II", out, 96)
+    class_data_offs = []
+    for i in range(cdefs_size):
+        base = cdefs_off + 32 * i
+        for field in (12, 20, 24, 28):
+            bump(base + field)
+        cd = struct.unpack_from("<I", out, base + 24)[0]
+        if cd:
+            class_data_offs.append(cd)
+    # code_off inside each class_data (values normally point before
+    # string_data; bump() only touches tail-pointing ones)
+    for cd in class_data_offs:
+        pos = cd
+        counts = []
+        for _ in range(4):
+            v, pos = read_uleb(out, pos); counts.append(v)
+        for _ in range(counts[0] + counts[1]):
+            _idx, pos = read_uleb(out, pos); _acc, pos = read_uleb(out, pos)
+        for _ in range(counts[2] + counts[3]):
+            _idx, pos = read_uleb(out, pos); _acc, pos = read_uleb(out, pos)
+            code_off, pos2 = read_uleb(out, pos)
+            if code_off >= region_end:
+                # uleb width may change; refuse rather than corrupt
+                fail("dex: code_off in shifted tail; refusing patch")
+            pos = pos2
+    # map_list + annotation offset structures in the tail.
+    # The map itself moved by shift; read it at its new location.
+    map_off = struct.unpack_from("<I", out, 52)[0]
+    map_size = struct.unpack_from("<I", out, map_off)[0]
+    for i in range(map_size):
+        entry = map_off + 4 + 12 * i
+        typ, _unused, count, off = struct.unpack_from("<HHII", out, entry)
+        bump(entry + 8)
+        new_off = off + shift if off >= region_end else off
+        if typ == 0x1003:      # annotation_set_item: size, entries[]
+            pos = new_off
+            for _ in range(count):
+                sz = struct.unpack_from("<I", out, pos)[0]
+                for j in range(sz):
+                    bump(pos + 4 + 4 * j)
+                pos += 4 + 4 * sz
+        elif typ == 0x2006:    # annotations_directory_item
+            pos = new_off
+            for _ in range(count):
+                bump(pos)  # class_annotations_off
+                fsz, msz, psz = struct.unpack_from("<III", out, pos + 4)
+                pos += 16
+                for _ in range(fsz + msz + psz):
+                    bump(pos + 4)  # annotations_off after idx
+                    pos += 8
+        elif typ == 0x1002:    # annotation_set_ref_list: size, entries[]
+            pos = new_off
+            for _ in range(count):
+                sz = struct.unpack_from("<I", out, pos)[0]
+                for j in range(sz):
+                    bump(pos + 4 + 4 * j)
+                pos += 4 + 4 * sz
+        elif typ in (0x0000, 0x0001, 0x0002, 0x0003, 0x0004, 0x0005,
+                     0x0006, 0x1000, 0x1001, 0x2000, 0x2001, 0x2002,
+                     0x2003, 0x2004, 0x2005):
+            pass  # no offset fields to fix (indices/inline values only)
+        else:
+            fail(f"dex: unknown map type {typ:#x}; refusing patch")
+    struct.pack_into("<I", out, 32, len(out))                    # file_size
+    out[12:32] = hashlib.sha1(bytes(out[32:])).digest()          # signature
+    struct.pack_into("<I", out, 8, zlib.adler32(bytes(out[12:])))  # checksum
+    print(f"plant: dex strings patched {changed}, string_data region "
+          f"rebuilt packed (delta {delta:+d}, shift {shift:+d})")
+    return bytes(out)
 
 # ---------- resources.arsc (global pool only, no rebuild) ----------
 def patch_arsc(d: bytes) -> bytes:
@@ -310,6 +426,9 @@ ap.add_argument("--version-code", type=int, required=True)
 ap.add_argument("--out", required=True)
 a = ap.parse_args()
 
+if a.version_code <= 200051:
+    fail(f"version-code {a.version_code} <= published ZaRust r166 "
+         "200051; install-over would be a downgrade (nightly-7 bug)")
 lib_bytes = pathlib.Path(a.lib).read_bytes()
 facts_bytes = pathlib.Path(a.facts).read_bytes()
 if not lib_bytes or not facts_bytes:

@@ -1,0 +1,110 @@
+diff --git a/crates/horizon-client/src/game/runtime/loading_screen.rs b/crates/horizon-client/src/game/runtime/loading_screen.rs
+index 351bd6ccf1..c3f252b1d3 100644
+--- a/crates/horizon-client/src/game/runtime/loading_screen.rs
++++ b/crates/horizon-client/src/game/runtime/loading_screen.rs
+@@ -320,6 +320,12 @@ impl Loading {
+         if self.window.as_ref().is_none_or(|w| w.id() != id) {
+             return;
+         }
++        if let Some(events) = window_handler::touch_as_mouse(&event) {
++            for event in events {
++                self.window_event(event_loop, id, event);
++            }
++            return;
++        }
+         follow_keymap(&mut event);
+         if let Err(error) = self.menu_event(event_loop, event) {
+             self.error = Some(error);
+diff --git a/crates/horizon-client/src/game/runtime/no_resources.rs b/crates/horizon-client/src/game/runtime/no_resources.rs
+index 8a6427fd6d..ff19944e21 100644
+--- a/crates/horizon-client/src/game/runtime/no_resources.rs
++++ b/crates/horizon-client/src/game/runtime/no_resources.rs
+@@ -181,6 +181,12 @@ impl ApplicationHandler for Missing {
+         let Some(window) = self.window.clone().filter(|w| w.id() == id) else {
+             return;
+         };
++        if let Some(events) = window_handler::touch_as_mouse(&event) {
++            for event in events {
++                self.window_event(event_loop, id, event);
++            }
++            return;
++        }
+         match event {
+             WindowEvent::CloseRequested => event_loop.exit(),
+             WindowEvent::Resized(size) => {
+diff --git a/crates/horizon-client/src/game/runtime/window_handler.rs b/crates/horizon-client/src/game/runtime/window_handler.rs
+index 52eaaa7d1d..ca9e07ba73 100644
+--- a/crates/horizon-client/src/game/runtime/window_handler.rs
++++ b/crates/horizon-client/src/game/runtime/window_handler.rs
+@@ -246,6 +246,58 @@ fn synthesizes_the_frame(
+     offscreen || (!paced_by_split && !scripted && !drew)
+ }
+ 
++/// The primary touch currently acting as the mouse, by winit touch id.
++/// Android reports fingers as `WindowEvent::Touch`, never as a mouse, and
++/// the menus only understand the mouse; the host's original overlay
++/// controls feed play input, and here the first finger is the pointer: down is a left
++/// press, move is cursor motion, up/cancel is the release. Other fingers
++/// are ignored so they cannot fight over the one cursor.
++static PRIMARY_TOUCH: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
++
++/// Translates one touch event into the mouse events it acts as, or `None`
++/// when `event` is not a touch this translation owns.
++pub(super) fn touch_as_mouse(event: &WindowEvent) -> Option<Vec<WindowEvent>> {
++    let WindowEvent::Touch(touch) = event else {
++        return None;
++    };
++    use winit::event::TouchPhase;
++    let mut primary = PRIMARY_TOUCH.lock().unwrap_or_else(|e| e.into_inner());
++    let moved = WindowEvent::CursorMoved {
++        device_id: touch.device_id,
++        position: touch.location,
++    };
++    let button = |state| WindowEvent::MouseInput {
++        device_id: touch.device_id,
++        state,
++        button: MouseButton::Left,
++    };
++    Some(match touch.phase {
++        TouchPhase::Started => {
++            if primary.is_some() {
++                Vec::new()
++            } else {
++                *primary = Some(touch.id);
++                vec![moved, button(ElementState::Pressed)]
++            }
++        }
++        TouchPhase::Moved => {
++            if *primary == Some(touch.id) {
++                vec![moved]
++            } else {
++                Vec::new()
++            }
++        }
++        TouchPhase::Ended | TouchPhase::Cancelled => {
++            if *primary == Some(touch.id) {
++                *primary = None;
++                vec![moved, button(ElementState::Released)]
++            } else {
++                Vec::new()
++            }
++        }
++    })
++}
++
+ impl Game<'_> {
+     /// winit's `window_event`. The control socket and the pad menu call it too, with the
+     /// input they make up.
+@@ -278,6 +330,12 @@ impl Game<'_> {
+         mut event: WindowEvent,
+         origin: input_trace::InputOrigin,
+     ) {
++        if let Some(events) = touch_as_mouse(&event) {
++            for event in events {
++                self.handle_window_event_as(event_loop, id, event, origin);
++            }
++            return;
++        }
+         // A headless game has no window: its events (the frame, the control socket's input)
+         // carry `WindowId::dummy()`.
+         let ours = match &self.window {

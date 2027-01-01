@@ -63,15 +63,19 @@ not found:
     LogosForge, "DOWNLOADING " (invented UI text; anchored with the
     trailing space so original wording is not flagged),
     progress.txt / shell.log (boundary-anchored so the original
-    Horizon "world-progress.txt" is not flagged), "Agree and
-    Install", and Diamond in compound-identifier form
-    (DiamondLauncher/DiamondHorizon/...). Bare "Diamond"/"Starling"
-    may legitimately occur in the ORIGINAL host (item/theme names),
-    so those are baseline-diffed: occurrences already present in the
-    pristine decoded tree are logged as host-original and allowed;
-    any NEW occurrence introduced by planting fails the build. The
-    planted engine/facts are scanned with the hard patterns only
-    (bare Diamond inside original engine strings is not mixing).
+    Horizon "world-progress.txt" is not flagged), and Diamond in
+    compound-identifier form (DiamondLauncher/DiamondHorizon/...).
+    "Agree and Install" and bare "Diamond"/"Starling" may
+    legitimately occur in the ORIGINAL host ("Agree and Install" is
+    in the pristine host's own strings.xml; Diamond/Starling may be
+    item/theme names), so those are baseline-diffed per file:
+    occurrences already present in the pristine decoded tree are
+    logged as host-original and allowed; any NEW occurrence (new
+    file, or a higher count in the same file) introduced by planting
+    fails the build hard. The planted engine/facts are scanned with
+    the hard patterns plus "Agree and Install" (bare Diamond inside
+    original engine strings is not mixing, so bare Diamond/Starling
+    are not counted there).
     A libhorizon_android.so in the host also fails hard: that is the
     ZaRust engine, never part of original Reborn.
 """
@@ -103,19 +107,27 @@ REMOVE_LIB_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Never allowed anywhere, pristine host included: presence means a
+# wrong/contaminated host or mixed source we added.
 HARD_GUARD = [
     (rb"(?i)zarust", "ZaRust/zarust"),
     (rb"LogosForge", "LogosForge"),
     (rb"DOWNLOADING ", "DOWNLOADING<space> (invented download UI)"),
     (rb"(?<![\w-])progress\.txt", "progress.txt"),
-    (rb"Agree and Install", "Agree and Install"),
     (rb"(?<![\w-])shell\.log", "shell.log"),
     (rb"Diamond(?:Launcher|Horizon|Forge)|(?:Horizon|Launcher)Diamond",
      "Diamond compound identifier"),
 ]
-SOFT_GUARD = [  # baseline-diffed; may be host-original
-    (rb"(?<![A-Za-z])Diamond(?![A-Za-z])", "bare Diamond"),
-    (rb"(?<![A-Za-z])Starling(?![A-Za-z])", "bare Starling"),
+# Baseline-diffed per file against the pristine decoded host: counts
+# already in the original host pass (host-original), any increase or
+# new file fails hard. Third field: skip planted engine/facts when
+# counting (bare Diamond/Starling inside original engine strings is
+# not mixing; "Agree and Install" in the planted engine WOULD be an
+# added mixed string, so it is counted there too).
+BASELINE_GUARD = [
+    (rb"Agree and Install", "Agree and Install", False),
+    (rb"(?<![A-Za-z])Diamond(?![A-Za-z])", "bare Diamond", True),
+    (rb"(?<![A-Za-z])Starling(?![A-Za-z])", "bare Starling", True),
 ]
 
 
@@ -222,8 +234,12 @@ def split_params(params):
 
 # ---------------------------------------------------------------- guard
 def scan_guard(root: pathlib.Path, skip_rel=()):
-    """Return (hard_hits, soft_counts) over every file under root."""
-    hard, soft = [], {}
+    """Return (hard_hits, baseline_counts) over every file under root.
+
+    baseline_counts is keyed (relpath, label) so the final scan can
+    diff per file: same file, same-or-lower count = host-original;
+    new file or higher count = added by planting, fail hard."""
+    hard, counts = [], {}
     skip = set(skip_rel)
     for p in sorted(root.rglob("*")):
         if not p.is_file():
@@ -233,41 +249,43 @@ def scan_guard(root: pathlib.Path, skip_rel=()):
         for pat, label in HARD_GUARD:
             if re.search(pat, data) or re.search(pat, rel.encode()):
                 hard.append((rel, label))
-        if rel in skip:
-            continue  # planted engine/facts: hard patterns only
-        for pat, label in SOFT_GUARD:
+        for pat, label, skip_planted in BASELINE_GUARD:
+            if skip_planted and rel in skip:
+                continue  # planted engine/facts: not counted for these
             n = len(re.findall(pat, data)) + len(re.findall(pat, rel.encode()))
             if n:
-                soft[(rel, label)] = n
-    return hard, soft
+                counts[(rel, label)] = n
+    return hard, counts
 
 
 def guard_baseline(root):
-    hard, soft = scan_guard(root)
+    hard, counts = scan_guard(root)
     if hard:
         fail("anti-mixing guard: pristine host already contains "
              + ", ".join(f"{label} in {rel}" for rel, label in hard)
              + " -- wrong/contaminated host, refusing to plant")
-    for (rel, label), n in sorted(soft.items()):
-        log(f"guard baseline: {label} x{n} in {rel} "
+    for (rel, label), n in sorted(counts.items()):
+        log(f"guard baseline: {label!r} x{n} in {rel} "
             "(host-original, allowed; any increase fails)")
-    if not soft:
-        log("guard baseline: no bare Diamond/Starling in host")
-    return soft
+    if not counts:
+        log("guard baseline: no baseline-diffed strings in host")
+    return counts
 
 
-def guard_final(root, baseline_soft):
-    hard, soft = scan_guard(root, skip_rel=(LIB_ENTRY, f"assets/{FACTS_NAME}"))
+def guard_final(root, baseline_counts):
+    hard, counts = scan_guard(
+        root, skip_rel=(LIB_ENTRY, f"assets/{FACTS_NAME}"))
     if hard:
         fail("anti-mixing guard: mixed-project string(s) after plant: "
              + ", ".join(f"{label} in {rel}" for rel, label in hard))
-    for key, n in sorted(soft.items()):
-        if n > baseline_soft.get(key, 0):
-            fail(f"anti-mixing guard: new {key[1]} occurrence(s) in "
-                 f"{key[0]} ({baseline_soft.get(key, 0)} -> {n}); "
+    for key, n in sorted(counts.items()):
+        if n > baseline_counts.get(key, 0):
+            fail(f"anti-mixing guard: new {key[1]!r} occurrence(s) in "
+                 f"{key[0]} ({baseline_counts.get(key, 0)} -> {n}); "
                  "planting introduced a mixed-project string")
     log("guard: hard patterns clean everywhere (incl. planted .so/facts), "
-        "no new bare Diamond/Starling")
+        "baseline-diffed strings no higher than pristine host "
+        "(host-original occurrences allowed, added ones fail)")
 
 
 # ---------------------------------------------------------------- manifest
@@ -842,7 +860,7 @@ def main():
         log(f"plant: WARNING facts file named "
             f"{pathlib.Path(a.facts).name!r}, planted as {FACTS_NAME!r}")
 
-    baseline_soft = guard_baseline(root)
+    baseline_counts = guard_baseline(root)
     tree = Tree(root)
     horizon_fqcn = patch_manifest(root, a.version_code)
     control_desc, control_path = find_control_layout(tree)
@@ -852,7 +870,7 @@ def main():
     removed_libs = remove_java(tree, a.lib, a.facts)
     stub_load_libraries(tree, removed_libs)
     bypass_splash(tree)
-    guard_final(root, baseline_soft)
+    guard_final(root, baseline_counts)
     log("OK: engine+facts planted, Play seam -> HorizonGameActivity, "
         "original ControlLayout overlay in the same activity, Java "
         "runtime removed. NOT proven: smali assembly (apktool b), "

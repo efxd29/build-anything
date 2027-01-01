@@ -97,6 +97,13 @@ compile, dengan scope source kita saja:
 - APK akhir tetap dipindai **utuh** oleh `verify-reborn.py` di job
   `plant` setelah signing; artifact tidak di-upload kalau verifikasi
   gagal.
+- String yang memang sudah ada di host original pristine (mis.
+  string persetujuan instalasi di `strings.xml` bawaan Reborn, atau
+  nama item/tema bawaan host) di-baseline-diff: jumlah bawaan host
+  lolos, tapi tambahan apa pun yang kita masukkan (file baru atau
+  jumlah naik) tetap **gagal keras**. Guard untuk source kita tidak
+  dilonggarkan: pola yang sama tetap menggagalkan grep source di job
+  `build-engine`.
 
 Satu-satunya tempat nama project/fork lain boleh muncul adalah baris
 pola larangan copy di guard workflow dan daftar larangan di

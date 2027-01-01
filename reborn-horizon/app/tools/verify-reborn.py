@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify a built Zalith Reborn + Horizon nightly APK (zip-level).
 
-    python3 verify-reborn.py --apk FILE
+    python3 verify-reborn.py --apk FILE [--baseline-apk HOST.apk]
 
 Checks, failing hard on the first violation:
   * package string com.movtery.zalithlauncher present in the binary
@@ -14,11 +14,20 @@ Checks, failing hard on the first violation:
     zarust (case-insensitive), LogosForge, "DOWNLOADING " (trailing
     space anchor: invented UI text, not original wording),
     progress.txt / shell.log (boundary-anchored so original Horizon
-    "world-progress.txt" is not flagged), "Agree and Install",
-    Diamond compound identifiers. Bare "Diamond"/"Starling" cannot be
-    baseline-diffed from a finished APK and may be host-original
-    (item/theme names), so occurrences are counted and reported, not
-    failed; plant-reborn.py baseline-diffs them at plant time.
+    "world-progress.txt" is not flagged), Diamond compound
+    identifiers -- never allowed, pristine host included.
+  * baseline-diffed strings: "Agree and Install" (present in the
+    pristine host's own strings.xml, so host-original) and bare
+    "Diamond"/"Starling" (may be host item/theme names). With
+    --baseline-apk (the pristine host APK) their total counts in the
+    final APK must not exceed the host's; any increase fails hard.
+    Bare Diamond/Starling exclude the planted engine/facts entries
+    (original engine strings are not mixing); "Agree and Install"
+    counts every entry, UTF-8 and UTF-16LE, so an added copy
+    anywhere fails. Without --baseline-apk, "Agree and Install"
+    cannot be proven host-original and fails hard; bare
+    Diamond/Starling are counted and reported (plant-reborn.py
+    baseline-diffs all of these per file at plant time).
   * dex structural checks mirroring ART's verifier (magic, file_size,
     SHA-1, adler32, string_data packed contiguous in id order, strings
     sorted+unique, map string_data entry) -- the class of breakage
@@ -44,15 +53,17 @@ HARD_GUARD = [
     (rb"LogosForge", "LogosForge"),
     (rb"DOWNLOADING ", "DOWNLOADING<space> (invented download UI)"),
     (rb"(?<![\w-])progress\.txt", "progress.txt"),
-    (rb"Agree and Install", "Agree and Install"),
     (rb"(?<![\w-])shell\.log", "shell.log"),
     (rb"Diamond(?:Launcher|Horizon|Forge)|(?:Horizon|Launcher)Diamond",
      "Diamond compound identifier"),
 ]
-SOFT_GUARD = [
-    (rb"(?<![A-Za-z])Diamond(?![A-Za-z])", "bare Diamond"),
-    (rb"(?<![A-Za-z])Starling(?![A-Za-z])", "bare Starling"),
+# (pattern, label, skip planted engine/facts, also count UTF-16LE)
+BASELINE_GUARD = [
+    (rb"Agree and Install", "Agree and Install", False, True),
+    (rb"(?<![A-Za-z])Diamond(?![A-Za-z])", "bare Diamond", True, False),
+    (rb"(?<![A-Za-z])Starling(?![A-Za-z])", "bare Starling", True, False),
 ]
+PLANTED_ENTRIES = {LIB, FACTS}
 
 
 def fail(msg):
@@ -130,6 +141,9 @@ def check_dex(name, d):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--apk", required=True)
+    ap.add_argument("--baseline-apk",
+                    help="pristine host APK; baseline-diffed strings "
+                         "must not exceed its counts")
     a = ap.parse_args()
 
     z = zipfile.ZipFile(a.apk)
@@ -157,20 +171,48 @@ def main():
             fail(f"manifest missing {s!r} (package/host or planted "
                  "activity not as expected)")
 
-    soft_counts = {}
+    def baseline_counts(zf):
+        counts = {}
+        for n in zf.namelist():
+            data = zf.read(n)
+            for pat, label, skip_planted, utf16 in BASELINE_GUARD:
+                if skip_planted and n in PLANTED_ENTRIES:
+                    continue
+                c = len(re.findall(pat, data)) \
+                    + len(re.findall(pat, n.encode()))
+                if utf16:
+                    c += data.count(pat.decode().encode("utf-16-le"))
+                if c:
+                    counts[label] = counts.get(label, 0) + c
+        return counts
+
     for n in names:
         data = z.read(n)
         for pat, label in HARD_GUARD:
             if re.search(pat, data) or re.search(pat, n.encode()):
                 fail(f"mixed-project string {label} in {n}")
-        for pat, label in SOFT_GUARD:
-            c = len(re.findall(pat, data))
+    counts = baseline_counts(z)
+    if a.baseline_apk:
+        base_counts = baseline_counts(zipfile.ZipFile(a.baseline_apk))
+        for _pat, label, _skip, _u in BASELINE_GUARD:
+            c, b = counts.get(label, 0), base_counts.get(label, 0)
+            if c > b:
+                fail(f"mixed-project string {label!r} x{c} in APK "
+                     f"exceeds pristine host baseline x{b}; planting "
+                     "added a mixed-project string")
             if c:
-                soft_counts[label] = soft_counts.get(label, 0) + c
-    for label, c in sorted(soft_counts.items()):
-        print(f"verify-reborn: note {label} x{c} in APK (may be "
-              "host-original; plant-time baseline diff is the hard "
-              "check for these)")
+                print(f"verify-reborn: baseline {label!r} x{c} <= "
+                      f"pristine host x{b} (host-original, allowed)")
+    else:
+        if counts.get("Agree and Install"):
+            fail("mixed-project string 'Agree and Install' in APK "
+                 "without --baseline-apk; cannot prove it is "
+                 "host-original, refusing to allow it")
+        for label in ("bare Diamond", "bare Starling"):
+            if counts.get(label):
+                print(f"verify-reborn: note {label} x{counts[label]} "
+                      "in APK (may be host-original; plant-time "
+                      "baseline diff is the hard check for these)")
 
     dex_names = [n for n in names if n.endswith(".dex") and "/" not in n]
     if not dex_names:

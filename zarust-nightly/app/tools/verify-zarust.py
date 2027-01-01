@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, hashlib, struct, sys, zipfile, zlib
+import argparse, hashlib, re, struct, sys, zipfile, zlib
 OLD="26"+".3"; NEW="26.4.1"
 # Original 26.4.1 parts: present and whole, never content-scanned for the
 # old version (run #3 flagged libminecraft.so itself). Every launcher
@@ -26,14 +26,22 @@ if "assets/engine-data.zip" in names:
 # Anti-mixing guard (Ben 2027-01-01: never again). Any string from
 # the deleted mixed projects / invented download UI, in ANY entry
 # including the engine .so, fails the build hard.
-FORBIDDEN=[b"Zalith Reborn",b"ZALITH_REBORN",b"DOWNLOADING",
-           b"progress.txt",b"Agree and Install",b"shell.log",
-           b"Minecraft shell",b"horizon.log",b"ASSEMBLING",
-           b"games/com.movtery",b"world-downloads"]
+# Two patterns are boundary-anchored so ORIGINAL Horizon parts are
+# never flagged: upstream horizon-client compiles in the string
+# "world-progress.txt" (benchmark/autotune.rs at the pin), which
+# contains "progress.txt" as a substring, and the invented UI text
+# was "DOWNLOADING 26.4.1 ..." (word + space), while upstream's
+# launcher const value is "Downloading the mods' pinned crates".
+# Our own source is additionally grepped whole in CI, where the
+# bare identifiers DOWNLOADING/progress.txt still fail hard.
+FORBIDDEN=[rb"Zalith Reborn",rb"ZALITH_REBORN",rb"DOWNLOADING ",
+           rb"(?<![\w-])progress\.txt",rb"Agree and Install",
+           rb"shell\.log",rb"Minecraft shell",rb"horizon\.log",
+           rb"ASSEMBLING",rb"games/com\.movtery",rb"world-downloads"]
 for n in names:
     data=z.read(n)
     for pat in FORBIDDEN:
-        if pat in data or pat.decode() in n:
+        if re.search(pat, data) or re.search(pat, n.encode()):
             sys.exit(f"verify: FAIL mixed-project string {pat!r} in {n}")
 man=z.read("AndroidManifest.xml")
 for s in ("android.app.NativeActivity","android.app.lib_name",

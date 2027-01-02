@@ -74,17 +74,24 @@ task("merge") { doLast { writeComponentAssetManifests(assetsDir) } }
 """)
     act = os.path.join(
         mod, "src/main/java/com/movtery/zalithlauncher/ui/activities")
+    # Real 2.9.3 shape: runGame()/runJar() live in VMActivity.kt.
     write(os.path.join(act, "VMActivity.kt"), """package com.movtery.zalithlauncher.ui.activities
+import android.content.Context
+import android.content.Intent
 class VMActivity {
     fun content() { GameScreen(viewModel = vm, handler = handler) }
 }
-""")
-    write(os.path.join(mod, "src/main/java/com/movtery/zalithlauncher"
-                       "/game/Play.kt"), """package com.movtery.zalithlauncher.game
-import android.content.Intent
-import com.movtery.zalithlauncher.ui.activities.VMActivity
-fun play(context: android.content.Context) {
-    context.startActivity(Intent(context, VMActivity::class.java))
+fun runGame(context: Context, version: Version, account: Account) {
+    val intent = Intent(context, VMActivity::class.java).apply {
+        putExtra(INTENT_RUN_GAME, true)
+    }
+    context.startActivity(intent)
+}
+fun runJar(context: Context, jarFile: java.io.File) {
+    val intent = Intent(context, VMActivity::class.java).apply {
+        putExtra(INTENT_RUN_JAR, true)
+    }
+    context.startActivity(intent)
 }
 """)
     assets = os.path.join(mod, "src/main/assets")
@@ -160,10 +167,15 @@ def main():
         assert man.count("HorizonGameActivity") == 1
         assert 'android:process=":game"' in man
         assert 'android:value="minecraft"' in man
-        play = open(os.path.join(
-            mod, "src/main/java/com/movtery/zalithlauncher"
-                 "/game/Play.kt")).read()
-        assert "HorizonGameActivity::class.java" in play
+        vm = open(os.path.join(
+            mod, "src/main/java/com/movtery/zalithlauncher/ui"
+                 "/activities/VMActivity.kt")).read()
+        run_game = vm.split("fun runGame(")[1].split("fun runJar(")[0]
+        assert "Intent(context, HorizonGameActivity::class.java)" \
+            in run_game, "Play still opens the Java VM"
+        assert "VMActivity::class.java" not in run_game
+        run_jar = vm.split("fun runJar(")[1]
+        assert "Intent(context, VMActivity::class.java)" in run_jar
         act = open(os.path.join(
             mod, "src/main/java/com/movtery/zalithlauncher/ui"
                  "/activities/HorizonGameActivity.kt")).read()

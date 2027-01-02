@@ -34,9 +34,14 @@ What it does, and nothing else:
     assets/default_layout.json. That gap is printed, never hidden:
     overlay buttons render original, their input is NOT wired to
     the engine yet, and none of it is phone-proven.
-  * Play seam: every VMActivity intent/class reference outside
-    VMActivity.kt itself is redirected to HorizonGameActivity.
-    Zero references found (and none already redirected) = fail.
+  * Play seam: in Zalith 2.9.3 the Play path is
+    GameLaunchFlow -> runGame() and runGame() itself lives at the
+    bottom of VMActivity.kt, building
+    Intent(context, VMActivity::class.java). That exact intent
+    inside runGame() is redirected to HorizonGameActivity, as is
+    any VMActivity launch reference elsewhere. runGame() missing
+    or not redirected = fail. runJar() is left original (Java
+    runtime is removed, so it cannot run; it is not Play).
 """
 import argparse
 import json
@@ -553,8 +558,47 @@ def patch_manifest(module):
 
 
 # ------------------------------------------------------------- play seam
-def patch_play_seam(host):
-    changed, already = [], 0
+def patch_play_seam(host, module):
+    # Real 2.9.3 Play path: GameLaunchFlow's final phase calls
+    # runGame(context, version, account), and runGame() is defined
+    # at the bottom of VMActivity.kt itself:
+    #   val intent = Intent(context, VMActivity::class.java).apply {
+    #       putExtra(INTENT_RUN_GAME, true) ... }
+    #   context.startActivity(intent)
+    # Redirect that intent, inside runGame() only. runJar() below
+    # it keeps its original VMActivity intent (not Play; the Java
+    # runtime is removed so it cannot execute anyway).
+    vm_path = os.path.join(
+        module, "src/main/java/com/movtery/zalithlauncher/ui"
+                "/activities/VMActivity.kt")
+    if not os.path.isfile(vm_path):
+        fail(f"VMActivity.kt not found: {vm_path}")
+    text = read(vm_path)
+    m = re.search(r"(?m)^fun runGame\(", text)
+    if not m:
+        fail("play seam not found: fun runGame( missing in "
+             "VMActivity.kt; refusing to ship a host whose Play "
+             "still opens the Java VM")
+    # runGame body ends where runJar begins (or EOF).
+    end_m = re.search(r"(?m)^fun runJar\(", text[m.start():])
+    end = m.start() + end_m.start() if end_m else len(text)
+    body = text[m.start():end]
+    if "Intent(context, HorizonGameActivity::class.java)" in body:
+        log("play seam: runGame() already redirected to "
+            "HorizonGameActivity")
+    elif "Intent(context, VMActivity::class.java)" in body:
+        body = body.replace(
+            "Intent(context, VMActivity::class.java)",
+            "Intent(context, HorizonGameActivity::class.java)", 1)
+        write(vm_path, text[:m.start()] + body + text[end:])
+        log("play seam: runGame() in VMActivity.kt -> "
+            "HorizonGameActivity (Play no longer opens the Java VM)")
+    else:
+        fail("play seam not found: runGame() in VMActivity.kt has "
+             "no Intent(context, VMActivity::class.java); refusing "
+             "to guess the Play path")
+    # Any other VMActivity launch reference outside VMActivity.kt
+    # (none in 2.9.3) is redirected too; bare mentions stay.
     for root, _dirs, files in os.walk(host):
         if "/.git" in root:
             continue
@@ -565,27 +609,14 @@ def patch_play_seam(host):
                 continue
             path = os.path.join(root, name)
             text = read(path)
-            if "HorizonGameActivity" in text:
-                already += 1
-            # Only launch references: VMActivity::class(.java) used
-            # to build an Intent / startActivity. Bare mentions in
-            # comments or types are left original.
             new, n = re.subn(
                 r"\bVMActivity(::class(?:\.java)?)",
                 r"HorizonGameActivity\1", text)
             if n:
                 write(path, new)
-                changed.append((os.path.relpath(path, host), n))
-    if changed:
-        for rel, n in changed:
-            log(f"play seam: {n} VMActivity launch reference(s) -> "
-                f"HorizonGameActivity in {rel}")
-    elif already:
-        log("play seam: already redirected to HorizonGameActivity")
-    else:
-        fail("play seam not found: no VMActivity::class launch "
-             "reference outside VMActivity.kt; refusing to ship a "
-             "host whose Play still opens the Java VM")
+                log(f"play seam: {n} VMActivity launch reference(s) "
+                    f"-> HorizonGameActivity in "
+                    f"{os.path.relpath(path, host)}")
 
 
 # ----------------------------------------------------------------- place
@@ -631,7 +662,7 @@ def main():
     patch_app_name_strings(module)
     note = write_activity(host, module)
     patch_manifest(module)
-    patch_play_seam(host)
+    patch_play_seam(host, module)
     place_engine(module, a.lib, a.facts)
     marker = {
         "zl2_pin": ZL2_PIN,

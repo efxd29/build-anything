@@ -47,8 +47,10 @@ project lain.
 - Play dialihkan ke `HorizonGameActivity` (baru, `NativeActivity`,
   `lib_name minecraft`, process `:game`, atribut manifest disalin
   dari entry VMActivity original, fullscreen immersive + cutout).
-  Semua referensi launch `VMActivity::class` di luar VMActivity.kt
-  diganti; tidak ketemu = build gagal keras.
+  Jalur Play asli 2.9.3: `GameLaunchFlow` -> `runGame()` yang
+  tinggal di bawah VMActivity.kt; intent di dalam `runGame()`
+  itu yang dialihkan. `runJar()` tetap original. `runGame()`
+  tidak ketemu/tidak teralihkan = build gagal keras.
 - `host/verify-baru.py` scan APK final: nol string campuran,
   `libminecraft.so` + facts ada dan facts zip valid, sisa runtime
   Java tidak ada, manifest/package/version/label cocok (aapt2 di

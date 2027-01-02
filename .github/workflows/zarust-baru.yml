@@ -1,0 +1,440 @@
+# ZaRust-baru — project/workflow BARU, terpisah total dari workflow
+# ZaRust lama dan nightly. Host: fork source Zalith Launcher 2
+# terbaru 2.9.3 (pin di bawah, bukan tanam APK), engine port sendiri
+# Horizon desktop nightly 2027-01-01 (Minecraft 26.4.1) tertanam
+# libminecraft.so + assets/horizon-facts-26.4.1.zip. Artifact saja
+# ZaRust-baru-<nomor>.apk, TIDAK publish/release, server tidak
+# disentuh. Detail + gap jujur: zarust-baru/README.md
+#
+# File ini wajib tinggal di .github/workflows/zarust-baru.yml di
+# root repo; semua path di bawah mengasumsikan project di
+# zarust-baru/ (engine/ + host/).
+
+name: ZaRust Baru
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "zarust-baru/**"
+      - ".github/workflows/zarust-baru.yml"
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: "APK number (ZaRust-baru-<number>.apk); empty = run number"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zarust-baru-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PROJECT_DIR: "zarust-baru"
+  HORIZON_PIN: "0632bb989214233e82dcd837950a521c15d97d02"
+  ZL2_PIN: "a82ffd63b77cac3803132b953c574f49bc32d793"
+  MINECRAFT_VERSION: "26.4.1"
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  guard:
+    name: Guard anti-campuran + nomor build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      build_number: ${{ steps.number.outputs.build_number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve build number
+        id: number
+        env:
+          BUILD_NUMBER_INPUT: ${{ inputs.build_number }}
+        run: |
+          number="${BUILD_NUMBER_INPUT:-$GITHUB_RUN_NUMBER}"
+          case "$number" in
+            ''|*[!0-9]*) echo "::error::build_number '$number' is not numeric"; exit 1 ;;
+          esac
+          [ "$number" -ge 1 ] && [ "$number" -le 100000000 ] \
+            || { echo "::error::build_number $number out of versionCode range (202000+number)"; exit 1; }
+          echo "build_number=$number" >> "$GITHUB_OUTPUT"
+          echo "Build number: $number (versionCode $((202000 + number)), versionName 2.9.3-zarust-baru.$number)"
+
+      - name: Audit nol campuran di source kita (gagal keras)
+        # Scope: source KITA saja (host + engine + README). Upstream
+        # Horizon/Zalith original tidak digrep: bagian original
+        # mereka tidak boleh ditandai/dibuang. APK final tetap
+        # discan utuh oleh verify-baru.py. verify-baru.py dan file
+        # workflow ini dikecualikan karena keduanya memuat daftar
+        # pola terlarang itu sendiri.
+        run: |
+          set -euo pipefail
+          test -d "$PROJECT_DIR/host" && test -d "$PROJECT_DIR/engine" \
+            || { echo "::error::$PROJECT_DIR/host atau engine tidak ada"; exit 1; }
+          if grep -RInE 'Zalith Reborn|ZALITH_REBORN|DOWNLOADING|progress\.txt|Agree and Install|shell\.log|Minecraft shell|horizon\.log|ASSEMBLING|world-downloads|recreate_activity|spawn_progress|draw_progress' \
+               --exclude=verify-baru.py \
+               --exclude-dir=target --exclude-dir=upstream \
+               --exclude-dir=dist --exclude-dir=inputs \
+               --exclude-dir=prepared --exclude-dir=__pycache__ \
+               "$PROJECT_DIR/host" "$PROJECT_DIR/engine" \
+               "$PROJECT_DIR/README.md"; then
+            echo "::error::string campuran/UI karangan ditemukan di source ZaRust-baru"; exit 1
+          fi
+          for f in menu.rs account.rs download.rs; do
+            test ! -e "$PROJECT_DIR/engine/src/$f" || {
+              echo "::error::mixed shell source still present: engine/src/$f"; exit 1; }
+          done
+          python3 -m py_compile \
+            "$PROJECT_DIR/host/patch-host.py" \
+            "$PROJECT_DIR/host/verify-baru.py" \
+            "$PROJECT_DIR/host/extract-zarust-signing.py"
+          echo "guard OK: nol campuran, host tools py_compile OK"
+
+  facts:
+    name: pack-facts (download Mojang resmi di CI, tables-only, masuk APK)
+    needs: guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Clone Horizon pin
+        uses: actions/checkout@v4
+        with:
+          repository: horizon-rust/horizon
+          ref: ${{ env.HORIZON_PIN }}
+          path: zarust-baru/upstream/horizon
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify pin
+        run: |
+          head="$(git -C "$PROJECT_DIR/upstream/horizon" rev-parse HEAD)"
+          [ "$head" = "$HORIZON_PIN" ] || { echo "::error::upstream HEAD $head != pin $HORIZON_PIN"; exit 1; }
+          grep -q 'VERSION_ID: &str = "26.4.1"' "$PROJECT_DIR/upstream/horizon/crates/horizon-core/src/version.rs" \
+            || { echo "::error::pin does not target Minecraft 26.4.1"; exit 1; }
+          echo "Pin $HORIZON_PIN, Minecraft $MINECRAFT_VERSION"
+
+      - name: Cache facts by pin + version
+        id: facts-cache
+        uses: actions/cache@v4
+        with:
+          path: zarust-baru/dist/horizon-facts-${{ env.MINECRAFT_VERSION }}.zip
+          key: zarust-baru-facts-${{ env.HORIZON_PIN }}-${{ env.MINECRAFT_VERSION }}
+
+      - name: Java 25 for the vanilla exporters (CI only, never in the app)
+        if: steps.facts-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Install Rust (versi dari pin)
+        if: steps.facts-cache.outputs.cache-hit != 'true'
+        run: |
+          rust_version="$(cat "$PROJECT_DIR/upstream/horizon/tools/ci/rust-version")"
+          echo "upstream rust-version: $rust_version"
+          rustup toolchain install "$rust_version" --profile minimal
+          rustup default "$rust_version"
+
+      - name: Fetch Mojang resmi (terverifikasi SHA-1 research-lock)
+        if: steps.facts-cache.outputs.cache-hit != 'true'
+        run: |
+          # Repo publik: file Mojang di-download KE workspace ini
+          # dari host resmi dan diverifikasi; tidak pernah
+          # di-upload ke mana pun. --objects all karena prepare
+          # --complete juga menyalin sounds dan harus lolos --check.
+          python3 "$PROJECT_DIR/engine/tools/fetch-mojang-inputs.py" \
+            --lock "$PROJECT_DIR/upstream/horizon/research-lock.json" \
+            --out "$PROJECT_DIR/inputs" \
+            --objects all
+          ls "$PROJECT_DIR/inputs" "$PROJECT_DIR/inputs/minecraft/assets/indexes"
+
+      - name: Build horizon-prepare (host)
+        if: steps.facts-cache.outputs.cache-hit != 'true'
+        working-directory: zarust-baru/upstream/horizon
+        run: cargo build --release --locked -p horizon-prepare
+
+      - name: Prepare + pack-facts
+        if: steps.facts-cache.outputs.cache-hit != 'true'
+        run: |
+          prepare="$PWD/$PROJECT_DIR/upstream/horizon/target/release/horizon-prepare"
+          "$prepare" --prepare --complete \
+            --root "$PWD/$PROJECT_DIR/upstream/horizon" \
+            --minecraft-dir "$PWD/$PROJECT_DIR/inputs/minecraft" \
+            --server-jar "$PWD/$PROJECT_DIR/inputs/server.jar" \
+            --output "$PWD/$PROJECT_DIR/prepared/$MINECRAFT_VERSION"
+          "$prepare" --check \
+            --root "$PWD/$PROJECT_DIR/upstream/horizon" \
+            --output "$PWD/$PROJECT_DIR/prepared/$MINECRAFT_VERSION"
+          mkdir -p "$PROJECT_DIR/dist"
+          "$prepare" pack-facts \
+            --resources "$PWD/$PROJECT_DIR/prepared/$MINECRAFT_VERSION" \
+            --out "$PWD/$PROJECT_DIR/dist/horizon-facts-$MINECRAFT_VERSION.zip"
+          echo "facts size: $(stat -c%s "$PROJECT_DIR/dist/horizon-facts-$MINECRAFT_VERSION.zip") bytes"
+          sha256sum "$PROJECT_DIR/dist/horizon-facts-$MINECRAFT_VERSION.zip"
+
+      - name: Upload facts artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zarust-baru-facts-${{ env.MINECRAFT_VERSION }}
+          path: zarust-baru/dist/horizon-facts-${{ env.MINECRAFT_VERSION }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  engine:
+    name: Compile engine libminecraft.so (aarch64)
+    needs: guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      BUILD_NUMBER: ${{ needs.guard.outputs.build_number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Clone Horizon pin
+        uses: actions/checkout@v4
+        with:
+          repository: horizon-rust/horizon
+          ref: ${{ env.HORIZON_PIN }}
+          path: zarust-baru/upstream/horizon
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify pin
+        run: |
+          head="$(git -C "$PROJECT_DIR/upstream/horizon" rev-parse HEAD)"
+          [ "$head" = "$HORIZON_PIN" ] || { echo "::error::upstream HEAD $head != pin $HORIZON_PIN"; exit 1; }
+          grep -q 'VERSION_ID: &str = "26.4.1"' "$PROJECT_DIR/upstream/horizon/crates/horizon-core/src/version.rs" \
+            || { echo "::error::pin does not target Minecraft 26.4.1"; exit 1; }
+          echo "Pin $HORIZON_PIN, Minecraft $MINECRAFT_VERSION"
+
+      - name: Apply engine patches
+        env:
+          UPSTREAM_DIR: ${{ github.workspace }}/zarust-baru/upstream/horizon
+        run: bash "$PROJECT_DIR/engine/tools/apply-patches.sh"
+
+      - name: Install Rust + target aarch64 (versi dari pin)
+        run: |
+          rust_version="$(cat "$PROJECT_DIR/upstream/horizon/tools/ci/rust-version")"
+          echo "upstream rust-version: $rust_version"
+          rustup toolchain install "$rust_version" --profile minimal \
+            --target aarch64-linux-android
+          rustup default "$rust_version"
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: zarust-baru-arm64
+          save-always: true
+          workspaces: |
+            zarust-baru/engine
+            zarust-baru/upstream/horizon
+
+      - name: Android NDK (pinned)
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-33" "build-tools;34.0.0" "ndk;27.2.12479018"
+          NDK_HOME="$SDK_ROOT/ndk/27.2.12479018"
+          test -d "$NDK_HOME" || { echo "::error::pinned NDK missing at $NDK_HOME"; exit 1; }
+          echo "ANDROID_NDK_HOME=$NDK_HOME" >> "$GITHUB_ENV"
+
+      - name: Free runner disk and add swap (OOM guard)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/ndk/26* /opt/ghc /usr/local/share/boost || true
+          sudo fallocate -l 8G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile || true
+          df -h /; free -h
+
+      - name: Cargo build libminecraft.so (release, aarch64)
+        working-directory: zarust-baru/engine
+        run: |
+          ndk_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$ndk_bin/aarch64-linux-android26-clang"
+          export CXX_aarch64_linux_android="$ndk_bin/aarch64-linux-android26-clang++"
+          export AR_aarch64_linux_android="$ndk_bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android26-clang"
+          [ -f Cargo.lock ] || cp ../upstream/horizon/Cargo.lock Cargo.lock
+          cargo generate-lockfile
+          cargo build --locked --release --target aarch64-linux-android
+          ls -lh target/aarch64-linux-android/release/libminecraft.so
+
+      - name: Upload engine artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zarust-baru-engine-${{ env.BUILD_NUMBER }}
+          path: zarust-baru/engine/target/aarch64-linux-android/release/libminecraft.so
+          if-no-files-found: error
+          retention-days: 7
+
+  host:
+    name: Host ZL2 2.9.3 + engine + facts, sign key ZaRust original (artifact only)
+    needs: [guard, facts, engine]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      BUILD_NUMBER: ${{ needs.guard.outputs.build_number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Clone Zalith Launcher 2 pin 2.9.3
+        uses: actions/checkout@v4
+        with:
+          repository: ZalithLauncher/ZalithLauncher2
+          ref: ${{ env.ZL2_PIN }}
+          path: zarust-baru/host-src
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Verify ZL2 pin + version
+        run: |
+          head="$(git -C "$PROJECT_DIR/host-src" rev-parse HEAD)"
+          [ "$head" = "$ZL2_PIN" ] || { echo "::error::ZL2 HEAD $head != pin $ZL2_PIN"; exit 1; }
+          grep -q '^launcher_version_name=2.9.3$' "$PROJECT_DIR/host-src/ZalithLauncher/gradle.properties" \
+            || { echo "::error::ZL2 pin is not version 2.9.3"; exit 1; }
+          echo "ZL2 pin $ZL2_PIN, version 2.9.3"
+
+      - name: Download engine + facts
+        uses: actions/download-artifact@v4
+        with:
+          name: zarust-baru-engine-${{ env.BUILD_NUMBER }}
+          path: zarust-baru/dist/engine
+      - uses: actions/download-artifact@v4
+        with:
+          name: zarust-baru-facts-${{ env.MINECRAFT_VERSION }}
+          path: zarust-baru/dist/facts
+
+      - name: Patch host (patch-host.py, gagal keras kalau pola hilang)
+        run: |
+          so="$(find "$PROJECT_DIR/dist/engine" -name libminecraft.so | head -n1)"
+          facts="$(find "$PROJECT_DIR/dist/facts" -name "horizon-facts-$MINECRAFT_VERSION.zip" | head -n1)"
+          test -n "$so" && test -s "$so" || { echo "::error::libminecraft.so artifact missing/empty"; exit 1; }
+          test -n "$facts" && test -s "$facts" || { echo "::error::facts artifact missing/empty"; exit 1; }
+          python3 "$PROJECT_DIR/host/patch-host.py" \
+            --host "$PWD/$PROJECT_DIR/host-src" \
+            --run-number "$BUILD_NUMBER" \
+            --lib "$PWD/$so" \
+            --facts "$PWD/$facts"
+          ls -lh "$PROJECT_DIR/host-src/ZalithLauncher/src/main/jniLibs/arm64-v8a/libminecraft.so" \
+                 "$PROJECT_DIR/host-src/ZalithLauncher/src/main/assets/horizon-facts-$MINECRAFT_VERSION.zip"
+
+      - name: Fetch original ZaRust signing key (branch zarust, sparse, never regenerate)
+        uses: actions/checkout@v4
+        with:
+          ref: zarust
+          path: zarust-signing-src
+          sparse-checkout: |
+            scrcpy-remote-mod/zarust
+          persist-credentials: false
+
+      - name: Place original key + password for gradle (no unsigned fallback)
+        env:
+          SIGNING_PASSWORD: ${{ secrets.ZARUST_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          key_b64="zarust-signing-src/scrcpy-remote-mod/zarust/zarust.jks.b64"
+          patch="zarust-signing-src/scrcpy-remote-mod/zarust/horizon-mod.patch"
+          test -f "$key_b64" || { echo "::error::original ZaRust key $key_b64 missing on branch zarust; refusing unsigned artifact"; exit 1; }
+          keystore="$PROJECT_DIR/host-src/ZalithLauncher/zarust.jks"
+          base64 -d "$key_b64" > "$keystore"
+          chmod 600 "$keystore"
+          test -s "$keystore" || { echo "::error::decoded ZaRust keystore is empty"; exit 1; }
+          # Pin exact original keystore bytes: regenerated/substituted key fails here.
+          echo "37ab6bfa5de0c4b07c3441a73928e9423c72f49cc80581b91ea0bc00e6b7e60c  $keystore" | sha256sum -c - \
+            || { echo "::error::decoded keystore is not the original ZaRust key; refusing artifact"; exit 1; }
+          pass_file="$RUNNER_TEMP/zarust.pass"
+          if [ -n "$SIGNING_PASSWORD" ]; then
+            printf '%s\n%s\n' "$SIGNING_PASSWORD" "$SIGNING_PASSWORD" > "$pass_file"
+          else
+            test -f "$patch" || { echo "::error::no ZARUST_KEYSTORE_PASSWORD secret and $patch missing; refusing unsigned artifact"; exit 1; }
+            python3 "$PROJECT_DIR/host/extract-zarust-signing.py" --patch "$patch" --out "$pass_file"
+          fi
+          chmod 600 "$pass_file"
+          password="$(head -n1 "$pass_file")"
+          echo "::add-mask::$password"
+          echo "ZARUST_KEYSTORE_PASSWORD=$password" >> "$GITHUB_ENV"
+          rm -f "$pass_file"
+          echo "original ZaRust key placed, password masked in env for gradle only"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Setup Rust + cargo-ndk (host native modules original)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+      - name: Install cargo-ndk + NDK
+        run: |
+          version="4.1.2"
+          curl -sL "https://github.com/bbqsrc/cargo-ndk/releases/download/v${version}/cargo-ndk-x86_64-unknown-linux-gnu-v${version}.tgz" |
+            tar xz -C "$HOME/.cargo/bin" --strip-components=1
+          chmod +x "$HOME/.cargo/bin"/cargo-ndk*
+          cargo ndk --version
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0" "ndk;27.0.12077973"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.0.12077973" >> "$GITHUB_ENV"
+
+      - name: Gradle assembleDebug (arm64)
+        working-directory: zarust-baru/host-src
+        run: |
+          chmod +x gradlew
+          ./gradlew ZalithLauncher:assembleDebug -Darch=arm64 --stacktrace
+          find ZalithLauncher/build/outputs/apk -name "*.apk" -exec ls -lh {} \;
+
+      - name: Verify cert original + APK (verify-baru.py), rename artifact
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          apk="$(find "$PROJECT_DIR/host-src/ZalithLauncher/build/outputs/apk/debug" -name "*.apk" | head -n1)"
+          test -n "$apk" && test -s "$apk" || { echo "::error::assembleDebug produced no APK"; exit 1; }
+          certs="$("$SDK_ROOT/build-tools/34.0.0/apksigner" verify --print-certs "$apk")"
+          echo "$certs"
+          echo "$certs" | grep -qi 'SHA-256 digest: bed09b5f30147870bcc68204154cec08f042951541a11059d6df5dc4967b60a8' \
+            || { echo "::error::APK cert is not the original ZaRust cert; refusing artifact"; exit 1; }
+          mkdir -p "$PROJECT_DIR/dist"
+          out="$PROJECT_DIR/dist/ZaRust-baru-$BUILD_NUMBER.apk"
+          cp "$apk" "$out"
+          python3 "$PROJECT_DIR/host/verify-baru.py" --apk "$out" \
+            --expect-package com.zarust.launcher.debug \
+            --expect-version-code "$((202000 + BUILD_NUMBER))" \
+            --expect-version-name "2.9.3-zarust-baru.$BUILD_NUMBER" \
+            --expect-label ZaRust \
+            --aapt2 "$SDK_ROOT/build-tools/34.0.0/aapt2"
+          sha256sum "$out"
+          {
+            echo "## ZaRust-baru-$BUILD_NUMBER.apk (artifact only, tidak publish)"
+            echo "- Host Zalith Launcher 2 2.9.3 pin $ZL2_PIN, engine Horizon pin $HORIZON_PIN (Minecraft $MINECRAFT_VERSION)"
+            echo "- package com.zarust.launcher.debug, versionCode $((202000 + BUILD_NUMBER)), versionName 2.9.3-zarust-baru.$BUILD_NUMBER"
+            echo "- Signed original ZaRust key, cert fingerprint verified"
+            echo "- Gap jujur: overlay belum terbukti di HP, progress download original tidak terhubung (README)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifact (artifact-only, no release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZaRust-baru-${{ env.BUILD_NUMBER }}
+          path: zarust-baru/dist/ZaRust-baru-${{ env.BUILD_NUMBER }}.apk
+          if-no-files-found: error
+          retention-days: 30

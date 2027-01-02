@@ -1,0 +1,97 @@
+# ZaRust Baru — engine crate.
+#
+# Host is Zalith Launcher 2 original (2.9.3); Play in the host boots
+# this library in a NativeActivity, and it runs the Horizon desktop
+# engine ported directly from upstream (Minecraft 26.4.1, pin
+# 0632bb989214233e82dcd837950a521c15d97d02, nightly 2027-01-01) plus
+# the registered Android patches in patches/. No intermediate
+# menu/account/download page in this library.
+#
+# This crate is its own workspace root on purpose: the engine crates
+# are path dependencies into ../upstream/horizon (checked out at the
+# pin and patched with patches/*.patch in CI), so the
+# [patch.crates-io] table below repeats the upstream workspace's
+# vendored patches. Without repeating it here, Cargo would silently
+# build the unpatched crates.io wgpu-hal/naga/pp-rs/libmimalloc-sys.
+[workspace]
+members = ["."]
+resolver = "2"
+
+[package]
+name = "zarust-baru"
+version = "0.1.0"
+edition = "2024"
+# Same floor as the upstream workspace; CI builds with the exact
+# toolchain upstream pins in its tools/ci/rust-version.
+rust-version = "1.95"
+license = "LGPL-3.0-or-later"
+description = "ZaRust Baru engine: Horizon desktop port for the Zalith Launcher 2 host (Play -> NativeActivity)"
+publish = false
+
+[lib]
+# The host manifest names this library via android.app.lib_name.
+name = "minecraft"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[features]
+default = []
+# Sound output (cpal), off by default.
+audio = ["horizon-game/audio"]
+
+[dependencies]
+# The game entry. default-features = false keeps `controllers`
+# (gilrs + horizon-dualsense/hidapi, desktop-only) out of the
+# Android build. `horizon-extras` stays on so the menus match the
+# desktop game.
+horizon-game = { path = "../upstream/horizon/crates/horizon-game", default-features = false, features = ["horizon-extras"] }
+# For the in-app, Java-free `assemble` of prepared resources from
+# the player's own client jar + asset index + facts archive
+# (upstream docs/prepare-without-java.md). Only facts::assemble is
+# called; the Java exporter paths in this crate are never invoked
+# on the phone.
+horizon-prepare = { path = "../upstream/horizon/crates/horizon-prepare" }
+# The AndroidApp registry + controls input queue filled before
+# horizon_game::main() (patches 0002/0005). horizon-client
+# re-exports nothing for this; entry is public.
+horizon-client = { path = "../upstream/horizon/crates/horizon-client", default-features = false, features = ["horizon-extras"] }
+# Same winit line the engine uses (0.30), with the NativeActivity
+# backend upstream chose. A caret requirement, not an exact patch
+# release, so Cargo unifies this with upstream's winit at the pin
+# instead of building two copies. The AndroidApp type must come
+# through winit's re-export so its android-activity glue version
+# always matches winit's (winit 0.30 docs, "Android" section).
+winit = { version = "0.30", features = ["android-native-activity"] }
+# mmap/mprotect for the guest-sized stack the game runs on
+# (src/lib.rs), plus the crash-signal handler.
+libc = "0.2"
+# Official Mojang CDN fallback download (streamed, resumable).
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+serde_json = "1"
+# Game fullscreen window calls via JNI (porting glue).
+jni = "0.21"
+
+[patch.crates-io]
+# Verbatim paths from the upstream workspace root at the pin:
+# wgpu-hal, naga, pp-rs and libmimalloc-sys carry Horizon patches
+# that must be in the Android build too (GLES depth/stencil blit,
+# Vulkan device errors).
+wgpu-hal = { path = "../upstream/horizon/third_party/wgpu-hal" }
+naga = { path = "../upstream/horizon/third_party/naga" }
+pp-rs = { path = "../upstream/horizon/third_party/pp-rs" }
+libmimalloc-sys = { path = "../upstream/horizon/third_party/libmimalloc-sys" }
+
+[profile.release]
+# Thin LTO like upstream release.
+lto = "thin"
+# 16 units + opt2: parallel codegen, far less peak memory/time
+# than 1 unit/opt3 on CI runners; strip below keeps size in check.
+# Engine behaviour unchanged.
+codegen-units = 16
+opt-level = 2
+# Strip symbols+debuginfo from the shipped .so. Tradeoff, recorded
+# openly: crash backtraces lose file:line (panic locations stay);
+# do not silently ship a gigabyte APK for line tables.
+debug = 0
+strip = "symbols"
+panic = "unwind"

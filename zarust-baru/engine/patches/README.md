@@ -13,10 +13,9 @@ asal patch), jadi drift konteks beberapa baris tidak menggagalkan
 build. Itu butuh blob asli ada di checkout — CI wajib fetch full
 history (`fetch-depth: 0`). Konflik nyata tetap gagal keras:
 tree upstream di-reset bersih ke pin, script exit 1, tidak ada
-keadaan setengah ter-patch. Catatan: patch 0005 tidak membawa
-baris `index` blob, jadi jalur `--3way` tidak tersedia untuknya;
-dia harus apply bersih di atas hasil 0002+0004, atau diregenerasi
-dengan index line pada rebase pertama yang berhasil.
+keadaan setengah ter-patch. Semua patch membawa baris `index`
+blob dari pin ini (diregenerasi 2027-01-02 sesudah run #1 gagal
+apply), jadi jalur `--3way` tersedia untuk kelimanya.
 
 Urutan wajib: 0001 → 0002 → 0003 → 0004 → 0005.
 
@@ -31,9 +30,12 @@ ini 0% port Android pihak lain. Termasuk:
   `touch/holds.rs`: tanpa header adaptasi sendiri, tapi hanya
   dideklarasikan dari `touch.rs` yang berheader adaptasi dan
   hanya dipakai modul itu + touch iOS di bawah, jadi ikut keluar);
-- hapus registrasi modul di `horizon-client-render/src/lib.rs`;
-- hapus field/init `touch_settings` di `game.rs`, assignment-nya
-  di `game/runtime/split/players.rs`, dan `touch_settings_path()`
+- hapus registrasi modul di `horizon-client-render/src/lib.rs`
+  dan modul `touch` di `horizon-client-ui` (di pin ini touch
+  sudah pindah dari render ke crate UI);
+- hapus field `touch_settings` di `game.rs`, init-nya di
+  `game/loop_split/game_init.rs`, assignment-nya di
+  `game/runtime/split/players.rs`, dan `touch_settings_path()`
   di `game/interface/options.rs`;
 - tulis ulang `game/native_hooks/touch_buttons.rs` sebagai
   implementasi minimal tulisan sendiri (`touch_mode -> None`,
@@ -131,9 +133,11 @@ bash engine/tools/apply-patches.sh       # apply berurutan, --3way fallback
 python3 engine/tools/guard-no-mixing.py  # source kita bersih campuran
 ```
 
-Jujur belum terbukti: patch-patch ini ditulis dari konteks pin
-sebelumnya; apply ke pin `0632bb9` belum pernah dijalankan di
-sini karena tidak ada checkout upstream di project ini. Apply
-pertama di CI yang membuktikan — drift kecil ditoleransi
-`--3way`, konflik nyata gagal keras dan patch yang konflik
-diregenerasi dengan intent yang sama, bukan dipaksa.
+Terbukti 2027-01-02: sesudah run #1 gagal apply (patch lama
+ditulis dari konteks pin sebelumnya, touch sudah pindah crate),
+kelima patch diregenerasi dari source original pin ini dengan
+intent yang sama, lalu `apply-patches.sh` dijalankan lokal dari
+tree pin bersih: 0001-0005 semua apply bersih berurutan (33 file
+berubah), header adaptasi pihak ketiga tersisa nol di tree
+ter-patch, guard anti-campuran lolos. Compile tetap hanya CI;
+boot/tombol/world belum terbukti sampai tes HP.

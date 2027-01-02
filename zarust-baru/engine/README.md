@@ -60,9 +60,9 @@ UI/flow karangan.
   butuh blob asli di checkout, jadi CI wajib fetch full history
   (`fetch-depth: 0`), bukan shallow clone.
 
-Belum terbukti (jujur): patch 0001-0005 ditulis dari konteks pin
-sebelumnya dan belum pernah di-apply ke pin `0632bb9` di sini
-(tidak ada checkout upstream di folder ini); apply pertama di CI
-yang membuktikan, dengan toleransi `--3way` untuk drift kecil.
-Boot, tombol overlay in-game, login, dan masuk world juga belum
-terbukti sampai build pertama dites di HP.
+Terbukti 2027-01-02: patch 0001-0005 diregenerasi ke pin
+`0632bb9` sesudah run #1 gagal apply, lalu apply bersih
+berurutan dari tree pin bersih lokal (33 file berubah), header
+adaptasi pihak ketiga nol, guard lolos. Belum terbukti (jujur):
+compile CI, boot, tombol overlay in-game, login, dan masuk
+world sampai build dites di HP.

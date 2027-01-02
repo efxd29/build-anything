@@ -43,6 +43,7 @@ FORBIDDEN = [rb"Zalith Reborn", rb"ZALITH_REBORN", rb"DOWNLOADING ",
 JAVA_LEFTOVERS = [
     "assets/components/", "assets/runtimes/", "assets/app_runtime/",
     "pojavexec", "librenderer", "liblwjgl", "libjnidispatch",
+    "exithook", "libjvm.so", "libjli.so",
     "jre-8", "jre-17", "jre-21", "jre-25",
 ]
 

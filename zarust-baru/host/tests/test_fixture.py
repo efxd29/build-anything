@@ -102,6 +102,10 @@ fun runJar(context: Context, jarFile: java.io.File) {
     write(os.path.join(mod, "src/main/jni/Android.mk"), "x")
     write(os.path.join(mod, "src/main/jniLibs/arm64-v8a"
                        "/libpojavexec.so"), "x")
+    write(os.path.join(mod, "src/main/jniLibs/arm64-v8a"
+                       "/libjnidispatch.so"), "x")
+    write(os.path.join(mod, "src/main/jniLibs/arm64-v8a"
+                       "/libexithook.so"), "x")
     write(os.path.join(mod, "libs/lwjgl-3.4.1-natives-release.aar"),
           "x")
     write(os.path.join(mod, "src/main/res/values/strings.xml"),
@@ -162,6 +166,9 @@ def main():
         assert 'applicationIdSuffix = ".debug"' in gradle
         assert 'storeFile = file("zarust.jks")' in gradle
         assert "externalNativeBuild {" not in gradle
+        assert gradle.count("libjnidispatch.so") == 1
+        assert '"**/libexithook.so"' in gradle
+        assert "packaging {" in gradle
         man = open(os.path.join(
             mod, "src/main/AndroidManifest.xml")).read()
         assert man.count("HorizonGameActivity") == 1
@@ -185,6 +192,8 @@ def main():
                      "src/main/assets/app_runtime",
                      "src/main/jni",
                      "src/main/jniLibs/arm64-v8a/libpojavexec.so",
+                     "src/main/jniLibs/arm64-v8a/libjnidispatch.so",
+                     "src/main/jniLibs/arm64-v8a/libexithook.so",
                      "libs/lwjgl-3.4.1-natives-release.aar"):
             assert not os.path.exists(os.path.join(mod, gone)), gone
         assert os.path.isfile(os.path.join(

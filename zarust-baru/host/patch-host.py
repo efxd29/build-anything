@@ -190,6 +190,39 @@ def patch_build_gradle(module):
     else:
         fail("externalNativeBuild ndkBuild block pattern not found")
 
+    # JNA (libjnidispatch.so) rides in through a dependency AAR,
+    # not the tree, so deleting files cannot remove it. Exclude
+    # every Java-runtime native from packaging; JNA classes stay
+    # (host code may reference them at compile time, menu intact),
+    # only the natives never enter the APK. Run #4 failed verify
+    # on exactly lib/arm64-v8a/libjnidispatch.so.
+    if "zarust-baru: Java runtime natives excluded" in text:
+        log("packaging jniLibs excludes already present")
+    else:
+        anchor = ("    // zarust-baru: externalNativeBuild (Java "
+                  "pojavexec/renderer) removed;\n"
+                  "    // the engine is libminecraft.so in jniLibs.\n")
+        if anchor not in text:
+            fail("packaging excludes anchor not found")
+        excludes = "".join(
+            f'                "**/{n}",\n' for n in (
+                "libjnidispatch.so", "libpojavexec.so",
+                "librenderer.so", "libexithook.so", "liblwjgl*.so",
+                "libjvm.so", "libjli.so"))
+        text = text.replace(anchor, anchor + (
+            "    // zarust-baru: Java runtime natives excluded "
+            "(JNA/pojavexec/\n"
+            "    // renderer/exithook/LWJGL/JVM never enter the APK)\n"
+            "    packaging {\n"
+            "        jniLibs {\n"
+            "            excludes += listOf(\n"
+            + excludes +
+            "            )\n"
+            "        }\n"
+            "    }\n"), 1)
+        log("packaging jniLibs excludes added "
+            "(libjnidispatch/pojavexec/renderer/exithook/lwjgl/jvm)")
+
     # mergeAssets inventories assets/components + LWJGL + JNA, all
     # deleted below; neutralise that one call, keep the rest.
     text = replace_required(
@@ -233,8 +266,12 @@ def remove_java_runtime(host, module):
         if "/.git" in root:
             continue
         for name in files:
-            if name in ("libpojavexec.so", "librenderer.so") or \
-                    "pojavexec" in name:
+            if name in ("libpojavexec.so", "librenderer.so",
+                        "libjnidispatch.so", "libexithook.so",
+                        "libjvm.so", "libjli.so") or \
+                    any(s in name for s in (
+                        "pojavexec", "jnidispatch", "exithook",
+                        "lwjgl")) and name.endswith(".so"):
                 p = os.path.join(root, name)
                 os.remove(p)
                 log(f"removed Java runtime lib: {p}")

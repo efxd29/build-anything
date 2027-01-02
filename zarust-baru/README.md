@@ -41,7 +41,11 @@ project lain.
 - Runtime Java dibuang: `assets/components`, `assets/runtimes`
   (JRE + JNA), `assets/app_runtime` (LWJGL), AAR LWJGL di `libs/`,
   blok `externalNativeBuild` ndkBuild (pojavexec/renderer) dan
-  `.so` pojavexec/renderer apa pun di tree. Konsekuensi jujur:
+  `.so` pojavexec/renderer apa pun di tree. Native JNA
+  `libjnidispatch.so` masuk lewat AAR dependency (run #4 gagal
+  verify di situ), jadi dibuang lewat `packaging.jniLibs.excludes`
+  sekalian pojavexec/renderer/exithook/LWJGL/JVM; class JNA tetap
+  ada buat compile, menu original utuh. Konsekuensi jujur:
   jalur Java lama (VMActivity dkk) masih ada di source tapi tidak
   bisa jalan lagi; Play tidak lagi ke sana.
 - Play dialihkan ke `HorizonGameActivity` (baru, `NativeActivity`,
